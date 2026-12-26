@@ -16,6 +16,8 @@ description: |
   other work use GPUs that are reserved but idle.
 homepage: https://github.com/BeeGass/purr
 license: MIT
+# Whatever modes the files have where the package is made.
+umask: 0o022
 
 contents:
   - src: dist/purr
