@@ -16,6 +16,7 @@ impl World<'_> {
         j.str("user", &r.user);
         j.str("state", r.state);
         j.str("outcome", r.over.as_deref().unwrap_or(""));
+        j.str("advice", r.advice.as_deref().unwrap_or(""));
         j.strs("holds", &r.holds);
         match r.begin {
             Some(t) => j.raw("begin", t.secs()),

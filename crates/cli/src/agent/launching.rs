@@ -172,15 +172,23 @@ fn record(ctl: &mut Controller, job: JobId) -> Option<Arc<Job>> {
 /// Writes the object about a job that is over and returns its exit status as ours.
 fn report(ctl: &mut Controller, done: Arc<Job>) -> Result<i32, Error> {
     let _ = ctl.conn().stream().set_read_timeout(None);
+    write(ctl, &done).map_err(|why| Error::from(&why))?;
+    // The exit status is the job's, and there is nothing more to say about it.
+    super::told();
+    Ok(status(&done))
+}
+
+/// Writes the object about a job that is over.
+pub(crate) fn write(ctl: &mut Controller, done: &Arc<Job>) -> Result<(), CtlError> {
     // For the names of partitions and nodes.
     let filter = JobFilter {
         jobs: vec![JobSel::job(done.id)],
         brief: true,
         ..JobFilter::default()
     };
-    let mut view = ctl.jobs(filter).map_err(|why| Error::from(&why))?;
-    view.jobs = vec![Arc::clone(&done)];
-    let cluster = super::nodes_for_shares(ctl, &view).map_err(|why| Error::from(&why))?;
+    let mut view = ctl.jobs(filter)?;
+    view.jobs = vec![Arc::clone(done)];
+    let cluster = super::nodes_for_shares(ctl, &view)?;
     let people = People::default();
     let facts = Facts {
         view: &view,
@@ -192,14 +200,12 @@ fn report(ctl: &mut Controller, done: Arc<Job>) -> Result<i32, Error> {
         Error::new(code.name(), code.text())
     });
     crate::emit(&Json::compact(|j| {
-        super::job(j, &done, &facts, cluster.as_ref());
+        super::job(j, done, &facts, cluster.as_ref());
         if let Some(error) = &ended {
             error.member(j);
         }
     }));
-    // The exit status is the job's, and there is nothing more to say about it.
-    super::told();
-    Ok(status(&done))
+    Ok(())
 }
 
 /// The exit status of the job as ours: its exit code, 128 and its signal, or 1 if it has no

@@ -7,6 +7,7 @@
 pub mod args;
 pub mod ctl;
 pub mod facts;
+mod follow;
 mod help;
 pub mod jobjson;
 pub mod json;
@@ -29,6 +30,7 @@ pub mod agent;
 pub mod events;
 pub mod fit;
 pub mod gpus;
+pub mod plain;
 pub mod why;
 
 // Launching.

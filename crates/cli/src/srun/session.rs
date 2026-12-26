@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use purr_core::ids::JobId;
 use purr_core::job::{Job, JobState};
-use purr_core::msg::{Peer, RunInfo};
+use purr_core::msg::{JobSel, Peer, RunInfo};
 use purr_core::step::{Knock, StepRequest, ToStep};
 use purr_net::{Conn, Endpoint, paths};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -30,6 +30,7 @@ use rustix::termios::Termios;
 use super::streams::{Feed, Output, Tally, stream};
 use crate::ctl::{Controller, Target};
 use crate::launch::{self, Cmd, Halt, Settings, Signals, in_foreground};
+use crate::plain;
 
 /// The signals `srun` handles. `SIGTSTP` is among them to be ignored.
 #[rustfmt::skip]
@@ -47,6 +48,9 @@ const DRAIN_WAIT: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_millis(500);
 /// Buffered output or input beyond which nothing more is read.
 const FULL: usize = 1 << 20;
+/// How long to wait for more tasks that fail in the same way before it is said which did: of
+/// hundreds that fail together, a line for each would hide everything else.
+const GATHER: Duration = Duration::from_millis(50);
 /// How long a controller that was lost has to confirm what the nodes have said.
 const CONFIRM_WAIT: Duration = Duration::from_secs(10);
 /// How long a controller that was lost has to answer when it is back.
@@ -83,6 +87,8 @@ enum Timer {
     Reknock,
     /// Stop waiting for what a controller that was lost still has to confirm.
     Unconfirmed,
+    /// Say which tasks failed.
+    Report,
 }
 
 /// The connection to one node.
@@ -263,11 +269,26 @@ impl<'s> Session<'s> {
                     Some(why) if self.tally.exited.is_empty() => {
                         Err(self.cmd.fail(&format!("Application launch failed: {why}")))
                     }
-                    _ => Ok(code),
+                    _ => Ok(self.explained(code)),
                 };
             }
             self.turn()?;
         }
+    }
+
+    /// The exit status to return. `purr run` says why a job was ended that did not end by
+    /// itself, and what would help.
+    fn explained(&self, code: i32) -> i32 {
+        let Some(record) = self.record.as_deref().filter(|_| self.cmd == Cmd::Run) else {
+            return code;
+        };
+        // What failed by itself has said so, and whoever ended it here knows.
+        let by_itself = matches!(record.state, JobState::Completed | JobState::Failed);
+        if by_itself || self.quiet_deaths {
+            return code;
+        }
+        eprint!("{}", plain::said(&self.home, &JobSel::job(self.job)));
+        plain::exit_status(record)
     }
 
     /// The exit status, once everything has been heard and written.
@@ -436,6 +457,7 @@ impl<'s> Session<'s> {
                 Timer::Drain => self.give_up_on_nodes(),
                 Timer::Reconnect => self.reconnect()?,
                 Timer::Reknock => self.knock_again()?,
+                Timer::Report => self.report(None),
                 Timer::Unconfirmed => {
                     self.over = true;
                     self.ctl = None;

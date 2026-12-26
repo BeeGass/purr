@@ -36,7 +36,6 @@ pub(crate) enum Cmd {
     /// `purr agent run`, which takes what `sbatch` takes.
     AgentRun,
     /// `purr run`: an `srun` that is asked in fewer words.
-    #[allow(dead_code)]
     Run,
     /// `purr batch`: an `sbatch` of that kind.
     Batch,

@@ -336,6 +336,7 @@ impl Cluster {
         cmd.args(args)
             .current_dir(self.dir.path())
             .env("PURR_RUN_DIR", &self.from)
+            .env("XDG_STATE_HOME", self.path("home"))
             .env("PATH", format!("{}:{path}", self.bin().display()))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

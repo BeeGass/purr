@@ -85,6 +85,22 @@ pub fn cpu_time(us: u64) -> String {
     }
 }
 
+/// A duration as people type it, in whole minutes: `30m`, `1h30m`, `2d`.
+pub fn typed_duration(span: Span) -> String {
+    let minutes = span.secs().max(0) / 60;
+    let mut text = String::new();
+    for (n, unit) in [
+        (minutes / 1440, 'd'),
+        (minutes / 60 % 24, 'h'),
+        (minutes % 60, 'm'),
+    ] {
+        if n > 0 || (unit == 'm' && text.is_empty()) {
+            let _ = write!(text, "{n}{unit}");
+        }
+    }
+    text
+}
+
 /// A time limit in the form of squeue and sinfo, or `UNLIMITED`.
 pub fn short_limit(limit: Span) -> String {
     if limit.is_unlimited() {

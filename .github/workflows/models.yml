@@ -1,0 +1,32 @@
+# All of the TLA+ models. The largest take longer than anybody wants to wait for a change to be
+# checked, so they run once a week, and before a release by hand.
+name: Models
+
+on:
+  schedule:
+    - cron: "17 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  models:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: |
+          curl -sSfL -o "$RUNNER_TEMP/tla2tools.jar" \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+      - run: proof/tla/check.sh
+        env:
+          TLA2TOOLS: ${{ runner.temp }}/tla2tools.jar
+          TLC_JOBS: 4
+          TLC_HEAP: 3g
+          TLC_LIMIT: 9000

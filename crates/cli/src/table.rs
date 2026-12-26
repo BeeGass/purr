@@ -202,6 +202,36 @@ impl<K: Copy> Layout<K> {
     }
 }
 
+/// Rows of cells, the first of them the headings, each column as wide as its widest cell and
+/// those in `right` flush right.
+pub fn fitted(rows: &[impl AsRef<[String]>], right: &[usize]) -> String {
+    let safe: Vec<Vec<_>> = rows
+        .iter()
+        .map(|row| row.as_ref().iter().map(|cell| crate::text::safe(cell)))
+        .map(Iterator::collect)
+        .collect();
+    let columns = safe.iter().map(Vec::len).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..columns)
+        .map(|at| {
+            let cells = safe.iter().filter_map(|row| row.get(at));
+            cells.map(|cell| cell.chars().count()).max().unwrap_or(0)
+        })
+        .collect();
+    let mut out = String::new();
+    for row in &safe {
+        let mut line = String::new();
+        for (at, (cell, width)) in row.iter().zip(&widths).enumerate() {
+            if at > 0 {
+                line.push_str("  ");
+            }
+            pad(&mut line, cell, *width, right.contains(&at), false);
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
 /// Appends `text`, which must be fit to be shown (see [`crate::text::safe`]), in a column
 /// `width` characters wide, or as it is if `width` is zero.
 pub fn pad(out: &mut String, text: &str, width: usize, right: bool, cut: bool) {

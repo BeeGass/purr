@@ -59,9 +59,10 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - run: proof/check.sh
 
+  # The largest configurations are left to models.yml.
   models:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -72,7 +73,7 @@ jobs:
       - run: |
           curl -sSfL -o "$RUNNER_TEMP/tla2tools.jar" \
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-      - run: proof/tla/check.sh
+      - run: proof/tla/check.sh quick
         env:
           TLA2TOOLS: ${{ runner.temp }}/tla2tools.jar
           TLC_JOBS: 4

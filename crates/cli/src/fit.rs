@@ -1,7 +1,6 @@
 //! `purr fit`: what jobs asked for against what they used, from the history.
 
 use std::collections::BTreeMap;
-use std::fmt::Write;
 use std::sync::Arc;
 
 use purr_conf::grammar;
@@ -14,7 +13,7 @@ use crate::args::{self, Args};
 use crate::ctl::{Controller, CtlError};
 use crate::facts::People;
 use crate::json::Json;
-use crate::{Stop, text};
+use crate::{Stop, table, text};
 
 const OPTIONS: &str = "start=S user=u all:a json? help:h version:V";
 
@@ -305,18 +304,7 @@ fn render(lines: &[Line]) -> String {
             notes.join(", "),
         ]);
     }
-    let width = |column: usize| rows.iter().map(|r| r[column].len()).max().unwrap_or(0);
-    let widths: Vec<usize> = (0..10).map(width).collect();
-    let mut out = String::new();
-    for row in &rows {
-        let mut line = String::new();
-        for (cell, width) in row.iter().zip(&widths) {
-            let _ = write!(line, "{cell:<width$}  ");
-        }
-        out.push_str(&text::safe(line.trim_end()));
-        out.push('\n');
-    }
-    out
+    table::fitted(&rows, &[])
 }
 
 fn json(lines: &[Line], compact: bool) -> String {

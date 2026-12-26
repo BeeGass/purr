@@ -22,8 +22,8 @@ constraints=C delimiter= duplicates:D helpformat:e endtime=E env-vars: expand-pa
 federation: flags=F gid=g group= help:h nnodes=i ncpus=I jobs=j json? timelimit-min=k \
 timelimit-max=K local: long:l allclusters:L clusters=M cluster= noheader:n noconvert: \
 nodelist=N name= format=o parsable:p parsable2:P qos=q partition=r reason=R state=s \
-starttime=S truncate:T uid=u user= units= usage: verbose:v version:V wckeys=W associations:x \
-allocations:X yaml? +scope=";
+starttime=S truncate:T uid=u use-local-uid: user= units= usage: verbose:v version:V wckeys=W \
+whole-hetjob? associations:x allocations:X yaml? +scope=";
 
 /// What one cluster answered.
 struct Cluster {

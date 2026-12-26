@@ -325,6 +325,12 @@ pub(crate) fn read_args(
     for item in Reader::new(&table, order, args) {
         match item.map_err(|mistake| cmd.getopt(&mistake))? {
             Item::Opt(key, value) => options.push((key, value)),
+            // To Slurm this begins the second of two requests, wherever it stands.
+            Item::Operand(word) if word == ":" && cmd != Cmd::AgentRun => {
+                let why =
+                    "Heterogeneous jobs (\":\" between two requests) are not supported by purr";
+                return Err(cmd.fail(why));
+            }
             Item::Operand(word) => operands.push(word),
         }
     }
@@ -403,6 +409,18 @@ mod tests {
                 let long = if long.is_empty() { &derived } else { long };
                 assert!(table.iter().any(|o| o.long == long), "{cmd:?} {entry}");
             }
+        }
+    }
+
+    #[test]
+    fn a_second_request_is_refused_and_not_passed_to_the_command() {
+        for cmd in [Cmd::Sbatch, Cmd::Srun, Cmd::Salloc] {
+            let read = |line: &str| {
+                let args = line.split_whitespace().map(str::to_owned);
+                read_args(cmd, Order::OptionsFirst, args)
+            };
+            assert!(read("-c1 a : -c2 b").is_err(), "{cmd:?}");
+            assert!(read("-c1 a :b c:").is_ok(), "{cmd:?}");
         }
     }
 

@@ -1,4 +1,4 @@
-//! The one binary: every Slurm command, both daemons and the shepherd.
+//! The one binary: the plain commands, every Slurm command, both daemons and the shepherd.
 //!
 //! Called through a link named after a Slurm command it is that command; otherwise the first
 //! argument says what to be. Nothing is set up that a command does not need, so that
@@ -11,6 +11,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use purr_cli::agent::answer;
+use purr_cli::plain;
 use purr_node as node;
 
 type Command = fn(Vec<String>) -> i32;
@@ -29,24 +30,41 @@ const COMMANDS: [(&str, Command); 9] = [
 
 const USAGE: &str = "\
 usage: purr COMMAND [ARGUMENT]...
+
+Run something
+  run         run a command with the CPUs, memory, time and GPUs it needs, and wait for it
+  batch       the same in the background; prints the id of the job
+  shell       open a shell in a running job, or run a command there
+See what becomes of it
+  queue       what runs, what waits, and for what
+  why         why a job waits and what would let it start, or how it ended
+  logs        what a job printed (-f: until it is over)
+  wait        wait until jobs are over, and return their result
+  status      all about one job, as JSON
+  cancel      end jobs
+  history     what ran lately
+Look around
+  gpus        every GPU, who holds it and who leaves it idle
+  fit         what jobs asked for against what they used
+  events      what happens in the cluster, as lines of JSON (--follow)
+  replay      what other configurations would have done with a job history
+For programs that run jobs
+  agent       scopes, one-call runs and answers in JSON (docs/agents.md)
+For whoever looks after the machine
+  off, on     take this machine out of service for oneself, and put it back
   daemon      run the controller and this node's daemon
   ctld        run the controller only
   noded       run this node's daemon only
   login       give a host that only submits jobs its way to the controller
-              (each of these explains its options with --help)
-  links DIR   create links named after the Slurm commands in DIR
   check       read the configuration and report what is not honoured (--config)
-  keygen FILE write a new cluster key
   hardware    describe this machine as `slurmd -C` does (-G: its GPUs)
+  keygen FILE write a new cluster key
+  links DIR   create links named after the Slurm commands in DIR
   version     print the version
-  shell JOBID open a shell in a running job, or run a command there
-  why JOBID   say why jobs wait and what would let them start
-  events      what happens in the cluster, as lines of JSON (--follow)
-  gpus        every GPU, who holds it and who leaves it idle
-  fit         what jobs asked for against what they used
-  agent       scopes, one-call runs and answers for programs (docs/agents.md)
-  replay      what other configurations would have done with a job history
+The commands of Slurm
   sacct salloc sbatch scancel scontrol sdiag sinfo squeue srun
+
+Each of them explains its options with --help.
 ";
 
 fn command(name: &str) -> Option<Command> {
@@ -122,6 +140,17 @@ fn main() -> ExitCode {
             "links" => explained(admin::LINKS_HELP, &args, || report(admin::links(&args))),
             "check" => explained(admin::CHECK_HELP, &args, || admin::check(&args)),
             "keygen" => explained(admin::KEYGEN_HELP, &args, || report(admin::keygen(&args))),
+            // What a job prints goes through as it is, also in agent mode.
+            "run" => plain::run(args),
+            "logs" => plain::logs(args),
+            "batch" => answer(|| plain::batch(args)),
+            "wait" => answer(|| plain::wait(args)),
+            "status" => answer(|| plain::status(args)),
+            "cancel" => answer(|| plain::cancel(args)),
+            "queue" => answer(|| plain::queue(args)),
+            "history" => answer(|| plain::history(args)),
+            "off" => answer(|| plain::off(args)),
+            "on" => answer(|| plain::on(args)),
             // What Slurm does not have gets no link of its own.
             "shell" => purr_cli::srun::shell(args),
             "events" => answer(|| purr_cli::events::run(args)),

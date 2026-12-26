@@ -320,6 +320,16 @@ fn offset_from_now(s: &str, at: usize, now: Time) -> Result<(Piece, usize), usiz
         _ => return Ok((Piece::Exact(now), at)),
     };
     let from = skip_spaces(s, sign_at + 1);
+    let moved = |seconds: i64| {
+        let offset = seconds.saturating_mul(1000).saturating_mul(sign);
+        Piece::Exact(Time(now.0.saturating_add(offset).clamp(0, Time::FAR.0)))
+    };
+    // `now+2h30m`, which Slurm does not know: there the unit is a whole word, and only one.
+    let word = s[from..].split_whitespace().next().unwrap_or_default();
+    if let Some(seconds) = with_units(word) {
+        let seconds = i64::try_from(seconds).unwrap_or(i64::MAX);
+        return Ok((moved(seconds), from + word.len()));
+    }
     let (text, end) = digits(s, from);
     let count: i64 = number(text).ok_or(from)?;
     let unit_at = skip_spaces(s, end);
@@ -335,12 +345,10 @@ fn offset_from_now(s: &str, at: usize, now: Time) -> Result<(Piece, usize), usiz
         "week" => 7 * 86_400,
         _ => return Err(unit_at),
     };
-    let offset = count.saturating_mul(seconds).saturating_mul(1000);
-    let t = now.0.saturating_add(offset.saturating_mul(sign));
     let end = if word.is_empty() {
         end
     } else {
         unit_at + word.len()
     };
-    Ok((Piece::Exact(Time(t.clamp(0, Time::FAR.0))), end))
+    Ok((moved(count.saturating_mul(seconds)), end))
 }

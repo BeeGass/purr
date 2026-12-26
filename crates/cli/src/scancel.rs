@@ -19,7 +19,7 @@ use crate::ctl::{self, CtlError, Target};
 use crate::facts::covers;
 use crate::{Stop, multi, text};
 
-const OPTIONS: &str = "account=A batch:b cron: full:f hurry:H help: interactive:i clusters=M \
+const OPTIONS: &str = "account=A admin-comment= batch:b cron: ctld: full:f hurry:H help: interactive:i clusters=M \
 jobname=n name=n partition=p qos=q quiet:Q reservation=R sibling= signal=s state=t user=u \
 usage: verbose:v version:V nodelist=w wckey= me:";
 
@@ -155,6 +155,7 @@ fn parse(args: Vec<String>, env: &dyn Fn(&str) -> Option<String>) -> Result<Opti
     for (name, why) in [
         ("hurry", "there are no burst buffers"),
         ("cron", "there are no cron jobs"),
+        ("admin-comment", "jobs have no such comment"),
     ] {
         if args.has(name) {
             options.warnings.push(format!("--{name}: {why}"));

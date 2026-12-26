@@ -120,8 +120,8 @@ How
   -h, --help, --usage     this text
   -V, --version           the version
 Known but without use here: --associations (-x), --completion (-c), --env-vars,
---federation, --file (-f), --flags (-F), --local, --qos (-q), --verbose (-v),
---wckeys (-W), --yaml.
+--federation, --file (-f), --flags (-F), --local, --qos (-q), --use-local-uid,
+--verbose (-v), --wckeys (-W), --whole-hetjob, --yaml.
 ";
 
 #[cfg(test)]

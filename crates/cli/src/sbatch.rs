@@ -1,26 +1,21 @@
 //! `sbatch`. What it reads and sends also serves `purr batch` and `purr agent run`.
 
-use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::time::Duration;
 
 use purr_core::ids::JobId;
-use purr_core::job::Exit;
-use purr_core::msg::{JobEvent, JobSel, Reply, Request};
+use purr_core::msg::Reply;
 use purr_core::spec::{JobKind, JobSpec};
-use purr_core::view::HistoryFilter;
-use purr_net::ServerMsg;
 
-use crate::agent;
 use crate::ctl::{Controller, CtlError, Target};
 use crate::json::Json;
 use crate::launch::{
     self, Cmd, Environment, Failure, Given, Halt, Key, Settings, Source, print, read_args, read_env,
 };
 use crate::opts::Order;
+use crate::{agent, follow};
 
 const CMD: Cmd = Cmd::Sbatch;
 
@@ -454,100 +449,30 @@ pub(crate) fn submit(cmd: Cmd, job: &Job) -> Result<i32, Halt> {
 /// Follows the job, or every task of an array, to its end. Returns the highest exit code,
 /// where a task that was killed by a signal counts as one.
 fn wait(
-    mut ctl: Controller,
+    ctl: Controller,
     connect: &impl Fn() -> Result<Controller, CtlError>,
     job: JobId,
     tasks: u32,
 ) -> i32 {
-    let mut open: BTreeSet<JobId> = (job.0..job.0 + tasks.max(1)).map(JobId).collect();
+    let jobs = (job.0..job.0 + tasks.max(1)).map(JobId);
     let mut worst = 0;
-    loop {
-        match watch(&mut ctl, connect, &mut open, &mut worst) {
-            Ok(()) => return worst,
-            // Upgraded: nothing this command understands will come any more.
-            Err(e @ CtlError::Version(_)) => {
-                print(&format!("sbatch: error: {e}"));
-                return launch::exit_error();
-            }
-            // The controller went away. It comes back knowing the job.
-            Err(_) => {
-                ctl = loop {
-                    std::thread::sleep(Duration::from_millis(500));
-                    if let Ok(ctl) = connect() {
-                        break ctl;
-                    }
-                };
-            }
-        }
-    }
-}
-
-/// How a job that ended like this counts.
-fn counts(exit: Exit) -> i32 {
-    if exit.signal > 0 { 1 } else { exit.code.into() }
-}
-
-/// Watches the jobs that are still open until none is left.
-fn watch(
-    ctl: &mut Controller,
-    connect: &impl Fn() -> Result<Controller, CtlError>,
-    open: &mut BTreeSet<JobId>,
-    worst: &mut i32,
-) -> Result<(), CtlError> {
-    let finished = |reply: Reply, open: &mut BTreeSet<JobId>, worst: &mut i32| {
-        if let Reply::Event(JobEvent::Finished(job)) = reply {
-            *worst = (*worst).max(counts(job.exit));
-            open.remove(&job.id);
-        }
-    };
-    let mut forgotten = false;
-    for job in open.clone() {
-        match ctl.request(Request::Watch(job))? {
-            Reply::Refused(_) => forgotten = true,
-            reply => finished(reply, open, worst),
-        }
-    }
-    if forgotten {
-        // On a connection of its own: news of other jobs may still be on the way on this one,
-        // and then it is not even certain which job was refused.
-        settle(&mut connect()?, open, worst)?;
-    }
-    while !open.is_empty() {
-        if let ServerMsg::Reply(reply) = ctl.receive()? {
-            finished(reply, open, worst);
-        }
-    }
-    Ok(())
-}
-
-/// The controller has purged some of these jobs, of which nothing more will be heard: their
-/// records say how they went.
-fn settle(
-    ctl: &mut Controller,
-    open: &mut BTreeSet<JobId>,
-    worst: &mut i32,
-) -> Result<(), CtlError> {
-    let filter = HistoryFilter {
-        jobs: open.iter().map(|&job| JobSel::job(job)).collect(),
-        ..HistoryFilter::default()
-    };
-    let records = ctl.history(filter)?.jobs;
-    for job in open.clone() {
-        match records.iter().rfind(|record| record.id == job) {
-            // Still there, so its end will be told.
-            Some(record) if record.end.is_none() => {}
-            Some(record) => {
-                *worst = (*worst).max(counts(record.exit));
-                open.remove(&job);
-            }
+    let followed = follow::to_the_end(ctl, connect, jobs, |id, job| {
+        worst = worst.max(match job {
+            Some(job) if job.exit.signal > 0 => 1,
+            Some(job) => job.exit.code.into(),
             None => {
                 print(&format!(
-                    "sbatch: error: the result of job {job} is not known"
+                    "sbatch: error: the result of job {id} is not known"
                 ));
-                *worst = (*worst).max(launch::exit_error());
-                open.remove(&job);
+                launch::exit_error()
             }
-        }
-    }
-    Ok(())
+        });
+    });
+    followed.map_or_else(
+        |why| {
+            print(&format!("sbatch: error: {why}"));
+            launch::exit_error()
+        },
+        |()| worst,
+    )
 }

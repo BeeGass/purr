@@ -5,7 +5,8 @@ crashes, lost messages, requeues and faults, checked with TLC, and a check that
 the real controller (`crates/core`) behaves as the model says.
 
 ```
-just model                   # or proof/tla/check.sh: everything, some 20 minutes on 8 CPUs
+just model                   # or proof/tla/check.sh: everything, some 15 minutes on 8 CPUs
+proof/tla/check.sh quick    # without the largest: what every change has to pass on GitHub
 proof/tla/check.sh NAME     # one configuration, NAME.cfg
 ```
 
@@ -158,9 +159,10 @@ Each invariant and property is violated by at least one mutant.
 
 At most two jobs and two nodes, one run per node unless said, attempts bounded by
 the fault budgets. Every configuration is separate, so each names the faults it
-combines. No symmetry is used. `check.sh` runs eight at a time as one job of
-eight threads; the largest configurations take about twelve minutes there and
-everything about thirteen.
+combines. No symmetry is used. `check.sh` runs eight at a time on eight threads;
+the largest configurations take about twelve minutes there and everything about
+fifteen. GitHub checks everything once a week, and on every change what is not
+marked as slow.
 
 | Configuration | Jobs / nodes | Faults and requests | Distinct states |
 |---|---|---|---|

@@ -428,7 +428,7 @@ impl Builder {
             "keyfile" => self.daemon.key_file = Some(f.text.into()),
             "keephistory" => self.cluster.params.keep_history = f.kept()?,
             "enforceshards" => limits.enforce_shards = f.flag()?,
-            "sampleinterval" => limits.sample_every = f.seconds()?,
+            "sampleinterval" => limits.sample_every = f.seconds().or_else(|_| f.exact())?,
             "sparebelow" => {
                 let percent = f.text.trim_end_matches('%').parse().ok();
                 limits.spare_below = percent.filter(|p| *p <= 100).ok_or_else(|| f.wrong())?;

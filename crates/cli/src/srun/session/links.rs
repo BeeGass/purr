@@ -14,7 +14,7 @@ use purr_net::{Endpoint, paths};
 use rustix::event::PollFlags;
 use rustix::termios;
 
-use super::{Link, Mode, RETRY, Session, Timer, unreachable};
+use super::{GATHER, Link, Mode, RETRY, Session, Timer, unreachable};
 use crate::launch::Halt;
 use crate::srun::streams::Feed;
 
@@ -220,7 +220,10 @@ impl Session<'_> {
                 message => self.hear(i, message)?,
             }
         }
-        self.report(None);
+        let due = self.timers.iter().any(|t| t.1 == Timer::Report);
+        if !self.tally.unreported.is_empty() && !due {
+            self.after(Timer::Report, GATHER);
+        }
         if !open {
             self.closed(i)?;
         }

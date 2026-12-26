@@ -33,7 +33,8 @@ Says why each job waits: what it waits for, how many waiting jobs are ahead of i
 where it is expected to start and which job's end makes that possible, and which single
 changes to its request would let it start now. An expected start assumes that nobody submits
 anything more important and that every job takes as long as its time limit allows. For a job
-that is not waiting any more it says what became of it.
+that is not waiting any more it says what became of it, and what to ask for if it ran out of
+time or memory.
 ";
 
 /// A moment from now that is as good as now.
@@ -60,6 +61,8 @@ struct Report {
     state: &'static str,
     /// For a job that does not wait: what became of it.
     over: Option<String>,
+    /// What to do about the way it ended.
+    advice: Option<String>,
     /// Why it is kept from being considered at all.
     holds: Vec<String>,
     begin: Option<Time>,
@@ -254,6 +257,15 @@ fn render(
         each.join("\n")
     };
     (out, status)
+}
+
+/// What there is to say about one job, as the command prints it.
+pub(crate) fn told(controller: &mut Controller, job: &JobSel) -> Result<String, CtlError> {
+    let options = Options {
+        jobs: vec![job.clone()],
+        json: false,
+    };
+    Ok(answer(controller, &options)?.0)
 }
 
 /// Runs the command and returns its exit status.

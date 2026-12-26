@@ -164,6 +164,7 @@ impl<'a> World<'a> {
             user: self.facts.people.user(spec.cred.uid),
             state: facts::state(job).0,
             over: (!waiting).then(|| self.over(job)),
+            advice: self.advice(job),
             holds: Vec::new(),
             begin: None,
             needs: Vec::new(),

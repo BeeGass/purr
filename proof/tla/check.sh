@@ -3,7 +3,8 @@
 # line for each with the expected and the actual verdict. Exits non-zero if any
 # of them differ.
 #
-#   ./check.sh          everything: some 20 minutes on 8 CPUs with 16 GB of memory
+#   ./check.sh          everything: some 15 minutes on 8 CPUs with 16 GB of memory
+#   ./check.sh quick    without those that say in their second line that they are slow
 #   ./check.sh NAME...  only these configurations (NAME.cfg)
 #
 # The logs of the last run are in logs/. Environment: TLA2TOOLS (the jar),
@@ -92,8 +93,12 @@ one() {
 }
 
 configs=("$@")
-if [[ ${#configs[@]} -eq 0 ]]; then
-    for f in "$here"/Purr*.cfg; do configs+=("$(basename "$f" .cfg)"); done
+all=
+if [[ $# -eq 0 || $* == quick ]]; then
+    all=yes configs=()
+    for f in "$here"/Purr*.cfg; do
+        [[ $* == quick && $(sed -n 2p "$f") == '\* slow' ]] || configs+=("$(basename "$f" .cfg)")
+    done
 fi
 
 lines=$work/lines
@@ -109,7 +114,7 @@ for name in "${configs[@]}"; do
 done
 
 # The traces of the real core, alongside the last configurations.
-if [[ $# -eq 0 && -x $here/tools/trace.sh ]]; then
+if [[ -n $all && -x $here/tools/trace.sh ]]; then
     "$here/tools/trace.sh" "$work/trace" | tee -a "$lines" &
 fi
 wait

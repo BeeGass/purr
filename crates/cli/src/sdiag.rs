@@ -12,7 +12,7 @@ use crate::ctl::{CtlError, Target};
 use crate::json::{Json, Num};
 use crate::{Stop, multi, text};
 
-const OPTIONS: &str = "all:a reset:r sort-by-id:i sort-by-time:t sort-by-time2:T cluster=M \
+const OPTIONS: &str = "all:a no-trunc: reset:r sort-by-id:i sort-by-time:t sort-by-time2:T cluster=M \
 clusters= json? yaml? help:h usage: version:V";
 
 const HELP: &str = "\

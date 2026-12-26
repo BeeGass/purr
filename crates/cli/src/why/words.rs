@@ -2,14 +2,15 @@
 
 use std::fmt::Write as _;
 
+use purr_core::cluster::PartitionConfig;
 use purr_core::ids::JobId;
 use purr_core::job::{Job, JobState, Reason};
 use purr_core::sched::{Change, Explanation};
-use purr_core::spec::{MemReq, Per};
+use purr_core::spec::{JobKind, MemReq, Per};
 use purr_core::time::{Span, Time};
 
 use super::{Missing, Report, SOON, World};
-use crate::facts;
+use crate::facts::{self, Row};
 use crate::text;
 
 impl World<'_> {
@@ -128,6 +129,53 @@ impl World<'_> {
                 format!("was preempted{ended}: it ran as a guest and had to leave")
             }
             state => format!("ended{ended} with state {}", state.name()),
+        }
+    }
+
+    /// What to do about the way a job ended, in options that every command has which starts
+    /// one.
+    pub(super) fn advice(&self, job: &Job) -> Option<String> {
+        let config = self.facts.config?;
+        match job.state {
+            // A longer limit is no cure for these.
+            JobState::Timeout if job.reason == Reason::InactiveLimit || job.uncut.is_some() => None,
+            JobState::Timeout => {
+                let of = |p: &&PartitionConfig| {
+                    let mut asked = job.parts.iter().map(|part| self.partition(*part));
+                    asked.any(|name| name == p.name)
+                };
+                let most = config.partitions.iter().filter(of).map(|p| p.max_time);
+                let double = job.limit.0.saturating_mul(2);
+                let next = most.max()?.min(Span(double).max(Span::from_mins(1)));
+                Some(if next > job.limit {
+                    let next = text::typed_duration(next);
+                    format!("Give it more time, such as --time {next}.")
+                } else {
+                    "Its partition does not allow a longer time limit.".to_owned()
+                })
+            }
+            JobState::OutOfMemory => {
+                let held = job.alloc.iter().flat_map(|a| &a.nodes).map(|n| n.mem_mb);
+                let largest = config.nodes.iter().map(|n| n.mem_mb).max()?;
+                let (option, had, each, most) = match job.spec.res.mem {
+                    Some(MemReq::PerCpu(m)) => ("--mem-per-cpu", m, " for each CPU", u64::MAX),
+                    Some(MemReq::PerGpu(m)) => ("--mem-per-gpu", m, " for each GPU", u64::MAX),
+                    _ => ("--mem", held.max()?, "", largest),
+                };
+                let next = had.saturating_mul(2).min(most);
+                let (size, more) = (text::mem(had), text::mem(next));
+                Some(if next > had {
+                    format!("It had {size}{each}. Give it more, such as {option} {more}.")
+                } else {
+                    format!("It had {size}, and no node has more.")
+                })
+            }
+            JobState::Failed if job.spec.kind == JobKind::Batch => {
+                let row = Row { job, folded: None };
+                let id = self.facts.id_text(&row, 0);
+                Some(format!("What it printed: purr logs {id}"))
+            }
+            _ => None,
         }
     }
 
@@ -330,7 +378,10 @@ impl World<'_> {
     fn lines(&self, r: &Report) -> Vec<String> {
         let who = format!("Job {} ({}, {})", r.label, r.name, r.user);
         if let Some(over) = &r.over {
-            return vec![format!("{who} {over}.")];
+            let advice = r.advice.iter().map(|advice| format!("  {advice}"));
+            return std::iter::once(format!("{who} {over}."))
+                .chain(advice)
+                .collect();
         }
         let mut out = vec![format!("{who} is waiting.")];
         for hold in &r.holds {

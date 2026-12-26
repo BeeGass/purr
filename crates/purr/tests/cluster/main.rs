@@ -10,6 +10,7 @@ mod harness;
 mod agents;
 mod clusters;
 mod nodes;
+mod plain;
 mod reservations;
 mod single;
 mod upgrades;

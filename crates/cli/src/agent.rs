@@ -32,6 +32,7 @@ mod launching;
 mod scopes;
 
 pub(crate) use commit::head;
+pub(crate) use launching::write;
 pub use scopes::run;
 
 /// What every object says it is.

@@ -195,7 +195,7 @@ fn holds_and_dependencies_are_told_with_the_state_of_what_they_wait_for() {
 }
 
 #[test]
-fn what_is_over_is_told_in_one_line() {
+fn what_is_over_is_told_first() {
     let mut done = fixture::job(1, JobState::Timeout);
     fixture::start(&mut done, 0, NOW - 7200);
     done.end = Some(at(-3600));
@@ -204,12 +204,13 @@ fn what_is_over_is_told_in_one_line() {
         out.starts_with("Job 1 (train, alice) was ended at "),
         "{out}"
     );
+    let first = out.lines().next().unwrap();
     assert!(
-        out.ends_with(": it reached its time limit of 01:00:00.\n"),
+        first.ends_with(": it reached its time limit of 01:00:00."),
         "{out}"
     );
-    assert_eq!(out.lines().count(), 1);
     let (out, _) = said(vec![running(5)], "5", Vec::new());
+    assert_eq!(out.lines().count(), 1);
     assert!(
         out.starts_with("Job 5 (train, alice) has been running on n1 since "),
         "{out}"
@@ -390,4 +391,72 @@ fn a_limit_cut_by_a_reservation_is_said_so() {
     let line = "it reached its time limit of 00:30:00, cut from 01:00:00 because reservation \
                 course ends.";
     assert!(out.contains(line), "{out}");
+}
+
+/// A job that ended in this state after having had these resources.
+fn ended(state: JobState, change: impl FnOnce(&mut Job)) -> String {
+    let mut job = running(5);
+    job.state = state;
+    job.end = Some(at(-10));
+    change(&mut job);
+    let (out, status) = said(vec![job], "5", Vec::new());
+    assert_eq!(status, 0);
+    out.split_once('\n').unwrap().1.to_owned()
+}
+
+#[test]
+fn a_job_that_ran_out_of_something_hears_what_to_ask_for() {
+    let time = |minutes: i64| ended(JobState::Timeout, |j| j.limit = Span::from_mins(minutes));
+    assert_eq!(time(15), "  Give it more time, such as --time 30m.\n");
+    assert_eq!(time(90), "  Give it more time, such as --time 3h.\n");
+    // Never more than the partition allows, which is three days.
+    assert_eq!(time(2 * 1440), "  Give it more time, such as --time 3d.\n");
+    assert_eq!(
+        time(3 * 1440),
+        "  Its partition does not allow a longer time limit.\n"
+    );
+    // A longer limit does not cure these.
+    let idle = |j: &mut Job| j.reason = Reason::InactiveLimit;
+    assert_eq!(ended(JobState::Timeout, idle), "");
+    let cut = |j: &mut Job| j.uncut = Some(Span::from_mins(600));
+    assert_eq!(ended(JobState::Timeout, cut), "");
+
+    let memory = |asked: MemReq, had: u64| {
+        ended(JobState::OutOfMemory, |j| {
+            Arc::make_mut(&mut j.spec).res.mem = Some(asked);
+            Arc::make_mut(j.alloc.as_mut().unwrap()).nodes[0].mem_mb = had;
+        })
+    };
+    assert_eq!(
+        memory(MemReq::PerNode(8192), 8192),
+        "  It had 8G. Give it more, such as --mem 16G.\n"
+    );
+    assert_eq!(
+        memory(MemReq::PerCpu(1024), 4096),
+        "  It had 1G for each CPU. Give it more, such as --mem-per-cpu 2G.\n"
+    );
+    // The node has 32G.
+    assert_eq!(
+        memory(MemReq::PerNode(20_480), 20_480),
+        "  It had 20G. Give it more, such as --mem 32G.\n"
+    );
+    assert_eq!(
+        memory(MemReq::WholeNode, 32_768),
+        "  It had 32G, and no node has more.\n"
+    );
+}
+
+#[test]
+fn a_job_that_failed_by_itself_points_to_its_output() {
+    let failed = |j: &mut Job| {
+        j.exit = Exit { code: 3, signal: 0 };
+    };
+    assert_eq!(
+        ended(JobState::Failed, failed),
+        "  What it printed: purr logs 5\n"
+    );
+    // What `srun` runs has shown it already.
+    let shown = |j: &mut Job| Arc::make_mut(&mut j.spec).kind = purr_core::spec::JobKind::Run;
+    assert_eq!(ended(JobState::Failed, shown), "");
+    assert_eq!(ended(JobState::Completed, |_| {}), "");
 }
