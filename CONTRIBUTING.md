@@ -53,9 +53,9 @@ Nobody can push to `main`, rewrite it or delete it, and only maintainers can mak
 ```bash
 just ci         # formatting, lints, tests
 just prove      # Lean proofs, if you touched crates/core/src/sched
-just model      # TLA+ models, if you touched how controller and nodes talk
+just model      # TLA+ models, if you touched how controller and nodes talk; 15 minutes on 8 cores
 just simulate   # random histories with failures, if you touched crates/core
-just vm         # tests that need root, in a virtual machine
+just vm         # tests that need root, in a virtual machine; tests/README.md says how to prepare it
 ```
 
 - A bug fix comes with a test that fails without it. If the simulator found it, that is a test of
@@ -93,8 +93,9 @@ rules that keep the design sound.
 
 ## Releases
 
-1. Set the version in `Cargo.toml` and `packaging/windows/`, and the heading in `CHANGELOG.md`, in a
-   pull request of its own.
+1. Set the version in `Cargo.toml`, `packaging/windows/` and both `Cargo.lock` files, and the heading in
+   `CHANGELOG.md`, in a pull request of its own. Run the workflow *Models*, which checks what is too
+   slow for every change.
 2. Tag the merged commit `vX.Y.Z` and push the tag. The release workflow builds everything, tries
    each package on the distributions that it is for, and publishes only if all of that worked.
 3. Put the new version and checksum into `HomebrewFormula/purr.rb`.

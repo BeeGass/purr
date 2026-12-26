@@ -14,6 +14,8 @@ The first public version.
   is kept for it by resource and not by node.
 - **GPUs:** measured use for each job and card, shares of a card, spare partitions whose jobs run on
   what others leave idle, and limits for sessions that only hold a GPU.
+- **Plain commands** for whoever does not know Slurm: `purr run`, `batch`, `queue`, `logs`, `wait`, `status`,
+  `cancel` and `history`; and `purr off` and `on`, to have a machine for oneself for a while.
 - **Commands that explain:** `purr why`, `gpus`, `fit`, `events`, `shell` and `replay`.
 - **Agent mode:** scopes with budgets and leases, keys that make a submission repeatable, and JSON.
 - **Several nodes and several clusters** over encrypted connections, without a database.

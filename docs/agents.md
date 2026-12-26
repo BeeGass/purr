@@ -13,6 +13,13 @@ purr behaves for anybody else.
 > killed. If there is an `error`, go by its `code`, and use the options under `try` if there are
 > any. Add `--key NAME`, naming the work, so that asking again waits for the same job.
 
+This is for programs that read JSON. One that reads what people read is better off with the
+[plain commands](commands.md#purr-run-and-purr-batch), where one sentence is enough: "Run everything
+expensive with `purr run --cpus N --mem SIZE --time T -- COMMAND`." Neither has to know Slurm.
+
+On a cluster with a `slurm.conf`, limits are enforced as far as its `cgroup.conf` says so; see
+[Configuration](configuration.md#examples).
+
 ## The loop
 
 ```
@@ -62,7 +69,7 @@ writes there is gone when it ends, so candidates can be built in one checkout si
 named with `-o`, `-e` and `-i` are written for real. A directory with another filesystem mounted
 below it is refused, since the view could not show it, and programs that are setuid and device
 files do nothing in the view. A node daemon that does not run as root needs unprivileged user
-namespaces for that.
+namespaces for that, which Ubuntu 24.04 and later forbid by default.
 
 A job submitted in agent mode carries the label `commit`, the commit that was checked out where
 it was submitted. Its record also says what the nodes were and how their GPUs ran, so two
@@ -70,9 +77,10 @@ measurements can be compared.
 
 ## What a program reads
 
-With `PURR_AGENT`, `sbatch`, `squeue`, `sacct`, `sinfo`, `scontrol` and `scancel` print one
-JSON object a line and nothing on standard error. Options that name a format (`-o`,
-`--parsable`, `--json`) print what Slurm prints, and `srun` and `salloc` are as ever. Jobs get
+With `PURR_AGENT`, `sbatch`, `squeue`, `sacct`, `sinfo`, `scontrol`, `scancel` and the plain commands print
+one JSON object a line and nothing on standard error. Options that name a format (`-o`,
+`--parsable`, `--json`) print what Slurm prints, and so do `scontrol show config` and what else has no
+object of its own. `srun`, `salloc`, `purr run` and `purr logs` show what the job prints, as ever. Jobs get
 `PURR_SCOPE` but not `PURR_AGENT`, so scripts that parse Slurm's output keep working.
 
 The `reason` of a job is one word, the one that Slurm has for it. `detail` stands beside it if
@@ -81,15 +89,21 @@ What went wrong with a command is in `error`, whose `code` says what to do:
 
 | `code` | What to do |
 |---|---|
-| `MEMORY`, `NODE_CONFIG`, `TIME_LIMIT`, `PARTITION_ACCESS` | Change the request, see `try` |
+| `MEMORY`, `NODE_CONFIG`, `NODE_COUNT`, `GRES`, `TIME_LIMIT` | Ask for less, see `try` |
+| `INVALID_PARTITION`, `PARTITION_ACCESS`, `PARTITION_UNAVAILABLE` | Take another partition, see `try` |
+| `FEATURE`, `DEPENDENCY`, `ARRAY`, `INVALID`, `UNSUPPORTED` | The request says something that cannot be: `detail` says what |
+| `ACCESS_DENIED`, `INVALID_JOB_ID` | Not yours, or not there |
 | `RESERVATION`, `RESERVATION_ACCESS` | Name a reservation you may use (`scontrol show reservation`), or none |
 | `BUDGET_EXHAUSTED` | Ask for a shorter `--time`, or stop |
 | `RATE_LIMITED`, `SCOPE_JOBS` | Wait (`retry_after_s`), or for a job to end |
 | `SCOPE_STOPPED` | The same thing failed too often: change it, and report it |
-| `SCOPE_ENDED`, `SCOPE_UNKNOWN` | Open a new scope, under another name |
+| `SCOPE_ENDED`, `SCOPE_UNKNOWN`, `SCOPE_REQUIRED` | Open a new scope, under another name |
 | `KEY_REUSED` | The key names something else: make a better one |
 | `WAIT_TIMEOUT` | `--wait T` ran out, and the job is cancelled unless somebody else waits for it. `detail` says what it was waiting for |
 | `UNREACHABLE` | The controller does not answer |
+
+A time limit beyond that of the partition is only refused if the cluster has `EnforcePartLimits`.
+Otherwise such a job waits, as in Slurm: `--wait T` keeps `agent run` from waiting with it for ever.
 
 The end of the output is in `output.tail` (8 KiB, `--tail 32k` for more, at most 64 KiB), the
 whole in `output.file`. `agent run` writes that to `.purr/slurm-JOBID.out` in the working

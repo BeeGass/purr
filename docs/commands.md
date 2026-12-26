@@ -1,21 +1,119 @@
 # Commands
 
-`sbatch`, `srun`, `salloc`, `squeue`, `scancel`, `sinfo`, `scontrol`, `sacct` and `sdiag` take the
-options and print the columns that they have in Slurm; their manual pages apply, except for what
-[Compatibility](compatibility.md) lists. This page is about what comes on top.
+Two ways lead to the same jobs.
+
+The **commands of Slurm**, `sbatch`, `srun`, `salloc`, `squeue`, `scancel`, `sinfo`, `scontrol`, `sacct` and
+`sdiag`, take the options and print the columns that they have there. Their manual pages apply,
+except for what [Compatibility](compatibility.md) lists.
+
+The **plain commands** need no knowledge of Slurm: say what something needs, run it, and follow it.
+
+| Plain | | In Slurm |
+|---|---|---|
+| [`purr run`](#purr-run-and-purr-batch) | Run a command with what it needs, and wait for it | `srun` |
+| [`purr batch`](#purr-run-and-purr-batch) | The same in the background | `sbatch` |
+| [`purr queue`](#purr-queue) | What runs, what waits, and for what | `squeue` |
+| [`purr why`](#purr-why) | Why a job waits and what would let it start, or how it ended | |
+| [`purr logs`](#purr-logs-wait-status-and-cancel) | What a job printed | |
+| [`purr wait`](#purr-logs-wait-status-and-cancel) | Wait until jobs are over, and return their result | |
+| [`purr status`](#purr-logs-wait-status-and-cancel) | All about one job, as JSON | `scontrol show job` |
+| [`purr cancel`](#purr-logs-wait-status-and-cancel) | End jobs | `scancel` |
+| [`purr history`](#purr-history) | What ran lately | `sacct` |
+
+And there is what neither has:
 
 | | |
 |---|---|
-| [`purr why`](#purr-why) | Why a job waits, and what would let it start |
 | [`purr gpus`](#purr-gpus) | What every GPU does, and who holds it |
 | [`purr fit`](#purr-fit) | What jobs asked for against what they used |
 | [`purr events`](#purr-events) | Everything that happens, as lines of JSON |
 | [`purr shell`](#purr-shell) | A shell inside a running job |
 | [`purr replay`](#purr-replay) | What another configuration would have done with past jobs |
 | [`purr agent`](#purr-agent) | Jobs for programs: one call, one JSON object |
-| [For administrators](#for-administrators) | `check`, `keygen`, `hardware`, `links`, and the daemons |
+| [For administrators](#for-administrators) | `off` and `on`, `check`, `keygen`, `hardware`, `links`, and the daemons |
 
-Each of them has `--help`. Those that show something take `--json`.
+Each of them has `--help`. The output on this page is from made-up clusters.
+
+## purr run and purr batch
+
+```bash
+purr run --cpus 8 --mem 16G --time 1h -- pytest tests/
+purr run --cpus 8 --mem 16G --time 30m --gpu -- nvidia-smi
+```
+
+`purr run` behaves as if the command ran here: it has this terminal, environment and directory, and
+its exit status is returned. `purr batch` takes the same options, prints the id of the job and is
+done. The job goes on when you log out.
+
+```bash
+job=$(purr batch --cpus 16 --mem 32G --time 1d --gpu -- python train.py)
+purr batch --cpus 4 --mem 8G --time 1h --after $job -- python eval.py
+```
+
+A job always says what it needs. There are no defaults, and no number without a unit:
+
+| | |
+|---|---|
+| `--cpus N` | Hardware threads. Cores are given as a whole, so even numbers use them best |
+| `--mem 16G` | Memory. A job that uses more is ended |
+| `--time 1h30m` | How long it may run, counted from its start and not while it waits |
+| `--gpu`, `--gpus 2`, `--gpus a100:2` | Whole GPUs |
+| `--shards 24` | Shares of a GPU, so that other jobs can use the rest of it |
+| `--begin 04:30`, `--begin now+2h` | Not before then |
+| `--after 12,15` | Once these jobs have succeeded. It is cancelled if one of them does not |
+| `--name`, `--partition`, `--clusters` | What to call it, and where to run it |
+
+A request that is too small ends the job, one that is too large keeps it waiting. [`purr fit`](#purr-fit)
+shows what earlier jobs really used. Whoever wants more than this, such as arrays or several nodes,
+takes `sbatch` and `srun`: they work on the same jobs.
+
+## purr queue
+
+```console
+$ purr queue
+JOB  NAME      STATE    TIME  LIMIT  CPUS  MEMORY  GPU    WHERE
+  2  train.py  RUNNING  0:00     1d    16     32G  gpu:1  n1
+  5  pytest    RUNNING  0:00    30m     4      4G         n1
+  4  sweep.py  PENDING     -     2h     8     16G  gpu:1  (Resources) within 1d
+  3  eval.py   PENDING     -     1h     4      8G         (Dependency)
+```
+
+What runs comes first, then what waits, in the order of its turn. `within` is the latest a job starts
+if nobody submits anything more important, since jobs may end before their time is up. A waiting job
+is nothing to worry about, and submitting it again does not make it start sooner.
+
+## purr logs, wait, status and cancel
+
+```console
+$ purr logs 2
+epoch 1  loss 0.61
+
+$ purr wait 6
+Job 6 (render, alice) was ended at 2026-12-26T17:45:57: it reached its time limit of 00:01:00.
+  Give it more time, such as --time 2m.
+```
+
+- **`purr logs JOB`** prints what a job in the background printed, also one of `sbatch`. `-f` goes on until
+  it is over, and may begin before the job does. `purr batch` keeps this in
+  `~/.local/state/purr/logs` for two weeks after the last word of the job.
+- **`purr wait JOB...`** returns 0 if all of them succeeded, and otherwise the exit status of the first that
+  did not: its own, 124 if it ran out of time, 137 if it ran out of memory, 143 if it was cancelled.
+- **`purr status JOB`** prints the document of `scontrol show job --json`, also for jobs that have been over
+  for long.
+- **`purr cancel JOB...`** ends jobs, whether they wait or run.
+
+## purr history
+
+```console
+$ purr history
+JOB  NAME    STATE      ENDED  TIME  LIMIT  CPUS    MEMORY  GPU  EXIT
+  1  nproc   COMPLETED  17:44  0:00    10m     4  8M of 2G       0
+  7  lint    FAILED     17:44  0:00     5m     2  2M of 1G       3
+  6  render  TIMEOUT    17:45  1:00     1m     2  8M of 1G       0
+```
+
+The latest twenty jobs of yours, with `-n` more or fewer. `--failed` shows those that went wrong by
+themselves, `--name train` those with that in their name.
 
 ## purr why
 
@@ -40,7 +138,8 @@ Job 3 (prep, alice) is waiting.
 
 Job 4 was submitted last and runs already: it is over before job 2 needs its cores. Job 3 is not,
 but it would be with a shorter time limit, so `scontrol update JobId=3 TimeLimit=5:59:00` starts it
-at once. For a job that does not wait any more, `purr why` says what became of it.
+at once. For a job that does not wait any more, `purr why` says what became of it, and what to ask
+for if it ran out of time or memory.
 
 ## purr gpus
 
@@ -98,7 +197,9 @@ remembers the last 16,384 events since its start; if that was not enough, the fi
 event `gap`, and `squeue --json` says what is the case now.
 
 The events of a job are `submitted`, `held`, `released`, `changed`, `started`, `suspended`, `resumed`,
-`ending`, `requeued` and `finished`; `node` and `partition` tell that the state of one was changed.
+`ending`, `requeued` and `finished`; `node` and `partition` tell that the state of one was changed, and
+`scope_opened` and `scope_ended` are about [agent mode](agents.md). `-j`, `-u` and `--scope` choose whose
+events to show, `-M` those of another cluster.
 
 ## purr shell
 
@@ -131,6 +232,7 @@ that is described in [Coding agents](agents.md).
 
 | | |
 |---|---|
+| `purr off`, `purr on` | Have this machine for oneself for a while, and give it back, see [Operations](operations.md#having-a-machine-for-oneself) |
 | `purr check [--config FILE]` | Which settings are not honoured, and what follows from that |
 | `purr daemon` | Controller and node in one process, for a single machine |
 | `purr ctld`, `purr noded`, `purr login` | The controller, a compute node, and a host that only submits |

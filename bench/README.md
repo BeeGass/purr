@@ -42,7 +42,8 @@ default settings needs more for `storm`, and for `burst` too unless `COUNT` is l
 ## From results to figures
 
 ```bash
-purr-sim bench --nodes 10,30,100,300,1000,3000,10000 --pending 10000 > bench/out/scheduler.txt
+cargo run --release -p purr-sim -- bench --nodes 10,30,100,300,1000,3000,10000 --pending 10000 \
+    > bench/out/scheduler.txt
 bench/collect.sh bench/out                                # writes the tables in results/
 bench/gpu_timeline.sh target/release/purr > bench/results/gpu.tsv
 just figures                                              # draws docs/assets/*.svg

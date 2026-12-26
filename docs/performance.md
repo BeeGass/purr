@@ -26,7 +26,7 @@ next job when one ends.
 
 | Median, in milliseconds | purr | Slurm, tuned | Slurm, default |
 |---|--:|--:|--:|
-| `sbatch` returns | **0.7** | 1.5 | 1.5 |
+| `sbatch` returns | **0.7** | 1.5 | 1.4 |
 | `srun true` has run | **1.9** | 25.5 | 15.3 |
 | The next job starts after one that has just ended | **2.3** | 320 | 3,000 |
 | A small job starts beside a large one that waits | **13** | 390 | 26,000 |
@@ -163,8 +163,8 @@ nor comments nor tests; purr also does [less](compatibility.md#not-supported) th
 
 Slurm saves its jobs every few seconds, and what was accepted since then is gone if `slurmctld` dies.
 It then hands out the same job ids again. purr answers `sbatch` when the job is on disk; many
-submissions at the same time share one sync, so eight clients at once still submit 7,600 jobs a
-second, where Slurm takes 3,000.
+submissions at the same time share one sync, so eight clients at once still submit 7,600 held jobs a
+second, or 4,900 while the jobs run as they come, where Slurm takes about 3,000 either way.
 
 ## Conditions
 

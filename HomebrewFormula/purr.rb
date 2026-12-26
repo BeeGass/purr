@@ -1,5 +1,5 @@
 # brew tap beegass/purr https://github.com/BeeGass/purr
-# brew install purr
+# brew install beegass/purr/purr        (the short name is another program)
 class Purr < Formula
   desc "Small, fast workload manager with the commands of Slurm"
   homepage "https://github.com/BeeGass/purr"

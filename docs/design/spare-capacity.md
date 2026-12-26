@@ -16,7 +16,7 @@ what is left over, and leave when it is needed. All other jobs are **owners**.
 |---|---|---|---|
 | Cores | For guests | For guests if the owner's partition lends | The kernel runs a guest there only when no process of the owner wants the core (`cpu.idle`) |
 | GPU memory | For guests | Lent: what the owner has never used, less a margin | The guest has to leave, which takes time; see *What can go wrong* |
-| Main memory, licences and other counts | For guests | Never | The guest has to leave before an owner gets it |
+| Main memory and other counts | For guests | Never | The guest has to leave before an owner gets it |
 
 GPU *compute* is not on this list because Slurm never divided it: jobs that hold shares of the
 same GPU share its compute already. Here owners come first. A guest on a card is stopped while
@@ -126,9 +126,9 @@ end
 ```
 
 `busy` is the percentage of the last second in which kernels ran. A line may lack what the
-driver cannot tell. `slowed` at the end of a `gpu` line says that heat or a power limit slows
-the card down. NVIDIA cards are measured with NVML; AMD and Intel cards with what the kernel
-says in `/sys` and `/proc/<pid>/fdinfo`. A site can put a program of its own in the place of the
+driver cannot tell. Two more words may follow in a `gpu` line: `clock 2400` in MHz, and `slowed` if heat
+or a power limit slows the card down. `blind /dev/nvidia0` says that nobody can tell which process computes
+there. NVIDIA cards are measured with NVML, AMD cards with what the kernel says in `/sys` and `/proc/<pid>/fdinfo`. A site can put a program of its own in the place of the
 meter (`GpuMeter=/path/to/program`).
 
 The node daemon finds the job of each process by its cgroup. It passes to the shepherd of each
@@ -192,7 +192,7 @@ reason `InactiveLimit`, if that is true on all of its nodes that have GPUs.
 | A guest ignores `SIGTERM` | It is killed after its grace time |
 | A guest cannot be killed | As for any job: the node is drained |
 | A lending owner suddenly needs more than ever before | The margin covers the first part. If the guest does not leave fast enough, the owner's allocation fails. This is the risk that `Lend` accepts |
-| A partition stops lending | Guests that are there stay until an owner needs what they hold; no new ones come |
+| A partition stops lending | Guests leave what its jobs hold, within their grace time, and no new ones come |
 
 ## Not covered
 

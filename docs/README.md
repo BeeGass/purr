@@ -5,7 +5,7 @@
 | | |
 |---|---|
 | **[Getting started](getting-started.md)** | Two minutes to a first job, without root and next to an installed Slurm |
-| **[Commands](commands.md)** | What there is beyond the commands of Slurm: why a job waits, what GPUs really do, what happens in the cluster |
+| **[Commands](commands.md)** | `purr run` and the other plain commands, and what there is beyond Slurm: why a job waits, what GPUs really do, what happens in the cluster |
 | **[Coding agents](agents.md)** | Scopes, budgets and JSON for programs that submit jobs |
 
 ### Run it

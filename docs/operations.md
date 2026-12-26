@@ -1,6 +1,7 @@
 # Operations
 
 - [Day to day](#day-to-day)
+- [Having a machine for oneself](#having-a-machine-for-oneself)
 - [Watching the cluster](#watching-the-cluster)
 - [Reservations](#reservations)
 - [Trying another configuration on past jobs](#trying-another-configuration-on-past-jobs)
@@ -17,6 +18,23 @@
 | Restart or upgrade a daemon | `systemctl restart purr`; jobs keep running |
 | Counters | `sdiag` |
 | Log | `journalctl -u purr`, or `SlurmctldLogFile` if there is one |
+
+## Having a machine for oneself
+
+```console
+$ sudo purr off
+n1 is yours, until you say purr on.
+Back in the queue, to begin anew: 2 (train.py), 5 (pytest).
+
+$ sudo purr on
+In service: n1.
+```
+
+`purr off` takes the machine it is said on out of service, or the nodes that are named. Batch jobs that
+run there go back into the queue; sessions, and jobs that must not be repeated, are cancelled.
+`purr off --drain` leaves alone what runs and only starts nothing new. The daemon stays, so that jobs can
+be submitted all the while and the queue can be looked at. It lasts until `purr on`, also when the machine
+is restarted.
 
 ## Watching the cluster
 
@@ -80,7 +98,7 @@ result as a hint.
 |---|---|
 | **A daemon crashes or is killed** | systemd starts it again. Jobs and their sessions go on, and no accepted job is lost |
 | **A node restarts or loses its power** | Its jobs go back into the queue and begin anew, or end as `NODE_FAIL` if they must not (`--no-requeue`, `JobRequeue=0`, and sessions of `srun` and `salloc`) |
-| **A node is cut off** | It keeps its jobs until it has been silent for `SlurmdTimeout` and a little more; then it is `down*` and they are treated as above |
+| **A node is cut off** | It keeps its jobs until it has been silent for `SlurmdTimeout` and a little more; then it is `down*` and they are treated as above. What ran there runs on until the node is back and is told to end it, so for that time a job may run twice |
 | **It comes back** | `ReturnToService` decides, as in Slurm: with 0 somebody has to say `State=RESUME`, with 1 only if it had restarted before it was missed, with 2 never |
 | **A job brings its node down again and again** | After `MaxBatchRequeue` lost runs in a row it is held with the reason `JobHoldMaxRequeue` |
 | **A job cannot be killed** | The node is drained, with a reason that names the job |

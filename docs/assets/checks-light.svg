@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 104" width="880" height="104" role="img" aria-labelledby="t d" font-family="system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
 <title id="t">How it is checked</title>
-<desc id="d">1,781 theorems, about the scheduler, in Lean. 40 million states, of the protocol, in TLA+. 9 million random histories, of clusters where things break. 907 tests, of the parts and of whole clusters.</desc>
-<text x="0.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#1f2328">1,781</text>
+<desc id="d">518 theorems, about the scheduler, in Lean. 40 million states, of the protocol, in TLA+. 9 million random histories, of clusters where things break. 924 tests, of the parts and of whole clusters.</desc>
+<text x="0.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#1f2328">518</text>
 <text x="0.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#1f2328">theorems</text>
 <text x="0.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">about the scheduler, in Lean</text>
 <path d="M202.0 8.0L202.0 96.0" stroke="#e4e8ec" stroke-width="1" fill="none"/>
@@ -13,7 +13,7 @@
 <text x="440.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#1f2328">random histories</text>
 <text x="440.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">of clusters where things break</text>
 <path d="M642.0 8.0L642.0 96.0" stroke="#e4e8ec" stroke-width="1" fill="none"/>
-<text x="660.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#1f2328">907</text>
+<text x="660.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#1f2328">924</text>
 <text x="660.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#1f2328">tests</text>
 <text x="660.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">of the parts and of whole clusters</text>
 </svg>

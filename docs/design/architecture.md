@@ -96,7 +96,7 @@ setup. `purr ctld` and `purr noded` run them apart for a cluster.
 | `node` | Node daemon, shepherd, cgroups, stdio, steps | forbidden |
 | `ctld` | Controller process around `core` and `store` | forbidden |
 | `cli` | The Slurm commands | forbidden |
-| `sim` | Deterministic simulator, trace replay, model conformance (development only) | forbidden |
+| `sim` | Deterministic simulator, and `purr replay` | forbidden |
 | `purr` | The binary | forbidden |
 
 ## The core is a pure state machine
@@ -244,7 +244,7 @@ planned under the first, although it could have started sooner under the second.
 
 ### Measuring
 
-- Shepherds read what their job uses from its cgroup, every few seconds.
+- Shepherds read what their job uses from its cgroup, every `SampleInterval` (30 seconds unless set).
 - What GPUs do is read by one small process per node, `purr meter`, which talks to
   the driver and nothing else. A driver call that hangs then hangs this process, which
   can be replaced, and not the daemon. The daemon decides what follows from the numbers
@@ -252,6 +252,9 @@ planned under the first, although it could have started sooner under the second.
   its own in place of the meter; the protocol is lines of text.
 
 ### Enforcement
+
+With a `slurm.conf`, `cgroup.conf` says which of these are enforced, as in Slurm; a machine without
+either enforces them all.
 
 | Resource | As root | Without root |
 |---|---|---|
@@ -280,11 +283,11 @@ other side used:
 | Key | Who holds it | What it may say |
 |---|---|---|
 | Cluster key | Every host of the cluster | "This is uid 1000 with these groups", or "this is node n7" |
-| Key of a peer cluster | The controllers of two clusters | "This is the user *named* alice" |
+| Key of a peer cluster | The hosts of two clusters | "This is the user *named* alice" |
 
 A **peer cluster** is a guest. Numeric ids may differ between sites, so a guest is
-looked up by name and gets the ids and groups that name has here. An unknown name
-or `root` becomes nobody. A guest is never an operator and never a node, whatever
+looked up by name and gets the ids and groups that name has here. An unknown name,
+`root` and every other user of the system (below 1000) become nobody. A guest is never an operator and never a node, whatever
 it claims.
 
 ### Several clusters
@@ -326,7 +329,7 @@ each file names the version that wrote it.
 
 `purr events` hands out the events that mean something outside, as JSON lines with a
 position. A subscriber that comes back with the last position it saw misses nothing: the
-controller remembers a few thousand events and says so if that was not enough. Positions
+controller remembers the last 16,384 events since it started, and says so if that was not enough. Positions
 count the events of the log, so they stay valid when the controller restarts.
 
 ## Programs as users
@@ -370,7 +373,7 @@ describes this part. Nothing of it is visible to anybody who does not use it.
 |---|---|
 | Controller crash | Jobs keep running. State is recovered from snapshot and log; nodes reconnect and report. |
 | Node daemon crash | Jobs keep running under their shepherds; the restarted daemon finds them again. |
-| Shepherd killed | The cgroup is killed and the job fails with an explanation. |
+| Shepherd killed | The cgroup is killed. The job is queued again if it may be, and fails with an explanation otherwise. |
 | Node reboot | Its jobs end in `NODE_FAIL`, or are requeued if allowed. |
 | Node unreachable | After `SlurmdTimeout` it is `DOWN` and its jobs are requeued or failed, as in Slurm. If the node was only cut off, the old attempt may still be running until it reconnects and is told to stop. The TLA+ model shows this case; it cannot arise on a single machine. |
 | Client disconnect | Interactive jobs are cancelled; batch jobs are unaffected. |

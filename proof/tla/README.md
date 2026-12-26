@@ -48,7 +48,7 @@ A client's job is of one of three kinds, as in the core. An `salloc` allocation
 ends when the command gives it back (`Relinquish`) or when the controller loses
 the client, including a client that does not come back after a restart. The
 nodes of a running `srun` watch its client themselves and report it gone, and a
-restarted controller arms no timer for it. A tied batch job (`--tied`) ends
+restarted controller arms no timer for it. A tied batch job, one of `purr agent run`, ends
 with its client too; one that is queued again after it had ended is tied to
 nobody.
 

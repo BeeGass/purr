@@ -11,7 +11,7 @@ configuration file. More machines need a `slurm.conf` and a shared key.
 - [Windows](#windows)
 - [Upgrades](#upgrades)
 
-**Jobs run on Linux:** x86-64 or ARM, with systemd and cgroup v2, as in Debian 11, Ubuntu 22.04,
+**Jobs run on Linux:** x86-64 or ARM, with systemd and cgroup v2, as in Debian 12, Ubuntu 22.04,
 RHEL 9, Fedora, Arch and everything newer. For NVIDIA GPUs the driver is enough, CUDA is not needed.
 
 ## Get it
@@ -25,7 +25,7 @@ From the [latest release](https://github.com/BeeGass/purr/releases/latest):
 | openSUSE | `sudo zypper install --allow-unsigned-rpm ./purr-0.1.0-1.x86_64.rpm` |
 | Arch | `sudo pacman -U purr-0.1.0-1-x86_64.pkg.tar.zst` |
 | Any other Linux | Unpack `purr-0.1.0-linux-x86_64.tar.gz`, or run [`install.sh`](../install.sh) |
-| macOS, as a client | `brew tap beegass/purr https://github.com/BeeGass/purr && brew install purr`, or `purr-0.1.0-macos.tar.gz` |
+| macOS, as a client | `brew tap beegass/purr https://github.com/BeeGass/purr && brew install beegass/purr/purr`, or `purr-0.1.0-macos.tar.gz` |
 | Windows, through WSL 2 | Unpack `purr-0.1.0-windows.zip` and run `install.ps1` in it |
 | Just to look at it, anywhere | `docker run -it --rm ghcr.io/beegass/purr` |
 
@@ -54,8 +54,9 @@ sinfo
 Without an `/etc/slurm/slurm.conf` this machine becomes a cluster with one node and one partition.
 [Configuration](configuration.md) has examples for more than that.
 
-Without root, `systemctl --user enable --now purr` starts a cluster of your own (from source, put
-`packaging/systemd/purr-user.service` into `~/.config/systemd/user/purr.service` first). Memory and
+Without root, `systemctl --user enable --now purr` starts a cluster of your own. From source, put
+`packaging/systemd/purr-user.service` into `~/.config/systemd/user/purr.service` first, with the full path
+of the program in `ExecStart`; and `purr links ~/.local/bin` makes the commands. Memory and
 CPU time are limited then as well, but cores are only pinned and GPUs are not fenced off, because
 users are not given those controls. `scontrol show node` says what is not enforced.
 
@@ -63,31 +64,38 @@ users are not given those controls. `scontrol show node` says what is not enforc
 
 1. **Choose where job ids start.** Old logs are named after job ids, so go on above the last one:
    set `FirstJobId=` in `slurm.conf` to more than what
-   `sacct -a -X -n -S now-365days -o JobIDRaw | tail -1` prints. Only the first start looks at it.
+   `sacct -a -X -n -S now-365days -o JobIDRaw | sort -n | tail -1` prints. It is read at every start and
+   only ever raises the next id.
 
 2. **Check the configuration.** `purr check --config /etc/slurm/slurm.conf` lists every setting
    that is not honoured and what follows from that. It ends with 1 if one of them was there to keep
    jobs or the machine from harm. [Compatibility](compatibility.md) has the whole list of
    differences.
 
-3. **Install** purr and the links as above, without starting the service. `/usr/local/bin` comes
-   before `/usr/bin` in the usual `PATH`, so the new commands are found first. Scripts that call
-   `/usr/bin/sbatch` by its full path still reach Slurm.
+3. **Install** the package, without `purr links` and without starting the service. Nothing changes yet.
 
 4. **Switch,** once running jobs are over:
 
    ```bash
    sudo systemctl disable --now slurmd slurmctld slurmdbd
+   sudo purr links /usr/local/bin
    sudo systemctl enable --now purr
    ```
 
-   Waiting jobs do not move over, submit them again. purr does not use munge and MariaDB.
+   `/usr/local/bin` comes before `/usr/bin` in the usual `PATH`, so the new commands are found first.
+   Scripts that call `/usr/bin/sbatch` by its full path still look for Slurm. Waiting jobs do not move
+   over: `scontrol write batch_script JOBID` saves the script of one before the switch, to submit it
+   again. purr does not use munge and MariaDB.
 
 5. **Look** at `sinfo`, `scontrol show node` and `journalctl -u purr`.
 
 ### Going back
 
+Jobs run on when purr stops, and Slurm would give their cores and GPUs to others. So let them end, or
+cancel them, first.
+
 ```bash
+sudo purr off                                  # or: sudo purr off --drain, and wait
 sudo systemctl disable --now purr
 cd /usr/local/bin && sudo rm sbatch srun salloc squeue scancel sinfo scontrol sacct sdiag slurmd
 sudo systemctl enable --now slurmctld slurmd slurmdbd
@@ -112,7 +120,13 @@ Slurm's files, so Slurm goes on where it stopped.
    | Compute node | `purr-node.service` |
    | Login node, or a workstation that only submits | `purr-login.service` |
 
-   For a controller that runs no jobs, change `ExecStart` in `purr.service` to `purr ctld`.
+   For a controller that runs no jobs, say `sudo systemctl edit purr` and write
+
+   ```
+   [Service]
+   ExecStart=
+   ExecStart=purr ctld
+   ```
 
 Two TCP ports are used: `SlurmctldPort` on the controller and `SlurmdPort` on the nodes. All hosts
 connect to the controller, and those where `srun` is used connect to the nodes. `srun` needs no
@@ -138,7 +152,8 @@ neither needs the other's cluster key.
 3. Restart the daemons of both clusters; they read keys only when they start. Jobs go on meanwhile.
 
 Users are matched by name. A user of another cluster has the rights of the local user of that name
-and no more, is never an operator, and `root` is never let in.
+and no more, and is never an operator. `root` and the other users of the system, those with an id below
+1000, are never let in. Whoever holds the shared key can speak for every other user, in both clusters.
 
 ## Windows
 

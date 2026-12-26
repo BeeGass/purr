@@ -31,6 +31,8 @@ wsl.exe @linux --user root --exec curl -fsSL -o $script "$repository/raw/v$Versi
 if ($LASTEXITCODE -ne 0) { throw "The download failed." }
 wsl.exe @linux --user root --exec env VERSION=$Version PREFIX=/usr/local sh $script
 if ($LASTEXITCODE -ne 0) { throw "The installation in Linux failed." }
+# Scripts of jobs call sbatch, srun and the others there, unless those of a Slurm are installed.
+wsl.exe @linux --user root --exec sh -c "command -v sbatch > /dev/null || /usr/local/bin/purr links /usr/local/bin"
 if ($Service) {
     wsl.exe @linux --user root --exec systemctl enable --now purr
     if ($LASTEXITCODE -ne 0) {

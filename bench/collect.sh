@@ -26,6 +26,7 @@ table() {
 table commands.tsv "srun_true sbatch_submit deep_queue backfill_latency storm" "p50 p90 max n"
 table burst.tsv burst "makespan_s jobs jobs_per_s"
 table submissions.tsv sbatch_submit "jobs_per_s total_s"
+table queries.tsv storm "queries_per_s askers jobs_listed"
 table footprint.tsv footprint "memory_mb jobs processes wakeups_per_s cpu_percent"
 table crash.tsv crash_durability "acknowledged missing variant oldest_lost_age_s job_id_reused"
 # The table that `purr-sim bench` prints.

@@ -42,8 +42,8 @@ pub(crate) fn link(dir: &Path) -> io::Result<()> {
 
 pub(crate) const LINKS_HELP: &str = "\
 usage: purr links DIR
-Creates links to this binary in DIR, named after the commands of Slurm: put DIR first in PATH to
-use them. Links that are there are replaced, other files are not.
+Creates links to this binary in DIR, named purr and after the commands of Slurm: put DIR first in PATH
+to use them. Links that are there are replaced, other files are not.
 ";
 
 pub(crate) fn links(args: &[String]) -> Result<(), String> {

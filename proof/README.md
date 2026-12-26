@@ -196,9 +196,9 @@ and if:
 2. Instants are not negative and below `FAR` (`i64::MAX / 4` milliseconds).
 3. No partition has `Spare` or `Lend`, and `set_spots` and `set_slowed` are not called.
 
-Arithmetic that saturates in the code saturates in the model. One known difference:
-`gpus_on_node` adds `u32` without saturating, while the model's sum cannot overflow. It takes
-requests for more than 2^32 GPUs a node, which are rejected (a debug build panics first).
+Arithmetic that saturates in the code saturates in the model. One known difference: `gpus_on_node`
+stops at `u32::MAX`, while the model's sum goes on. It takes requests for more than 2^32 GPUs a node
+to notice, which are refused either way.
 
 ## Where the code was wrong
 

@@ -1,5 +1,5 @@
 what	more	value
-theorems	about the scheduler, in Lean	1781
+theorems	about the scheduler, in Lean	518
 states	of the protocol, in TLA+	40387430
 random histories	of clusters where things break	9000000
-tests	of the parts and of whole clusters	907
+tests	of the parts and of whole clusters	924

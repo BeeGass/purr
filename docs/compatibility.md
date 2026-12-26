@@ -7,7 +7,8 @@ Slurm's network protocol and has no `libslurm`: the two cannot share a cluster.
 
 `purr check` reads a configuration and lists every setting that is not honoured, and
 whether that matters. An option that cannot be honoured is an error if something else would
-run, or with other resources, and a note otherwise. Nothing is dropped in silence.
+run, or with other resources, and a note otherwise. Only what is inherited in environment variables
+(`SBATCH_...`) and has no effect is passed over without a word.
 
 ## Deliberate differences
 
@@ -89,15 +90,14 @@ what people do, and keep one user from taking the controller away from all other
 
 ### Input that Slurm refuses
 
-Durations may have units (`--time=2h30m`, `1.5d`), and sizes may have decimals and binary
-unit names (`--mem=1.5T`, `16GiB`).
+Durations may have units (`--time=2h30m`, `1.5d`, `--begin=now+2h`), and sizes may have decimals and
+binary unit names (`--mem=1.5T`, `16GiB`).
 
 ## Additions
 
 What Slurm does not have. Without these options, and without `PURR_SCOPE` and `PURR_AGENT`
 in the environment, the commands behave as described above; see [agent mode](agents.md). The
-options are only known by their full names, so that abbreviations mean what they mean in Slurm,
-and `--help` does not list them.
+options are only known by their full names, so that abbreviations mean what they mean in Slurm.
 
 | Option of `sbatch` | Meaning |
 |---|---|
@@ -115,7 +115,7 @@ and `--help` does not list them.
 |---|---|
 | Binding tasks to CPUs | A step's tasks go to their cores or threads by themselves where they fit them exactly, as with `task/affinity`. `srun --cpu-bind` and `SLURM_CPU_BIND` take `none`, `cores`, `threads`, `map_cpu:`, `mask_cpu:`, `verbose` and `quiet`. CPUs outside the job bind nothing, with a warning, where Slurm fails the step. There is no binding to sockets or NUMA domains: `--cpu-bind` refuses those forms by name, and in the variable they are passed over. |
 | `TaskProlog`, `TaskEpilog` | They run around each task, with `export`, `unset` and `print`; the epilog of a step once all its tasks are over, for at most five seconds. `--task-prolog` and `--task-epilog` of `srun` are not run. |
-| `HealthCheckProgram` | Runs when the node joins and every `HealthCheckInterval` after that, in any state of the node, and is ended after a minute. |
+| `HealthCheckProgram` | Runs when the node joins and every `HealthCheckInterval` after that, in any state of the node, and is ended after a minute. Without an interval, or with 0, it never runs, as in Slurm. |
 | MIG | `gres.conf` names each slice with `MultipleFiles`, and `slurmd -G` prints the lines. A job opens only what its slices need, and `CUDA_VISIBLE_DEVICES` names them by UUID. There are no compute times and no guests beside an owner. Built from NVIDIA's documentation and tested with made-up answers: it has not run on a divided card. |
 
 ## Not supported
@@ -125,10 +125,18 @@ Reported by `purr check` or by the command that is asked for it:
 - accounts, associations, QOS, fair share, usage limits, `sacctmgr`, `sreport`
 - preemption, except of jobs in spare partitions; licences, burst buffers
 - heterogeneous jobs, federation, backup controllers
+- the commands `sattach`, `sbcast`, `scrontab`, `sprio`, `sshare`, `sstat` and `strigger`, and `scontrol` with
+  `reboot`, `notify`, `top`, `wait_job`, `listpids` and `write config`
+- these options of `sbatch`, `srun` and `salloc`, which are refused because something else would run without
+  them: `--cpus-per-gpu`, `--ntasks-per-gpu`, `--ntasks-per-socket`, `--gpus-per-socket`, `--cores-per-socket`,
+  `--sockets-per-node`, `--extra-node-info`, `--mincpus`, `--tmp`, `--deadline`, `--core-spec`, `--thread-spec`,
+  `--container`, `--multi-prog`, `--relative`, `--uid`, `--gid`
+- mail (`--mail-type` and `--mail-user` are accepted and do nothing; `EpilogSlurmctld` can send it)
+- a private `/tmp` for each job (`job_container.conf`), `RequeueExit` and `RequeueExitHold`
 - PMI and PMIx: `srun` starts the tasks of an MPI program but does not connect them; use the
   launcher of the MPI library within an allocation
 - choosing nodes by network topology, power saving, cloud and dynamic nodes
-- SPANK, `job_submit` and other plugins, `slurmrestd`, `sview`, X11 forwarding
+- SPANK, `job_submit`, `cli_filter` and other plugins, `slurmrestd`, `sview`, X11 forwarding
 - cgroup v1
 - ranges of array tasks in a dependency (`afterok:12_[1-3]`); a job, a whole array and a
   single task (`12`, `12_*`, `12_3`) work

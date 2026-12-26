@@ -8,7 +8,7 @@ in the same directory: that of the file named by `--config` or `SLURM_CONF`, oth
 |---|---|
 | `slurm.conf` | Hosts, nodes, partitions, limits. Without it the machine is a cluster of its own |
 | `gres.conf` | GPUs and other countable things |
-| `cgroup.conf` | Which limits are enforced |
+| `cgroup.conf` | Which limits are enforced. With a `slurm.conf`, memory, cores and devices are only counted unless this file says `Constrain...=yes` |
 | `purr.conf` | What only purr knows. Everything in it is optional |
 
 ```bash
@@ -58,6 +58,11 @@ PartitionName=train Nodes=n[1-8] Default=YES MaxTime=7-00:00:00
 PartitionName=notebooks Nodes=n[1-2] MaxTime=12:00:00
 PartitionName=sweep Nodes=n[1-8] MaxTime=1-00:00:00
 
+# /etc/slurm/cgroup.conf
+ConstrainCores=yes
+ConstrainRAMSpace=yes
+ConstrainDevices=yes
+
 # /etc/slurm/purr.conf
 KeyFile=/etc/purr/cluster.key
 Partition=sweep      Spare=yes GraceTime=60
@@ -68,16 +73,17 @@ Partition=notebooks  Lend=yes  IdleGpuWarn=30m  IdleGpuEnd=2h
 
 ## purr.conf
 
-Durations are written like `30s`, `5m`, `2h` or `00:05:00`.
+Durations are written like `30s`, `5m`, `2h` or `00:05:00`. A number alone means seconds for
+`SampleInterval` and `GraceTime`, and minutes for the others.
 
 | Setting | Meaning | Without it |
 |---|---|---|
 | `KeyFile=/path` | The key that the hosts of this cluster share | No connections from other hosts |
 | `PeerCluster=name Controller=host[:port] KeyFile=/path` | Another cluster that may be used from here, and may use this one | None |
 | `KeepHistory=6months` | How long the records of finished jobs are kept, in `hours`, `days` or `months` | For ever |
-| `SampleInterval=10` | How often it is looked at what a job uses, in seconds | `JobAcctGatherFrequency`, or 30 |
+| `SampleInterval=10s` | How often it is looked at what a job uses | `JobAcctGatherFrequency`, or 30 |
 | `EnforceShards=yes` | A job that uses more GPU memory than its shards stand for is ended | Shards are only counted, as in Slurm |
-| `GpuMeter=/path` | A program that says what the GPUs are doing, instead of the built-in one | Built in for NVIDIA, AMD and Intel |
+| `GpuMeter=/path` | A program that says what the GPUs are doing, instead of the built-in one | Built in for NVIDIA and AMD |
 | `SpareBelow=20` | Percent of a GPU that its owners may be using while a guest computes; with 100 guests never stop | 20 |
 | `SpareMargin=4G` | GPU memory that stays free on a card where memory is lent | 4G |
 | `LendAfter=5m` | How long a job has to run before what it does not use is lent | 5m |
@@ -99,7 +105,7 @@ or asks for what happens anyway.
 
 | About | Settings |
 |---|---|
-| The cluster | `ClusterName`, `SlurmctldHost`, `SlurmctldPort`, `SlurmdPort`, `SlurmUser`, `StateSaveLocation`, `SlurmdSpoolDir`, `SlurmctldLogFile` |
+| The cluster | `Include`, `ClusterName`, `SlurmctldHost` (or `ControlMachine` and `ControlAddr`), `SlurmctldPort`, `SlurmdPort`, `SlurmUser`, `StateSaveLocation`, `SlurmdSpoolDir`, `SlurmctldLogFile` |
 | Nodes | `NodeName`, `NodeHostname`, `NodeAddr`, `Port`, `CPUs`, `Boards`, `Sockets`, `CoresPerSocket`, `ThreadsPerCore`, `RealMemory`, `MemSpecLimit`, `TmpDisk`, `Weight`, `Features`, `Gres`, `State`, `Reason`; `DownNodes`, `NodeSet` |
 | Partitions | `PartitionName`, `Nodes`, `Default`, `State`, `DefaultTime`, `MaxTime`, `MinNodes`, `MaxNodes`, `DefMemPerCPU` and its relatives, `PriorityTier`, `PriorityJobFactor`, `OverSubscribe=EXCLUSIVE`, `AllowGroups`, `Hidden`, `RootOnly`, `ReqResv` |
 | Jobs | `FirstJobId`, `MaxJobCount`, `MaxArraySize`, `MinJobAge`, `KillWait`, `OverTimeLimit`, `JobRequeue`, `MaxBatchRequeue`, `EnforcePartLimits`, `DefMemPerCPU` and its relatives |

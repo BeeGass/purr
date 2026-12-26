@@ -63,13 +63,30 @@ target/release/purr daemon --state-dir ~/.local/state/purr-trial &
 target/release/purr links ~/.local/lib/purr-trial
 export PATH=~/.local/lib/purr-trial:$PATH
 
-srun -c2 --mem=1G hostname
+purr run --cpus 2 --mem 1G --time 5m -- hostname
+srun -c2 --mem=1G hostname                              # the same, as in Slurm
 ```
 
 [Getting started](docs/getting-started.md) goes on from here. [Installation](docs/installation.md)
 has the packages for Debian, Ubuntu, Fedora, RHEL, openSUSE and Arch, the client for macOS, and
 Windows through WSL; and it shows how to replace Slurm on a machine, how to go back, and how to run
 several nodes and several clusters.
+
+## Say what it needs, and run it
+
+You do not have to know Slurm to use purr:
+
+```bash
+purr run --cpus 8 --mem 16G --time 1h -- pytest tests/       # waits, and returns its exit status
+
+job=$(purr batch --cpus 16 --mem 32G --time 1d --gpu -- python train.py)
+purr queue                                                   # what runs, what waits, and for what
+purr logs -f $job                                            # what it prints
+purr wait $job && purr batch --cpus 4 --mem 8G --time 1h -- python eval.py
+```
+
+If you do know it, `sbatch`, `srun` and the others are there with all that belongs to them, and work on the
+same jobs.
 
 ## If it fits, it sits
 
@@ -80,8 +97,9 @@ so small jobs run beside it for as long as they do not delay it.
 ## GPUs that work
 
 A reserved GPU is often idle. purr measures what every card really does. If you say so for a
-partition, its jobs lend what they do not use to jobs that give way within a second, and sessions
-that only hold a GPU can be warned and ended.
+partition, its jobs lend what they do not use. Whoever computes on it stops within a second when the
+owner is back, and leaves when its memory is needed. Sessions that only hold a GPU can be warned
+and ended.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/gpu-dark.svg">
@@ -113,7 +131,7 @@ Job 3 (prep, alice) is waiting.
 
 | Ask | and you hear |
 |---|---|
-| `purr why JOBID` | Why a job waits, when it starts, and what would let it start now |
+| `purr why JOBID` | Why a job waits, when it starts, and what would let it start now; or how it ended, and what to ask for next time |
 | `purr gpus` | Every GPU, who holds it, and since when it has been idle |
 | `purr fit` | Who asks for much more than they use |
 | `purr events --follow` | Everything that happens, as lines of JSON |

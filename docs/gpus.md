@@ -23,14 +23,14 @@ administrator says otherwise for its partition.
 `purr gpus` lists every card with the jobs that hold it: what each of them holds, what it uses, and
 since when its GPU has been idle.
 
-`sacct` keeps the GPU time and the peak memory of every finished job (`gres/gpuutil` and
-`gres/gpumem` in `TRESUsageInTot` and `TRESUsageInMax`), and `scontrol show job` and `show node`
+`sacct` keeps how busy every finished job kept its GPUs and the most memory it used there
+(`gres/gpuutil` and `gres/gpumem` in `TRESUsageInTot` and `TRESUsageInMax`), and `scontrol show job` and `show node`
 show them live. `purr fit` compares what people asked for with what they used, so that the next
 request can be smaller.
 
-NVIDIA cards are measured through the driver's own library, AMD and Intel cards through what the
-kernel says about them. A site can plug in a program of its own with `GpuMeter=`. Only NVIDIA has
-been tried on a real card so far.
+NVIDIA cards are measured through the driver's own library, AMD cards through what the kernel says
+about them. For others, a site can plug in a program of its own with `GpuMeter=`. Only NVIDIA has been
+tried on a real card so far.
 
 ## Share a card
 
@@ -57,7 +57,8 @@ sbatch -p sweep --gres=shard:40 --requeue sweep.sh
 | | A guest may use | and gives it back |
 |---|---|---|
 | GPU time | while no owner on the card computes | within about a second: it is frozen, keeps its memory and goes on later |
-| GPU memory, cores | what nobody holds, and what owners **lend** | when somebody needs it: it is told to stop, has `GraceTime` to save its state, and goes back into the queue |
+| GPU memory | what nobody holds, and what owners **lend** | when somebody needs it: it is told to stop, has `GraceTime` to save its state, and goes back into the queue |
+| Cores | the same | at once: the kernel runs a guest there only while the owner leaves the core idle |
 | Memory and everything else | only what nobody holds | the same |
 
 An owner that starts does not wait in line behind guests: it takes its place at once, and the guests

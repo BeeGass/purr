@@ -79,9 +79,10 @@ time and says so; the job is then cancelled unless others wait for it.
 
 ## Answers
 
-Where `PURR_AGENT` is set, every command prints JSON on standard output, one object per line, and
-nothing on standard error. Nothing asks for confirmation. Commands whose options name a format
-(`-o`, `--parsable`, `scontrol show hostnames`) print that, and `srun` prints what its program does.
+Where `PURR_AGENT` is set, commands print JSON on standard output, one object per line, and nothing on
+standard error. Nothing asks for confirmation. Commands whose options name a format (`-o`,
+`--parsable`, `scontrol show hostnames`) print that, as do those few that have no object
+(`scontrol show config`, `purr check`), and `srun` prints what its program does.
 Whoever pays for every word it reads should not have to read `null`: members without a value are
 left out. (Slurm's own `--json` writes several kilobytes for each job. It still does if that option
 is given.)
@@ -144,8 +145,8 @@ some 15 ms.
 **State.** `State.scopes` maps user and path to a scope: its limits, what it has spent, the last
 failure and how often it came back, and whether it is over. Parents are found by shortening the path,
 everything below a scope by the prefix. `State.keys` maps user and key to a job. Both change only
-through events (`ScopeOpened`, `ScopeEnded`, `ScopeResumed`, `ScopeSpent`, `ScopesForgotten`), so they
-survive a restart like jobs do.
+through events (`ScopeOpened`, `ScopeEnded`, `ScopeResumed`, `ScopeSpent`, `ScopesForgotten`, and those of
+jobs), so they survive a restart like jobs do.
 
 **The state machine** (`machine/scopes.rs`) checks submissions, counts failures when a job is over,
 ends scopes, and watches the leases with one timer. What the jobs of a scope that are not over yet
