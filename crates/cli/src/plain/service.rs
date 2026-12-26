@@ -100,10 +100,9 @@ fn on_nodes<'v>(view: &'v JobsView, nodes: &[String]) -> Vec<&'v Job> {
 
 /// `12 (train), 15 (eval)`.
 fn called(jobs: &[&Job]) -> String {
-    let each = jobs.iter().map(|job| {
-        let id = JobSel::job(job.id);
-        format!("{id} ({})", text::safe(&job.spec.name))
-    });
+    let each = jobs
+        .iter()
+        .map(|job| format!("{} ({})", text::job_id(job), text::safe(&job.spec.name)));
     each.collect::<Vec<_>>().join(", ")
 }
 

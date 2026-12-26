@@ -195,16 +195,19 @@ fn a_machine_can_be_had_for_oneself() {
         .spawn()
         .unwrap();
     c.wait_state(job + 1, &["RUNNING"]);
+    let array = ["--parsable", "--array=7", "-Jseven", "--wrap=sleep 60"];
+    c.run("sbatch", &array).ok();
+    c.wait_state(job + 2, &["RUNNING"]);
     let said = c.run("purr", &["off", "--drain"]).ok();
-    let there = format!("Still there: {job} (sh), {} (sleep).\n", job + 1);
+    let (session_id, seven) = (job + 1, format!("{}_7 (seven)", job + 2));
+    let there = format!("Still there: {job} (sh), {session_id} (sleep), {seven}.\n");
     assert!(said.ends_with(&there), "{said}");
 
     let said = c.run("purr", &["off"]).ok();
     let expected = format!(
         "n0 is yours, until you say purr on.\n\
-         Back in the queue, to begin anew: {job} (sh).\n\
-         Cancelled, since they cannot be repeated: {} (sleep).\n",
-        job + 1
+         Back in the queue, to begin anew: {job} (sh), {seven}.\n\
+         Cancelled, since they cannot be repeated: {session_id} (sleep).\n"
     );
     assert_eq!(said, expected);
     assert_eq!(session.wait_with_output().unwrap().status.code(), Some(143));

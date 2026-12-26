@@ -75,11 +75,8 @@ fn holders(
         let report = node.gpus.as_deref();
         let used = report.and_then(|r| r.runs.iter().find(|u| u.run == run));
         let memory = used.and_then(|u| u.memory.iter().find(|m| usize::from(m.device) == at));
-        let id = job
-            .array
-            .map_or_else(|| job.id.to_string(), |a| format!("{}_{}", a.base, a.task));
         Some(Holder {
-            job: id,
+            job: text::job_id(job),
             user: people.user(job.spec.cred.uid),
             name: job.spec.name.clone(),
             since: job.start.unwrap_or_default(),

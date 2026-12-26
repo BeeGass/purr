@@ -312,8 +312,7 @@ impl<'a> Facts<'a> {
                 let set = text::task_set(tasks, self.throttle(row.job), limit);
                 format!("{}_[{set}]", a.base)
             }
-            (_, Some(a)) => format!("{}_{}", a.base, a.task),
-            _ => row.job.id.to_string(),
+            _ => text::job_id(row.job),
         }
     }
 

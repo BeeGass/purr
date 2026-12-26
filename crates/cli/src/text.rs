@@ -6,7 +6,7 @@ use std::fmt::Write;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use purr_core::job::Exit;
+use purr_core::job::{Exit, Job};
 use purr_core::time::{Span, Time};
 use purr_sys::localtime::{self, Local};
 
@@ -431,6 +431,14 @@ pub fn number_set(numbers: &[u32]) -> String {
         at += 1;
     }
     out
+}
+
+/// The number by which people know a job: `123`, or `123_4` for a task of an array.
+pub fn job_id(job: &Job) -> String {
+    match job.array {
+        Some(array) => format!("{}_{}", array.base, array.task),
+        None => job.id.to_string(),
+    }
 }
 
 /// The task indices of an array as squeue and scontrol show them, at most `limit`
