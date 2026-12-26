@@ -165,7 +165,7 @@ jobs:
           $purr = (Resolve-Path purr-*-windows/purr.exe).Path
           & $purr version
           if ($LASTEXITCODE -ne 0) { throw "purr.exe does not reach purr" }
-          "ClusterName=try`nNodeName=n1 CPUs=2 RealMemory=1000`nPartitionName=main Nodes=ALL" |
+          "ClusterName=try`nSlurmctldHost=localhost`nNodeName=n1 CPUs=2 RealMemory=1000`nPartitionName=main Nodes=ALL" |
             Out-File -Encoding ascii C:\slurm.conf
           & $purr check --config=C:\slurm.conf
           if ($LASTEXITCODE -ne 0) { throw "the path did not arrive" }

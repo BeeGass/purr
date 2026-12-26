@@ -174,6 +174,20 @@ fn guests_leave_what_is_not_lent_any_more() {
 /// One guest is on two nodes and has to leave because of one of them. On the other there is then
 /// room for the one that came after it.
 #[test]
+fn guests_leave_an_owner_that_is_about_to_end_as_well() {
+    // It can take a while until it has ended, for example if its node is cut off, and until then
+    // its cores are its own.
+    let mut w = inn();
+    let owner = w.submit(job("lending", 32, 0));
+    let guest = w.submit(job("spare", 4, 0));
+    assert_eq!(w.state(guest).0, JobState::Running);
+    assert_eq!(w.ask(USER, cancel(owner)), OK);
+    assert!(w.job(owner).ending.is_some());
+    w.stop_lending();
+    assert_eq!(w.ends(), [(guest, EndCause::Yield)]);
+}
+
+#[test]
 fn nobody_leaves_for_what_another_guest_gives_back() {
     for (crowded, other) in [(0, 1), (1, 0)] {
         let mut w = inns(2);

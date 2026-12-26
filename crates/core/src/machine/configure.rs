@@ -259,8 +259,12 @@ impl Core {
     fn take_back(&mut self) {
         let mut held = vec![Held::default(); self.nodes.len()];
         let mut guests = Vec::new();
-        for job in self.st.jobs.iter().filter(|j| j.ending.is_none()) {
+        for job in self.st.jobs.iter() {
             let is_guest = job.alloc.as_ref().is_some_and(|a| a.guest);
+            if is_guest && job.ending.is_some() {
+                continue;
+            }
+            // An owner that is to end keeps what it has until it is gone.
             let lends = is_guest || self.lends(job);
             for a in there(job) {
                 held[a.node.idx()].add(a, lends);
