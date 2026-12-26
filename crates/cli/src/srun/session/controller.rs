@@ -7,7 +7,7 @@ use purr_core::job::{Job, JobState, Reason};
 use purr_core::msg::{ErrorCode, JobEvent, JobSel, Reply, Request, SignalScope};
 use purr_net::ServerMsg;
 
-use super::{ANSWER_WAIT, CMD, DRAIN_WAIT, Mode, RETRY, Session, Timer, unconfirmed};
+use super::{ANSWER_WAIT, DRAIN_WAIT, Mode, RETRY, Session, Timer, unconfirmed};
 use crate::ctl::{Controller, CtlError};
 use crate::launch::{self, Halt};
 use crate::text;
@@ -57,7 +57,7 @@ impl Session<'_> {
             }
             // Upgraded: what runs stays, and its holder says when the job is over.
             Err(CtlError::Version(_)) if self.running && self.hold() => Ok(()),
-            Err(e @ CtlError::Version(_)) if !self.running => Err(CMD.fail(&e.to_string())),
+            Err(e @ CtlError::Version(_)) if !self.running => Err(self.cmd.fail(&e.to_string())),
             Err(_) => {
                 self.after(Timer::Reconnect, RETRY);
                 Ok(())
@@ -97,7 +97,7 @@ impl Session<'_> {
                 if !self.waited {
                     self.waited = true;
                     let job = self.job;
-                    CMD.say(&format!(
+                    self.cmd.say(&format!(
                         "Job {job} step creation temporarily disabled, retrying (Job is \
                          pending execution)"
                     ));
@@ -107,17 +107,20 @@ impl Session<'_> {
             Reply::Event(JobEvent::Started(info)) if step => self.knock_there(&info)?,
             Reply::Event(JobEvent::Started(info)) if !self.running => {
                 if self.waited && !self.set.quiet {
-                    CMD.say(&format!("job {} has been allocated resources", self.job));
+                    self.cmd
+                        .say(&format!("job {} has been allocated resources", self.job));
                 }
                 self.timers.retain(|t| t.1 != Timer::Immediate);
                 self.attach(info)?;
             }
             Reply::Event(JobEvent::Finished(_)) if step => {
-                return Err(unconfirmed(self.job, "Invalid job id specified"));
+                return Err(unconfirmed(self.cmd, self.job, "Invalid job id specified"));
             }
             Reply::Event(JobEvent::Finished(record)) => self.finished(record),
-            Reply::Refused(e) if step => return Err(unconfirmed(self.job, e.code.text())),
-            Reply::Refused(e) => return Err(CMD.fail(e.code.text())),
+            Reply::Refused(e) if step => {
+                return Err(unconfirmed(self.cmd, self.job, e.code.text()));
+            }
+            Reply::Refused(e) => return Err(self.cmd.fail(e.code.text())),
             _ => {}
         }
         Ok(())
@@ -125,7 +128,7 @@ impl Session<'_> {
 
     pub(super) fn say(&self, message: &str) {
         if !self.set.quiet {
-            CMD.say(message);
+            self.cmd.say(message);
         }
     }
 
@@ -158,7 +161,8 @@ impl Session<'_> {
         } else {
             "Requested nodes are busy"
         };
-        CMD.complain(&format!("Unable to allocate resources: {why}"));
+        self.cmd
+            .complain(&format!("Unable to allocate resources: {why}"));
         Halt(launch::exit_immediate())
     }
 
@@ -166,16 +170,17 @@ impl Session<'_> {
         if !self.running {
             // It ended without starting: cancelled, or waiting for what cannot happen.
             self.say("Job has been cancelled");
-            CMD.complain(&format!(
+            self.cmd.complain(&format!(
                 "Unable to allocate resources: {}",
                 ErrorCode::AlreadyDone.text()
             ));
             if let Some(note) = &record.note {
-                CMD.complain(note);
+                self.cmd.complain(note);
             }
         } else if record.state == JobState::NodeFail {
             let nodes: Vec<&str> = self.links.iter().map(|l| l.node.as_str()).collect();
-            CMD.complain(&format!("Node failure on {}", text::node_list(&nodes)));
+            self.cmd
+                .complain(&format!("Node failure on {}", text::node_list(&nodes)));
         }
         self.record = Some(record);
         self.ctl = None;

@@ -19,8 +19,6 @@ use crate::launch::{
 use crate::multi;
 use crate::opts::Order;
 
-const CMD: Cmd = Cmd::Srun;
-
 /// Runs the command and returns its exit status.
 pub fn run(args: Vec<String>) -> i32 {
     launch::status(start(&args))
@@ -91,7 +89,7 @@ fn describes_job(key: Key) -> bool {
 /// The options from the environment that apply. Inside an allocation the job's own variables
 /// become the defaults of its steps; those of another job do not.
 fn environment_options(typed: &[Given], var: impl Fn(&str) -> Option<String>) -> Vec<Given> {
-    let mut options = read_env(CMD, &var);
+    let mut options = read_env(Cmd::Srun, &var);
     let named = |list: &[Given]| list.iter().rfind(|o| o.0 == Key::JobId).cloned();
     let asked = named(typed).and_then(|o| o.1);
     if asked.is_some() || named(&options).is_some() {
@@ -108,11 +106,11 @@ fn environment_options(typed: &[Given], var: impl Fn(&str) -> Option<String>) ->
 
 /// What the tasks start from: the environment of `srun` as far as `--export` passes it on, and
 /// what says how they were asked for. The node adds the variables of the job and the step.
-fn task_environment(set: &Settings, new_job: bool) -> Result<Environment, Halt> {
+fn task_environment(cmd: Cmd, set: &Settings, new_job: bool) -> Result<Environment, Halt> {
     let caller = std::env::vars_os().collect();
     let mut env = launch::exported(caller, set.export.as_deref());
     if new_job {
-        set.describe(CMD, &mut env)?;
+        set.describe(cmd, &mut env)?;
     } else {
         for (name, value) in &set.vars {
             launch::put(&mut env, *name, value.clone());
@@ -132,18 +130,29 @@ fn window() -> (u16, u16) {
 }
 
 fn start(args: &[String]) -> Result<i32, Halt> {
-    let (typed, mut command) = read_args(CMD, Order::OptionsFirst, args.iter().cloned())?;
+    let (typed, command) = read_args(Cmd::Srun, Order::OptionsFirst, args.iter().cloned())?;
+    launch(Cmd::Srun, &typed, command, args)
+}
+
+/// Runs a command as these options say, for `srun` or for `purr run`. `args` is the whole
+/// command line, for the record.
+pub(crate) fn launch(
+    cmd: Cmd,
+    typed: &[Given],
+    mut command: Vec<String>,
+    args: &[String],
+) -> Result<i32, Halt> {
     let var = |name: &str| std::env::var(name).ok();
     let mut set = Settings::default();
-    set.apply_all(CMD, Source::Env, &environment_options(&typed, var))?;
-    set.apply_all(CMD, Source::Cli, &typed)?;
+    set.apply_all(cmd, Source::Env, &environment_options(typed, var))?;
+    set.apply_all(cmd, Source::Cli, typed)?;
     set.place();
     if command.is_empty() {
-        return Err(CMD.fatal("No command given to execute."));
+        return Err(cmd.fatal("No command given to execute."));
     }
-    launch::check_values(CMD, &set)?;
-    CMD.warn_ignored(&set);
-    let (_, dir) = set.directories(CMD)?;
+    launch::check_values(cmd, &set)?;
+    cmd.warn_ignored(&set);
+    let (_, dir) = set.directories(cmd)?;
     launch::find_locally(&mut command, &dir);
     let name = set.name.clone().unwrap_or_else(|| {
         let program = Path::new(&command[0]).file_name().unwrap_or_default();
@@ -151,15 +160,16 @@ fn start(args: &[String]) -> Result<i32, Halt> {
     });
     let pty = set.pty.then(window);
     let signals = Signals::watch(&session::SIGNALS)
-        .map_err(|e| CMD.fail(&format!("Unable to watch for signals: {e}")))?;
+        .map_err(|e| cmd.fail(&format!("Unable to watch for signals: {e}")))?;
     match set.job_id {
-        None => new_job(&set, signals, name, command, pty, args),
-        Some(job) => step(&set, signals, job, name, command, pty),
+        None => new_job(cmd, &set, signals, name, command, pty, args),
+        Some(job) => step(cmd, &set, signals, job, name, command, pty),
     }
 }
 
 /// Outside an allocation: a job that lives as long as `srun` does.
 fn new_job(
+    cmd: Cmd,
     set: &Settings,
     signals: Signals,
     name: String,
@@ -167,42 +177,42 @@ fn new_job(
     pty: Option<(u16, u16)>,
     args: &[String],
 ) -> Result<i32, Halt> {
-    let mut spec = set.job_spec(CMD, JobKind::Run, name, command, args)?;
+    let mut spec = set.job_spec(cmd, JobKind::Run, name, command, args)?;
     spec.tasks.pty = pty;
     spec.tasks.unbuffered |= pty.is_some();
     let program = spec.argv.first().map(String::as_str);
-    launch::foresee(CMD, set, &spec.cwd, Some(&spec.name), program);
-    let mut env = task_environment(set, true)?;
+    launch::foresee(cmd, set, &spec.cwd, Some(&spec.name), program);
+    let mut env = task_environment(cmd, set, true)?;
     launch::put_scope(&mut env, spec.scope.as_deref());
     let env = launch::blob(&env);
     let test = set.test_only;
     let choose = |list| {
-        launch::choose_cluster(CMD, list, |ctl| {
-            launch::try_submit(CMD, ctl, &spec, None, &env, true)
+        launch::choose_cluster(cmd, list, |ctl| {
+            launch::try_submit(cmd, ctl, &spec, None, &env, true)
         })
     };
     let home = set.clusters.as_deref().map(choose).transpose()?;
     let home = home.unwrap_or_else(Target::own);
     let mut ctl = home
         .connect()
-        .map_err(|e| launch::refused(CMD, &e.into(), test))?;
-    let reply = launch::try_submit(CMD, &mut ctl, &spec, None, &env, test)
-        .map_err(|f| launch::refused(CMD, &f, test))?;
+        .map_err(|e| launch::refused(cmd, &e.into(), test))?;
+    let reply = launch::try_submit(cmd, &mut ctl, &spec, None, &env, test)
+        .map_err(|f| launch::refused(cmd, &f, test))?;
     match reply {
-        Reply::Submitted { job, .. } if !test => Session::job(set, signals, home, ctl, job),
+        Reply::Submitted { job, .. } if !test => Session::job(cmd, set, signals, home, ctl, job),
         reply @ Reply::Estimate { .. } if test => {
-            launch::estimate(CMD, &reply, None);
+            launch::estimate(cmd, &reply, None);
             Ok(0)
         }
-        _ => Err(CMD.fail("Unexpected message received")),
+        _ => Err(cmd.fail("Unexpected message received")),
     }
 }
 
 /// The cluster of the job a step is for: the one `-M` names, else the one the surrounding job
 /// runs on, which `SLURM_CLUSTER_NAME` tells.
-fn step_cluster(set: &Settings) -> Result<Target, Halt> {
+fn step_cluster(cmd: Cmd, set: &Settings) -> Result<Target, Halt> {
     if let Some(list) = &set.clusters {
-        return multi::single(CMD.name(), Some(list)).map_err(Halt);
+        return multi::single(cmd.name(), Some(list)).map_err(Halt);
     }
     // Only a host that knows other clusters can be on the wrong one.
     let named = std::env::var("SLURM_CLUSTER_NAME").ok();
@@ -218,6 +228,7 @@ fn step_cluster(set: &Settings) -> Result<Target, Halt> {
 
 /// Inside an allocation: a step of the job.
 fn step(
+    cmd: Cmd,
     set: &Settings,
     signals: Signals,
     job: JobId,
@@ -228,16 +239,16 @@ fn step(
     let here = paths::local_node(&paths::find_run_dir()).unwrap_or_else(launch::hostname);
     let elsewhere = set.nodelist.iter().any(|n| !n.eq_ignore_ascii_case(&here));
     if elsewhere || !set.exclude.is_empty() {
-        return Err(CMD.fail("--nodelist and --exclude cannot choose the nodes of a job step yet"));
+        return Err(cmd.fail("--nodelist and --exclude cannot choose the nodes of a job step yet"));
     }
-    let (_, cwd) = set.directories(CMD)?;
+    let (_, cwd) = set.directories(cmd)?;
     let program = command.first().map(String::as_str);
-    launch::foresee(CMD, set, &cwd, None, program);
+    launch::foresee(cmd, set, &cwd, None, program);
     let spec = StepSpec {
         name,
         argv: command,
         cwd,
-        env: launch::blob(&task_environment(set, false)?),
+        env: launch::blob(&task_environment(cmd, set, false)?),
         umask: launch::umask(),
         ntasks: set.ntasks,
         nodes: set.nodes.map(|n| n.0),
@@ -267,5 +278,5 @@ fn step(
         spec,
         immediate,
     };
-    Session::step(set, signals, step_cluster(set)?, request)
+    Session::step(cmd, set, signals, step_cluster(cmd, set)?, request)
 }

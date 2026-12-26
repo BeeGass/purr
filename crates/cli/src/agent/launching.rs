@@ -28,7 +28,7 @@ pub(super) fn run(args: &[String]) -> i32 {
 }
 
 fn go(args: &[String]) -> Result<i32, Halt> {
-    let mut job = sbatch::read(Cmd::Run, args)?;
+    let mut job = sbatch::read(Cmd::AgentRun, args)?;
     // Nobody but this command wants the result, unless somebody joins it by its key.
     job.spec.tied = true;
     job.spec.tail = job.set.tail.unwrap_or(TAIL);
@@ -38,7 +38,7 @@ fn go(args: &[String]) -> Result<i32, Halt> {
         mut ctl,
         cluster,
         reply,
-    } = job.submit(Cmd::Run)?;
+    } = job.submit(Cmd::AgentRun)?;
     let home = cluster.unwrap_or_else(Target::own);
     match reply {
         Reply::Submitted { job: id, known, .. } if !job.set.test_only => {

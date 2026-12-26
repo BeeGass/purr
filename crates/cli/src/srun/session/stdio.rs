@@ -11,7 +11,7 @@ use rustix::io::Errno;
 use rustix::process::Signal;
 use rustix::termios::{self, OptionalActions};
 
-use super::{CMD, Mode, Session, Timer};
+use super::{Mode, Session, Timer};
 use crate::launch::in_foreground;
 use crate::srun::streams::{Feed, describe, stream};
 use crate::text;
@@ -86,7 +86,8 @@ impl Session<'_> {
             tasks.sort_unstable();
             let s = if tasks.len() > 1 { "s" } else { "" };
             let (nodes, tasks) = (text::node_list(&nodes), text::number_set(&tasks));
-            CMD.complain(&format!("{nodes}: task{s} {tasks}: {what}"));
+            self.cmd
+                .complain(&format!("{nodes}: task{s} {tasks}: {what}"));
         }
     }
 
@@ -100,7 +101,8 @@ impl Session<'_> {
         if !matches!(why, Errno::PIPE | Errno::CONNRESET) {
             let name = if errors { "error" } else { "output" };
             let why = io::Error::from(why);
-            CMD.complain(&format!("cannot write standard {name}: {why}"));
+            self.cmd
+                .complain(&format!("cannot write standard {name}: {why}"));
             self.tally.failed = true;
         }
         // As if the tasks had written to the closed pipe themselves.

@@ -27,10 +27,9 @@ use rustix::io::Errno;
 use rustix::process::Signal;
 use rustix::termios::Termios;
 
-use super::CMD;
 use super::streams::{Feed, Output, Tally, stream};
 use crate::ctl::{Controller, Target};
-use crate::launch::{self, Halt, Settings, Signals, in_foreground};
+use crate::launch::{self, Cmd, Halt, Settings, Signals, in_foreground};
 
 /// The signals `srun` handles. `SIGTSTP` is among them to be ignored.
 #[rustfmt::skip]
@@ -100,6 +99,7 @@ struct Link {
 }
 
 pub(super) struct Session<'s> {
+    cmd: Cmd,
     set: &'s Settings,
     job: JobId,
     /// The cluster of the job.
@@ -162,23 +162,31 @@ enum Ready {
     Output,
 }
 
-fn unreachable(node: &str) -> impl Fn(io::Error) -> Halt {
-    move |e| CMD.fail(&format!("Unable to reach node {node}: {e}"))
+fn unreachable(cmd: Cmd, node: &str) -> impl Fn(io::Error) -> Halt {
+    move |e| cmd.fail(&format!("Unable to reach node {node}: {e}"))
 }
 
-fn unconfirmed(job: JobId, why: &str) -> Halt {
-    CMD.complain(&format!(
+fn unconfirmed(cmd: Cmd, job: JobId, why: &str) -> Halt {
+    cmd.complain(&format!(
         "Unable to confirm allocation for job {job}: {why}"
     ));
-    CMD.say(&format!(
+    cmd.say(&format!(
         "Check SLURM_JOB_ID environment variable. Expired or invalid job {job}"
     ));
     Halt(launch::exit_error())
 }
 
 impl<'s> Session<'s> {
-    fn new(set: &'s Settings, job: JobId, home: Target, mode: Mode, signals: Signals) -> Self {
+    fn new(
+        cmd: Cmd,
+        set: &'s Settings,
+        job: JobId,
+        home: Target,
+        mode: Mode,
+        signals: Signals,
+    ) -> Self {
         Self {
+            cmd,
             set,
             job,
             home,
@@ -211,13 +219,14 @@ impl<'s> Session<'s> {
 
     /// Follows a job that was just submitted on `ctl`.
     pub(super) fn job(
+        cmd: Cmd,
         set: &'s Settings,
         signals: Signals,
         home: Target,
         ctl: Controller,
         job: JobId,
     ) -> Result<i32, Halt> {
-        let mut session = Self::new(set, job, home, Mode::Job, signals);
+        let mut session = Self::new(cmd, set, job, home, Mode::Job, signals);
         session.adopt(ctl);
         // What came along with the answer to the submission.
         session.hear_ctl()?;
@@ -226,6 +235,7 @@ impl<'s> Session<'s> {
 
     /// Runs a step of an existing job.
     pub(super) fn step(
+        cmd: Cmd,
         set: &'s Settings,
         signals: Signals,
         home: Target,
@@ -238,7 +248,7 @@ impl<'s> Session<'s> {
             located: false,
             refusal: None,
         };
-        let mut session = Self::new(set, job, home, mode, signals);
+        let mut session = Self::new(cmd, set, job, home, mode, signals);
         if !session.knock_here()? {
             session.locate(None)?;
         }
@@ -251,7 +261,7 @@ impl<'s> Session<'s> {
                 return match &self.too_late {
                     // No node says how a task ended: for this command none ever ran.
                     Some(why) if self.tally.exited.is_empty() => {
-                        Err(CMD.fail(&format!("Application launch failed: {why}")))
+                        Err(self.cmd.fail(&format!("Application launch failed: {why}")))
                     }
                     _ => Ok(code),
                 };
@@ -367,7 +377,7 @@ impl<'s> Session<'s> {
             .collect();
         match poll(&mut fds, timeout.as_ref()) {
             Ok(_) | Err(Errno::INTR) => {}
-            Err(e) => return Err(CMD.fail(&format!("poll: {e}"))),
+            Err(e) => return Err(self.cmd.fail(&format!("poll: {e}"))),
         }
         let ready: Vec<(Ready, PollFlags)> = fds
             .iter()
@@ -412,7 +422,7 @@ impl<'s> Session<'s> {
                 Timer::FirstExit => {
                     if self.tally.exited.len() < self.tasks as usize {
                         let wait = self.set.wait_time.unwrap_or_default();
-                        CMD.say(&format!("First task exited {wait}s ago"));
+                        self.cmd.say(&format!("First task exited {wait}s ago"));
                         self.terminate();
                     }
                 }
@@ -458,7 +468,8 @@ impl<'s> Session<'s> {
             .is_none_or(|r| r.state == JobState::Completed);
         for link in &mut self.links {
             if link.end.take().is_some() && (link.started || well) {
-                CMD.complain(&format!("Lost connection to node {}", link.node));
+                self.cmd
+                    .complain(&format!("Lost connection to node {}", link.node));
                 self.tally.failed = true;
             }
         }

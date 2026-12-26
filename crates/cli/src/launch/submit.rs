@@ -99,7 +99,8 @@ pub(crate) fn try_submit(
 
 /// Reports a failed submission the way the command does.
 pub(crate) fn refused(cmd: Cmd, failure: &Failure, test: bool) -> Halt {
-    if cmd == Cmd::Run || (cmd == Cmd::Sbatch && agent::speaks()) {
+    let batch = matches!(cmd, Cmd::Sbatch | Cmd::Batch);
+    if cmd == Cmd::AgentRun || (batch && agent::speaks()) {
         failure.error.report(None);
         return Halt(exit_error());
     }
@@ -108,8 +109,8 @@ pub(crate) fn refused(cmd: Cmd, failure: &Failure, test: bool) -> Halt {
         print(&format!("allocation failure: {why}"));
     } else {
         let what = match cmd {
-            Cmd::Sbatch | Cmd::Run => "Batch job submission failed",
-            Cmd::Srun => "Unable to allocate resources",
+            Cmd::Sbatch | Cmd::AgentRun | Cmd::Batch => "Batch job submission failed",
+            Cmd::Srun | Cmd::Run => "Unable to allocate resources",
             Cmd::Salloc => "Job submit/allocate failed",
         };
         cmd.complain(&format!("{what}: {why}"));

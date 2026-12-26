@@ -5,7 +5,7 @@ use purr_core::msg::{JobSel, Request, RunInfo};
 use purr_core::step::{Knock, StepNode, StepPart};
 use purr_core::view::JobFilter;
 
-use super::{CMD, Mode, Session, unconfirmed, unreachable};
+use super::{Mode, Session, unconfirmed, unreachable};
 use crate::ctl::CtlError;
 use crate::launch::Halt;
 use crate::srun::streams::Feed;
@@ -67,7 +67,7 @@ impl Session<'_> {
             Vec::new()
         };
         let link = Self::link(Ok(daemon), &knock, &node, streams);
-        self.links.push(link.map_err(unreachable(&node))?);
+        self.links.push(link.map_err(unreachable(self.cmd, &node))?);
         Ok(true)
     }
 
@@ -84,7 +84,7 @@ impl Session<'_> {
         self.links.clear();
         self.feed = None;
         let job = self.job;
-        let failed = |e: CtlError| unconfirmed(job, &e.to_string());
+        let failed = |e: CtlError| unconfirmed(self.cmd, job, &e.to_string());
         let mut ctl = self.home.connect().map_err(failed)?;
         let reply = ctl.request(Request::Watch(job)).map_err(failed)?;
         self.adopt(ctl);
@@ -103,7 +103,7 @@ impl Session<'_> {
         let (request, refusal) = (request.clone(), refusal.clone());
         self.ctl = None;
         let Some(peer) = info.peers.first() else {
-            return Err(unconfirmed(self.job, "Invalid job id specified"));
+            return Err(unconfirmed(self.cmd, self.job, "Invalid job id specified"));
         };
         if self.local_node().as_ref() == Some(&peer.name) {
             // It was tried here already; only a job that had not started is worth another go.
@@ -118,12 +118,13 @@ impl Session<'_> {
             self.feed = Some(Feed::new(None));
         }
         let link = self.reach(peer, &Knock::Step(request));
-        self.links.push(link.map_err(unreachable(&peer.name))?);
+        self.links
+            .push(link.map_err(unreachable(self.cmd, &peer.name))?);
         Ok(())
     }
 
     pub(super) fn no_step(&self, why: &str) -> Halt {
-        CMD.fail(&format!(
+        self.cmd.fail(&format!(
             "Unable to create step for job {}: {why}",
             self.job
         ))
@@ -143,7 +144,8 @@ impl Session<'_> {
         self.step = step;
         self.running = true;
         if self.waited && !self.set.quiet {
-            CMD.say(&format!("Step created for StepId={}.{step}", self.job));
+            self.cmd
+                .say(&format!("Step created for StepId={}.{step}", self.job));
         }
         self.tasks = layout.iter().map(|n| n.tasks).sum();
         let peer = |rank: u32| info.peers.get(rank as usize);
@@ -168,7 +170,8 @@ impl Session<'_> {
                 self.held.push((peer.clone(), knock));
             } else {
                 let link = self.reach(peer, &knock);
-                self.links.push(link.map_err(unreachable(&peer.name))?);
+                self.links
+                    .push(link.map_err(unreachable(self.cmd, &peer.name))?);
             }
         }
         Ok(())

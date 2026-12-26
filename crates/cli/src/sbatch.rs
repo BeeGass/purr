@@ -1,4 +1,4 @@
-//! `sbatch`. What it reads and sends also serves `purr agent run`.
+//! `sbatch`. What it reads and sends also serves `purr batch` and `purr agent run`.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -26,7 +26,7 @@ const CMD: Cmd = Cmd::Sbatch;
 
 /// Runs the command and returns its exit status.
 pub fn run(args: Vec<String>) -> i32 {
-    launch::status(submit(&args))
+    launch::status(read(CMD, &args).and_then(|job| submit(CMD, &job)))
 }
 
 struct Script {
@@ -104,7 +104,7 @@ fn raw(words: &[String]) -> Vec<OsString> {
     }
 }
 
-/// The script of `purr agent run -- command`, which runs it with exactly these words.
+/// A script that runs a command with exactly these words.
 fn exec(words: &[OsString]) -> Vec<u8> {
     let mut text = b"#!/bin/sh\nexec".to_vec();
     for word in words {
@@ -297,14 +297,26 @@ pub(crate) fn read(cmd: Cmd, args: &[String]) -> Result<Job, Halt> {
         .iter()
         .position(|a| a == "--")
         .map(|at| &args[at + 1..]);
-    let command = (cmd == Cmd::Run && after == Some(&operands[..])).then_some(&operands);
+    let command = cmd == Cmd::AgentRun && after == Some(&operands[..]);
     if cmd == CMD && typed.iter().any(|g| g.0 == Key::Parsable) {
         agent::as_slurm();
     }
+    prepare(cmd, &typed, &operands, command, args)
+}
+
+/// Puts a job together. The words are a script with its arguments or, if `command`, what the
+/// job runs. `args` is the whole command line, for the record.
+pub(crate) fn prepare(
+    cmd: Cmd,
+    typed: &[Given],
+    words: &[String],
+    command: bool,
+    args: &[String],
+) -> Result<Job, Halt> {
     // The command line alone decides where the script comes from.
     let mut line = Settings::default();
-    line.apply_all(cmd, Source::Cli, &typed)?;
-    let script = if let Some(words) = command {
+    line.apply_all(cmd, Source::Cli, typed)?;
+    let script = if command {
         let Some(program) = words.first().filter(|_| line.wrap.is_none()) else {
             return Err(cmd.fail("A command after -- or a script is needed, not both"));
         };
@@ -313,10 +325,10 @@ pub(crate) fn read(cmd: Cmd, args: &[String]) -> Result<Job, Halt> {
             text: exec(&raw(words)),
             name: name.to_string_lossy().into_owned(),
             path: String::new(),
-            args: words.clone(),
+            args: words.to_vec(),
         }
     } else {
-        let script = script(&line, &operands)?;
+        let script = script(&line, words)?;
         check(&script.text)?;
         script
     };
@@ -325,7 +337,7 @@ pub(crate) fn read(cmd: Cmd, args: &[String]) -> Result<Job, Halt> {
     set.apply_all(CMD, Source::Script, &directives(&script.text)?)?;
     let var = |name: &str| std::env::var(name).ok();
     set.apply_all(CMD, Source::Env, &read_env(CMD, var))?;
-    set.apply_all(cmd, Source::Cli, &typed)?;
+    set.apply_all(cmd, Source::Cli, typed)?;
     launch::check_values(cmd, &set)?;
     cmd.warn_ignored(&set);
     set.place();
@@ -340,7 +352,7 @@ pub(crate) fn read(cmd: Cmd, args: &[String]) -> Result<Job, Halt> {
             "slurm-%j.out"
         };
         // A program that runs many jobs is not to fill the checkout with their output.
-        let aside = cmd == Cmd::Run && !set.test_only && make_aside(Path::new(&spec.cwd));
+        let aside = cmd == Cmd::AgentRun && !set.test_only && make_aside(Path::new(&spec.cwd));
         spec.stdio.stdout = Some(if aside {
             format!("{ASIDE}/{default}")
         } else {
@@ -351,10 +363,12 @@ pub(crate) fn read(cmd: Cmd, args: &[String]) -> Result<Job, Halt> {
     let interpreter = interpreter.and_then(|line| line.strip_prefix(b"#!"));
     let interpreter = interpreter.and_then(|line| std::str::from_utf8(line).ok());
     let interpreter = interpreter.and_then(|line| line.split_whitespace().next());
-    launch::foresee(cmd, &set, &spec.cwd, Some(&spec.name), interpreter);
+    let program = words.first().filter(|_| command).map(String::as_str);
+    let program = program.or(interpreter);
+    launch::foresee(cmd, &set, &spec.cwd, Some(&spec.name), program);
     // Which code a result belongs to, without the program having to say it.
     let unlabelled = !spec.labels.iter().any(|l| l.0 == "commit");
-    if unlabelled && (cmd == Cmd::Run || agent::on()) {
+    if unlabelled && (cmd == Cmd::AgentRun || agent::on()) {
         let commit = agent::head(Path::new(&spec.cwd));
         spec.labels.extend(commit.map(|id| ("commit".into(), id)));
     }
@@ -367,14 +381,16 @@ pub(crate) fn read(cmd: Cmd, args: &[String]) -> Result<Job, Halt> {
     })
 }
 
-fn submit(args: &[String]) -> Result<i32, Halt> {
-    let job = read(CMD, args)?;
+/// Submits a job and says which one it is, or what `--test-only` found out.
+pub(crate) fn submit(cmd: Cmd, job: &Job) -> Result<i32, Halt> {
     let set = &job.set;
     let Submitted {
         ctl,
         cluster: target,
         reply,
-    } = job.submit(CMD)?;
+    } = job.submit(cmd)?;
+    // What a shell can catch: `job=$(purr batch ...)`.
+    let bare = set.parsable || cmd == Cmd::Batch && !agent::speaks();
     let connect = || {
         target
             .as_ref()
@@ -385,7 +401,7 @@ fn submit(args: &[String]) -> Result<i32, Halt> {
         Reply::Submitted { job, tasks, known } if !set.test_only => {
             let mut out = std::io::stdout().lock();
             let _ = match cluster {
-                _ if set.parsable => {
+                _ if bare => {
                     let cluster = cluster.map(|c| format!(";{c}")).unwrap_or_default();
                     writeln!(out, "{job}{cluster}")
                 }
@@ -428,10 +444,10 @@ fn submit(args: &[String]) -> Result<i32, Halt> {
             Ok(0)
         }
         reply @ Reply::Estimate { .. } if set.test_only => {
-            launch::estimate(CMD, &reply, cluster);
+            launch::estimate(cmd, &reply, cluster);
             Ok(0)
         }
-        _ => Err(CMD.fail("Unexpected message received")),
+        _ => Err(cmd.fail("Unexpected message received")),
     }
 }
 

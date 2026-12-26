@@ -301,7 +301,7 @@ const SALLOC_ENV: &str = "ACCOUNT ACCTG_FREQ BELL BURST_BUFFER=bb CLUSTERS CONST
 
 fn table(cmd: Cmd) -> Vec<Opt<Key>> {
     let (run, takes) = match cmd {
-        Cmd::Run => (true, B | cmd.bit()),
+        Cmd::AgentRun => (true, B | cmd.bit()),
         _ => (false, cmd.bit()),
     };
     // There `--wait` says how long to wait.
@@ -335,12 +335,12 @@ pub(crate) fn read_args(
 pub(crate) fn read_env(cmd: Cmd, var: impl Fn(&str) -> Option<String>) -> Vec<Given> {
     let lists: &[(&str, &str)] = match cmd {
         // Slurm's order: `SLURM_CLUSTERS` wins over the command's own variable.
-        Cmd::Sbatch | Cmd::Run => &[
+        Cmd::Sbatch | Cmd::Batch | Cmd::AgentRun => &[
             ("SLURM_", "HINT"),
             ("SBATCH_", SBATCH_ENV),
             ("SLURM_", "CLUSTERS"),
         ],
-        Cmd::Srun => &[("SLURM_", SRUN_ENV), ("SRUN_", SRUN_OWN_ENV)],
+        Cmd::Srun | Cmd::Run => &[("SLURM_", SRUN_ENV), ("SRUN_", SRUN_OWN_ENV)],
         Cmd::Salloc => &[
             ("SLURM_", "HINT"),
             ("SALLOC_", SALLOC_ENV),
@@ -379,7 +379,7 @@ pub(crate) fn read_env(cmd: Cmd, var: impl Fn(&str) -> Option<String>) -> Vec<Gi
 /// The options a command acts on, for `--help`.
 pub(crate) fn offered(cmd: Cmd) -> Vec<Opt<Key>> {
     let acted = |o: &Opt<Key>| !matches!(o.id, Note(_) | Refuse(_));
-    let listed = |o: &Opt<Key>| !o.own || cmd == Cmd::Run;
+    let listed = |o: &Opt<Key>| !o.own || cmd == Cmd::AgentRun;
     let mut all = table(cmd);
     all.retain(|o| acted(o) && listed(o));
     all
@@ -408,7 +408,7 @@ mod tests {
 
     #[test]
     fn no_command_has_a_name_twice() {
-        for cmd in [Cmd::Sbatch, Cmd::Srun, Cmd::Salloc, Cmd::Run] {
+        for cmd in [Cmd::Sbatch, Cmd::Srun, Cmd::Salloc, Cmd::AgentRun] {
             let table = table(cmd);
             for (i, a) in table.iter().enumerate() {
                 for b in &table[i + 1..] {
@@ -446,7 +446,7 @@ mod own_options {
         assert_eq!(given[0].0, Refuse("licenses"));
         assert!(read(Cmd::Sbatch, "--sc=s").is_err());
         let offers = |cmd| offered(cmd).iter().any(|o| o.long == "key");
-        assert!(!offers(Cmd::Sbatch) && offers(Cmd::Run));
+        assert!(!offers(Cmd::Sbatch) && offers(Cmd::AgentRun));
     }
 
     #[test]
@@ -469,17 +469,17 @@ mod own_options {
 
     #[test]
     fn agent_run_waits_as_long_as_it_is_told() {
-        let set = read(Cmd::Run, "--wait 90s --tail 32k -c 2").unwrap();
+        let set = read(Cmd::AgentRun, "--wait 90s --tail 32k -c 2").unwrap();
         assert_eq!(set.give_up, Some(Span::from_secs(90)));
         assert_eq!((set.tail, set.cpus_per_task), (Some(32 * 1024), Some(2)));
         assert_eq!(
-            read(Cmd::Run, "--wait 2").unwrap().give_up,
+            read(Cmd::AgentRun, "--wait 2").unwrap().give_up,
             Some(Span::from_mins(2))
         );
         // Its `--wait` is not the one of `sbatch`, whose letter means nothing here.
-        assert!(read(Cmd::Run, "-W").is_err());
+        assert!(read(Cmd::AgentRun, "-W").is_err());
         for wrong in ["--tail=65k", "--tail=x", "--wait=soon"] {
-            assert!(read(Cmd::Run, wrong).is_err(), "{wrong}");
+            assert!(read(Cmd::AgentRun, wrong).is_err(), "{wrong}");
         }
     }
 }

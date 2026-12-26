@@ -11,11 +11,11 @@ use purr_core::msg::JobSel;
 use purr_core::sched::Explanation;
 use purr_core::spec::DepTerm;
 use purr_core::time::{Span, Time};
-use purr_core::view::{Answer, ClusterView, HistoryFilter, JobFilter, JobsView, Query};
+use purr_core::view::{Answer, ClusterView, JobsView, Query};
 
 use crate::agent;
 use crate::args::Args;
-use crate::ctl::{Controller, CtlError};
+use crate::ctl::{self, Controller, CtlError};
 use crate::facts::{Facts, People, Row, covers};
 use crate::json::Json;
 use crate::{Stop, text};
@@ -137,29 +137,6 @@ fn parse(args: Vec<String>) -> Result<Options, Stop> {
     Ok(Options { jobs, json })
 }
 
-/// The jobs asked for and those they mention, in memory or else from the records.
-fn gather(controller: &mut Controller, jobs: Vec<JobSel>) -> Result<JobsView, CtlError> {
-    let filter = JobFilter {
-        jobs,
-        ..JobFilter::default()
-    };
-    let mut view = controller.jobs(filter)?;
-    if !view.missing.is_empty() {
-        let filter = HistoryFilter {
-            jobs: std::mem::take(&mut view.missing),
-            ..HistoryFilter::default()
-        };
-        view.jobs.extend(controller.history(filter)?.jobs);
-    }
-    Ok(view)
-}
-
-/// Orders the jobs by id and keeps the last attempt of each.
-fn tidy(jobs: &mut Vec<Arc<Job>>) {
-    jobs.sort_by_key(|j| (j.id, std::cmp::Reverse(j.attempt)));
-    jobs.dedup_by_key(|j| j.id);
-}
-
 /// The jobs to report about for one id of the command line, with what to call each: the job,
 /// or the first of the waiting tasks of an array for all of them.
 fn chosen<'a>(facts: &Facts<'a>, sel: &JobSel) -> Vec<(&'a Job, String)> {
@@ -188,9 +165,8 @@ fn considered(job: &Job) -> bool {
     job.state == JobState::Pending && job.hold.is_none() && job.ending.is_none()
 }
 
-fn answer(options: &Options) -> Result<(String, i32), CtlError> {
-    let mut controller = Controller::connect()?;
-    let mut view = gather(&mut controller, options.jobs.clone())?;
+fn answer(controller: &mut Controller, options: &Options) -> Result<(String, i32), CtlError> {
+    let mut view = controller.look_up(options.jobs.clone())?;
     let people = People::default();
     // The jobs that those shown wait for, directly or by way of the scheduler.
     let mut wanted: Vec<JobSel> = Vec::new();
@@ -223,9 +199,9 @@ fn answer(options: &Options) -> Result<(String, i32), CtlError> {
     wanted.sort_by_key(|sel| sel.job);
     wanted.dedup();
     if !wanted.is_empty() {
-        view.jobs.extend(gather(&mut controller, wanted)?.jobs);
+        view.jobs.extend(controller.look_up(wanted)?.jobs);
+        ctl::latest(&mut view.jobs);
     }
-    tidy(&mut view.jobs);
     let (config, cluster) = (controller.config()?, controller.cluster()?);
     Ok(render(
         &view,
@@ -289,7 +265,7 @@ pub fn run(args: Vec<String>) -> i32 {
     if options.json {
         agent::as_slurm();
     }
-    match answer(&options) {
+    match Controller::connect().and_then(|mut c| answer(&mut c, &options)) {
         Ok((out, status)) => {
             crate::emit(&out);
             status

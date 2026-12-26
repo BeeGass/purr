@@ -6,7 +6,7 @@ use purr_core::step::ToStep;
 use rustix::process::Signal;
 use rustix::termios;
 
-use super::{CMD, FORCE_WAIT, Mode, Session, Timer};
+use super::{FORCE_WAIT, Mode, Session, Timer};
 use crate::launch::{self, Halt};
 use crate::text;
 
@@ -32,7 +32,8 @@ impl Session<'_> {
             // Only the controller's word and our own reader are missing; a signal does
             // without them.
             if self.out.next().is_some() {
-                CMD.complain("interrupted before all of the output was written");
+                self.cmd
+                    .complain("interrupted before all of the output was written");
                 return Err(Halt(self.status().max(launch::exit_error())));
             }
             return Err(Halt(self.status()));
@@ -108,7 +109,7 @@ impl Session<'_> {
         } else if self.set.disable_status {
             self.forward(Signal::INT);
         } else {
-            CMD.say("interrupt (one more within 1 sec to abort)");
+            self.cmd.say("interrupt (one more within 1 sec to abort)");
             self.status_lines();
         }
         Ok(())
@@ -124,20 +125,22 @@ impl Session<'_> {
                 let s = if tasks.len() > 1 { "s" } else { "" };
                 let tasks = text::number_set(&tasks);
                 let (job, step) = (self.job, self.step);
-                CMD.say(&format!("StepId={job}.{step} task{s} {tasks}: {state}"));
+                self.cmd
+                    .say(&format!("StepId={job}.{step} task{s} {tasks}: {state}"));
             }
         }
     }
 
     /// Ends the tasks, firmly if they do not go by themselves.
     pub(super) fn terminate(&mut self) {
-        CMD.say(&format!(
+        self.cmd.say(&format!(
             "sending Ctrl-C to StepId={}.{}",
             self.job, self.step
         ));
         self.quiet_deaths = true;
         self.forward(Signal::INT);
-        CMD.say("Job step aborted: Waiting up to 32 seconds for job step to finish.");
+        self.cmd
+            .say("Job step aborted: Waiting up to 32 seconds for job step to finish.");
         self.after(Timer::Force, FORCE_WAIT);
     }
 

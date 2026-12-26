@@ -120,11 +120,11 @@ fn line(option: &Opt<Key>) -> Option<String> {
 pub(super) fn text(cmd: Cmd) -> String {
     let operands = match cmd {
         Cmd::Sbatch => "[script [args...]]",
-        Cmd::Srun => "command [args...]",
+        Cmd::Srun | Cmd::Run | Cmd::Batch => "command [args...]",
         Cmd::Salloc => "[command [args...]]",
-        Cmd::Run => "[script [args...] | -- command [args...]]",
+        Cmd::AgentRun => "[script [args...] | -- command [args...]]",
     };
-    let manual = if cmd == Cmd::Run {
+    let manual = if cmd == Cmd::AgentRun {
         "sbatch"
     } else {
         cmd.name()
@@ -151,7 +151,7 @@ mod tests {
 
     #[test]
     fn every_option_is_explained_within_the_width() {
-        for cmd in [Cmd::Sbatch, Cmd::Srun, Cmd::Salloc, Cmd::Run] {
+        for cmd in [Cmd::Sbatch, Cmd::Srun, Cmd::Salloc, Cmd::AgentRun] {
             let text = text(cmd);
             for option in offered(cmd) {
                 let silent = matches!(option.id, Key::IgnorePbs | Key::Verbose | Key::Hook(_));

@@ -34,7 +34,12 @@ pub(crate) enum Cmd {
     Srun,
     Salloc,
     /// `purr agent run`, which takes what `sbatch` takes.
+    AgentRun,
+    /// `purr run`: an `srun` that is asked in fewer words.
+    #[allow(dead_code)]
     Run,
+    /// `purr batch`: an `sbatch` of that kind.
+    Batch,
 }
 
 /// The command ends now with this status; why has been said.
@@ -74,16 +79,18 @@ impl Cmd {
             Self::Sbatch => "sbatch",
             Self::Srun => "srun",
             Self::Salloc => "salloc",
-            Self::Run => "purr agent run",
+            Self::AgentRun => "purr agent run",
+            Self::Run => "purr run",
+            Self::Batch => "purr batch",
         }
     }
 
     const fn bit(self) -> u8 {
         match self {
-            Self::Sbatch => 1,
-            Self::Srun => 2,
+            Self::Sbatch | Self::Batch => 1,
+            Self::Srun | Self::Run => 2,
             Self::Salloc => 4,
-            Self::Run => 8,
+            Self::AgentRun => 8,
         }
     }
 

@@ -14,7 +14,7 @@ use purr_net::{Endpoint, paths};
 use rustix::event::PollFlags;
 use rustix::termios;
 
-use super::{CMD, Link, Mode, RETRY, Session, Timer, unreachable};
+use super::{Link, Mode, RETRY, Session, Timer, unreachable};
 use crate::launch::Halt;
 use crate::srun::streams::Feed;
 
@@ -64,7 +64,10 @@ impl Session<'_> {
     /// through a pipe, so that `srun` reads it only when it may.
     pub(super) fn streams(&mut self, alone: bool) -> Result<Vec<OwnedFd>, Halt> {
         let stdin = rustix::stdio::stdin();
-        let failed = |e: io::Error| CMD.fail(&format!("Unable to pass the standard streams: {e}"));
+        let failed = |e: io::Error| {
+            self.cmd
+                .fail(&format!("Unable to pass the standard streams: {e}"))
+        };
         let named = self.set.stdin.as_deref();
         let input = if named.is_some_and(|f| !f.bytes().all(|b| b.is_ascii_digit())) {
             // The node opens the file itself.
@@ -118,7 +121,8 @@ impl Session<'_> {
         };
         for peer in order.into_iter().map(|i| &info.peers[i]) {
             let link = self.attach_to(peer, info.run, info.peers.len())?;
-            self.links.push(link.map_err(unreachable(&peer.name))?);
+            self.links
+                .push(link.map_err(unreachable(self.cmd, &peer.name))?);
         }
         self.info = Some(info);
         Ok(())
@@ -141,7 +145,7 @@ impl Session<'_> {
                 Knock::Attach(run) => self.attach_to(&peer, run, nodes)?,
                 knock => self.reach(&peer, &knock),
             };
-            let mut link = link.map_err(unreachable(&peer.name))?;
+            let mut link = link.map_err(unreachable(self.cmd, &peer.name))?;
             if let Some(end) = &mut link.end {
                 self.said.iter().for_each(|message| end.queue(message));
                 // A full socket is flushed by the loop; a broken one shows when read.
@@ -203,7 +207,7 @@ impl Session<'_> {
                 Ok(Some(message)) => messages.push(message),
                 Ok(None) => break,
                 Err(e) => {
-                    CMD.complain(&format!("{}: {e}", self.links[i].node));
+                    self.cmd.complain(&format!("{}: {e}", self.links[i].node));
                     open = false;
                     break;
                 }
@@ -228,7 +232,7 @@ impl Session<'_> {
             FromStep::Waiting => {
                 if !self.waited && !self.set.quiet {
                     let job = self.job;
-                    CMD.say(&format!(
+                    self.cmd.say(&format!(
                         "Job {job} step creation temporarily disabled, retrying (Requested \
                          nodes are busy)"
                     ));
@@ -255,7 +259,7 @@ impl Session<'_> {
                 self.report(Some((&node, end)));
                 if let Some(note) = note {
                     self.flush_output();
-                    CMD.complain(&format!("{node}: {note}"));
+                    self.cmd.complain(&format!("{node}: {note}"));
                 }
                 self.links[i].end = None;
                 self.links[i].told = true;
@@ -283,7 +287,7 @@ impl Session<'_> {
         match self.mode {
             Mode::Step { .. } if self.may_locate() => self.locate(Some(why)),
             Mode::Step { .. } => Err(self.no_step(&why)),
-            Mode::Job => Err(CMD.fail(&format!("Application launch failed: {why}"))),
+            Mode::Job => Err(self.cmd.fail(&format!("Application launch failed: {why}"))),
         }
     }
 
@@ -314,7 +318,8 @@ impl Session<'_> {
             }
             // Even if all goes well there, what its tasks wrote may be missing here.
             Mode::Job | Mode::Step { .. } => {
-                CMD.complain(&format!("Lost connection to node {node}"));
+                self.cmd
+                    .complain(&format!("Lost connection to node {node}"));
                 self.tally.failed = true;
                 self.running = true;
                 Ok(())

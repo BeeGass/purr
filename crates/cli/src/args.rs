@@ -50,10 +50,20 @@ impl Args {
         args: Vec<String>,
         next: &[&str],
     ) -> Result<Self, Stop> {
+        Self::ordered(cmd, spec, Order::Any, args, next)
+    }
+
+    fn ordered(
+        cmd: &str,
+        spec: &'static str,
+        order: Order,
+        args: Vec<String>,
+        next: &[&str],
+    ) -> Result<Self, Stop> {
         let mut read = Self::default();
         let mut open = false;
         let table = table(spec);
-        for item in Reader::new(&table, Order::Any, args) {
+        for item in Reader::new(&table, order, args) {
             match item.map_err(|m| bad_option(cmd, &m))? {
                 Item::Opt(name, value) => {
                     open = value.is_none() && next.contains(&name);
@@ -77,14 +87,28 @@ impl Args {
         args: Vec<String>,
         next: &[&str],
     ) -> Result<Self, Stop> {
-        let read = Self::read(cmd, spec, args, next)?;
-        if read.has("help") || read.has("usage") {
+        Self::read(cmd, spec, args, next)?.unless_asked(help)
+    }
+
+    /// [`Self::command`] for one that runs another: the first operand ends the options, since
+    /// what follows it belongs to that.
+    pub fn before_command(
+        cmd: &str,
+        spec: &'static str,
+        help: &str,
+        args: Vec<String>,
+    ) -> Result<Self, Stop> {
+        Self::ordered(cmd, spec, Order::OptionsFirst, args, &[])?.unless_asked(help)
+    }
+
+    fn unless_asked(self, help: &str) -> Result<Self, Stop> {
+        if self.has("help") || self.has("usage") {
             return Err(Stop::Print(help.to_owned()));
         }
-        if read.has("version") {
+        if self.has("version") {
             return Err(Stop::Print(format!("{}\n", text::VERSION)));
         }
-        Ok(read)
+        Ok(self)
     }
 
     /// `--iterate`: how long to wait before listing again, in whole seconds above zero.

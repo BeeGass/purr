@@ -3,11 +3,13 @@
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use purr_core::cluster::ClusterConfig;
 use purr_core::ids::JobId;
-use purr_core::msg::{ApiError, PROTOCOL, Reply, Request};
+use purr_core::job::Job;
+use purr_core::msg::{ApiError, JobSel, PROTOCOL, Reply, Request};
 use purr_core::spec::JobSpec;
 use purr_core::view::{Answer, ClusterView, HistoryFilter, JobFilter, JobsView, Query};
 use purr_net::{ClientMsg, Conn, Hello, Role, ServerMsg, paths};
@@ -141,6 +143,25 @@ impl Controller {
         }
     }
 
+    /// The last run of each of these jobs, by id: from memory, or else from the records.
+    /// Those that are in neither are just not there.
+    pub fn look_up(&mut self, jobs: Vec<JobSel>) -> Result<JobsView, CtlError> {
+        let filter = JobFilter {
+            jobs,
+            ..JobFilter::default()
+        };
+        let mut view = self.jobs(filter)?;
+        if !view.missing.is_empty() {
+            let filter = HistoryFilter {
+                jobs: std::mem::take(&mut view.missing),
+                ..HistoryFilter::default()
+            };
+            view.jobs.extend(self.history(filter)?.jobs);
+        }
+        latest(&mut view.jobs);
+        Ok(view)
+    }
+
     /// Nodes and partitions.
     pub fn cluster(&mut self) -> Result<ClusterView, CtlError> {
         match self.ask(Query::Cluster)? {
@@ -255,6 +276,12 @@ impl Controller {
     pub const fn conn(&self) -> &Conn {
         &self.conn
     }
+}
+
+/// Orders jobs by id and keeps the last run of each.
+pub(crate) fn latest(jobs: &mut Vec<Arc<Job>>) {
+    jobs.sort_by_key(|j| (j.id, std::cmp::Reverse(j.attempt)));
+    jobs.dedup_by_key(|j| j.id);
 }
 
 /// The explanation the controller added to an error, for a second line after Slurm's text.
