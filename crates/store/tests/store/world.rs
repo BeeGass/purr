@@ -333,6 +333,12 @@ pub(crate) fn open(dir: &Path, options: Options) -> (Store, State) {
     Store::open(dir, options, || ()).expect("the store opens")
 }
 
+/// How many commits a store holds that was just opened. The state alone does not tell, since
+/// a commit need not have events.
+pub(crate) fn commits(store: &Store) -> usize {
+    store.durable() as usize
+}
+
 /// Waits until a commit is written.
 pub(crate) fn wait(store: &Store, ticket: u64) {
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -404,12 +410,12 @@ pub(crate) fn assert_blobs(store: &Store, state: &State, put: &HashMap<BlobId, V
 /// `from..=log.len()`, with history and blobs to match. Returns `k`.
 pub(crate) fn assert_prefix(dir: &Path, log: &[Commit], from: usize) -> usize {
     let (store, state) = open(dir, options(u64::MAX));
-    let applied = |k: usize| log[..k].iter().map(|c| c.events.len() as u64).sum::<u64>();
-    // Commits without events leave no trace in the state; take the longest that fits.
-    let k = (from..=log.len())
-        .rev()
-        .find(|&k| applied(k) == state.applied)
-        .unwrap_or_else(|| panic!("{} events are no prefix from commit {from}", state.applied));
+    let k = commits(&store);
+    assert!(
+        (from..=log.len()).contains(&k),
+        "{k} of {} commits are there, and {from} have to be",
+        log.len()
+    );
     assert_same(&state, &replay(&log[..k]));
     assert_eq!(stored_records(&store).expect("history"), records(&log[..k]));
     assert_blobs(&store, &state, &blobs(&log[..k]));

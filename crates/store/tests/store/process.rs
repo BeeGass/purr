@@ -27,7 +27,8 @@ fn oracle_add(path: &Path, number: usize, commit: &Commit) {
     file.and_then(|mut f| f.write_all(&framed)).expect("writes");
 }
 
-fn oracle(path: &Path) -> Vec<Commit> {
+/// What the notes say, and how long they are without the last one if that was cut short.
+fn oracle(path: &Path) -> (Vec<Commit>, u64) {
     let data = fs::read(path).unwrap_or_default();
     let mut rest = &data[..];
     let mut log = Vec::new();
@@ -40,7 +41,7 @@ fn oracle(path: &Path) -> Vec<Commit> {
         log.push(commit);
         rest = tail;
     }
-    log
+    (log, (data.len() - rest.len()) as u64)
 }
 
 /// Not a test of its own: the process that the others start and stop.
@@ -57,10 +58,13 @@ fn writer_process() {
         snapshot_after: if big { u64::MAX } else { 2000 },
     };
     let (mut store, state) = Store::open(&dir, options, || ()).expect("opens");
-    let mut log = oracle(&notes);
-    let applied = |k: usize| log[..k].iter().map(|c| c.events.len() as u64).sum::<u64>();
-    let k = (0..=log.len()).rev().find(|&k| applied(k) == state.applied);
-    log.truncate(k.expect("a prefix"));
+    let (mut log, whole) = oracle(&notes);
+    if whole < notes.metadata().map_or(0, |m| m.len()) {
+        // The kernel stops a write between two pages when the process is killed.
+        cut(&notes, whole);
+    }
+    // The last ones may not have made it into the store.
+    log.truncate(commits(&store));
     let seed = log.len() as u64 * 31 + 1;
     let mut world = World::resume(state, log, seed, &mut store);
     let started = Instant::now();
@@ -138,7 +142,7 @@ fn killed_at_any_moment_it_keeps_what_it_acknowledged() {
         acked = lines
             .filter_map(|l| ack(&l.expect("reads")))
             .fold(acked, usize::max);
-        let log = oracle(&dir.with_extension("oracle"));
+        let (log, _) = oracle(&dir.with_extension("oracle"));
         held = assert_prefix(&dir, &log, acked);
     }
     assert!(held > 12);
@@ -165,6 +169,6 @@ fn a_write_that_fails_aborts_and_loses_nothing_acknowledged() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let acked = stdout.lines().filter_map(ack).max().expect("some commits");
     assert!(acked > 3, "{acked}");
-    let log = oracle(&dir.with_extension("oracle"));
+    let (log, _) = oracle(&dir.with_extension("oracle"));
     assert_prefix(&dir, &log, acked);
 }
