@@ -1,0 +1,429 @@
+//! The shepherd: one process for each run on a node. It owns the job's cgroup, starts and
+//! collects its processes, enforces its limits, runs its steps and writes its report. It does
+//! not depend on the daemon: it listens for one, and without one the report waits in the run
+//! directory.
+//!
+//! It may run as root while talking to users, so it opens, executes and signals nothing on
+//! a user's word: files are opened by processes that already are the user.
+
+mod bind;
+mod client;
+mod end;
+mod hooks;
+mod input;
+mod measured;
+mod orders;
+mod requests;
+mod start;
+mod step;
+mod tail;
+mod throwaway;
+mod timers;
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs::File;
+use std::io::{self, Write};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use purr_core::job::{Exit, NodeEnd, Step as Record, Usage};
+use purr_core::msg::{RunInfo, SignalScope};
+use purr_core::spec::JobKind;
+use purr_core::time::{Span, Time};
+use purr_net::Endpoint;
+use purr_net::poll::{Poller, Ready, Waker};
+use purr_sys::view::View;
+
+use self::measured::Measured;
+use self::step::Step;
+use crate::cgroup::Group;
+use crate::gpu::Gpus;
+use crate::proto::{Order, ToShepherd};
+use crate::{procfs, spool};
+
+/// The least time between SIGTERM and SIGKILL, whatever `KillWait` says.
+const GRACE: Duration = Duration::from_secs(5);
+/// SIGKILL is repeated this often until nothing is left.
+const AGAIN: Duration = Duration::from_millis(100);
+
+/// What a token of the poller stands for.
+#[derive(Clone, Copy, Debug)]
+enum Source {
+    Listener,
+    Signals,
+    Daemon,
+    Prolog,
+    Client(u32),
+    Exit,
+    Status(u32, usize),
+    Output(u32, usize, usize),
+    Input(u32, usize),
+    Terminal(u32),
+    Feed(u32),
+}
+
+/// Processes on their way out: signalled at first, killed once the grace time is over.
+#[derive(Clone, Copy, Debug)]
+struct Kill {
+    /// When to send SIGKILL next.
+    again: Instant,
+    /// When to tell that they will not die.
+    give_up: Instant,
+}
+
+/// The descriptors the shepherd waits for, and what each token stands for.
+struct Watcher {
+    poller: Poller,
+    sources: HashMap<u64, Source>,
+    token: u64,
+}
+
+impl Watcher {
+    /// A token for a descriptor that may be watched later.
+    fn reserve(&mut self, source: Source) -> u64 {
+        self.token += 1;
+        self.sources.insert(self.token, source);
+        self.token
+    }
+
+    fn add(&mut self, fd: impl AsFd, source: Source) -> io::Result<u64> {
+        let token = self.reserve(source);
+        self.poller.add(fd, token, false)?;
+        Ok(token)
+    }
+
+    fn remove(&mut self, token: u64, fd: impl AsFd) {
+        self.sources.remove(&token);
+        // It may not have been added.
+        let _ = self.poller.remove(fd);
+    }
+}
+
+struct Shepherd {
+    order: Order,
+    info: Arc<RunInfo>,
+    rank: usize,
+    dir: PathBuf,
+    root: bool,
+    /// The login name of the job's owner.
+    user: String,
+    /// The groups of what runs as the owner.
+    groups: Vec<u32>,
+    watcher: Watcher,
+    listener: UnixListener,
+    /// Woken when a signal arrives.
+    signals: Waker,
+    daemon: Option<(u64, Endpoint)>,
+    /// Descriptors that came with messages of the daemon.
+    passed: VecDeque<OwnedFd>,
+    /// Messages of clients that came before the job was ready.
+    early: Vec<(ToShepherd, Vec<OwnedFd>)>,
+    /// Signals that came before the script, or the tasks of an `srun`, had started.
+    owed: Vec<(i32, SignalScope)>,
+    ready: bool,
+    group: Option<Group>,
+    /// CPUs to bind to, where cores are constrained without the cpuset controller.
+    affinity: Vec<usize>,
+    /// The limit on open files that tasks get; ours is higher.
+    open_files: Option<u64>,
+    gpus: Gpus,
+    measured: Measured,
+    /// The niceness of the tasks, for a guest without `cpu.idle`.
+    niceness: Option<i32>,
+    steps: BTreeMap<u32, Step>,
+    serial: u32,
+    next_step: u32,
+    /// Steps waiting for resources, in the order they asked.
+    queue: VecDeque<u32>,
+    records: Vec<Record>,
+    /// The running prolog: its pid, token, pidfd and position in the list.
+    prolog: Option<(u32, u64, OwnedFd, usize)>,
+    /// When the run started, moved forward by every time it was stopped.
+    started: Instant,
+    /// Since when it is stopped, by an administrator or for the owners of its GPU.
+    frozen: Option<Instant>,
+    suspended: bool,
+    paused: bool,
+    limit: Span,
+    warned: bool,
+    ending: Option<Kill>,
+    attach_by: Option<Instant>,
+    /// The `srun` of an interactive job has come.
+    attached: bool,
+    sample_at: Option<Instant>,
+    end: NodeEnd,
+    note: Option<String>,
+    exit: Exit,
+    /// What collected processes used.
+    used: Usage,
+    io_before: (u64, u64),
+    /// The batch script's output, open for reading, if its end goes into the job's record.
+    output: Option<File>,
+    /// What tasks see of the working directory of a throwaway job.
+    view: Option<View>,
+    /// Somebody ends every process here, as systemd does when the machine is shut down.
+    terminated: bool,
+    unkillable: bool,
+    done: bool,
+}
+
+fn log(message: impl std::fmt::Display) {
+    let _ = writeln!(io::stderr(), "purr shepherd: {message}");
+}
+
+/// The text of an error as the C library has it.
+fn reason(error: &io::Error) -> String {
+    let text = error.to_string();
+    match text.find(" (os error ") {
+        Some(at) => text[..at].to_owned(),
+        None => text,
+    }
+}
+
+fn now() -> Time {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    Time(since.map_or(0, |d| d.as_millis() as i64))
+}
+
+/// Local time as Slurm writes it: `2026-12-25T22:00:00`.
+fn stamp(time: Time) -> String {
+    let t = purr_sys::localtime::local(time.secs());
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        t.year, t.month, t.day, t.hour, t.minute, t.second
+    )
+}
+
+fn span(s: Span) -> Duration {
+    Duration::from_millis(u64::try_from(s.0).unwrap_or(0))
+}
+
+/// A message or a name as long as it is worth keeping, whatever of the job's it quotes.
+pub(super) fn shorten(mut text: String) -> String {
+    const MOST: usize = 1024;
+    text.truncate(text.floor_char_boundary(MOST));
+    text
+}
+
+/// Most processes and threads of a job with `cpus` of the node's `of`: the jobs of a node
+/// together stay at about half of what the kernel can have.
+fn most_tasks(cpus: u32, of: usize, threads: u64) -> u64 {
+    let share = threads / 2 * u64::from(cpus) / of.max(1) as u64;
+    share.max(4096)
+}
+
+/// A duration as Slurm writes it: `1:30:00`.
+fn clock(d: Duration) -> String {
+    let s = d.as_secs();
+    format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
+/// Runs the shepherd of the run whose directory is the last argument. The daemon starts it,
+/// with the socket to listen on as its standard input.
+pub fn main(args: Vec<String>) -> i32 {
+    if let [.., word, note] = &args[..]
+        && word == "--keep"
+    {
+        let kept = crate::cgroup::keep(note.as_ref());
+        if let Err(e) = &kept {
+            log(format!("cannot keep a scope for the jobs: {e}"));
+        }
+        return i32::from(kept.is_err());
+    }
+    let Some(dir) = args.last().map(PathBuf::from) else {
+        log("no run directory given");
+        return 2;
+    };
+    match Shepherd::open(dir) {
+        Ok(mut shepherd) => {
+            shepherd.run();
+            0
+        }
+        Err(e) => {
+            log(format!("cannot start: {e}"));
+            1
+        }
+    }
+}
+
+impl Shepherd {
+    fn open(dir: PathBuf) -> io::Result<Self> {
+        // Jobs must not be disturbed by signals meant for daemons, such as those of log
+        // rotation. SIGTERM ends the run, which a daemon of any version can ask for that
+        // way. Caught signals are reset in everything that is executed.
+        let signals = Waker::new()?;
+        purr_sys::signal::watch(
+            &[libc::SIGHUP, libc::SIGUSR1, libc::SIGUSR2, libc::SIGTERM],
+            signals.as_fd(),
+        )?;
+        let listener = rustix::io::fcntl_dupfd_cloexec(io::stdin().as_fd(), 3)?;
+        let listener = UnixListener::from(listener);
+        listener.set_nonblocking(true)?;
+        rustix::stdio::dup2_stdin(std::fs::File::open("/dev/null")?)?;
+        // Nothing that reaches the daemon's session or terminal reaches us.
+        let _ = rustix::process::setsid();
+        let _ = rustix::thread::set_name(c"purr-shepherd");
+        let me = rustix::process::getpid();
+        rustix::process::set_child_subreaper(Some(me))?;
+        // Every task takes a few descriptors.
+        let files = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        let raised = rustix::process::Rlimit {
+            current: files.maximum,
+            maximum: files.maximum,
+        };
+        let open_files = rustix::process::setrlimit(rustix::process::Resource::Nofile, raised)
+            .is_ok()
+            .then_some(files.current.unwrap_or(u64::MAX));
+        let order: Order = spool::load(&dir.join(spool::LAUNCH))
+            .ok_or_else(|| io::Error::other("the launch order cannot be read"))?;
+        // Being left in the daemon's group does no harm beyond not being tidy.
+        if let Some(tree) = &order.cgroups
+            && let Err(e) = tree.join_shepherds()
+        {
+            log(format!("cannot leave the daemon's cgroup: {e}"));
+        }
+        let info = Arc::clone(&order.launch.info);
+        let rank = order.launch.rank as usize;
+        if info.alloc.nodes.len() <= rank || info.peers.len() <= rank {
+            return Err(io::Error::other("the launch order names no allocation"));
+        }
+        let uid = info.spec.cred.uid;
+        let account = purr_sys::user::by_uid(uid);
+        let root = rustix::process::geteuid().is_root();
+        // As in Slurm, what the user may do now counts, not what they could when they
+        // submitted. Only a user unknown here keeps the groups of the submission.
+        // -1 names no group.
+        let submitted = info.spec.cred.groups.iter().copied();
+        let groups = account.as_ref().filter(|_| root).map_or_else(
+            || submitted.filter(|&g| g != u32::MAX).collect(),
+            purr_sys::user::groups_of,
+        );
+        let user = account.map_or_else(|| uid.to_string(), |u| u.name);
+        let late = (now() - info.started).0.clamp(0, info.limit.0.max(0));
+        let mut shepherd = Self {
+            rank,
+            root,
+            user,
+            groups,
+            watcher: Watcher {
+                poller: Poller::new()?,
+                sources: HashMap::new(),
+                token: 0,
+            },
+            listener,
+            signals,
+            daemon: None,
+            passed: VecDeque::new(),
+            early: Vec::new(),
+            owed: Vec::new(),
+            ready: false,
+            group: None,
+            affinity: Vec::new(),
+            open_files,
+            gpus: Gpus::default(),
+            measured: Measured::default(),
+            niceness: None,
+            steps: BTreeMap::new(),
+            serial: 0,
+            // Step 0 of an interactive job is its `srun`.
+            next_step: u32::from(info.spec.kind == JobKind::Run),
+            queue: VecDeque::new(),
+            records: Vec::new(),
+            prolog: None,
+            started: Instant::now()
+                .checked_sub(Duration::from_millis(late as u64))
+                .unwrap_or_else(Instant::now),
+            frozen: None,
+            suspended: false,
+            paused: false,
+            limit: info.limit,
+            warned: false,
+            ending: None,
+            attach_by: None,
+            attached: false,
+            sample_at: None,
+            end: NodeEnd::Ended,
+            note: None,
+            exit: Exit::default(),
+            used: Usage::default(),
+            io_before: procfs::io_bytes(std::process::id()),
+            output: None,
+            view: None,
+            terminated: false,
+            unkillable: false,
+            done: false,
+            info,
+            order,
+            dir,
+        };
+        shepherd.watcher.add(&shepherd.listener, Source::Listener)?;
+        shepherd.watcher.add(&shepherd.signals, Source::Signals)?;
+        shepherd.note_watching();
+        Ok(shepherd)
+    }
+
+    fn run(&mut self) {
+        self.begin();
+        let mut ready = Vec::new();
+        while !self.done {
+            if let Err(e) = self.watcher.poller.wait(self.timeout(), &mut ready) {
+                log(format!("cannot wait for events: {e}"));
+                self.fail(NodeEnd::BadNode, format!("the shepherd failed: {e}"));
+                break;
+            }
+            for event in &ready {
+                self.dispatch(*event);
+            }
+            self.collect();
+            self.check();
+        }
+        self.finish();
+    }
+
+    fn dispatch(&mut self, event: Ready) {
+        let Some(&source) = self.watcher.sources.get(&event.token) else {
+            return;
+        };
+        match source {
+            Source::Signals => self.signalled(),
+            Source::Listener => self.accept(),
+            Source::Daemon => self.daemon_ready(),
+            // Collected after every wait.
+            Source::Exit | Source::Prolog => {}
+            Source::Client(s) => self.client_ready(s, event),
+            Source::Status(s, t) => self.status_ready(s, t),
+            Source::Output(s, t, o) => self.output_ready(s, t, o),
+            Source::Input(s, t) => self.input_ready(s, t),
+            Source::Terminal(s) => self.terminal_ready(s, event),
+            Source::Feed(s) => self.feed_ready(s),
+        }
+    }
+
+    fn running_steps(&self) -> impl Iterator<Item = (&u32, &Step)> {
+        self.steps.iter().filter(|(_, s)| !s.waiting && !s.recorded)
+    }
+
+    // --- collecting ---------------------------------------------------------------------
+
+    /// Collects every process that has exited, ours or one that was left to us.
+    fn collect(&mut self) {
+        while let Ok(Some(pid)) = purr_sys::process::exited_child() {
+            // Read while the process is still there to ask.
+            let io = procfs::io_bytes(pid);
+            let Ok(Some(exited)) = purr_sys::process::reap(pid) else {
+                break;
+            };
+            if self.prolog.as_ref().is_some_and(|p| p.0 == pid) {
+                self.prolog_done(exited);
+                continue;
+            }
+            self.used.user_us += exited.user_us;
+            self.used.sys_us += exited.sys_us;
+            self.used.max_rss_kb = self.used.max_rss_kb.max(exited.max_rss_kb);
+            self.task_exited(pid, exited, io);
+        }
+    }
+}

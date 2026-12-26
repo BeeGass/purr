@@ -1,0 +1,228 @@
+# Builds everything that a release consists of and tries it on many distributions. When a tag such
+# as v0.1.0 is pushed, it is published as well.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: read
+        name: Read the version, which the tag has to agree with
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [[ $GITHUB_REF == refs/tags/* && $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "the tag is $GITHUB_REF_NAME, but Cargo.toml says $version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  # Built where the C library is old, so that the program runs on every distribution since 2018.
+  linux:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, package: amd64, os: ubuntu-24.04 }
+          - { arch: aarch64, package: arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      NAME: purr-${{ needs.version.outputs.version }}-linux-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: packaging/linux/build.sh
+      - name: Archive
+        run: |
+          mkdir "$NAME"
+          cp -r dist/purr LICENSE README.md CHANGELOG.md packaging/systemd "$NAME"
+          tar -czf "dist/$NAME.tar.gz" "$NAME"
+      - name: Packages
+        env:
+          ARCH: ${{ matrix.package }}
+        run: |
+          for format in deb rpm archlinux; do
+            docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/src" -w /src -e ARCH -e VERSION \
+              goreleaser/nfpm:v2.49.2 package --config packaging/linux/nfpm.yaml \
+              --packager "$format" --target dist/
+          done
+          ls -l dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist
+
+  # Installs each package on systems that it is for, and runs jobs with it.
+  try:
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "debian:12", kind: deb }
+          - { image: "debian:13", kind: deb }
+          - { image: "ubuntu:22.04", kind: deb }
+          - { image: "ubuntu:24.04", kind: deb }
+          - { image: "ubuntu:26.04", kind: deb }
+          - { image: "ubuntu:24.04", kind: deb, arch: aarch64 }
+          - { image: "fedora:latest", kind: rpm }
+          - { image: "rockylinux/rockylinux:8", kind: rpm }
+          - { image: "rockylinux/rockylinux:9", kind: rpm }
+          - { image: "rockylinux/rockylinux:9", kind: rpm, arch: aarch64 }
+          - { image: "opensuse/leap:15.6", kind: rpm }
+          - { image: "amazonlinux:2023", kind: rpm }
+          - { image: "debian:12", kind: tar.gz }
+          - { image: "archlinux:latest", kind: pkg.tar.zst }
+    name: try (${{ matrix.image }}, ${{ matrix.kind }}, ${{ matrix.arch || 'x86_64' }})
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-${{ matrix.arch || 'x86_64' }}
+          path: dist
+      - run: |
+          file=$(basename dist/*.${{ matrix.kind }})
+          docker run --rm -v "$PWD:/src:ro" ${{ matrix.image }} \
+            sh /src/packaging/linux/try.sh "/src/dist/$file"
+
+  # The client: jobs run on Linux.
+  macos:
+    needs: version
+    runs-on: macos-latest
+    env:
+      NAME: purr-${{ needs.version.outputs.version }}-macos
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: |
+          cargo build --release --locked -p purr --target aarch64-apple-darwin --target x86_64-apple-darwin
+          mkdir -p "$NAME" dist
+          lipo -create -output "$NAME/purr" target/{aarch64,x86_64}-apple-darwin/release/purr
+          "$NAME/purr" version
+          cp LICENSE README.md CHANGELOG.md "$NAME"
+          tar -czf "dist/$NAME.tar.gz" "$NAME"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: dist
+
+  # A program that calls the purr in the Windows Subsystem for Linux.
+  windows:
+    needs: version
+    runs-on: windows-latest
+    env:
+      NAME: purr-${{ needs.version.outputs.version }}-windows
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          cargo build --release --locked --manifest-path packaging/windows/Cargo.toml
+          mkdir -p "$NAME" dist
+          cp packaging/windows/target/release/purr.exe packaging/windows/install.ps1 LICENSE README.md "$NAME"
+          7z a "dist/$NAME.zip" "$NAME"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist
+
+  # The launcher finds the purr in Linux, and paths arrive there as Linux writes them.
+  try-windows:
+    needs: [linux, windows]
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: built
+      - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: Ubuntu-24.04
+      - run: |
+          Expand-Archive built/windows/purr-*-windows.zip .
+          $linux = (Resolve-Path built/linux-x86_64/purr).Path.Replace('\', '/')
+          $there = wsl.exe --exec wslpath $linux
+          wsl.exe --user root --exec install -m 755 $there /usr/local/bin/purr
+          $purr = (Resolve-Path purr-*-windows/purr.exe).Path
+          & $purr version
+          if ($LASTEXITCODE -ne 0) { throw "purr.exe does not reach purr" }
+          "ClusterName=try`nNodeName=n1 CPUs=2 RealMemory=1000`nPartitionName=main Nodes=ALL" |
+            Out-File -Encoding ascii C:\slurm.conf
+          & $purr check --config=C:\slurm.conf
+          if ($LASTEXITCODE -ne 0) { throw "the path did not arrive" }
+
+  publish:
+    needs: [version, linux, try, macos, windows, try-windows]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: built
+      - name: Collect
+        run: |
+          mkdir dist
+          cp built/*/purr[-_]* dist/
+          (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+          for each in x86_64:amd64 aarch64:arm64; do
+            install -D -m 755 "built/linux-${each%:*}/purr" "image/${each#*:}/purr"
+          done
+          cp packaging/container/start.sh image/
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - uses: docker/setup-qemu-action@06116385d9baf250c9f4dcb4858b16962ea869c3 # v4.1.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: image
+          file: packaging/container/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/beegass/purr:${{ needs.version.outputs.version }}
+            ghcr.io/beegass/purr:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/BeeGass/purr
+            org.opencontainers.image.description=A cluster of one machine to try purr with
+            org.opencontainers.image.licenses=MIT
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          awk -v v="$VERSION" '/^## /{on = index($0, "## " v) == 1; next} on' CHANGELOG.md > notes.md
+          cat packaging/release-notes.md >> notes.md
+          sed -i "s/VERSION/$VERSION/g" notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "purr $VERSION" --notes-file notes.md dist/*

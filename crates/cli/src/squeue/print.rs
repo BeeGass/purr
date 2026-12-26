@@ -1,0 +1,232 @@
+//! The listing of `squeue`: the jobs that pass the filters, their order, and how they are
+//! written.
+
+use std::borrow::Cow;
+use std::cmp::Ordering;
+
+use purr_core::job::{Job, JobState, StepId};
+use purr_core::time::Time;
+
+use super::columns::{Look, job_value};
+use super::options::{Options, SortBy};
+use crate::facts::{self, Row};
+use crate::table::{Heading, Layout};
+use crate::{nodes, text};
+
+/// Writes the header line of a layout; node lists keep their header words.
+fn header_line(layout: &Layout<Heading>, out: &mut String) {
+    layout.line(out, |column, buffer| {
+        buffer.push_str(column.header);
+        matches!(
+            column.name,
+            "NodeList" | "ReasonList" | "SchedNodes" | "Nodes"
+        )
+    });
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum SortKey<'a> {
+    Number(i64),
+    Text(Cow<'a, str>),
+}
+
+fn sort_key<'a>(by: &SortBy, row: &Row<'a>, look: &Look<'a>) -> SortKey<'a> {
+    let facts = look.facts;
+    let job: &'a Job = row.job;
+    let at = |t: Option<Time>| t.map_or(i64::MAX, |t| t.0);
+    SortKey::Number(match by.0 {
+        'i' => {
+            let (base, task) = job.array.map_or((job.id, 0), |a| (a.base, a.task));
+            i64::from(base.0) << 32 | i64::from(task)
+        }
+        'C' => facts.cpus(job).into(),
+        'c' => facts.asked(job).node_cpus.into(),
+        'D' => facts.nodes(job).into(),
+        'm' => i64::try_from(facts.min_memory(job).1).unwrap_or(i64::MAX),
+        'l' => job.limit.0,
+        'L' => job.limit.0.saturating_sub(job.elapsed(facts.view.now).0),
+        'M' => job.elapsed(facts.view.now).0,
+        'p' | 'Q' => facts::priority(job).into(),
+        'S' => at(facts.start(job)),
+        'e' => at(facts.end(job)),
+        'V' => job.submit.0,
+        'U' => job.spec.cred.uid.into(),
+        'G' => job.spec.cred.gid.into(),
+        'd' | 'H' | 'I' | 'J' | 'z' => 0,
+        _ => {
+            return SortKey::Text(job_value(by.1, row, look).0);
+        }
+    })
+}
+
+fn sort_rows<'a>(rows: &mut Vec<Row<'a>>, look: &Look<'a>) {
+    let now = look.facts.view.now;
+    // Ties are left in the order of the expected start: latest first, unknown last.
+    let start = |r: &Row<'_>| {
+        let t = look.facts.start(r.job);
+        t.map(|t| {
+            if r.job.state == JobState::Pending {
+                t.max(now)
+            } else {
+                t
+            }
+        })
+    };
+    rows.sort_by(|a, b| match (start(a), start(b)) {
+        (Some(x), Some(y)) => y.cmp(&x).then(a.job.id.cmp(&b.job.id)),
+        (None, None) => b.job.id.cmp(&a.job.id),
+        (x, y) => y.is_some().cmp(&x.is_some()),
+    });
+    let sort = &look.options.sort;
+    let mut keyed: Vec<(Vec<SortKey<'a>>, Row<'a>)> = std::mem::take(rows)
+        .into_iter()
+        .map(|row| {
+            let keys = sort.iter().map(|by| sort_key(by, &row, look)).collect();
+            (keys, row)
+        })
+        .collect();
+    keyed.sort_by(|a, b| {
+        let pairs = a.0.iter().zip(&b.0).zip(sort);
+        let mut orders = pairs.map(
+            |((x, y), (_, _, descending))| {
+                if *descending { y.cmp(x) } else { x.cmp(y) }
+            },
+        );
+        orders
+            .find(|o| *o != Ordering::Equal)
+            .unwrap_or(Ordering::Equal)
+    });
+    rows.extend(keyed.into_iter().map(|(_, row)| row));
+}
+
+/// Whether hidden partitions and those closed to the user are left out. Naming partitions
+/// asks for them, and naming jobs sets `all`.
+pub(super) fn shuts_out(options: &Options) -> bool {
+    !options.all && options.partitions.is_empty()
+}
+
+/// The jobs that pass the filters, as sorted rows.
+pub(super) fn select<'a>(look: &Look<'a>) -> Vec<Row<'a>> {
+    let facts = look.facts;
+    let options = look.options;
+    let now = facts.view.now;
+    let hidden: Vec<&str> = match facts.config {
+        Some(c) if shuts_out(options) => {
+            let shut = c.partitions.iter().filter(|p| nodes::closed(p));
+            shut.map(|p| p.name.as_str()).collect()
+        }
+        _ => Vec::new(),
+    };
+    let names = &facts.view.names.partitions;
+    let keep = |job: &Job| {
+        let spec = &job.spec;
+        let state = match &options.states {
+            None => !job.state.is_final() || job.ending.is_some(),
+            Some(wanted) => wanted.is_empty() || wanted.iter().any(|w| w.matches(job)),
+        };
+        let mut parts = job.parts.iter().filter_map(|p| names.get(p.idx()));
+        let same = |wanted: &[String], found: &str| {
+            wanted.is_empty() || wanted.iter().any(|w| w.eq_ignore_ascii_case(found))
+        };
+        let elapsed = job.elapsed(now);
+        let running = job.state == JobState::Running;
+        state
+            && !options.nothing
+            && options
+                .uids
+                .as_ref()
+                .is_none_or(|u| u.contains(&spec.cred.uid))
+            && options.not_uid != Some(spec.cred.uid)
+            && (options.partitions.is_empty()
+                || parts.clone().any(|p| options.partitions.contains(p)))
+            && (hidden.is_empty() || !parts.all(|p| hidden.contains(&p.as_str())))
+            && same(&options.names, &spec.name)
+            && same(
+                &options.accounts,
+                spec.account.as_deref().unwrap_or_default(),
+            )
+            && same(
+                &options.reservations,
+                spec.res.reservation.as_deref().unwrap_or_default(),
+            )
+            && options.over.is_none_or(|t| running && elapsed > t)
+            && options.under.is_none_or(|t| running && elapsed < t)
+            && (options.nodes.is_empty()
+                || facts
+                    .node_names(job)
+                    .iter()
+                    .any(|n| options.nodes.iter().any(|w| w == n)))
+    };
+    let kept = facts.view.jobs.iter().filter(|j| keep(j));
+    let mut rows = facts::rows(kept, !options.array && !options.steps);
+    if !options.steps {
+        sort_rows(&mut rows, look);
+    }
+    rows
+}
+
+fn step_lines(rows: &[Row<'_>], look: &Look<'_>, out: &mut String) {
+    let facts = look.facts;
+    for row in rows {
+        let job = row.job;
+        let steps = facts::steps(job, facts.view.now);
+        let holds = matches!(job.state, JobState::Running | JobState::Suspended);
+        for step in steps.iter().filter(|s| holds && !s.state.is_final()) {
+            let (id, name) = (step.id, &step.name);
+            look.options.layout.line(out, |column, buffer| {
+                let text: Cow<'_, str> = match column.name {
+                    "StepId" => {
+                        let job = facts.id_text(row, look.set_limit);
+                        match id {
+                            StepId::Batch => format!("{job}.batch").into(),
+                            StepId::Num(n) => format!("{job}.{n}").into(),
+                        }
+                    }
+                    "StepName" => name.as_str().into(),
+                    "Nodes" => {
+                        return {
+                            buffer.push_str(&facts.node_list(job));
+                            true
+                        };
+                    }
+                    "TimeLimit" => "UNLIMITED".into(),
+                    "NumTasks" => step.tasks.to_string().into(),
+                    "NumCPUs" => step.cpus.to_string().into(),
+                    "StepState" => "RUNNING".into(),
+                    "JobId" => job.id.to_string().into(),
+                    "TimeUsed" | "Partition" | "UserName" | "UserId" | "StartTime"
+                    | "ArrayJobId" | "ArrayTaskId" => job_value(column.name, row, look).0,
+                    _ => "".into(),
+                };
+                buffer.push_str(&text);
+                false
+            });
+        }
+    }
+}
+
+/// The listing of one cluster.
+pub(super) fn render(look: &Look<'_>) -> String {
+    let options = look.options;
+    let rows = select(look);
+    let mut out = String::new();
+    if options.banner {
+        out.push_str(&text::date_banner(look.facts.view.now));
+        out.push('\n');
+    }
+    if options.header {
+        header_line(&options.layout, &mut out);
+    }
+    if options.steps {
+        step_lines(&rows, look, &mut out);
+        return out;
+    }
+    for row in &rows {
+        options.layout.line(&mut out, |column, buffer| {
+            let (text, keep) = job_value(column.name, row, look);
+            buffer.push_str(&text);
+            keep
+        });
+    }
+    out
+}

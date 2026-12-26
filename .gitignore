@@ -1,0 +1,7 @@
+target/
+.lake/
+*.profraw
+/dist/
+/bench/out/
+/proof/tla/logs/
+/proof/tla/states/

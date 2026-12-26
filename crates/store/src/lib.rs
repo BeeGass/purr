@@ -1,0 +1,396 @@
+//! The controller's memory: write-ahead log, snapshots, blobs and job history.
+//!
+//! [`Store::open`] recovers the state from the newest snapshot and the log after it. Events,
+//! blobs and records of finished jobs are appended to the next commit; [`Store::commit`]
+//! hands it to a writer thread, which writes and syncs whatever has gathered, and
+//! [`Store::durable`] says how far that got. Snapshots are written in the background so
+//! that old log segments can go.
+//!
+//! One process at a time holds the directory, by a file lock. Local file systems (ext4,
+//! XFS, btrfs, ZFS) work. NFS works if its locks are kept by the server and its export is
+//! synchronous; a mount that keeps locks local is refused. Whether the export is
+//! synchronous cannot be seen from a client, and a host cut off for longer than the NFS
+//! lease can lose its lock to another.
+
+mod blobs;
+mod format;
+mod history;
+mod recover;
+mod snapshot;
+mod writer;
+
+use std::fmt;
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use purr_core::event::Event;
+use purr_core::ids::BlobId;
+use purr_core::job::Job;
+use purr_core::state::State;
+
+pub use history::History;
+
+use blobs::{Blobs, Place, Source, locked};
+use format::{BLOB, EVENT, HISTORY, RECORD, encode, fatal, record};
+use history::Keys;
+use snapshot::Cut;
+use writer::{Batch, Message, PREFIX, Progress, Writer};
+
+/// Commits that may wait for the writer before [`Store::commit`] blocks.
+const QUEUE: usize = 4096;
+
+/// How the store behaves.
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    /// Sync to disk before a commit counts as durable.
+    pub sync: bool,
+    /// Bytes of log after which a snapshot is taken.
+    pub snapshot_after: u64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            sync: true,
+            snapshot_after: 64 << 20,
+        }
+    }
+}
+
+/// Why the store cannot be used.
+#[derive(Debug)]
+pub enum StoreError {
+    /// A file operation failed.
+    Io(PathBuf, io::Error),
+    /// Another process uses the directory.
+    Locked(PathBuf),
+    /// The directory is mounted with this option, which keeps file locks on one host.
+    LocalLocks(PathBuf, String),
+    /// A file does not hold what it should.
+    Damaged {
+        /// Which file.
+        file: PathBuf,
+        /// Where in it.
+        offset: u64,
+        /// What is wrong.
+        what: String,
+    },
+}
+
+impl StoreError {
+    fn io(path: &Path) -> impl Fn(io::Error) -> Self + '_ {
+        move |e| Self::Io(path.into(), e)
+    }
+
+    fn damaged(path: &Path, offset: u64, what: impl Into<String>) -> Self {
+        Self::Damaged {
+            file: path.into(),
+            offset,
+            what: what.into(),
+        }
+    }
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(path, e) => write!(f, "{}: {e}", path.display()),
+            Self::Locked(path) => {
+                write!(f, "{} is in use by another controller", path.display())
+            }
+            Self::LocalLocks(path, option) => write!(
+                f,
+                "{} is mounted with `{option}`, so a controller on another host would not be \
+                 kept out; mount it with locks on the server, or use a local directory",
+                path.display()
+            ),
+            Self::Damaged { file, offset, what } => {
+                write!(
+                    f,
+                    "{} is damaged at offset {offset}: {what}",
+                    file.display()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+/// The controller's side of the store.
+pub struct Store {
+    options: Options,
+    /// Secret behind blob names.
+    key: [u64; 2],
+    blobs: Arc<Blobs>,
+    /// What the next commit holds.
+    pending: Batch,
+    /// Calls of [`Store::maybe_snapshot`] so far, plus one.
+    epoch: u64,
+    /// The last commit.
+    ticket: u64,
+    /// Bytes of log since the last snapshot was ordered.
+    unsnapshotted: u64,
+    progress: Arc<Progress>,
+    history: History,
+    queue: Option<SyncSender<Message>>,
+    writer: Option<JoinHandle<()>>,
+    /// Held until the writer is done.
+    _lock: File,
+}
+
+impl Store {
+    /// Opens or creates the store in `dir` and recovers the state. `notify` is called from
+    /// the writer thread whenever [`Store::durable`] has advanced; it must only wake someone,
+    /// not wait for the store.
+    pub fn open(
+        dir: &Path,
+        options: Options,
+        notify: impl Fn() + Send + 'static,
+    ) -> Result<(Self, State), StoreError> {
+        // Small snapshots go with small history segments, mostly for the sake of tests.
+        let history_limit = options.snapshot_after.clamp(4 << 10, 32 << 20);
+        let recovered = recover::recover(dir, options.sync, history_limit)?;
+        let progress = Arc::new(Progress::default());
+        progress.durable.store(recovered.last, Ordering::Release);
+        let snapshot_len = recovered.snapshot_len;
+        progress.snapshot_len.store(snapshot_len, Ordering::Relaxed);
+        let blobs = Arc::new(Mutex::new(recovered.blobs));
+        let history = recovered.history.history();
+        history.committed_up_to(recovered.last);
+        let writer = Writer {
+            dir: dir.into(),
+            sync: options.sync,
+            log: recovered.log,
+            last: recovered.last,
+            history: recovered.history,
+            blobs: Arc::clone(&blobs),
+            progress: Arc::clone(&progress),
+            notify: Box::new(notify),
+        };
+        let (queue, messages) = mpsc::sync_channel(QUEUE);
+        let writer = thread::Builder::new()
+            .name("store-writer".into())
+            .spawn(move || writer.run(&messages))
+            .map_err(StoreError::io(dir))?;
+        let store = Self {
+            options,
+            key: recovered.key,
+            blobs,
+            pending: Batch::default(),
+            epoch: 1,
+            ticket: recovered.last,
+            unsnapshotted: recovered.log_bytes,
+            progress,
+            history,
+            queue: Some(queue),
+            writer: Some(writer),
+            _lock: recovered.lock,
+        };
+        Ok((store, recovered.state))
+    }
+
+    /// Remembers bytes under their content hash. They are durable once a later commit is.
+    pub fn put_blob(&mut self, bytes: &[u8]) -> BlobId {
+        let mut attempt = 0;
+        loop {
+            let id = blobs::name(self.key, bytes, attempt);
+            // Stamped in the same step as it is found: a snapshot thread that is about to
+            // forget unused blobs either sees the stamp or has forgotten this one already.
+            let known = locked(&self.blobs).get_mut(&id).map(|place| {
+                place.epoch = self.epoch;
+                place.clone()
+            });
+            let Some(known) = known else {
+                let at = self.pending.buf.len() + RECORD + 16;
+                record(&mut self.pending.buf, BLOB, |out| {
+                    out.extend_from_slice(&id.0);
+                    out.extend_from_slice(bytes);
+                });
+                self.pending.blobs.push((id, at));
+                let mut place = Place::new(Source::Memory(bytes.into()), bytes);
+                place.epoch = self.epoch;
+                locked(&self.blobs).insert(id, place);
+                return id;
+            };
+            // A name is only reused for the same bytes.
+            if known.len as usize == bytes.len() && known.read().is_ok_and(|b| b == bytes) {
+                return id;
+            }
+            attempt += 1;
+        }
+    }
+
+    /// Reads a blob back.
+    pub fn blob(&self, id: BlobId) -> io::Result<Vec<u8>> {
+        let place = locked(&self.blobs).get(&id).cloned();
+        place
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such blob"))?
+            .read()
+    }
+
+    /// The size of a blob, without reading it.
+    pub fn blob_len(&self, id: BlobId) -> Option<u64> {
+        locked(&self.blobs).get(&id).map(|place| place.len.into())
+    }
+
+    /// Adds an event to the next commit.
+    pub fn append(&mut self, event: &Event) {
+        record(&mut self.pending.buf, EVENT, |out| encode(event, out));
+    }
+
+    /// Adds the record of an attempt that is over to the next commit. It belongs in the same
+    /// commit as the events that ended the attempt: a crash between two commits loses it.
+    pub fn append_history(&mut self, job: &Job) {
+        let at = self.pending.buf.len() + RECORD;
+        record(&mut self.pending.buf, HISTORY, |out| encode(job, out));
+        let range = at..self.pending.buf.len();
+        self.pending.history.push((range, Keys::of(job)));
+    }
+
+    /// Hands everything appended since the last call to the writer thread and returns the
+    /// ticket that covers it. Does not wait for the disk unless thousands of commits are
+    /// already waiting.
+    pub fn commit(&mut self) -> u64 {
+        if !self.pending.is_empty() {
+            self.ticket += 1;
+            let batch = std::mem::take(&mut self.pending);
+            self.unsnapshotted += (batch.buf.len() - PREFIX) as u64;
+            self.history.committed_up_to(self.ticket);
+            self.send(Message::Commit(self.ticket, batch));
+        }
+        self.ticket
+    }
+
+    fn send(&self, message: Message) {
+        if self.queue.as_ref().is_none_or(|q| q.send(message).is_err()) {
+            fatal(format_args!("the writer thread is gone"));
+        }
+    }
+
+    /// All commits up to this ticket are on disk.
+    pub fn durable(&self) -> u64 {
+        self.progress.durable.load(Ordering::Acquire)
+    }
+
+    /// Starts a snapshot in the background if the log has grown enough. `state` must reflect
+    /// exactly the events appended so far. A blob survives if a job in `state` refers to it
+    /// or if it was put since the previous call.
+    pub fn maybe_snapshot(&mut self, state: &State) {
+        let epoch = self.epoch;
+        self.epoch += 1;
+        let grown = self.unsnapshotted + (self.pending.buf.len() - PREFIX) as u64;
+        // As much log again as the last snapshot took, so that large states are not
+        // rewritten all the time.
+        let last_len = self.progress.snapshot_len.load(Ordering::Relaxed);
+        let due = self.options.snapshot_after.max(last_len).max(1);
+        if grown < due || self.progress.snapshotting.load(Ordering::Acquire) {
+            return;
+        }
+        self.commit();
+        self.unsnapshotted = 0;
+        self.progress.snapshotting.store(true, Ordering::Release);
+        // The work is left to the other threads: this is a cheap copy of the state.
+        let state = state.clone();
+        self.send(Message::Snapshot(Box::new(Cut { state, epoch })));
+    }
+
+    /// A handle for queries from another thread.
+    pub fn history(&self) -> History {
+        self.history.clone()
+    }
+
+    /// Batches written to the log, bytes written and microseconds spent syncing.
+    pub fn stats(&self) -> [u64; 3] {
+        let p = &self.progress;
+        [&p.batches, &p.bytes, &p.sync_us].map(|c| c.load(Ordering::Relaxed))
+    }
+}
+
+/// Without the contents: they hold users' environments, and so their secrets.
+impl fmt::Debug for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Store")
+            .field("commits", &self.ticket)
+            .field("durable", &self.durable())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        // The writer finishes what is queued, then ends.
+        self.queue = None;
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+
+    #[test]
+    fn a_blob_put_again_while_a_snapshot_waits_survives_it() {
+        let dir = tempfile::tempdir().expect("a directory");
+        // The writer can be held after a commit, and the snapshot behind it with it.
+        let (go, held) = mpsc::channel::<()>();
+        let hold = Arc::new(AtomicBool::new(false));
+        let holding = Arc::clone(&hold);
+        let notify = move || {
+            if holding.load(Ordering::SeqCst) {
+                let _ = held.recv();
+            }
+        };
+        let options = Options {
+            sync: false,
+            snapshot_after: 1,
+        };
+        let (mut store, _) = Store::open(dir.path(), options, notify).expect("opens");
+        let id = store.put_blob(b"old");
+        store.commit();
+        store.maybe_snapshot(&State::default());
+        while store.progress.snapshotting.load(Ordering::SeqCst) {
+            thread::yield_now();
+        }
+        // Nothing refers to it and it was not put since, so the next snapshot drops it.
+        hold.store(true, Ordering::SeqCst);
+        store.put_blob(&[b'f'; 5000]);
+        store.commit();
+        store.maybe_snapshot(&State::default());
+        assert_eq!(store.put_blob(b"old"), id, "before the snapshot thread ran");
+        hold.store(false, Ordering::SeqCst);
+        go.send(()).expect("the writer is there");
+        store.commit();
+        drop(store);
+        let (store, _) = Store::open(dir.path(), options, || ()).expect("opens");
+        assert_eq!(store.blob(id).expect("kept"), b"old");
+    }
+
+    #[test]
+    fn a_name_taken_by_other_bytes_is_not_reused() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let options = Options {
+            sync: false,
+            ..Options::default()
+        };
+        let (mut store, _) = Store::open(dir.path(), options, || ()).expect("opens");
+        // As if something stored earlier had the same hash as these bytes.
+        let taken = blobs::name(store.key, b"mine", 0);
+        let other = Place::new(Source::Memory(Arc::from(*b"them")), b"them");
+        locked(&store.blobs).insert(taken, other);
+        let id = store.put_blob(b"mine");
+        assert_ne!(id, taken);
+        assert_eq!(store.blob(id).expect("kept"), b"mine");
+        assert_eq!(store.blob(taken).expect("untouched"), b"them");
+        assert_eq!(store.put_blob(b"mine"), id, "and found again");
+    }
+}

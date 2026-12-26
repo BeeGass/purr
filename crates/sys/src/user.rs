@@ -1,0 +1,198 @@
+//! Users, groups and the identity of socket peers.
+
+use std::ffi::{CStr, CString};
+use std::io;
+use std::os::fd::{AsRawFd, BorrowedFd};
+
+/// An entry of the user database.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct User {
+    /// Login name.
+    pub name: String,
+    /// User id.
+    pub uid: u32,
+    /// Primary group.
+    pub gid: u32,
+    /// Home directory.
+    pub home: String,
+    /// Login shell.
+    pub shell: String,
+}
+
+/// Runs a `get..._r` function with a growing buffer until the entry fits.
+fn lookup<T, R>(
+    call: impl Fn(*mut T, *mut libc::c_char, usize, *mut *mut T) -> libc::c_int,
+    read: impl Fn(&T) -> R,
+) -> Option<R> {
+    let mut size = 1024;
+    loop {
+        let mut entry = std::mem::MaybeUninit::<T>::uninit();
+        let mut buf = vec![0 as libc::c_char; size];
+        let mut found = std::ptr::null_mut();
+        let rc = call(
+            entry.as_mut_ptr(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            &raw mut found,
+        );
+        if rc == libc::ERANGE && size < 1 << 20 {
+            size *= 4;
+            continue;
+        }
+        if rc != 0 || found.is_null() {
+            return None;
+        }
+        // SAFETY: the call succeeded and `found` is set, so `entry` is initialised. Its
+        // strings point into `buf`, which outlives this use.
+        return Some(read(unsafe { entry.assume_init_ref() }));
+    }
+}
+
+fn text(p: *const libc::c_char) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    // SAFETY: the C library returns NUL-terminated strings inside the caller's buffer.
+    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+}
+
+fn read_user(pw: &libc::passwd) -> User {
+    User {
+        name: text(pw.pw_name),
+        uid: pw.pw_uid,
+        gid: pw.pw_gid,
+        home: text(pw.pw_dir),
+        shell: text(pw.pw_shell),
+    }
+}
+
+/// Finds a user by id.
+pub fn by_uid(uid: u32) -> Option<User> {
+    lookup(
+        // SAFETY: all pointers come from `lookup` and are valid for the given length.
+        |entry, buf, len, found| unsafe { libc::getpwuid_r(uid, entry, buf, len, found) },
+        read_user,
+    )
+}
+
+/// Finds a user by name.
+pub fn by_name(name: &str) -> Option<User> {
+    let name = CString::new(name).ok()?;
+    lookup(
+        // SAFETY: as above, and `name` is NUL-terminated.
+        |entry, buf, len, found| unsafe { libc::getpwnam_r(name.as_ptr(), entry, buf, len, found) },
+        read_user,
+    )
+}
+
+/// Finds the id of a group.
+pub fn group_id(name: &str) -> Option<u32> {
+    let name = CString::new(name).ok()?;
+    lookup(
+        // SAFETY: as above.
+        |entry, buf, len, found| unsafe { libc::getgrnam_r(name.as_ptr(), entry, buf, len, found) },
+        |gr: &libc::group| gr.gr_gid,
+    )
+}
+
+/// Finds the name of a group.
+pub fn group_name(gid: u32) -> Option<String> {
+    lookup(
+        // SAFETY: as above.
+        |entry, buf, len, found| unsafe { libc::getgrgid_r(gid, entry, buf, len, found) },
+        |gr: &libc::group| text(gr.gr_name),
+    )
+}
+
+/// All groups a user belongs to according to the group database.
+pub fn groups_of(user: &User) -> Vec<u32> {
+    let Ok(name) = CString::new(user.name.as_str()) else {
+        return Vec::new();
+    };
+    let mut groups: Vec<libc::gid_t> = vec![0; 64];
+    loop {
+        let room = groups.len();
+        let mut count = room as libc::c_int;
+        // SAFETY: `name` is NUL-terminated and `groups` has room for `count` entries.
+        let rc = unsafe {
+            libc::getgrouplist(name.as_ptr(), user.gid, groups.as_mut_ptr(), &raw mut count)
+        };
+        let count = usize::try_from(count).unwrap_or(0);
+        if rc >= 0 {
+            groups.truncate(count);
+            return groups;
+        }
+        // Not enough room; `count` says how much is needed.
+        if count <= room {
+            return vec![user.gid];
+        }
+        groups.resize(count, 0);
+    }
+}
+
+/// Supplementary groups of the process at the other end of a unix socket, as of the moment
+/// it connected.
+pub fn peer_groups(socket: BorrowedFd<'_>) -> io::Result<Vec<u32>> {
+    let mut groups: Vec<libc::gid_t> = vec![0; 64];
+    loop {
+        let mut len = (groups.len() * size_of::<libc::gid_t>()) as libc::socklen_t;
+        // SAFETY: `groups` is valid for `len` bytes and the kernel writes at most that much.
+        let rc = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERGROUPS,
+                groups.as_mut_ptr().cast(),
+                &raw mut len,
+            )
+        };
+        let count = len as usize / size_of::<libc::gid_t>();
+        if rc == 0 {
+            groups.truncate(count);
+            return Ok(groups);
+        }
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::ERANGE) || count <= groups.len() {
+            return Err(e);
+        }
+        // The kernel said how much room it needs.
+        groups.resize(count, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn root_is_found_both_ways() {
+        let root = by_uid(0).expect("every system has root");
+        assert_eq!(by_name(&root.name), Some(root));
+        assert_eq!(by_name("no-such-user-here"), None);
+        assert_eq!(group_id(&group_name(0).unwrap()), Some(0));
+    }
+
+    #[test]
+    fn the_group_database_knows_every_user_s_primary_group() {
+        let root = by_uid(0).unwrap();
+        assert!(groups_of(&root).contains(&root.gid));
+    }
+
+    #[test]
+    fn own_groups_are_seen_through_a_socket() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let mut seen = peer_groups(a.as_fd()).unwrap();
+        seen.sort_unstable();
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find_map(|l| l.strip_prefix("Groups:"));
+        let mut own: Vec<u32> = line
+            .unwrap()
+            .split_whitespace()
+            .map(|g| g.parse().unwrap())
+            .collect();
+        own.sort_unstable();
+        assert_eq!(seen, own);
+    }
+}

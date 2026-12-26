@@ -1,0 +1,78 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/purr"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT"
+repository = "https://github.com/BeeGass/purr"
+publish = false
+
+[workspace.dependencies]
+purr-core = { path = "crates/core" }
+purr-conf = { path = "crates/conf" }
+purr-net = { path = "crates/net" }
+purr-store = { path = "crates/store" }
+purr-sys = { path = "crates/sys" }
+purr-node = { path = "crates/node" }
+purr-ctld = { path = "crates/ctld" }
+purr-cli = { path = "crates/cli" }
+purr-sim = { path = "crates/sim" }
+
+serde = { version = "1.0.228", features = ["derive", "rc"] }
+postcard = { version = "1.1.3", default-features = false, features = ["use-std"] }
+rustix = { version = "1.1.7", features = ["event", "fs", "mm", "net", "param", "pipe", "process", "pty", "rand", "stdio", "system", "termios", "thread", "time"] }
+libc = "0.2"
+crc32c = "0.6"
+snow = { version = "0.10", default-features = false, features = ["default-resolver", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom", "std"] }
+
+proptest = "1.11"
+tempfile = "3.27"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -2 }
+pedantic = { level = "warn", priority = -2 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "warn"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+doc_markdown = "allow"
+similar_names = "allow"
+needless_pass_by_value = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_lossless = "allow"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.bench]
+inherits = "release"
+strip = "none"
+debug = "line-tables-only"
+
+# Tests exercise the scheduler heavily; keep them quick without losing checks.
+[profile.test]
+opt-level = 1

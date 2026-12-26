@@ -1,0 +1,143 @@
+//! A command line read into the options that were given, by long name, and the operands.
+
+use std::time::Duration;
+
+use crate::opts::{Item, Opt, Order, Reader, Takes};
+use crate::{Stop, bad_option, text};
+
+/// Reads a table of options written as `name=x` (takes a value), `name?x` (may have one
+/// attached) or `name:x` (takes none), `x` being the short letter if there is one. Each
+/// option is known to the caller by its long name. A `+` in front marks one that Slurm does
+/// not have, see [`Opt::own`].
+pub fn table(spec: &'static str) -> Vec<Opt<&'static str>> {
+    let option = |word: &'static str| {
+        let (own, word) = word
+            .strip_prefix('+')
+            .map_or((false, word), |word| (true, word));
+        let (name, rest) = word.split_at(word.find(['=', '?', ':'])?);
+        let mut rest = rest.chars();
+        let takes = match rest.next()? {
+            '=' => Takes::Value,
+            '?' => Takes::Maybe,
+            _ => Takes::Nothing,
+        };
+        Some(Opt {
+            long: name,
+            short: rest.next(),
+            takes,
+            id: name,
+            own,
+        })
+    };
+    spec.split_whitespace().filter_map(option).collect()
+}
+
+/// What was on a command line.
+#[derive(Debug, Default)]
+pub struct Args {
+    /// The options in the order given.
+    given: Vec<(&'static str, Option<String>)>,
+    /// Everything else.
+    pub operands: Vec<String>,
+}
+
+impl Args {
+    /// Reads `args` against the options of `spec`. Those named in `next` take the following
+    /// word as their value when none is attached and that word is not an option.
+    pub fn read(
+        cmd: &str,
+        spec: &'static str,
+        args: Vec<String>,
+        next: &[&str],
+    ) -> Result<Self, Stop> {
+        let mut read = Self::default();
+        let mut open = false;
+        let table = table(spec);
+        for item in Reader::new(&table, Order::Any, args) {
+            match item.map_err(|m| bad_option(cmd, &m))? {
+                Item::Opt(name, value) => {
+                    open = value.is_none() && next.contains(&name);
+                    read.given.push((name, value));
+                }
+                Item::Operand(word) => match read.given.last_mut() {
+                    Some((_, value)) if std::mem::take(&mut open) => *value = Some(word),
+                    _ => read.operands.push(word),
+                },
+            }
+        }
+        Ok(read)
+    }
+
+    /// [`Self::read`] for a command that answers `--help` or `--usage` with `help` and
+    /// `--version` with its version, as they all do.
+    pub fn command(
+        cmd: &str,
+        spec: &'static str,
+        help: &str,
+        args: Vec<String>,
+        next: &[&str],
+    ) -> Result<Self, Stop> {
+        let read = Self::read(cmd, spec, args, next)?;
+        if read.has("help") || read.has("usage") {
+            return Err(Stop::Print(help.to_owned()));
+        }
+        if read.has("version") {
+            return Err(Stop::Print(format!("{}\n", text::VERSION)));
+        }
+        Ok(read)
+    }
+
+    /// `--iterate`: how long to wait before listing again, in whole seconds above zero.
+    pub fn interval(&self, cmd: &str) -> Result<Option<Duration>, Stop> {
+        let Some(value) = self.get("iterate") else {
+            return Ok(None);
+        };
+        let seconds = value.parse().ok().filter(|s| *s > 0);
+        let bad = || Stop::error(cmd, format_args!("Invalid --iterate value: {value}"));
+        Ok(Some(Duration::from_secs(seconds.ok_or_else(bad)?)))
+    }
+
+    /// Whether an option was given.
+    pub fn has(&self, name: &str) -> bool {
+        self.given.iter().any(|g| g.0 == name)
+    }
+
+    /// The value of the last occurrence of an option.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        let last = self.given.iter().rev().find(|g| g.0 == name);
+        last.and_then(|g| g.1.as_deref())
+    }
+}
+
+/// The items of a list separated by commas.
+pub fn items(value: Option<&str>) -> impl Iterator<Item = &str> {
+    let parts = value.into_iter().flat_map(|v| v.split(','));
+    parts.filter(|v| !v.is_empty())
+}
+
+/// The id of a user given by number or login name.
+pub fn uid(name: &str) -> Option<u32> {
+    let named = || purr_sys::user::by_name(name).map(|u| u.uid);
+    name.parse().ok().or_else(named)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_may_follow_and_the_last_one_counts() {
+        let read = |line: &str| {
+            let args = line.split_whitespace().map(str::to_owned).collect();
+            Args::read("x", "noheader:h jobs?j", args, &["jobs"]).unwrap()
+        };
+        let a = read("-j 1 -h -j 2 word");
+        assert_eq!((a.get("jobs"), a.has("noheader")), (Some("2"), true));
+        assert_eq!(a.operands, ["word"]);
+        let b = read("-j -h 5 --jobs=");
+        assert_eq!(
+            (b.get("jobs"), &b.operands[..]),
+            (Some(""), &["5".to_owned()][..])
+        );
+    }
+}

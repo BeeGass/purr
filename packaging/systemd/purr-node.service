@@ -1,0 +1,31 @@
+# Node daemon of a compute node in a cluster, as root.
+# Needs the cluster's key, see KeyFile.
+[Unit]
+Description=purr node daemon
+Documentation=https://github.com/BeeGass/purr/tree/main/docs
+After=network-online.target remote-fs.target
+Wants=network-online.target
+Conflicts=slurmd.service purr.service
+
+[Service]
+Type=notify
+ExecStart=purr noded
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=1
+KillMode=process
+Delegate=yes
+DelegateSubgroup=daemon
+RuntimeDirectory=purr
+RuntimeDirectoryMode=0755
+# The sockets stay across a restart, for commands to wait at them, and go with a stop, or they
+# would hide the daemon of a user who runs one of their own.
+RuntimeDirectoryPreserve=restart
+LimitNOFILE=524288
+LimitMEMLOCK=infinity
+LimitSTACK=infinity
+TasksMax=infinity
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target

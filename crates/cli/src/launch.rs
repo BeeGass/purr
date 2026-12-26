@@ -1,0 +1,453 @@
+//! What `sbatch`, `srun` and `salloc` have in common: how they report, the job their options
+//! describe, its environment, the choice of a cluster and the submission.
+
+mod environment;
+mod help;
+mod options;
+mod settings;
+mod submit;
+
+use std::io::Write;
+use std::os::fd::{AsFd, BorrowedFd};
+use std::path::Path;
+
+use purr_core::spec::{JobKind, JobSpec, Resources, Stdio, TaskOptions};
+use purr_net::poll::Waker;
+use rustix::fs::Access;
+use rustix::process::{Resource, Signal};
+
+pub(crate) use environment::{
+    Environment, blob, drop_agent, drop_cluster_vars, drop_outer_job, exported, lookup, put,
+    put_scope,
+};
+pub(crate) use options::{Given, Key, read_args, read_env};
+pub(crate) use settings::{Settings, Source};
+pub(crate) use submit::{Failure, check_values, choose_cluster, estimate, refused, try_submit};
+
+use crate::opts::Mistake;
+use crate::text;
+
+/// Which command is running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cmd {
+    Sbatch,
+    Srun,
+    Salloc,
+    /// `purr agent run`, which takes what `sbatch` takes.
+    Run,
+}
+
+/// The command ends now with this status; why has been said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Halt(pub(crate) i32);
+
+/// The exit status of a command body.
+pub(crate) fn status(result: Result<i32, Halt>) -> i32 {
+    result.unwrap_or_else(|stop| stop.0)
+}
+
+/// Writes a line to standard error. A closed pipe is no reason to stop.
+pub(crate) fn print(line: &str) {
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
+fn exit_var(name: &str) -> Option<i32> {
+    std::env::var(name).ok()?.parse().ok()
+}
+
+/// The status for failures of the tool itself.
+pub(crate) fn exit_error() -> i32 {
+    exit_var("SLURM_EXIT_ERROR").unwrap_or(1)
+}
+
+/// What stands in the way of a job that waits for nodes that are out of service.
+pub(crate) const NODES_AWAY: &str = "Required node not available (down, drained or reserved)";
+
+/// The status when `--immediate` cannot be met.
+pub(crate) fn exit_immediate() -> i32 {
+    exit_var("SLURM_EXIT_IMMEDIATE").unwrap_or_else(exit_error)
+}
+
+impl Cmd {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Sbatch => "sbatch",
+            Self::Srun => "srun",
+            Self::Salloc => "salloc",
+            Self::Run => "purr agent run",
+        }
+    }
+
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Sbatch => 1,
+            Self::Srun => 2,
+            Self::Salloc => 4,
+            Self::Run => 8,
+        }
+    }
+
+    /// `srun: job 5 queued and waiting for resources`.
+    pub(crate) fn say(self, message: &str) {
+        print(&format!("{}: {message}", self.name()));
+    }
+
+    /// `srun: error: ...`.
+    pub(crate) fn complain(self, message: &str) {
+        print(&format!("{}: error: {message}", self.name()));
+    }
+
+    /// Complains and ends with the status for errors.
+    pub(crate) fn fail(self, message: &str) -> Halt {
+        self.complain(message);
+        Halt(exit_error())
+    }
+
+    pub(crate) fn fatal(self, message: &str) -> Halt {
+        print(&format!("{}: fatal: {message}", self.name()));
+        Halt(exit_error())
+    }
+
+    /// A value Slurm rejects while it reads the options; it exits with -1 there.
+    pub(crate) fn usage(self, message: &str) -> Halt {
+        self.complain(message);
+        Halt(255)
+    }
+
+    pub(crate) fn numeric(self, option: &str, value: &str) -> Halt {
+        self.fail(&format!(
+            "Invalid numeric value \"{value}\" for --{option}."
+        ))
+    }
+
+    pub(crate) fn getopt(self, mistake: &Mistake) -> Halt {
+        let name = self.name();
+        print(&format!(
+            "{name}: {mistake}\nTry \"{name} --help\" for more information"
+        ));
+        Halt(255)
+    }
+
+    pub(crate) fn refuse(self, option: &str) -> Halt {
+        self.fail(&format!("--{option} is not supported by purr"))
+    }
+
+    pub(crate) fn help(self) -> Halt {
+        let _ = std::io::stdout()
+            .lock()
+            .write_all(help::text(self).as_bytes());
+        Halt(0)
+    }
+
+    pub(crate) fn version() -> Halt {
+        let _ = writeln!(std::io::stdout().lock(), "{}", text::VERSION);
+        Halt(0)
+    }
+
+    /// Says which options had no effect.
+    pub(crate) fn warn_ignored(self, set: &Settings) {
+        if !set.ignored.is_empty() && !set.quiet {
+            let list: Vec<String> = set.ignored.iter().map(|n| format!("--{n}")).collect();
+            let list = list.join(", ");
+            self.warn(&format!("ignoring {list}: no effect with purr"));
+        }
+    }
+
+    pub(crate) fn warn(self, message: &str) {
+        print(&format!("{}: warning: {message}", self.name()));
+    }
+}
+
+/// Warns about a job that looks dead on arrival. Never more than a warning, as the nodes may
+/// see another file system than this host does.
+///
+/// `dir` is the working directory of the job, `name` what `%x` stands for and `program` what
+/// the job is going to execute.
+pub(crate) fn foresee(
+    cmd: Cmd,
+    set: &Settings,
+    dir: &str,
+    name: Option<&str>,
+    program: Option<&str>,
+) {
+    if set.quiet {
+        return;
+    }
+    let dir = Path::new(dir);
+    let there = dir.is_dir();
+    if !there {
+        let dir = dir.display();
+        cmd.warn(&format!(
+            "{dir} does not exist here; the job cannot start in it"
+        ));
+    }
+    // Without the directory, what is relative to it says nothing more.
+    let locate = |path: &str| {
+        let path = path.strip_prefix("./").unwrap_or(path);
+        (there || path.starts_with('/')).then(|| dir.join(path))
+    };
+    let outputs = [&set.stdout, &set.stderr].into_iter().flatten();
+    // The user database is asked only when the answer matters: `srun` is run a lot.
+    let user = outputs.clone().any(|o| o.contains("%u")).then(|| {
+        let uid = rustix::process::getuid().as_raw();
+        purr_sys::user::by_uid(uid).map(|u| u.name)
+    });
+    let user = user.flatten();
+    let mut missing: Vec<_> = outputs
+        .filter_map(|o| locate(&directory_of(o, user.as_deref(), name)?))
+        .filter(|d| !d.is_dir())
+        .collect();
+    missing.dedup();
+    for dir in missing {
+        let dir = dir.display();
+        cmd.warn(&format!(
+            "{dir} does not exist here; the job cannot write its output there"
+        ));
+    }
+    let Some(program) = program.filter(|p| p.contains('/')).and_then(locate) else {
+        return;
+    };
+    if !program.is_file() || rustix::fs::access(&program, Access::EXEC_OK).is_err() {
+        let why = if program.exists() {
+            "is not executable"
+        } else {
+            "does not exist"
+        };
+        let program = program.display();
+        cmd.warn(&format!("{program} {why} here; the job cannot run it"));
+    }
+}
+
+/// The directory an output pattern puts its file in, if it names one and that can be told
+/// before the job has an id.
+fn directory_of(pattern: &str, user: Option<&str>, name: Option<&str>) -> Option<String> {
+    let (dir, _) = pattern.rsplit_once('/')?;
+    let dir = if dir.is_empty() { "/" } else { dir };
+    // A backslash anywhere switches replacement off.
+    if pattern.contains('\\') {
+        return Some(dir.replace('\\', ""));
+    }
+    let mut known = String::new();
+    let mut rest = dir.chars();
+    while let Some(c) = rest.next() {
+        if c != '%' {
+            known.push(c);
+            continue;
+        }
+        match rest.next()? {
+            '%' => known.push('%'),
+            'u' => known.push_str(user?),
+            'x' => known.push_str(name?),
+            _ => return None,
+        }
+    }
+    Some(known)
+}
+
+pub(crate) fn hostname() -> String {
+    rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Signals that are recorded as they arrive and wake a poll.
+pub(crate) struct Signals(Waker);
+
+impl Signals {
+    /// Watches the wanted signals. One that is ignored stays ignored, as in a background job
+    /// of a script.
+    pub(crate) fn watch(wanted: &[Signal]) -> std::io::Result<Self> {
+        let status = std::fs::read_to_string("/proc/self/status")?;
+        let ignored = status
+            .lines()
+            .find_map(|l| l.strip_prefix("SigIgn:"))
+            .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+            .unwrap_or(0);
+        let wanted: Vec<i32> = wanted
+            .iter()
+            .map(|s| s.as_raw())
+            // A child that is ignored cannot be waited for, so `SIGCHLD` is taken anyway.
+            .filter(|&s| s == Signal::CHILD.as_raw() || ignored & (1 << (s - 1)) == 0)
+            .collect();
+        let waker = Waker::new()?;
+        purr_sys::signal::watch(&wanted, waker.as_fd())?;
+        Ok(Self(waker))
+    }
+
+    /// Tells which signals arrived since the last call.
+    pub(crate) fn take(&self) -> impl Fn(Signal) -> bool + use<> {
+        self.0.clear();
+        let arrived = purr_sys::signal::take();
+        move |s: Signal| arrived & (1 << s.as_raw()) != 0
+    }
+}
+
+impl Signals {
+    /// What wakes a poll when one of the signals arrives.
+    pub(crate) fn waker(self) -> Waker {
+        self.0
+    }
+}
+
+impl AsFd for Signals {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+/// True if `tty` is the controlling terminal and we are its foreground job, so that reading it
+/// or changing its modes is our business.
+pub(crate) fn in_foreground(tty: BorrowedFd<'_>) -> bool {
+    rustix::termios::tcgetpgrp(tty).is_ok_and(|front| front == rustix::process::getpgrp())
+}
+
+const LIMITS: [(&str, Resource); 10] = [
+    ("CPU", Resource::Cpu),
+    ("FSIZE", Resource::Fsize),
+    ("DATA", Resource::Data),
+    ("STACK", Resource::Stack),
+    ("CORE", Resource::Core),
+    ("RSS", Resource::Rss),
+    ("NPROC", Resource::Nproc),
+    ("NOFILE", Resource::Nofile),
+    ("MEMLOCK", Resource::Memlock),
+    ("AS", Resource::As),
+];
+
+pub(crate) fn umask() -> u32 {
+    let asked = std::env::var("SLURM_UMASK").ok();
+    if let Some(mask) = asked.and_then(|m| u32::from_str_radix(&m, 8).ok()) {
+        return mask & 0o777;
+    }
+    // The mask can only be read by setting it.
+    let mask = rustix::process::umask(rustix::fs::Mode::empty());
+    rustix::process::umask(mask);
+    mask.bits()
+}
+
+impl Settings {
+    /// Where the command was started and where the job will run.
+    pub(crate) fn directories(&self, cmd: Cmd) -> Result<(String, String), Halt> {
+        let here = std::env::current_dir()
+            .map_err(|_| cmd.fail("Unable to determine the current working directory"))?;
+        let there = match &self.chdir {
+            Some(dir) => here.join(dir),
+            None => here.clone(),
+        };
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        Ok((text(&here), text(&there)))
+    }
+
+    /// Soft resource limits of the caller to apply in the job, per `--propagate`.
+    fn rlimits(&self, cmd: Cmd) -> Result<Vec<(u32, u64)>, Halt> {
+        let list = self.propagate.as_deref().unwrap_or("ALL");
+        if list.eq_ignore_ascii_case("NONE") {
+            return Ok(Vec::new());
+        }
+        let wanted: Vec<Resource> = if list.eq_ignore_ascii_case("ALL") {
+            LIMITS.iter().map(|l| l.1).collect()
+        } else {
+            list.split(',')
+                .map(|name| {
+                    let name = name.to_ascii_uppercase();
+                    let name = name.strip_prefix("RLIMIT_").unwrap_or(&name);
+                    let found = LIMITS.iter().find(|l| l.0 == name);
+                    found
+                        .map(|l| l.1)
+                        .ok_or_else(|| cmd.fail(&format!("Bad value for --propagate: {name}")))
+                })
+                .collect::<Result<_, _>>()?
+        };
+        let soft = |r| rustix::process::getrlimit(r).current.unwrap_or(u64::MAX);
+        Ok(wanted.into_iter().map(|r| (r as u32, soft(r))).collect())
+    }
+
+    fn resources(&self, kind: JobKind) -> Resources {
+        // Overcommitted allocations are sized as if there were one task per node. The tasks
+        // of `srun` are placed by the allocation, so theirs have to stay.
+        let tasks_counted = !self.overcommit || kind == JobKind::Run;
+        Resources {
+            min_nodes: self.nodes.map_or(0, |n| n.0),
+            max_nodes: self.nodes.and_then(|n| n.1),
+            ntasks: self.ntasks.filter(|_| tasks_counted),
+            ntasks_per_node: self.ntasks_per_node.filter(|_| tasks_counted),
+            cpus_per_task: self.cpus_per_task,
+            one_thread_per_core: self.one_thread,
+            mem: self.mem(),
+            gres: self.gres(),
+            exclusive: self.exclusive,
+            constraint: self.constraint.clone(),
+            nodelist: self.nodelist.clone(),
+            exclude: self.exclude.clone(),
+            reservation: self.reservation.clone(),
+        }
+    }
+
+    /// The job these options describe. `args` is the command line, for the record.
+    pub(crate) fn job_spec(
+        &self,
+        cmd: Cmd,
+        kind: JobKind,
+        name: String,
+        argv: Vec<String>,
+        args: &[String],
+    ) -> Result<JobSpec, Halt> {
+        let (_, cwd) = self.directories(cmd)?;
+        let mut line = vec![cmd.name().to_owned()];
+        line.extend_from_slice(args);
+        Ok(JobSpec {
+            kind,
+            name,
+            partitions: self.partitions.clone(),
+            res: self.resources(kind),
+            limit: self.limit,
+            argv,
+            cwd,
+            stdio: Stdio {
+                stdin: self.stdin.clone(),
+                stdout: self.stdout.clone(),
+                stderr: self.stderr.clone(),
+                append: self.append,
+            },
+            tasks: TaskOptions {
+                label: self.label,
+                unbuffered: self.unbuffered,
+                pty: None,
+                kill_on_bad_exit: self.kill_on_bad_exit.unwrap_or(false),
+                overcommit: self.overcommit,
+            },
+            umask: umask(),
+            rlimits: self.rlimits(cmd)?,
+            begin: self.begin,
+            dependency: self.dependency.clone(),
+            kill_on_invalid_dep: self.kill_on_invalid_dep,
+            requeue: self.requeue,
+            hold: self.hold,
+            nice: self.nice,
+            warn: self.warn,
+            array: self.array.clone(),
+            comment: self.comment.clone(),
+            account: self.account.clone(),
+            submit_line: line.join(" "),
+            submit_host: hostname(),
+            key: self.key.clone(),
+            labels: self.labels.clone(),
+            throwaway: self.throwaway,
+            scope: self.scope.clone(),
+            ..JobSpec::default()
+        })
+    }
+}
+
+/// Slurm also finds a command in the working directory when `PATH` does not have it.
+pub(crate) fn find_locally(command: &mut [String], dir: &str) {
+    let Some(name) = command.first_mut() else {
+        return;
+    };
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    let on_path = std::env::split_paths(&search).any(|d| d.join(&*name).is_file());
+    if !name.contains('/') && !on_path && Path::new(dir).join(&*name).is_file() {
+        name.insert_str(0, "./");
+    }
+}

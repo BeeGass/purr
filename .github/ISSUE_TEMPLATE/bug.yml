@@ -1,0 +1,24 @@
+name: Something is wrong
+description: purr did something it should not have done, or not what Slurm does
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: If Slurm does it differently, say what Slurm printed or did, and which version it was.
+    validations:
+      required: true
+  - type: textarea
+    id: how
+    attributes:
+      label: How can one see it?
+      description: Commands, the lines of slurm.conf and purr.conf that matter, and the end of `journalctl -u purr`.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: What `purr version` prints, and the distribution
+    validations:
+      required: true

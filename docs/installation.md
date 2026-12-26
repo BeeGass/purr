@@ -1,0 +1,173 @@
+# Installation
+
+purr is one binary. A single machine runs one service and needs no database, no munge and no
+configuration file. More machines need a `slurm.conf` and a shared key.
+
+- [Get it](#get-it): packages for Linux, macOS and Windows, a container, or from source
+- [One machine](#one-machine)
+- [Replacing Slurm](#replacing-slurm), and [going back](#going-back)
+- [Several machines](#several-machines)
+- [Several clusters](#several-clusters)
+- [Windows](#windows)
+- [Upgrades](#upgrades)
+
+**Jobs run on Linux:** x86-64 or ARM, with systemd and cgroup v2, as in Debian 11, Ubuntu 22.04,
+RHEL 9, Fedora, Arch and everything newer. For NVIDIA GPUs the driver is enough, CUDA is not needed.
+
+## Get it
+
+From the [latest release](https://github.com/BeeGass/purr/releases/latest):
+
+| System | How |
+|---|---|
+| Debian, Ubuntu | `sudo apt install ./purr_0.1.0_amd64.deb` |
+| Fedora, RHEL | `sudo dnf install ./purr-0.1.0-1.x86_64.rpm` |
+| openSUSE | `sudo zypper install --allow-unsigned-rpm ./purr-0.1.0-1.x86_64.rpm` |
+| Arch | `sudo pacman -U purr-0.1.0-1-x86_64.pkg.tar.zst` |
+| Any other Linux | Unpack `purr-0.1.0-linux-x86_64.tar.gz`, or run [`install.sh`](../install.sh) |
+| macOS, as a client | `brew tap beegass/purr https://github.com/BeeGass/purr && brew install purr`, or `purr-0.1.0-macos.tar.gz` |
+| Windows, through WSL 2 | Unpack `purr-0.1.0-windows.zip` and run `install.ps1` in it |
+| Just to look at it, anywhere | `docker run -it --rm ghcr.io/beegass/purr` |
+
+There are files for ARM as well (`arm64`, `aarch64`). `SHA256SUMS` has the checksums, and
+`gh attestation verify FILE --repo BeeGass/purr` proves that a file was built from this repository.
+
+The Linux packages install the program and the units, start nothing, and leave the commands of
+an installed Slurm alone until you say `purr links`.
+
+**From source:**
+
+```bash
+cargo build --release -p purr                        # rustup fetches the right compiler
+sudo install -m 755 target/release/purr /usr/local/bin/purr
+sudo install -m 644 packaging/systemd/purr{,-node,-login}.service /etc/systemd/system/
+```
+
+## One machine
+
+```bash
+sudo purr links /usr/local/bin        # sbatch, srun, squeue, ...
+sudo systemctl enable --now purr
+sinfo
+```
+
+Without an `/etc/slurm/slurm.conf` this machine becomes a cluster with one node and one partition.
+[Configuration](configuration.md) has examples for more than that.
+
+Without root, `systemctl --user enable --now purr` starts a cluster of your own (from source, put
+`packaging/systemd/purr-user.service` into `~/.config/systemd/user/purr.service` first). Memory and
+CPU time are limited then as well, but cores are only pinned and GPUs are not fenced off, because
+users are not given those controls. `scontrol show node` says what is not enforced.
+
+## Replacing Slurm
+
+1. **Choose where job ids start.** Old logs are named after job ids, so go on above the last one:
+   set `FirstJobId=` in `slurm.conf` to more than what
+   `sacct -a -X -n -S now-365days -o JobIDRaw | tail -1` prints. Only the first start looks at it.
+
+2. **Check the configuration.** `purr check --config /etc/slurm/slurm.conf` lists every setting
+   that is not honoured and what follows from that. It ends with 1 if one of them was there to keep
+   jobs or the machine from harm. [Compatibility](compatibility.md) has the whole list of
+   differences.
+
+3. **Install** purr and the links as above, without starting the service. `/usr/local/bin` comes
+   before `/usr/bin` in the usual `PATH`, so the new commands are found first. Scripts that call
+   `/usr/bin/sbatch` by its full path still reach Slurm.
+
+4. **Switch,** once running jobs are over:
+
+   ```bash
+   sudo systemctl disable --now slurmd slurmctld slurmdbd
+   sudo systemctl enable --now purr
+   ```
+
+   Waiting jobs do not move over, submit them again. purr does not use munge and MariaDB.
+
+5. **Look** at `sinfo`, `scontrol show node` and `journalctl -u purr`.
+
+### Going back
+
+```bash
+sudo systemctl disable --now purr
+cd /usr/local/bin && sudo rm sbatch srun salloc squeue scancel sinfo scontrol sacct sdiag slurmd
+sudo systemctl enable --now slurmctld slurmd slurmdbd
+```
+
+purr keeps its state in a directory of its own, `<StateSaveLocation>/purr`, and never writes to
+Slurm's files, so Slurm goes on where it stopped.
+
+## Several machines
+
+1. **One key.** On the controller, `purr keygen /etc/purr/cluster.key`. Copy the file to every
+   host, owned by root and with mode 0600. Whoever has it can act as any user, like a munge key.
+
+2. **One configuration.** The same `slurm.conf` everywhere, and beside it a `purr.conf` with
+   `KeyFile=/etc/purr/cluster.key`.
+
+3. **One service on each host:**
+
+   | Host | Service |
+   |---|---|
+   | Controller that also runs jobs | `purr.service` |
+   | Compute node | `purr-node.service` |
+   | Login node, or a workstation that only submits | `purr-login.service` |
+
+   For a controller that runs no jobs, change `ExecStart` in `purr.service` to `purr ctld`.
+
+Two TCP ports are used: `SlurmctldPort` on the controller and `SlurmdPort` on the nodes. All hosts
+connect to the controller, and those where `srun` is used connect to the nodes. `srun` needs no
+port range. Everything between hosts is encrypted.
+
+User and group ids have to be the same on all hosts, as with Slurm.
+
+## Several clusters
+
+With `-M name`, `-M all` or `SLURM_CLUSTERS` a command turns to other clusters. Every cluster stays
+complete by itself. Two that should know each other share a key made for the two of them, and
+neither needs the other's cluster key.
+
+1. `purr keygen /etc/purr/peers/west.key`, and copy the file to the hosts of both clusters.
+2. In `purr.conf` of the one cluster
+
+   ```
+   PeerCluster=west Controller=west-ctl.example.org:6817 KeyFile=/etc/purr/peers/west.key
+   ```
+
+   and in that of `west` the same for the other. Without `Controller` the other cluster may use
+   this one, but not the other way round.
+3. Restart the daemons of both clusters; they read keys only when they start. Jobs go on meanwhile.
+
+Users are matched by name. A user of another cluster has the rights of the local user of that name
+and no more, is never an operator, and `root` is never let in.
+
+## Windows
+
+purr runs in the Windows Subsystem for Linux (WSL 2), and `purr.exe`, `sbatch.exe`, `squeue.exe` and the
+others hand over to it, so that they work in PowerShell and in every other window. In the unpacked
+archive:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1 -Service
+sbatch --wrap "echo hello" --output C:\work\hello.txt
+squeue
+```
+
+`-Service` runs a cluster of one machine in WSL. Without it only the commands are there, for example
+to use a cluster elsewhere. Paths like `C:\work\job.sh` are translated, and variables such as
+`SBATCH_PARTITION` are handed on. `PURR_DISTRO` names the Linux distribution if it is not the
+default one. If there is no WSL yet, `wsl --install` sets it up.
+
+## Upgrades
+
+Jobs keep running while daemons are replaced, and so do sessions of `srun`.
+
+- **One machine:** install the new package, which restarts the daemon; or replace the program and
+  say `systemctl restart purr`.
+- **Several machines:** the controller first, then the others in any order. A node that has not been
+  upgraded gets no new jobs, but those it has go on, and they are not given up as long as its
+  daemon keeps calling. The same holds if a node is upgraded first.
+- Commands of another version than the controller say so and end. Sessions of `srun` and `salloc`
+  that were started before go on.
+
+A controller reads the state of any older version, but an older one cannot read what a newer one
+has written. To be able to go back, copy the state directory before an upgrade.

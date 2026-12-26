@@ -1,0 +1,20 @@
+# Controller and node daemon for one user, without root: a service of the user's own systemd.
+# If purr is not in /usr/bin or /usr/local/bin, ExecStart needs the whole path, such as
+# %h/.local/bin/purr. Memory and CPU time are limited; cores are only pinned and devices are not
+# fenced off, because users are not given those controls.
+[Unit]
+Description=purr workload manager (user)
+Documentation=https://github.com/BeeGass/purr/tree/main/docs
+
+[Service]
+Type=notify
+ExecStart=purr daemon
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=1
+KillMode=process
+Delegate=yes
+DelegateSubgroup=daemon
+
+[Install]
+WantedBy=default.target

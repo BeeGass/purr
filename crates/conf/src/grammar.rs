@@ -1,0 +1,438 @@
+//! The small languages of Slurm's options: durations, instants, sizes, signals, arrays,
+//! dependencies, generic resources, constraints and job selections.
+//!
+//! Every function takes the value of one option and says what it means, or what is wrong
+//! with it. None of them looks at the configuration, so limits such as `MaxArraySize` are
+//! for the controller to check.
+
+use std::fmt;
+use std::str::FromStr;
+
+use purr_core::ids::JobId;
+use purr_core::msg::JobSel;
+use purr_core::spec::{
+    ArraySpec, Constraint, DepJob, DepTerm, Dependency, GresReq, Per, TaskRange, WarnSignal,
+};
+use purr_core::time::Span;
+
+mod time;
+
+pub use time::{duration, exact, instant};
+
+/// What is wrong with a value, in words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bad(pub String);
+
+impl fmt::Display for Bad {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Bad {}
+
+fn bad<T>(what: impl Into<String>) -> Result<T, Bad> {
+    Err(Bad(what.into()))
+}
+
+/// A number made of digits only; `str::parse` would also allow a sign.
+fn number<T: FromStr>(s: &str) -> Option<T> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
+/// A number with an optional binary suffix, as in `2k` or `1M`.
+pub(crate) fn scaled(s: &str) -> Option<u64> {
+    let (digits, shift) = match s.bytes().last()?.to_ascii_lowercase() {
+        b'k' => (&s[..s.len() - 1], 10),
+        b'm' => (&s[..s.len() - 1], 20),
+        b'g' => (&s[..s.len() - 1], 30),
+        _ => (s, 0),
+    };
+    number::<u64>(digits)?.checked_mul(1 << shift)
+}
+
+/// A count; one too large to hold is as large as can be, and no node will have it.
+fn count(s: &str) -> Option<u32> {
+    scaled(s).map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+/// A number that may have a decimal part, as numerator and denominator.
+fn decimal(s: &str) -> Option<(u64, u64)> {
+    let Some((whole, part)) = s.split_once('.') else {
+        return Some((number(s)?, 1));
+    };
+    if part.len() > 6 {
+        return None;
+    }
+    let scale = 10_u64.pow(part.len() as u32);
+    let n = number::<u64>(whole)?.checked_mul(scale)?;
+    Some((n.checked_add(number(part)?)?, scale))
+}
+
+// --- sizes and signals --------------------------------------------------------------------
+
+/// A memory size in MB: `16G`, `2048M`, `1024` (MB) or `500000K`, which rounds up. Beyond what
+/// Slurm takes also `1.5T` and `16GiB`. All units are binary, whatever they are called. Zero is
+/// returned as it is; for `--mem` it means all of the node.
+pub fn memory_mb(s: &str) -> Result<u64, Bad> {
+    let t = s.trim();
+    let end = t.find(|c: char| c.is_ascii_alphabetic());
+    let (amount, unit) = t.split_at(end.unwrap_or(t.len()));
+    // In units of a kilobyte.
+    let unit = match unit.to_ascii_uppercase().as_str() {
+        "" | "M" | "MB" | "MIB" => Some(1 << 10),
+        "K" | "KB" | "KIB" => Some(1_u64),
+        "G" | "GB" | "GIB" => Some(1 << 20),
+        "T" | "TB" | "TIB" => Some(1 << 30),
+        _ => None,
+    };
+    let size = decimal(amount).zip(unit).and_then(|((n, scale), unit)| {
+        let kb = u128::from(n) * u128::from(unit);
+        u64::try_from(kb.div_ceil(u128::from(scale) * 1024)).ok()
+    });
+    size.map_or_else(|| bad(format!("Invalid memory specification: {s}")), Ok)
+}
+
+/// Signals by number, starting at one, as on every Linux architecture Rust targets first.
+const SIGNALS: [&str; 31] = [
+    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2",
+    "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG",
+    "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS",
+];
+
+/// Highest real-time signal.
+const MAX_SIGNAL: i32 = 64;
+
+/// A signal number or name, with or without `SIG`, in any case.
+pub fn signal(s: &str) -> Result<i32, Bad> {
+    let t = s.trim();
+    let upper = t.to_ascii_uppercase();
+    let name = upper.strip_prefix("SIG").unwrap_or(&upper);
+    let found = match number::<i32>(t) {
+        Some(n) => (1..=MAX_SIGNAL).contains(&n).then_some(n),
+        None => SIGNALS
+            .iter()
+            .position(|known| *known == name)
+            .map(|i| i as i32 + 1),
+    };
+    found.map_or_else(|| bad(format!("Invalid signal specification: {s}")), Ok)
+}
+
+/// The name of a signal without `SIG`, for example "KILL".
+pub fn signal_name(n: i32) -> Option<&'static str> {
+    let at = usize::try_from(n).ok()?.checked_sub(1)?;
+    SIGNALS.get(at).copied()
+}
+
+/// `--signal=[{R|B}:]sig[@seconds]`. `R` is about reservations, which do not exist here.
+pub fn warn_signal(s: &str) -> Result<WarnSignal, Bad> {
+    let wrong = || Bad(format!("Invalid signal specification: {s}"));
+    let (flags, rest) = s.trim().split_once(':').unwrap_or(("", s.trim()));
+    if !flags.bytes().all(|b| b"rbRB".contains(&b)) {
+        return Err(wrong());
+    }
+    let (name, before) = match rest.split_once('@') {
+        Some((name, secs)) => (name, number::<u16>(secs).ok_or_else(wrong)?),
+        None => (rest, 60),
+    };
+    Ok(WarnSignal {
+        signal: signal(name).map_err(|_| wrong())?,
+        before: Span::from_secs(i64::from(before)),
+        batch_only: flags.contains(['b', 'B']),
+    })
+}
+
+// --- arrays and job selections ------------------------------------------------------------
+
+/// `N`, `N-M` or `N-M:step`.
+fn task_range(s: &str) -> Option<TaskRange> {
+    let (span, step) = match s.split_once(':') {
+        Some((span, step)) => (span, number(step).filter(|n| *n > 0)?),
+        None => (s, 1),
+    };
+    let (first, last) = span.split_once('-').unwrap_or((span, span));
+    let (first, last) = (number(first)?, number(last)?);
+    (first <= last).then_some(TaskRange { first, last, step })
+}
+
+fn task_ranges(s: &str) -> Option<Vec<TaskRange>> {
+    s.split(',').map(|r| task_range(r.trim())).collect()
+}
+
+/// `--array`: ranges such as `0-15:4,20`, optionally `%N` for at most `N` at a time.
+pub fn array(s: &str) -> Result<ArraySpec, Bad> {
+    let t = s.trim();
+    let parsed = (|| {
+        let (list, max) = match t.split_once('%') {
+            Some((list, max)) => (list, Some(number::<u32>(max)?)),
+            None => (t, None),
+        };
+        Some(ArraySpec {
+            ranges: task_ranges(list)?,
+            max_running: max.filter(|n| *n > 0),
+        })
+    })();
+    parsed.map_or_else(|| bad(format!("Invalid job array specification: {s}")), Ok)
+}
+
+/// A job as commands name it: `123`, `123_4`, `123_*` or `123_[1-3,7:2]`.
+pub fn job_sel(s: &str) -> Result<JobSel, Bad> {
+    let t = s.trim();
+    let parsed = (|| {
+        let (id, tasks) = match t.split_once('_') {
+            Some((id, tasks)) => (id, Some(tasks)),
+            None => (t, None),
+        };
+        let job = JobId(number(id).filter(|n| *n > 0)?);
+        let tasks = match tasks {
+            None | Some("*") => None,
+            Some(list) => Some(match list.strip_prefix('[') {
+                Some(inner) => {
+                    let inner = inner.strip_suffix(']')?;
+                    // squeue shows the throttle inside the brackets; accept it back.
+                    let inner = match inner.split_once('%') {
+                        Some((ranges, max)) => number::<u32>(max).map(|_| ranges)?,
+                        None => inner,
+                    };
+                    task_ranges(inner)?
+                }
+                None => vec![task_range(list).filter(|r| r.first == r.last)?],
+            }),
+        };
+        Some(JobSel { job, tasks })
+    })();
+    parsed.map_or_else(|| bad(format!("Invalid job id specified: {s}")), Ok)
+}
+
+// --- dependencies -------------------------------------------------------------------------
+
+/// A job, an array (`_*` says the same), or one task of it.
+fn dep_job(s: &str) -> Result<DepJob, Bad> {
+    let (id, task) = match s.split_once('_') {
+        None => (s, Some(None)),
+        Some((id, "*")) => (id, Some(None)),
+        Some((id, task)) => (id, number::<u32>(task).map(Some)),
+    };
+    let job = number::<u32>(id).filter(|n| *n > 0).map(JobId);
+    match (job, task) {
+        (Some(job), Some(task)) => Ok(DepJob { job, task }),
+        _ => bad(format!("Job dependency problem: invalid job id \"{s}\"")),
+    }
+}
+
+/// `--dependency`: `type:job[:job...]` items joined by `,` (all of them) or `?` (any one),
+/// `singleton`, or bare job ids which mean `afterany`. `None` if the value is empty or `0`,
+/// which clears a dependency.
+pub fn dependency(s: &str) -> Result<Option<Dependency>, Bad> {
+    let t = s.trim();
+    if t.is_empty() || t == "0" {
+        return Ok(None);
+    }
+    let any = t.contains('?');
+    if any && t.contains(',') {
+        return bad("Job dependency problem: \",\" and \"?\" cannot be mixed");
+    }
+    let mut terms = Vec::new();
+    for item in t.split(if any { '?' } else { ',' }).map(str::trim) {
+        if item.eq_ignore_ascii_case("singleton") {
+            terms.push(DepTerm::Singleton);
+            continue;
+        }
+        let (kind, ids) = match item.split_once(':') {
+            Some((kind, ids)) if kind.starts_with(|c: char| c.is_ascii_alphabetic()) => {
+                (kind.to_ascii_lowercase(), ids)
+            }
+            _ => ("afterany".to_owned(), item),
+        };
+        for id in ids.split(':') {
+            let (id, delay) = match id.split_once('+') {
+                Some((id, minutes)) if kind == "after" => {
+                    let minutes = number::<u32>(minutes)
+                        .ok_or_else(|| Bad(format!("Job dependency problem: \"{item}\"")))?;
+                    (id, Span::from_mins(i64::from(minutes)))
+                }
+                _ => (id, Span(0)),
+            };
+            let job = dep_job(id)?;
+            terms.push(match kind.as_str() {
+                "after" => DepTerm::After(job, delay),
+                "afterany" => DepTerm::AfterAny(job),
+                "afterok" => DepTerm::AfterOk(job),
+                "afternotok" => DepTerm::AfterNotOk(job),
+                "aftercorr" => DepTerm::AfterCorr(job),
+                "afterburstbuffer" | "expand" => {
+                    return bad(format!("dependency type \"{kind}\" is not supported"));
+                }
+                _ => return bad(format!("Job dependency problem: unknown type \"{kind}\"")),
+            });
+        }
+    }
+    Ok(Some(Dependency { all: !any, terms }))
+}
+
+// --- generic resources ------------------------------------------------------------------
+
+/// Adds a request, joining it with an earlier one for the same thing.
+fn want(list: &mut Vec<GresReq>, kind: &str, model: Option<&str>, count: u32, per: Per) {
+    if count == 0 {
+        return;
+    }
+    let same = list
+        .iter_mut()
+        .find(|g| g.kind == kind && g.model.as_deref() == model);
+    match same {
+        Some(g) => g.count = g.count.saturating_add(count),
+        None => list.push(GresReq {
+            kind: kind.to_owned(),
+            model: model.map(str::to_owned),
+            count,
+            per,
+        }),
+    }
+}
+
+fn name(s: &str) -> Option<&str> {
+    let fine = |c: char| c.is_ascii_alphanumeric() || "_-.".contains(c);
+    (!s.is_empty() && s.chars().all(fine)).then_some(s)
+}
+
+/// `--gres` and relatives: `name[[:type]:count]`, comma separated, for example `gpu:2`,
+/// `gpu:a100:4` or `shard:24`. The TRES spelling `gres/gpu=1` works too, `none` asks for
+/// nothing and counts may end in K, M or G.
+pub fn gres(s: &str, per: Per) -> Result<Vec<GresReq>, Bad> {
+    let wrong = || {
+        Bad(format!(
+            "Invalid generic resource (gres) specification: {s}"
+        ))
+    };
+    let mut out = Vec::new();
+    if s.trim().eq_ignore_ascii_case("none") {
+        return Ok(out);
+    }
+    for item in s.split(',').map(str::trim) {
+        let item = item
+            .strip_prefix("gres/")
+            .or_else(|| item.strip_prefix("gres:"))
+            .unwrap_or(item);
+        let fields: Vec<&str> = item.split([':', '=']).collect();
+        let (kind, model, count) = match fields[..] {
+            [kind] => (kind, None, 1),
+            [kind, last] => match count(last) {
+                Some(n) => (kind, None, n),
+                None => (kind, Some(last), 1),
+            },
+            [kind, model, n] => (kind, Some(model), count(n).ok_or_else(wrong)?),
+            _ => return Err(wrong()),
+        };
+        let kind = name(kind).ok_or_else(wrong)?;
+        let model = model.map(|m| name(m).ok_or_else(wrong)).transpose()?;
+        want(&mut out, kind, model, count, per);
+    }
+    Ok(out)
+}
+
+/// The `--gpus` family: `[type:]count`, comma separated.
+pub fn gpus(s: &str, per: Per) -> Result<Vec<GresReq>, Bad> {
+    let wrong = || Bad(format!("Invalid GPU specification: {s}"));
+    let mut out = Vec::new();
+    for item in s.split(',').map(str::trim) {
+        let (model, number) = match item.rsplit_once(':') {
+            Some((model, number)) => (Some(name(model).ok_or_else(wrong)?), number),
+            None => (None, item),
+        };
+        let number = count(number).ok_or_else(wrong)?;
+        want(&mut out, "gpu", model, number, per);
+    }
+    Ok(out)
+}
+
+// --- constraints and node counts ------------------------------------------------------------
+
+/// Longest constraint taken. The expression tree is walked by recursion.
+const MAX_CONSTRAINT: usize = 1024;
+
+/// `--constraint`: feature names joined by `&` or `,` (both) and `|` (either), read from
+/// left to right, with parentheses. Feature counts and brackets are not supported.
+pub fn constraint(s: &str) -> Result<Constraint, Bad> {
+    if s.len() > MAX_CONSTRAINT {
+        return bad("the constraint is too long");
+    }
+    if s.contains('*') {
+        return bad(format!(
+            "node counts in constraints (\"*\") are not supported: {s}"
+        ));
+    }
+    if s.contains(['[', ']']) {
+        return bad(format!(
+            "bracketed constraints (\"[...]\") are not supported: {s}"
+        ));
+    }
+    let wrong = || Bad(format!("Invalid feature specification: {s}"));
+    let (found, rest) = expression(s, 0).ok_or_else(wrong)?;
+    if rest.is_empty() {
+        Ok(found)
+    } else {
+        Err(wrong())
+    }
+}
+
+fn expression(s: &str, depth: u32) -> Option<(Constraint, &str)> {
+    let (mut tree, mut rest) = operand(s, depth)?;
+    loop {
+        rest = rest.trim_start();
+        let both = match rest.bytes().next() {
+            Some(b'&' | b',') => true,
+            Some(b'|') => false,
+            _ => return Some((tree, rest)),
+        };
+        let (next, after) = operand(&rest[1..], depth)?;
+        tree = match (both, tree) {
+            (true, Constraint::All(mut parts)) => {
+                parts.push(next);
+                Constraint::All(parts)
+            }
+            (false, Constraint::Any(mut parts)) => {
+                parts.push(next);
+                Constraint::Any(parts)
+            }
+            (true, first) => Constraint::All(vec![first, next]),
+            (false, first) => Constraint::Any(vec![first, next]),
+        };
+        rest = after;
+    }
+}
+
+fn operand(s: &str, depth: u32) -> Option<(Constraint, &str)> {
+    let s = s.trim_start();
+    if let Some(inner) = s.strip_prefix('(') {
+        // Deeper than anyone writes by hand, and far from the end of the stack.
+        if depth >= 32 {
+            return None;
+        }
+        let (tree, rest) = expression(inner, depth + 1)?;
+        return Some((tree, rest.strip_prefix(')')?));
+    }
+    let end = s
+        .find(|c: char| "&|,()!".contains(c) || c.is_whitespace())
+        .unwrap_or(s.len());
+    let (word, rest) = s.split_at(end);
+    (!word.is_empty()).then(|| (Constraint::Has(word.to_owned()), rest))
+}
+
+/// `--nodes`: `2` means exactly two, `2-4` anything from two to four. Counts may end in K.
+pub fn node_count(s: &str) -> Result<(u32, Option<u32>), Bad> {
+    let t = s.trim();
+    if t.contains([',', ':']) {
+        return bad(format!("lists of node counts are not supported: {s}"));
+    }
+    let (min, max) = t.split_once('-').unwrap_or((t, t));
+    match (count(min), count(max)) {
+        (Some(min), Some(max)) if 0 < min && min <= max => Ok((min, Some(max))),
+        _ => bad(format!("Invalid node count specification: {s}")),
+    }
+}
+
+#[cfg(test)]
+mod tests;

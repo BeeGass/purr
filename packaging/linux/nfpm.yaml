@@ -1,0 +1,59 @@
+# The packages for Debian, Ubuntu, Fedora, RHEL, openSUSE and Arch, made by nfpm (nfpm.goreleaser.com)
+# in .github/workflows/release.yml. ARCH and VERSION come from there.
+#
+# They bring one program and units that nobody has started. The commands of Slurm are not in them,
+# so that purr can be installed next to it: `purr links /usr/local/bin` puts them there.
+name: purr
+arch: ${ARCH}
+version: ${VERSION}
+version_schema: semver
+section: admin
+priority: optional
+maintainer: BeeGass <BeeGass@users.noreply.github.com>
+description: |
+  A small, fast workload manager with the commands of Slurm.
+  It understands sbatch scripts and slurm.conf, starts jobs the moment they fit, and lets
+  other work use GPUs that are reserved but idle.
+homepage: https://github.com/BeeGass/purr
+license: MIT
+
+contents:
+  - src: dist/purr
+    dst: /usr/bin/purr
+    file_info:
+      mode: 0755
+  - src: packaging/systemd/purr.service
+    dst: /usr/lib/systemd/system/purr.service
+  - src: packaging/systemd/purr-node.service
+    dst: /usr/lib/systemd/system/purr-node.service
+  - src: packaging/systemd/purr-login.service
+    dst: /usr/lib/systemd/system/purr-login.service
+  - src: packaging/systemd/purr-user.service
+    dst: /usr/lib/systemd/user/purr.service
+  - src: LICENSE
+    dst: /usr/share/doc/purr/copyright
+  - src: README.md
+    dst: /usr/share/doc/purr/README.md
+  - src: CHANGELOG.md
+    dst: /usr/share/doc/purr/CHANGELOG.md
+
+scripts:
+  postinstall: packaging/linux/installed.sh
+  preremove: packaging/linux/leaving.sh
+
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.28)
+      - libgcc-s1 | libgcc1
+    recommends:
+      - systemd
+  # By what the libraries provide, since distributions name their packages differently.
+  rpm:
+    depends:
+      - libc.so.6(GLIBC_2.28)(64bit)
+      - libgcc_s.so.1()(64bit)
+  archlinux:
+    depends:
+      - glibc
+      - gcc-libs

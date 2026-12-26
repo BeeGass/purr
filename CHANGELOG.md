@@ -1,0 +1,20 @@
+# Changelog
+
+Versions follow [semantic versioning](https://semver.org). Until 1.0, a minor version may change
+how something behaves; what it stores stays readable for every later version.
+
+## 0.1.0 (unreleased)
+
+The first public version.
+
+- **The commands of Slurm:** `sbatch`, `srun`, `salloc`, `squeue`, `scancel`, `sinfo`, `scontrol`,
+  `sacct` and `sdiag`, with job arrays, dependencies, steps, requeueing, reservations, and
+  `slurm.conf`, `gres.conf` and `cgroup.conf`.
+- **One rule for scheduling:** jobs start on events and not on a timer, and what a waiting job needs
+  is kept for it by resource and not by node.
+- **GPUs:** measured use for each job and card, shares of a card, spare partitions whose jobs run on
+  what others leave idle, and limits for sessions that only hold a GPU.
+- **Commands that explain:** `purr why`, `gpus`, `fit`, `events`, `shell` and `replay`.
+- **Agent mode:** scopes with budgets and leases, keys that make a submission repeatable, and JSON.
+- **Several nodes and several clusters** over encrypted connections, without a database.
+- **Proofs** of the scheduler in Lean 4, models of the protocol in TLA+, and a simulator.

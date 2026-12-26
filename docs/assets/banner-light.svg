@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 220" width="880" height="220" role="img" aria-labelledby="t" font-family="system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title id="t">purr: a cat has curled up in the one gap of a schedule where it fits</title>
+<g fill="none" stroke="#1f2328" stroke-width="17" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M10 46V148M10 78a32 32 0 1 1 0 .1"/>
+  <path d="M104 46V78a29 29 0 0 0 58 0V46M162 46V110"/>
+  <path d="M196 46V110M196 78a32 32 0 0 1 32-32h6"/>
+  <path d="M262 46V110M262 78a32 32 0 0 1 32-32h6"/>
+</g>
+<text x="1" y="197" font-size="16" fill="#59636e"><tspan font-weight="700" fill="#1f2328">P</tspan>lacement · <tspan font-weight="700" fill="#1f2328">U</tspan>tilization · <tspan font-weight="700" fill="#1f2328">R</tspan>eservation · <tspan font-weight="700" fill="#1f2328">R</tspan>eclamation</text>
+<g>
+  <rect x="470" y="172" width="126" height="34" rx="6" fill="#dfe4ea"/><rect x="600" y="172" width="164" height="34" rx="6" fill="#eaeef2"/><rect x="768" y="172" width="112" height="34" rx="6" fill="#d3dae1"/>
+  <rect x="470" y="134" width="76" height="34" rx="6" fill="#eaeef2"/><rect x="712" y="134" width="88" height="34" rx="6" fill="#d3dae1"/><rect x="804" y="134" width="76" height="34" rx="6" fill="#eaeef2"/>
+  <rect x="502" y="96" width="44" height="34" rx="6" fill="#d3dae1"/><rect x="712" y="96" width="132" height="34" rx="6" fill="#dfe4ea"/>
+  <rect x="712" y="58" width="62" height="34" rx="6" fill="#eaeef2"/>
+</g>
+<g>
+  <path d="M566 168c-10 0-16-5-16-15c0-36 32-61 82-61c46 0 76 24 76 61c0 10-5 15-16 15z" fill="#e8692a"/>
+  <g stroke="#b94a14" stroke-width="7" stroke-linecap="round" fill="none"><path d="M655 97c4 6 6 12 5 19M672 102c4 6 6 11 5 18M688 112c4 5 5 10 4 16"/></g>
+  <path d="M699 150c5 13-6 11.500-18 11.500h-44" fill="none" stroke="#b94a14" stroke-width="13" stroke-linecap="round"/>
+  <!-- head: a rim in the darker fur sets it off from the body -->
+  <path d="M556 92l1-33c.2-5 5-6.500 8.500-3l20 19h24l20-19c3.500-3.500 8.300-2 8.500 3l1 33c4 7 5 14 5 20c0 26-20 40-46.500 40s-46.500-14-46.500-40c0-6 1-13 5-20z" fill="#e8692a" stroke="#b94a14" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M564 80l1-13l10 10zM631 80l-1-13l-10 10z" fill="#b94a14"/>
+  <g stroke="#b94a14" stroke-width="5.500" stroke-linecap="round"><path d="M597.500 78v13M586 80v8M609 80v8"/></g>
+  <ellipse cx="589" cy="126" rx="11.500" ry="9.500" fill="#ffe3d1"/><ellipse cx="606" cy="126" rx="11.500" ry="9.500" fill="#ffe3d1"/>
+  <path d="M592.500 117.500h10c1.500 0 2 1.500 1 2.500l-4.500 4.500c-1 1-2 1-3 0l-4.500-4.500c-1-1-.5-2.500 1-2.500z" fill="#5a2a12"/>
+  <g fill="none" stroke="#5a2a12" stroke-width="3" stroke-linecap="round"><path d="M567 106c3.500 5 11.500 5 15 0M613 106c3.500 5 11.500 5 15 0"/></g>
+  <g fill="none" stroke="#ffe3d1" stroke-width="2" stroke-linecap="round"><path d="M574 123l-20-3M574 129l-19 3M621 123l20-3M621 129l19 3"/></g>
+</g>
+<g fill="none" stroke="#e8692a" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M652 78v-12M652 72a6 6 0 0 1 6-6h1" stroke-width="3.500" opacity=".55"/>
+  <path d="M668 60v-15M668 52.500a7.500 7.500 0 0 1 7.500-7.500h1.500" stroke-width="4.200" opacity=".75"/>
+  <path d="M686 38v-19M686 28.500a9.500 9.500 0 0 1 9.500-9.500h2" stroke-width="5"/>
+</g>
+</svg>

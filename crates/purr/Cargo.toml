@@ -1,0 +1,26 @@
+[package]
+name = "purr"
+description = "A small, fast workload manager with the commands of Slurm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+purr-cli.workspace = true
+purr-conf.workspace = true
+purr-core.workspace = true
+purr-ctld.workspace = true
+purr-net.workspace = true
+purr-node.workspace = true
+purr-sim.workspace = true
+purr-sys.workspace = true
+rustix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

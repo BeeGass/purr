@@ -1,0 +1,122 @@
+//! What is due and when: the time limit and its warning, samples of what the job uses, and the
+//! next time the shepherd has to wake up.
+
+use std::time::{Duration, Instant};
+
+use purr_core::job::NodeEnd;
+
+use super::{AGAIN, Kill, Shepherd, span};
+use crate::procfs;
+
+impl Shepherd {
+    fn deadline(&self) -> Option<Instant> {
+        if self.limit.is_unlimited() || self.ending.is_some() || self.frozen.is_some() {
+            return None;
+        }
+        let over = self.order.params.over_time;
+        if over.is_unlimited() {
+            return None;
+        }
+        self.started.checked_add(span(self.limit + over))
+    }
+
+    fn warning(&self) -> Option<Instant> {
+        let warn = self.info.spec.warn?;
+        if self.warned || self.limit.is_unlimited() || self.frozen.is_some() {
+            return None;
+        }
+        let until = span(self.limit).saturating_sub(span(warn.before));
+        self.started.checked_add(until)
+    }
+
+    pub(super) fn next_sample(&self) -> Option<Instant> {
+        let every = span(self.order.params.sample_every);
+        (!every.is_zero()).then(|| Instant::now() + every)
+    }
+
+    fn sample(&mut self) {
+        let serials: Vec<u32> = self.running_steps().map(|(s, _)| *s).collect();
+        for serial in serials {
+            self.sample_step(serial);
+        }
+        let resident = match &self.group {
+            Some(group) => group.resident_kb(),
+            None => procfs::descendants(std::process::id())
+                .into_iter()
+                .map(procfs::resident_kb)
+                .sum(),
+        };
+        self.used.max_rss_kb = self.used.max_rss_kb.max(resident);
+    }
+
+    pub(super) fn timeout(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let steps = self.steps.values().filter(|s| !s.recorded).flat_map(|s| {
+            let deadline = s
+                .deadline
+                .filter(|_| s.kill.is_none() && self.frozen.is_none());
+            let kill = s.kill.map(|k| k.again);
+            // Nothing announces that the last leftover process of a step has gone.
+            let leaving = s.drain_until.map(|_| now + Duration::from_millis(5));
+            [deadline, kill, leaving, s.epilog_until]
+                .into_iter()
+                .flatten()
+        });
+        let ending = self.ending.map(|k| k.again);
+        let clients = self.steps.values().filter_map(|s| s.client.as_ref());
+        let unread = { clients }
+            .any(|c| c.input_full)
+            .then(|| now + Duration::from_millis(500));
+        [
+            self.deadline(),
+            self.warning(),
+            self.attach_by,
+            self.sample_at,
+            ending,
+            unread,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(steps)
+        .min()
+        .map(|t| t.saturating_duration_since(now))
+    }
+
+    /// Acts on whatever is due.
+    pub(super) fn check(&mut self) {
+        let now = Instant::now();
+        if self.deadline().is_some_and(|at| at <= now) {
+            self.time_limit();
+        }
+        if self.warning().is_some_and(|at| at <= now) && self.ending.is_none() {
+            self.warn();
+        }
+        if self.attach_by.is_some_and(|at| at <= now) {
+            self.end = NodeEnd::ClientGone;
+            self.note = Some("srun did not come for the job".to_owned());
+            self.end_job(None);
+        }
+        if self.sample_at.is_some_and(|at| at <= now) {
+            self.sample();
+            self.sample_at = self.next_sample();
+        }
+        self.check_silent_clients();
+        self.check_steps(now);
+        if let Some(kill) = self.ending {
+            if now >= kill.again {
+                self.kill_job();
+                self.ending = Some(Kill {
+                    again: now + AGAIN,
+                    ..kill
+                });
+            }
+            if now >= kill.give_up {
+                self.give_up();
+            }
+            let busy = self.steps.values().any(|s| !s.recorded && !s.waiting);
+            if !busy && self.prolog.is_none() {
+                self.done = true;
+            }
+        }
+    }
+}

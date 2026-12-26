@@ -1,0 +1,21 @@
+[package]
+name = "purr-store"
+description = "Write-ahead log, snapshots, blobs and job history of the purr controller"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+crc32c.workspace = true
+postcard.workspace = true
+purr-core.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

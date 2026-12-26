@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 104" width="880" height="104" role="img" aria-labelledby="t d" font-family="system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title id="t">How it is checked</title>
+<desc id="d">1,781 theorems, about the scheduler, in Lean. 40 million states, of the protocol, in TLA+. 9 million random histories, of clusters where things break. 907 tests, of the parts and of whole clusters.</desc>
+<text x="0.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#f0f6fc">1,781</text>
+<text x="0.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">theorems</text>
+<text x="0.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">about the scheduler, in Lean</text>
+<path d="M202.0 8.0L202.0 96.0" stroke="#262c34" stroke-width="1" fill="none"/>
+<text x="220.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#f0f6fc">40 million</text>
+<text x="220.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">states</text>
+<text x="220.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">of the protocol, in TLA+</text>
+<path d="M422.0 8.0L422.0 96.0" stroke="#262c34" stroke-width="1" fill="none"/>
+<text x="440.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#f0f6fc">9 million</text>
+<text x="440.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">random histories</text>
+<text x="440.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">of clusters where things break</text>
+<path d="M642.0 8.0L642.0 96.0" stroke="#262c34" stroke-width="1" fill="none"/>
+<text x="660.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#f0f6fc">907</text>
+<text x="660.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">tests</text>
+<text x="660.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">of the parts and of whole clusters</text>
+</svg>

@@ -1,0 +1,5 @@
+* text=auto eol=lf
+crates/store/tests/store/fixture-v1/** binary
+docs/assets/*.svg linguist-generated
+*.tla linguist-language=TLA
+*.cfg linguist-vendored

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 3d7df0729678cd97472a2d93900838a71b7df1f04645c0093446943928027b33 # shrinks to Problem { select: Core, select_memory: false, depth: 1, plain: false, grace: 0, nodes: [(Some(NodeConfig { name: "n", hostname: "n", addr: "n", port: 6818, sockets: 1, cores_per_socket: 2, threads_per_core: 1, mem_mb: 100, tmp_mb: 0, devices: [], counts: [], features: [], weight: 1, initial: Up, reason: None }), false)], cache: 1, parts: [Some(PartSpec { mask: 4294967295, cfg: PartitionConfig { name: "p", nodes: [], default: true, max_time: Span(2305843009213693951), default_time: None, state: Up, def_mem: None, max_mem: None, min_nodes: 0, max_nodes: None, priority_tier: 1, priority_factor: 1, exclusive: false, hidden: false, root_only: false, allow_gids: [], sharing: Sharing { spare: false, lend: false, grace: Span(0), idle_warn: None, idle_end: None }, require_scope: false, require_reservation: false } })], ops: [(0, Submit(Job { priority: 1, parts: [Index(0)], limit: 0, one_client: false, throttle: None, res: Resources { min_nodes: 0, max_nodes: None, ntasks: None, ntasks_per_node: None, cpus_per_task: None, one_thread_per_core: false, mem: None, gres: [], exclusive: false, constraint: None, nodelist: [], exclude: [], reservation: None } }))] }

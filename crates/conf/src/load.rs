@@ -1,0 +1,601 @@
+//! Reading the files and putting together what they say.
+
+use std::collections::HashSet;
+use std::net::Ipv6Addr;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use purr_core::cluster::{ClusterConfig, EnforceLimits, SelectBy};
+use purr_core::spec::MemReq;
+use purr_core::time::Span;
+use purr_sys::user;
+
+use crate::syntax::{Line, Place, Source};
+use crate::{
+    CONTROLLER_PORT, ConfError, DaemonConfig, Loaded, Notice, PeerCluster, grammar, gres, nodes,
+    settings,
+};
+
+/// One setting, with what is needed to complain about it.
+#[derive(Clone, Copy)]
+pub(crate) struct Field<'a> {
+    pub(crate) place: &'a Place,
+    pub(crate) key: &'a str,
+    pub(crate) text: &'a str,
+}
+
+impl Field<'_> {
+    pub(crate) fn wrong(&self) -> ConfError {
+        let (key, text) = (self.key, self.text);
+        self.place.error(format!("invalid value for {key}: {text}"))
+    }
+
+    pub(crate) fn number<T: FromStr>(&self) -> Result<T, ConfError> {
+        self.text.parse().map_err(|_| self.wrong())
+    }
+
+    pub(crate) fn flag(&self) -> Result<bool, ConfError> {
+        match self.text.to_ascii_lowercase().as_str() {
+            "yes" | "true" | "1" => Ok(true),
+            "no" | "false" | "0" => Ok(false),
+            _ => Err(self.wrong()),
+        }
+    }
+
+    fn seconds(&self) -> Result<Span, ConfError> {
+        self.number::<u32>().map(|s| Span::from_secs(s.into()))
+    }
+
+    /// A limit in the format of `--time`.
+    pub(crate) fn duration(&self) -> Result<Span, ConfError> {
+        grammar::duration(self.text).map_err(|_| self.wrong())
+    }
+
+    /// A duration in a setting of our own, exact to the second.
+    fn exact(&self) -> Result<Span, ConfError> {
+        grammar::exact(self.text).map_err(|_| self.wrong())
+    }
+
+    /// The same, or none if it is unlimited.
+    fn limit(&self) -> Result<Option<Span>, ConfError> {
+        Ok(Some(self.exact()?).filter(|d| *d != Span::UNLIMITED))
+    }
+
+    /// For how long records are kept, written as Slurm's `PurgeJobAfter` is: a number of
+    /// months, or of `hours`, `days` or `months`; `unlimited` for ever. No other units, so
+    /// that nobody who means months is given minutes and loses their records.
+    fn kept(&self) -> Result<Option<Span>, ConfError> {
+        if self.text.eq_ignore_ascii_case("unlimited") {
+            return Ok(None);
+        }
+        let digits = self.text.chars().take_while(char::is_ascii_digit).count();
+        let (number, unit) = self.text.split_at(digits);
+        let hours: i64 = match unit.to_ascii_lowercase().as_str() {
+            "hour" | "hours" => 1,
+            "day" | "days" => 24,
+            "" | "month" | "months" => 30 * 24,
+            _ => return Err(self.wrong()),
+        };
+        let kept = number.parse::<u32>().ok().filter(|&n| n > 0);
+        let kept = kept.ok_or_else(|| self.wrong())?;
+        Ok(Some(Span::from_mins(i64::from(kept) * hours * 60)))
+    }
+
+    /// A memory limit in MB; zero and `UNLIMITED` mean none.
+    pub(crate) fn memory(&self) -> Result<Option<u64>, ConfError> {
+        if self.text.eq_ignore_ascii_case("unlimited") {
+            return Ok(None);
+        }
+        Ok(Some(self.number()?).filter(|mb| *mb > 0))
+    }
+}
+
+/// What has been read so far.
+pub(crate) struct Builder {
+    pub(crate) cluster: ClusterConfig,
+    pub(crate) daemon: DaemonConfig,
+    pub(crate) notices: Vec<Notice>,
+    /// `SlurmdPort`, for nodes without a `Port`.
+    pub(crate) node_port: u16,
+    /// `PriorityType=priority/basic`, under which the weights do nothing.
+    first_come: bool,
+    /// `SlurmctldHost` lines seen; only the first controller is used.
+    controllers: u32,
+}
+
+impl Builder {
+    pub(crate) fn notice(&mut self, place: &Place, key: &str, severe: bool, text: &str) {
+        self.notices.push(Notice {
+            place: place.to_string(),
+            key: key.to_owned(),
+            text: text.to_owned(),
+            severe,
+        });
+    }
+
+    /// A setting that is not read into the configuration.
+    pub(crate) fn unused(&mut self, f: Field<'_>) {
+        if let Some((severe, text)) = settings::unused(f.key, f.text) {
+            self.notice(f.place, f.key, severe, text);
+        }
+    }
+
+    /// Sets a memory default or limit, of which only one kind may be given.
+    pub(crate) fn mem(
+        slot: &mut Option<MemReq>,
+        f: Field<'_>,
+        kind: fn(u64) -> MemReq,
+    ) -> Result<(), ConfError> {
+        let value = f.memory()?.map(kind);
+        let same = |a: MemReq, b: MemReq| std::mem::discriminant(&a) == std::mem::discriminant(&b);
+        if let (Some(old), Some(new)) = (*slot, value)
+            && !same(old, new)
+        {
+            return Err(f
+                .place
+                .error("only one of the memory per CPU, node or GPU may be set"));
+        }
+        *slot = value.or(*slot);
+        Ok(())
+    }
+
+    fn setting(&mut self, f: Field<'_>) -> Result<(), ConfError> {
+        let params = &mut self.cluster.params;
+        match f.key.to_ascii_lowercase().as_str() {
+            // Slurm keeps cluster names in lower case.
+            "clustername" => self.cluster.name = f.text.to_ascii_lowercase(),
+            "grestypes" => self.cluster.gres_types = list(f.text),
+            "slurmctldhost" | "controlmachine" => self.controller(f),
+            "controladdr" | "slurmctldaddr" => {
+                let addr = &mut self.daemon.controller_addr;
+                addr.get_or_insert_with(|| f.text.to_owned());
+            }
+            "slurmctldport" => self.daemon.controller_port = first_port(f)?,
+            "slurmdport" => self.node_port = first_port(f)?,
+            "statesavelocation" => self.daemon.state_dir = f.text.into(),
+            "slurmdspooldir" => self.daemon.spool_dir = f.text.into(),
+            "slurmctldlogfile" => self.daemon.ctld_log = Some(f.text.into()),
+            "slurmdlogfile" => {
+                self.daemon.node_log = Some(f.text.into());
+                let why = "node daemons log to standard error, which systemd keeps in its journal";
+                self.notice(f.place, f.key, false, why);
+            }
+            "slurmuser" => {
+                self.daemon.slurm_user = Some(f.text.to_owned());
+                match user::by_name(f.text)
+                    .map(|u| u.uid)
+                    .or_else(|| f.text.parse().ok())
+                {
+                    Some(uid) => params.operators = vec![uid],
+                    None => self.notice(f.place, f.key, true, "no such user on this machine"),
+                }
+            }
+            "firstjobid" => params.first_job = f.number()?,
+            "maxjobcount" => params.max_jobs = f.number()?,
+            "maxarraysize" => params.max_array = f.number()?,
+            "minjobage" => params.min_job_age = f.seconds()?,
+            "killwait" => params.kill_wait = f.seconds()?,
+            "overtimelimit" => {
+                params.over_time = if f.text.eq_ignore_ascii_case("unlimited") {
+                    Span::UNLIMITED
+                } else {
+                    Span::from_mins(f.number::<u16>()?.into())
+                }
+            }
+            "slurmdtimeout" => {
+                // With zero a silent node is waited for as long as it takes.
+                let timeout = f.seconds()?;
+                let never = timeout == Span::default();
+                params.node_timeout = if never { Span::UNLIMITED } else { timeout };
+            }
+            "returntoservice" => params.return_to_service = f.number()?,
+            "jobrequeue" => params.requeue = f.flag()?,
+            "maxbatchrequeue" => params.max_requeue = f.number()?,
+            "enforcepartlimits" => {
+                params.enforce = match f.text.to_ascii_uppercase().as_str() {
+                    "NO" => EnforceLimits::No,
+                    "ANY" => EnforceLimits::Any,
+                    "YES" | "ALL" => EnforceLimits::All,
+                    _ => return Err(f.wrong()),
+                }
+            }
+            "selecttypeparameters" => self.select(f)?,
+            "defmempercpu" => Self::mem(&mut params.def_mem, f, MemReq::PerCpu)?,
+            "defmempernode" => Self::mem(&mut params.def_mem, f, MemReq::PerNode)?,
+            "defmempergpu" => Self::mem(&mut params.def_mem, f, MemReq::PerGpu)?,
+            "maxmempercpu" => Self::mem(&mut params.max_mem, f, MemReq::PerCpu)?,
+            "maxmempernode" => Self::mem(&mut params.max_mem, f, MemReq::PerNode)?,
+            "schedulerparameters" => self.scheduler(f)?,
+            "dependencyparameters" => {
+                for option in list(f.text) {
+                    if option.eq_ignore_ascii_case("kill_invalid_depend") {
+                        self.cluster.params.kill_invalid_dep = true;
+                    } else {
+                        self.notice(f.place, &option, false, "has no effect in purr");
+                    }
+                }
+            }
+            "prioritytype" => {
+                self.first_come = f.text.eq_ignore_ascii_case("priority/basic");
+                if !self.first_come && !f.text.eq_ignore_ascii_case("priority/multifactor") {
+                    self.unused(f);
+                }
+            }
+            "priorityweightage" => params.weights.age = f.number()?,
+            "priorityweightjobsize" => params.weights.job_size = f.number()?,
+            "priorityweightpartition" => params.weights.partition = f.number()?,
+            "prioritymaxage" => params.weights.max_age = f.duration()?,
+            "priorityfavorsmall" => params.weights.favor_small = f.flag()?,
+            "prologslurmctld" => params.ctld_prolog.push(f.text.to_owned()),
+            "epilogslurmctld" => params.ctld_epilog.push(f.text.to_owned()),
+            "prolog" => params.node.prolog.push(f.text.to_owned()),
+            "epilog" => params.node.epilog.push(f.text.to_owned()),
+            "taskprolog" => params.node.task_prolog = Some(f.text.to_owned()),
+            "taskepilog" => params.node.task_epilog = Some(f.text.to_owned()),
+            "healthcheckprogram" => params.node.health_check = Some(f.text.to_owned()),
+            "healthcheckinterval" => params.node.health_every = f.seconds()?,
+            "healthchecknodestate" => {
+                if !f
+                    .text
+                    .split(',')
+                    .any(|state| state.eq_ignore_ascii_case("any"))
+                {
+                    let why = "the health check runs on every node, whatever its state";
+                    self.notice(f.place, f.key, false, why);
+                }
+            }
+            "unkillablesteptimeout" => params.node.unkillable_after = f.seconds()?,
+            "jobacctgatherfrequency" => {
+                // Either a number of seconds or a list such as "task=30,energy=0".
+                for item in list(f.text) {
+                    let (kind, secs) = item.split_once('=').unwrap_or(("task", &item));
+                    if kind.eq_ignore_ascii_case("task") {
+                        let secs: u32 = secs.parse().map_err(|_| f.wrong())?;
+                        params.node.sample_every = Span::from_secs(secs.into());
+                    }
+                }
+            }
+            _ => self.unused(f),
+        }
+        Ok(())
+    }
+
+    /// `name` or `name(address)`, once for each controller.
+    fn controller(&mut self, f: Field<'_>) {
+        self.controllers += 1;
+        if self.controllers > 1 {
+            let why = "there is no backup controller; only the first one is used";
+            self.notice(f.place, f.key, true, why);
+            return;
+        }
+        let (name, addr) = f.text.split_once('(').unwrap_or((f.text, ""));
+        name.clone_into(&mut self.daemon.controller_host);
+        let addr = addr.trim_end_matches(')');
+        if !addr.is_empty() {
+            self.daemon.controller_addr = Some(addr.to_owned());
+        }
+    }
+
+    fn select(&mut self, f: Field<'_>) -> Result<(), ConfError> {
+        let params = &mut self.cluster.params;
+        let mut ignored = Vec::new();
+        for item in list(f.text) {
+            let upper = item.to_ascii_uppercase();
+            let (unit, memory) = match upper.strip_suffix("_MEMORY") {
+                Some(unit) => (unit, true),
+                None => (upper.as_str(), false),
+            };
+            match unit {
+                "CR_CPU" => (params.select, params.select_memory) = (SelectBy::Cpu, memory),
+                "CR_CORE" => (params.select, params.select_memory) = (SelectBy::Core, memory),
+                "CR" if memory => params.select_memory = true,
+                "CR_SOCKET" => {
+                    params.select_memory = memory;
+                    ignored.push((item, true, "cores are handed out, not whole sockets"));
+                }
+                "CR_ONE_TASK_PER_CORE"
+                | "CR_CORE_DEFAULT_DIST_BLOCK"
+                | "CR_LLN"
+                | "CR_PACK_NODES" => ignored.push((item, false, "has no effect in purr")),
+                _ => return Err(f.wrong()),
+            }
+        }
+        for (item, severe, text) in ignored {
+            self.notice(f.place, &item, severe, text);
+        }
+        Ok(())
+    }
+
+    fn scheduler(&mut self, f: Field<'_>) -> Result<(), ConfError> {
+        for option in list(f.text) {
+            let (name, value) = option.split_once('=').unwrap_or((&option, ""));
+            let name = name.to_ascii_lowercase();
+            match name.as_str() {
+                "bf_max_job_test" => {
+                    let field = Field { text: value, ..f };
+                    self.cluster.params.reserve_depth = field.number()?;
+                }
+                "kill_invalid_depend" => self.cluster.params.kill_invalid_dep = true,
+                _ => {
+                    let (severe, text) = settings::scheduler_parameter(&name);
+                    self.notice(f.place, &option, severe, text);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn cgroup(&mut self, f: Field<'_>) -> Result<(), ConfError> {
+        let limits = &mut self.cluster.params.node;
+        let percent = || {
+            let value: f32 = f
+                .text
+                .trim_end_matches('%')
+                .parse()
+                .map_err(|_| f.wrong())?;
+            (value >= 0.0 && value.is_finite())
+                .then_some(value)
+                .ok_or_else(|| f.wrong())
+        };
+        match f.key.to_ascii_lowercase().as_str() {
+            "constraincores" => limits.constrain_cores = f.flag()?,
+            "constrainramspace" => limits.constrain_ram = f.flag()?,
+            "constrainswapspace" => limits.constrain_swap = f.flag()?,
+            "constraindevices" => limits.constrain_devices = f.flag()?,
+            "allowedramspace" => limits.allowed_ram_percent = percent()?,
+            "allowedswapspace" => limits.allowed_swap_percent = percent()?,
+            _ => {
+                if let Some((severe, text)) = settings::cgroup(f.key, f.text) {
+                    self.notice(f.place, f.key, severe, text);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `PeerCluster=name [Controller=host[:port]] KeyFile=path` in `purr.conf`.
+    fn peer(&mut self, line: &Line) -> Result<(), ConfError> {
+        let place = &line.place;
+        let mut peer = PeerCluster {
+            name: String::new(),
+            controller: None,
+            key_file: PathBuf::new(),
+        };
+        for (key, text) in &line.pairs {
+            let f = Field { place, key, text };
+            match key.to_ascii_lowercase().as_str() {
+                "peercluster" => peer.name = text.to_ascii_lowercase(),
+                "controller" => peer.controller = Some(host_port(text).ok_or_else(|| f.wrong())?),
+                "keyfile" => peer.key_file = text.into(),
+                _ => self.notice(place, key, true, "not a setting of a PeerCluster line"),
+            }
+        }
+        let name = &peer.name;
+        // The name becomes part of a socket's path.
+        let plain = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+        let wrong = if name.is_empty() || peer.key_file.as_os_str().is_empty() {
+            "needs a name and a KeyFile"
+        } else if name.starts_with('.') || name.len() > 40 || !name.chars().all(plain) {
+            "is not a usable cluster name"
+        } else if *name == self.cluster.name {
+            "is this cluster itself"
+        } else if self.daemon.peers.iter().any(|p| p.name == *name) {
+            "is configured twice"
+        } else {
+            self.daemon.peers.push(peer);
+            return Ok(());
+        };
+        Err(place.error(format!("PeerCluster \"{name}\" {wrong}")))
+    }
+
+    /// `Partition=name[,...]` in `purr.conf`, followed by how its jobs share what is reserved
+    /// but idle, and whether they have to belong to a scope.
+    fn sharing(&mut self, line: &Line) -> Result<(), ConfError> {
+        let place = &line.place;
+        let names = line.pairs.first().map(|(_, names)| list(names));
+        for name in names.unwrap_or_default() {
+            let mut partitions = self.cluster.partitions.iter();
+            let Some(at) = partitions.position(|p| p.name == name) else {
+                return Err(place.error(format!("there is no partition \"{name}\"")));
+            };
+            let mut sharing = self.cluster.partitions[at].sharing;
+            for (key, text) in line.pairs.iter().skip(1) {
+                let f = Field { place, key, text };
+                match key.to_ascii_lowercase().as_str() {
+                    "requirescope" => self.cluster.partitions[at].require_scope = f.flag()?,
+                    "spare" => sharing.spare = f.flag()?,
+                    "lend" => sharing.lend = f.flag()?,
+                    // In seconds, as Slurm has it.
+                    "gracetime" => sharing.grace = f.seconds().or_else(|_| f.exact())?,
+                    "idlegpuwarn" => sharing.idle_warn = f.limit()?,
+                    "idlegpuend" => sharing.idle_end = f.limit()?,
+                    _ => self.notice(place, key, true, "not a setting of a Partition line"),
+                }
+            }
+            if sharing.spare && sharing.lend {
+                let why = "cannot be Spare and Lend, since guests have nothing to lend";
+                return Err(place.error(format!("partition \"{name}\" {why}")));
+            }
+            self.cluster.partitions[at].sharing = sharing;
+        }
+        Ok(())
+    }
+
+    /// `purr.conf`: what Slurm has no setting for.
+    fn own(&mut self, f: Field<'_>) -> Result<(), ConfError> {
+        let limits = &mut self.cluster.params.node;
+        match f.key.to_ascii_lowercase().as_str() {
+            "keyfile" => self.daemon.key_file = Some(f.text.into()),
+            "keephistory" => self.cluster.params.keep_history = f.kept()?,
+            "enforceshards" => limits.enforce_shards = f.flag()?,
+            "sampleinterval" => limits.sample_every = f.seconds()?,
+            "sparebelow" => {
+                let percent = f.text.trim_end_matches('%').parse().ok();
+                limits.spare_below = percent.filter(|p| *p <= 100).ok_or_else(|| f.wrong())?;
+            }
+            "gpumeter" => limits.gpu_meter = Some(f.text.to_owned()),
+            "lendafter" => {
+                // "0" is no time here, not all of it.
+                let at_once = f.seconds().ok().filter(|s| *s == Span(0));
+                self.cluster.params.lend_after = at_once.map_or_else(|| f.exact(), Ok)?;
+            }
+            "sparemargin" => {
+                limits.spare_margin_mb = grammar::memory_mb(f.text).map_err(|_| f.wrong())?;
+            }
+            _ => self.notice(f.place, f.key, true, "not a setting of purr.conf"),
+        }
+        Ok(())
+    }
+
+    fn each(
+        &mut self,
+        lines: &[Line],
+        read: fn(&mut Self, Field<'_>) -> Result<(), ConfError>,
+    ) -> Result<(), ConfError> {
+        for line in lines {
+            for (key, text) in &line.pairs {
+                let place = &line.place;
+                if text.is_empty() {
+                    self.notice(place, key, false, "has no value and is ignored");
+                    continue;
+                }
+                read(self, Field { place, key, text })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The items of a comma separated value.
+pub(crate) fn list(text: &str) -> Vec<String> {
+    let items = text.split(',').map(str::trim);
+    items.filter(|s| !s.is_empty()).map(str::to_owned).collect()
+}
+
+/// A port, or the first of a range such as `6817-6820`.
+fn first_port(f: Field<'_>) -> Result<u16, ConfError> {
+    let first = f.text.split_once('-').map_or(f.text, |(first, _)| first);
+    Field { text: first, ..f }.number()
+}
+
+/// `host[:port]` of a controller, with the port filled in.
+fn host_port(text: &str) -> Option<String> {
+    let bracketed = text.starts_with('[');
+    let (host, port) = match text.rsplit_once(':') {
+        // A colon within brackets, or one of several without them, is part of the address.
+        Some((host, port)) if !port.contains(']') && (bracketed || !host.contains(':')) => {
+            (host, port.parse().ok().filter(|p| *p > 0)?)
+        }
+        _ => (text, CONTROLLER_PORT),
+    };
+    if bracketed || !host.contains(':') {
+        (!host.is_empty()).then(|| format!("{host}:{port}"))
+    } else {
+        host.parse::<Ipv6Addr>()
+            .ok()
+            .map(|a| format!("[{a}]:{port}"))
+    }
+}
+
+/// Reads `slurm.conf` and the files beside it.
+pub fn load(path: &Path) -> Result<Loaded, ConfError> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut source = Source::new(dir);
+    source.read(path)?;
+    let mut lines = source.take();
+    // Lines that describe nodes and partitions are read after the settings they depend on.
+    let is = |line: &Line, key: &str| {
+        line.pairs
+            .first()
+            .is_some_and(|(k, _)| k.eq_ignore_ascii_case(key))
+    };
+    let mut take = |key: &str| -> Vec<Line> {
+        let (found, rest) = std::mem::take(&mut lines)
+            .into_iter()
+            .partition(|l| is(l, key));
+        lines = rest;
+        found
+    };
+    let (node_lines, down_lines) = (take("NodeName"), take("DownNodes"));
+    let (set_lines, partition_lines) = (take("NodeSet"), take("PartitionName"));
+
+    let mut b = Builder {
+        cluster: ClusterConfig::default(),
+        daemon: DaemonConfig::default(),
+        notices: Vec::new(),
+        node_port: 6818,
+        first_come: false,
+        controllers: 0,
+    };
+    b.each(&lines, Builder::setting)?;
+    let start = Place {
+        file: path.to_owned().into(),
+        line: 0,
+    };
+    if b.cluster.name.is_empty() {
+        b.cluster.name = "cluster".into();
+        b.notice(&start, "ClusterName", false, "not set; using \"cluster\"");
+    }
+    if b.controllers == 0 {
+        b.notice(
+            &start,
+            "SlurmctldHost",
+            true,
+            "not set; using \"localhost\"",
+        );
+    }
+
+    let mut nodes = nodes::read(&mut b, &node_lines, &down_lines)?;
+    if nodes.is_empty() {
+        return Err(start.error("no node is configured"));
+    }
+    let mut beside = |name: &str| -> Result<Vec<Line>, ConfError> {
+        let file = dir.join(name);
+        if file.exists() {
+            source.read(&file)?;
+        }
+        Ok(source.take())
+    };
+    gres::apply(&mut b, &mut nodes, &beside("gres.conf")?)?;
+    b.each(&beside("cgroup.conf")?, Builder::cgroup)?;
+    let own = beside("purr.conf")?;
+    let (peers, own): (Vec<Line>, Vec<Line>) = own.into_iter().partition(|l| is(l, "PeerCluster"));
+    let (sharing, own): (Vec<Line>, Vec<Line>) = own.into_iter().partition(|l| is(l, "Partition"));
+    b.each(&own, Builder::own)?;
+    for line in &peers {
+        b.peer(line)?;
+    }
+    b.cluster.nodes = nodes.into_iter().map(|n| n.config).collect();
+    b.cluster.partitions = nodes::partitions(&mut b, &partition_lines, &set_lines)?;
+    for p in &mut b.cluster.partitions {
+        p.sharing.grace = b.cluster.params.kill_wait;
+    }
+    for line in &sharing {
+        b.sharing(line)?;
+    }
+    if b.cluster.partitions.is_empty() {
+        b.notice(
+            &start,
+            "PartitionName",
+            true,
+            "there is no partition to run jobs in",
+        );
+    }
+
+    let params = &mut b.cluster.params;
+    params.node.kill_wait = params.kill_wait;
+    params.node.over_time = params.over_time;
+    if b.first_come {
+        params.weights = purr_core::cluster::PriorityWeights::default();
+    }
+    // A line for a hundred nodes would otherwise say the same thing a hundred times.
+    let mut said = HashSet::new();
+    let fresh = |n: &Notice| said.insert((n.place.clone(), n.key.clone(), n.text.clone()));
+    b.notices.retain(fresh);
+    Ok(Loaded {
+        cluster: b.cluster,
+        daemon: b.daemon,
+        notices: b.notices,
+        files: source.files,
+    })
+}

@@ -1,0 +1,16 @@
+name: Something is missing
+description: A feature of Slurm that you need, or something that no scheduler has
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What would you like to do?
+      description: The need rather than the solution. Say how you do it today.
+    validations:
+      required: true
+  - type: textarea
+    id: where
+    attributes:
+      label: On what kind of cluster?
+      description: Nodes, GPUs, how many people, what the jobs are like

@@ -1,0 +1,14 @@
+//! Development tools built on the pure state machine and scheduler of `purr_core`.
+//!
+//! - [`world`]: a deterministic fault-injection simulator of a whole cluster.
+//! - [`fuzz`]: extreme requests of ordinary users, fed to the controller.
+//! - [`replay`]: a job history, or a synthetic workload, played under purr's scheduler
+//!   and under a model of Slurm's.
+//! - [`whatif`]: a job history played through the whole controller under other
+//!   configurations.
+
+pub mod fuzz;
+pub mod replay;
+pub mod rng;
+pub mod whatif;
+pub mod world;

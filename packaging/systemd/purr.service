@@ -1,0 +1,36 @@
+# Controller and node daemon of a single machine, as root.
+[Unit]
+Description=purr workload manager
+Documentation=https://github.com/BeeGass/purr/tree/main/docs
+After=network-online.target remote-fs.target
+Wants=network-online.target
+# Two schedulers that both believe they own the machine would oversubscribe it.
+Conflicts=slurmctld.service slurmd.service
+
+[Service]
+Type=notify
+ExecStart=purr daemon
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=1
+
+# Jobs must survive a restart of the daemon: only the daemon itself is stopped, and its
+# cgroup tree is left alone.
+KillMode=process
+Delegate=yes
+DelegateSubgroup=daemon
+
+RuntimeDirectory=purr
+RuntimeDirectoryMode=0755
+# The sockets stay across a restart, for commands to wait at them, and go with a stop, or they
+# would hide the daemon of a user who runs one of their own.
+RuntimeDirectoryPreserve=restart
+LimitNOFILE=524288
+LimitMEMLOCK=infinity
+LimitSTACK=infinity
+TasksMax=infinity
+# The daemon must not be the victim when jobs exhaust the machine.
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target

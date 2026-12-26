@@ -1,0 +1,132 @@
+#!/bin/bash
+# PID 1 of the throwaway test VM. Prepares the system, runs /in/<script> as
+# root, relays its output and exit status to the host, then powers off.
+#
+# With VM_SYSTEMD=1 it hands over to systemd, which starts it again as a service
+# once everything else is up.
+set -Eeuo pipefail
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root USER=root LOGNAME=root SHELL=/bin/bash TERM=dumb LANG=C.UTF-8
+export PURR_VM=1
+
+# 9p share used to report back to the host.
+ctl=/.vmctl
+
+# Power off without an init system. The sysrq request is asynchronous and PID 1
+# must not exit, so wait for it; if it never happens the host timeout fires.
+halt_vm() {
+    sync
+    echo o >/proc/sysrq-trigger
+    while :; do sleep 60; done
+}
+
+die() {
+    echo "vm-init: $*" >/dev/console
+    halt_vm
+}
+# Any unexpected failure ends the run without an exit status, which the host
+# reports as a harness failure.
+trap 'die "failed at line $LINENO: $BASH_COMMAND"' ERR
+
+prepare() {
+    mount -t proc -o nosuid,nodev,noexec proc /proc
+    mount -t sysfs -o nosuid,nodev,noexec sysfs /sys
+    mount -t cgroup2 -o nosuid,nodev,noexec,nsdelegate,memory_recursiveprot cgroup2 /sys/fs/cgroup
+    # The kernel has already mounted devtmpfs on /dev.
+    mkdir -p /dev/pts /dev/shm
+    mount -t devpts -o nosuid,noexec,gid=5,mode=620,ptmxmode=666 devpts /dev/pts
+    mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs /dev/shm
+    mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs /tmp
+    mount -t tmpfs -o nosuid,nodev,mode=755 tmpfs /run
+    mount -t bpf -o nosuid,nodev,noexec,mode=700 bpf /sys/fs/bpf
+    ln -sfn /proc/self/fd /dev/fd
+    ln -sfn /proc/self/fd/0 /dev/stdin
+    ln -sfn /proc/self/fd/1 /dev/stdout
+    ln -sfn /proc/self/fd/2 /dev/stderr
+
+    echo purr-vm >/proc/sys/kernel/hostname
+    echo purr-vm >/etc/hostname
+    printf '%s\n' '127.0.0.1 localhost purr-vm' '::1 localhost ip6-localhost ip6-loopback' \
+        >/etc/hosts
+    ip link set lo up
+
+    modprobe -a 9p 9pnet_virtio
+    local p9=trans=virtio,version=9p2000.L,msize=524288
+    # /out and the control share are uncached, so whatever the guest has written is
+    # already on the host if the guest later panics or hangs.
+    mount -t 9p -o "$p9" vmctl "$ctl"
+    mount -t 9p -o "$p9,cache=loose,ro" vmin /in
+    mount -t 9p -o "$p9" vmout /out
+}
+
+hand_over() {
+    local units=/run/systemd/system
+    mkdir -p "$units/vm.target.wants"
+    printf '%s\n' '[Unit]' 'Description=Test VM' \
+        'Requires=multi-user.target' 'After=multi-user.target' >"$units/vm.target"
+    printf '%s\n' '[Unit]' 'Description=Test script' 'After=multi-user.target' \
+        '[Service]' 'Type=exec' "Environment=VM_SCRIPT=$VM_SCRIPT" 'ExecStart=/init' \
+        >"$units/vm-script.service"
+    ln -s ../vm-script.service "$units/vm.target.wants/"
+    exec /usr/lib/systemd/systemd --unit=vm.target
+}
+
+if (($$ == 1)); then
+    prepare
+    [[ ${VM_SYSTEMD:-0} != 1 ]] || hand_over
+fi
+
+[[ -n ${VM_SCRIPT:-} ]] || die "no script on the kernel command line"
+script=/in/$(base64 -d <<<"$VM_SCRIPT")
+unset VM_SCRIPT
+
+# The script writes into pipes, so /dev/stderr can be reopened without
+# truncating anything (by unprivileged users too, hence the mode), and a cat per
+# pipe copies them to the host.
+mkfifo -m 666 /run/vm.stdout /run/vm.stderr
+cat </run/vm.stdout >"$ctl/stdout" &
+out_pid=$!
+cat </run/vm.stderr >"$ctl/stderr" &
+err_pid=$!
+
+cmd=("$script")
+[[ -x $script ]] || cmd=(/bin/bash "$script")
+cd /in
+status=0
+setsid --wait "${cmd[@]}" </dev/null >/run/vm.stdout 2>/run/vm.stderr || status=$?
+
+# Stop whatever the script left running, so that the pipes reach end of file.
+running() {
+    local stat
+    { read -r stat <"/proc/$1/stat"; } 2>/dev/null && [[ ${stat##*) } != Z* ]]
+}
+sweep() {
+    local dir pid
+    for dir in /proc/[0-9]*; do
+        pid=${dir#/proc/}
+        [[ $pid == 1 || $pid == "$$" || $pid == "$out_pid" || $pid == "$err_pid" ]] ||
+            kill -KILL "$pid" 2>/dev/null || true
+    done
+}
+for ((i = 0; i < 100; i++)); do
+    sweep
+    running "$out_pid" || running "$err_pid" || break
+    sleep 0.1
+done
+
+drained=true
+if running "$out_pid" || running "$err_pid"; then
+    drained=false
+    kill -KILL "$out_pid" "$err_pid" 2>/dev/null || true
+fi
+wait "$out_pid" || drained=false
+wait "$err_pid" || drained=false
+if [[ $drained == false ]] && ((status == 0)); then
+    echo "vm: not all output reached the host (size limit reached?)" >"$ctl/note"
+    status=125
+fi
+
+printf '%s\n' "$status" >"$ctl/status.tmp"
+mv "$ctl/status.tmp" "$ctl/status"
+halt_vm

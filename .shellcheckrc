@@ -1,0 +1,6 @@
+# Variables cross files here: a script sets what the library that it sources reads, and the other way round.
+disable=SC2034,SC2154
+# `local x=$(...)` is fine where a failure shows in the value.
+disable=SC2155
+source-path=SCRIPTDIR
+external-sources=true

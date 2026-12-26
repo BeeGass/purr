@@ -1,0 +1,13 @@
+scenario	metric	system	round	jobs_per_s	total_s
+sbatch_submit	sbatch_parallel_total_held	purr	1	7687.518	0.130081
+sbatch_submit	sbatch_parallel_total_live	purr	1	4858.307	0.205833
+sbatch_submit	sbatch_parallel_total_held	purr	2	7495.184	0.133419
+sbatch_submit	sbatch_parallel_total_live	purr	2	4888.804	0.204549
+sbatch_submit	sbatch_parallel_total_held	tuned	1	3025.554	0.330518
+sbatch_submit	sbatch_parallel_total_live	tuned	1	3037.28	0.329242
+sbatch_submit	sbatch_parallel_total_held	tuned	2	2958.597	0.337998
+sbatch_submit	sbatch_parallel_total_live	tuned	2	3095.784	0.32302
+sbatch_submit	sbatch_parallel_total_held	slurm	1	3158.839	0.316572
+sbatch_submit	sbatch_parallel_total_live	slurm	1	3199.201	0.312578
+sbatch_submit	sbatch_parallel_total_held	slurm	2	2906.977	0.344
+sbatch_submit	sbatch_parallel_total_live	slurm	2	2959.175	0.337932

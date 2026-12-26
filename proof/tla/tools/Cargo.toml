@@ -1,0 +1,26 @@
+# Writes traces of the real controller for Trace.tla. Kept out of the workspace:
+# it is a proof tool, built only by ../check.sh.
+[package]
+name = "purr-tracegen"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+purr-core = { path = "../../../crates/core" }
+
+[workspace]
+
+[lints.clippy]
+all = { level = "warn", priority = -2 }
+pedantic = { level = "warn", priority = -2 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+cast_possible_truncation = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+
+# The traces are small; this keeps a dev build quick enough.
+[profile.dev]
+opt-level = 1

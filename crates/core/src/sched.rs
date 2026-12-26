@@ -1,0 +1,675 @@
+//! The scheduler: which job starts where, and when the others can expect to.
+//!
+//! The whole policy is one rule, applied to the queue in priority order:
+//!
+//! > Start the job if it fits from now until its time limit without touching anything
+//! > planned for a job ahead of it. Otherwise plan it at its earliest possible start.
+//!
+//! After `reserve_depth` plans, later jobs may still start now but are not planned.
+//!
+//! Three things make this cheap without changing the outcome:
+//!
+//! - During a pass free resources only shrink. A shape that could not start stays unable
+//!   to start, and so does every shape that is at least as hard to place.
+//! - A pass is a fold over the queue. Unless something was freed, a new job behind everyone
+//!   else continues the last pass, with the result it would have had if it had been queued
+//!   when that pass began. Plans made earlier in the pass keep their nodes.
+//! - Passes run only when an event could change the outcome. Time passing cannot.
+
+mod explain;
+mod guests;
+mod locality;
+mod node;
+mod openings;
+mod pass;
+mod place;
+mod queue;
+mod request;
+mod shape;
+mod skyline;
+mod sweep;
+mod tops;
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+pub use explain::{Change, Explanation, Lookups};
+pub use locality::Spot;
+pub use skyline::Skyline;
+
+use crate::bits::BitSet;
+use crate::cluster::{NodeConfig, PartitionConfig, SelectBy};
+use crate::ids::{GresIdx, JobId, NodeIdx, PartIdx};
+use crate::job::{Alloc, Reason};
+use crate::reserve::Period;
+use crate::spec::Resources;
+use crate::time::{Span, Time};
+use guests::Guests;
+use node::{Node, View};
+use openings::Openings;
+use queue::{Entry, Queue, Rank};
+use request::Template;
+use shape::Shape;
+use tops::Tops;
+
+/// The shortest time there is.
+const INSTANT: Span = Span(1);
+
+/// The shortest time limit.
+pub(crate) const SHORTEST: Span = Span::from_secs(1);
+
+/// Comparing shapes only pays if trying one means looking at more nodes than this.
+const COMPARE_ABOVE: usize = 8;
+
+/// Why a request was turned away at submission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Impossible {
+    /// No set of nodes in the partition could ever satisfy it.
+    Nodes(String),
+    /// No node in the partition has this much memory.
+    Memory(String),
+    /// Unknown or contradictory generic resources.
+    Gres(String),
+    /// A node in `--nodelist` or `--exclude` does not exist or is outside the partition.
+    NodeName(String),
+    /// No node in the cluster has the features that `--constraint` asks for.
+    Feature(String),
+    /// There is no such reservation, or it has none of the nodes.
+    Reservation(String),
+}
+
+/// A decision to start a job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Start {
+    /// The job.
+    pub job: JobId,
+    /// The partition it starts in.
+    pub part: PartIdx,
+    /// What it gets.
+    pub alloc: Alloc,
+}
+
+/// Something about a waiting job that changed in a pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    /// The job.
+    pub job: JobId,
+    /// Why it waits.
+    pub reason: Reason,
+}
+
+/// Counters for `sdiag`.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Stats {
+    /// Passes that started from the head of the queue.
+    pub full_passes: u64,
+    /// Passes that continued the previous one.
+    pub continued: u64,
+    /// Queue entries looked at.
+    pub examined: u64,
+    /// Queue entries settled by a remembered failure.
+    pub remembered: u64,
+    /// Jobs started.
+    pub started: u64,
+    /// Plans made.
+    pub planned: u64,
+}
+
+/// A partition as the scheduler sees it.
+#[derive(Clone, Debug)]
+struct Part {
+    nodes: Vec<NodeIdx>,
+    starts: bool,
+    down_reason: Reason,
+    cfg: PartitionConfig,
+}
+
+/// A job that holds resources.
+#[derive(Clone, Debug)]
+struct Held {
+    until: Time,
+    nodes: Vec<(NodeIdx, BitSet, Vec<u32>)>,
+    throttle: Option<JobId>,
+}
+
+/// State of the current pass, kept so that the next one can continue it.
+#[derive(Clone, Debug, Default)]
+struct Pass {
+    /// False if resources were freed or the queue changed before `next`.
+    valid: bool,
+    /// Next queue position to look at.
+    next: usize,
+    /// Distinguishes this pass in `failed_in` and `timeless_in`.
+    number: u32,
+    /// Plans made.
+    plans: u32,
+    /// Shapes that could not start, for comparison.
+    failed: Vec<u32>,
+    /// Planned starts.
+    starts: Vec<(JobId, Time)>,
+    /// Partitions that already have a job waiting for resources.
+    blocked_parts: BTreeSet<PartIdx>,
+}
+
+/// A reservation, as far as it decides what starts where.
+#[derive(Clone, Debug)]
+pub struct Holder {
+    /// Its name.
+    pub name: String,
+    /// When.
+    pub period: Period,
+    /// The nodes that are kept, in order.
+    pub nodes: Arc<[NodeIdx]>,
+    /// They are to be worked on, and not to be used.
+    pub maintenance: bool,
+}
+
+/// The scheduler. All of it can be rebuilt from the cluster state.
+#[derive(Clone, Debug, Default)]
+pub struct Scheduler {
+    nodes: Vec<Node>,
+    parts: Vec<Option<Part>>,
+    select_memory: bool,
+    reserve_depth: u32,
+    shapes: Vec<Shape>,
+    shape_ids: HashMap<Shape, u32>,
+    /// What requests seen before come to; working it out looks at every node.
+    templates: HashMap<Resources, Vec<Template>>,
+    /// Every list of candidate nodes in use, to share them.
+    lists: HashSet<Arc<[NodeIdx]>>,
+    /// Nodes that would do for a request on several nodes if they were empty, as shapes name
+    /// them. If they are there, nobody has to look for others.
+    examples: Vec<Vec<NodeIdx>>,
+    /// The most hardware threads in a core of any node.
+    threads_most: u32,
+    /// What the nodes have free at most, as long as the pass is valid.
+    tops: Tops,
+    /// Until when the nodes are there, as long as the pass is valid. Not kept up if all of them
+    /// are and always will be.
+    openings: Openings,
+    /// Pass in which a shape last failed to start.
+    failed_in: Vec<u32>,
+    /// Pass in which no time at all was found for a shape. There is none later in the pass, since
+    /// nothing becomes free meanwhile.
+    timeless_in: Vec<u32>,
+    /// What [`Self::absence`] last said about each shape, in which state of the nodes and when.
+    absent_in: Vec<(u64, Time, Option<Reason>)>,
+    /// Counts what may change those answers.
+    nodes_state: u64,
+    /// The nodes that are out of service, in order.
+    away: Vec<NodeIdx>,
+    queue: Queue,
+    /// Queue ranks of each queued job, one for each of its partitions.
+    ranks: HashMap<JobId, Vec<Rank>>,
+    held: HashMap<JobId, Held>,
+    by_end: BTreeSet<(Time, JobId)>,
+    /// Running tasks and the limit, for arrays with a limit.
+    throttles: HashMap<JobId, (u32, u32)>,
+    pass: Pass,
+    guests: Guests,
+    /// The reservations, which nodes and shapes name by position.
+    holders: Vec<Holder>,
+    stats: Stats,
+    /// Scratch space for window minima.
+    low: Vec<u32>,
+    /// Compare shapes only if they have more candidate nodes than this.
+    compare_above: usize,
+    /// How far a job may exceed its limit; part of how long it is expected to hold things.
+    grace: Span,
+    /// How long guests may take to leave.
+    patience: Span,
+    /// Look at every job afresh instead of remembering failures. Used by tests.
+    plain: bool,
+    /// How much may still be looked at before others get their turn; any amount if none.
+    budget: Option<usize>,
+}
+
+/// A node as given to [`Scheduler::new`].
+#[derive(Clone, Debug)]
+pub struct NodeInput {
+    /// Configuration; `None` for a node that is no longer configured.
+    pub cfg: Option<Arc<NodeConfig>>,
+    /// Groups of cores that share a last-level cache.
+    pub caches: Vec<BitSet>,
+    /// In service and responding.
+    pub usable: bool,
+}
+
+impl Scheduler {
+    /// A scheduler for the given nodes and partitions with nothing running or queued.
+    /// Positions in `nodes` and `parts` are node and partition indices.
+    pub fn new(
+        nodes: &[NodeInput],
+        parts: &[Option<(PartitionConfig, Vec<NodeIdx>)>],
+        select: SelectBy,
+        select_memory: bool,
+        reserve_depth: u32,
+        gres: &dyn Fn(&str) -> Option<GresIdx>,
+        now: Time,
+    ) -> Self {
+        let absent = NodeConfig::simple("", 0, 1, 0);
+        let nodes: Vec<Node> = nodes
+            .iter()
+            .map(|n| {
+                let cfg = n.cfg.as_deref().unwrap_or(&absent);
+                let mut node = Node::new(cfg, select, &n.caches, gres, now);
+                node.usable = n.usable && n.cfg.is_some();
+                node
+            })
+            .collect();
+        let parts = parts
+            .iter()
+            .map(|p| {
+                p.as_ref().map(|(cfg, nodes)| Part {
+                    nodes: nodes.clone(),
+                    starts: cfg.state.starts(),
+                    down_reason: if cfg.state == crate::cluster::PartitionState::Inactive {
+                        Reason::PartitionInactive
+                    } else {
+                        Reason::PartitionDown
+                    },
+                    cfg: cfg.clone(),
+                })
+            })
+            .collect();
+        let threads_most = nodes.iter().map(|n| n.threads).max().unwrap_or(1).max(1);
+        let away = (0..nodes.len()).filter(|i| nodes[*i].is_away());
+        Self {
+            away: away.map(|i| NodeIdx(i as u32)).collect(),
+            nodes,
+            threads_most,
+            parts,
+            select_memory,
+            reserve_depth: reserve_depth.max(1),
+            compare_above: COMPARE_ABOVE,
+            nodes_state: 1,
+            pass: Pass {
+                number: 1,
+                ..Pass::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    /// How long a job may run past its limit (`OverTimeLimit`). Set before anything is
+    /// queued.
+    pub fn set_grace(&mut self, grace: Span) {
+        self.grace = grace;
+    }
+
+    /// How long guests that were told to leave may take for it.
+    pub fn set_patience(&mut self, patience: Span) {
+        self.patience = patience;
+    }
+
+    /// See [`Self::set_patience`].
+    pub const fn patience(&self) -> Span {
+        self.patience
+    }
+
+    /// Keeps nodes for reservations. Set before anything is queued. When one of them begins or
+    /// ends, a new scheduler is needed.
+    pub fn set_reservations(&mut self, all: Vec<Holder>) {
+        for (i, holder) in all.iter().enumerate() {
+            for node in &*holder.nodes {
+                if let Some(n) = self.nodes.get_mut(node.idx()) {
+                    n.kept.push((i as u16, holder.period));
+                }
+            }
+        }
+        self.holders = all;
+    }
+
+    /// The reservations that keep nodes now or later.
+    pub fn reservations(&self) -> &[Holder] {
+        &self.holders
+    }
+
+    /// Stops remembering failures, so that every job is looked at afresh.
+    #[doc(hidden)]
+    pub fn set_plain(&mut self, plain: bool) {
+        self.plain = plain;
+    }
+
+    /// Counters since the scheduler was created.
+    pub const fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    /// Jobs waiting in the queue, counting a job once for each of its partitions.
+    pub fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Planned starts from the latest pass, in queue order.
+    pub fn planned(&self) -> &[(JobId, Time)] {
+        &self.pass.starts
+    }
+
+    /// True if [`Self::run`] could decide something new.
+    pub fn is_stale(&self) -> bool {
+        !self.pass.valid || self.pass.next < self.queue.slots() || self.guests.is_stale()
+    }
+
+    // --- queue ----------------------------------------------------------------------
+
+    /// Adds an eligible job. `throttle` names its array and how many tasks may run at once.
+    /// Partitions in which the job can no longer run are skipped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue(
+        &mut self,
+        job: JobId,
+        priority: u32,
+        parts: &[PartIdx],
+        res: &Resources,
+        limit: Span,
+        one_client: bool,
+        throttle: Option<(JobId, u32)>,
+        gres: &dyn Fn(&str) -> Option<GresIdx>,
+        node_name: &dyn Fn(&str) -> Option<NodeIdx>,
+    ) {
+        if let Some((array, max)) = throttle {
+            self.throttles.entry(array).or_insert((0, max)).1 = max;
+        }
+        let mut ranks = Vec::with_capacity(parts.len());
+        for part in parts {
+            self.learn(*part, res, one_client, gres, node_name);
+            let Ok(shape) = self.shape(*part, res, limit, one_client, gres, node_name) else {
+                continue;
+            };
+            let tier = self.parts[part.idx()]
+                .as_ref()
+                .map_or(1, |p| p.cfg.priority_tier);
+            let shape = self.intern(shape);
+            let rank = Rank::new(tier, priority, job);
+            let entry = Entry::new(rank, job, shape, throttle.map(|t| t.0));
+            if self.is_spare(*part) {
+                self.guests.enqueue(entry);
+                continue;
+            }
+            let at = self.queue.insert(entry);
+            if at < self.pass.next {
+                self.pass.valid = false;
+            }
+            ranks.push(rank);
+        }
+        self.ranks.insert(job, ranks);
+    }
+
+    /// True if the jobs of a partition are guests.
+    fn is_spare(&self, part: PartIdx) -> bool {
+        let part = self.parts.get(part.idx()).and_then(Option::as_ref);
+        part.is_some_and(|p| p.cfg.sharing.spare)
+    }
+
+    /// When and where a job would start if it were queued now, and how many hardware threads
+    /// it would get. For a guest nobody can tell, unless there is room for it now.
+    #[allow(clippy::too_many_arguments)]
+    pub fn estimate(
+        &mut self,
+        part: PartIdx,
+        res: &Resources,
+        limit: Span,
+        one_client: bool,
+        gres: &dyn Fn(&str) -> Option<GresIdx>,
+        node_name: &dyn Fn(&str) -> Option<NodeIdx>,
+        now: Time,
+    ) -> Option<(Time, Vec<NodeIdx>, u32)> {
+        let shape = self
+            .shape(part, res, limit, one_client, gres, node_name)
+            .ok()
+            .filter(|s| s.blocked.is_none())?;
+        let (at, places) = if self.is_spare(part) {
+            (now, self.place(&shape, View::Guest(now))?)
+        } else {
+            self.earliest(&shape, now)?
+        };
+        let cpus = places
+            .iter()
+            .map(|(n, d)| d.amount[node::CORES] * self.nodes[n.idx()].threads)
+            .sum();
+        Some((at, places.into_iter().map(|p| p.0).collect(), cpus))
+    }
+
+    /// True if a job is in the queue.
+    pub fn is_queued(&self, job: JobId) -> bool {
+        self.ranks.contains_key(&job) || self.guests.is_queued(job) || self.is_arriving(job)
+    }
+
+    /// Why a queued job waits. If it could run in several partitions that is said of the one in
+    /// which the least is missing. None if no pass has come to it yet.
+    pub fn reason(&self, job: JobId) -> Option<Reason> {
+        let ranks = self.ranks.get(&job).map_or(&[][..], Vec::as_slice);
+        let owner = ranks.iter().flat_map(|r| self.queue.reasons(*r));
+        let guest = self.guests.ranks(job).iter();
+        let guest = guest.flat_map(|r| self.guests.queue().reasons(*r));
+        owner.chain(guest).min_by_key(|r| r.distance())
+    }
+
+    /// Removes a job from the queue. Returns false if it was not queued.
+    pub fn dequeue(&mut self, job: JobId) -> bool {
+        if self.turn_back(job) {
+            return true;
+        }
+        self.guests.dequeue(job);
+        let Some(ranks) = self.ranks.remove(&job) else {
+            return false;
+        };
+        for rank in ranks {
+            let Some(slot) = self.queue.remove(rank).filter(|s| *s < self.pass.next) else {
+                continue;
+            };
+            let planned = self.pass.starts.iter().any(|(j, _)| *j == job);
+            // Its plan is void, which may let others start. Or it was the first to wait for
+            // resources, which another one is now.
+            if planned || self.queue.get(slot).reason == Reason::Resources {
+                self.pass.valid = false;
+            }
+        }
+        true
+    }
+
+    /// Changes how many tasks of an array may run at once.
+    pub fn set_throttle(&mut self, array: JobId, max: u32) {
+        if let Some(t) = self.throttles.get_mut(&array) {
+            t.1 = max;
+            self.pass.valid = false;
+        }
+    }
+
+    // --- running jobs ---------------------------------------------------------------
+
+    /// Records that a job holds resources, while rebuilding after a restart. The caller has
+    /// made sure that the node still has everything that its jobs hold.
+    pub fn hold(
+        &mut self,
+        job: JobId,
+        alloc: &Alloc,
+        now: Time,
+        until: Time,
+        throttle: Option<(JobId, u32)>,
+    ) {
+        if alloc.guest {
+            self.hold_guest(job, alloc, throttle);
+            return self.set_end(job, now, until);
+        }
+        let mut nodes = Vec::with_capacity(alloc.nodes.len());
+        for a in &alloc.nodes {
+            let Some(n) = self.nodes.get_mut(a.node.idx()) else {
+                continue;
+            };
+            let amount = n.amount_of(a);
+            n.start(&a.cores, now, until, &amount);
+            nodes.push((a.node, a.cores.clone(), amount));
+        }
+        self.track(job, nodes, until, throttle);
+    }
+
+    /// Lets guests use what a running job holds but does not use.
+    pub fn lend(&mut self, job: JobId) {
+        for (n, cores, _) in self.held.get(&job).iter().flat_map(|h| &h.nodes) {
+            self.nodes[n.idx()].lend(cores);
+        }
+    }
+
+    fn track(
+        &mut self,
+        job: JobId,
+        nodes: Vec<(NodeIdx, BitSet, Vec<u32>)>,
+        until: Time,
+        throttle: Option<(JobId, u32)>,
+    ) {
+        if let Some((array, max)) = throttle {
+            self.throttles.entry(array).or_insert((0, max)).0 += 1;
+        }
+        self.by_end.insert((until, job));
+        self.held.insert(
+            job,
+            Held {
+                until,
+                nodes,
+                throttle: throttle.map(|t| t.0),
+            },
+        );
+    }
+
+    /// Returns what a job holds on one node.
+    pub fn free_node(&mut self, job: JobId, node: NodeIdx, now: Time) {
+        if self.free_guest(job, node) {
+            return;
+        }
+        let Some(held) = self.held.get_mut(&job) else {
+            return;
+        };
+        if let Some(i) = held.nodes.iter().position(|(n, ..)| *n == node) {
+            let (n, cores, amount) = held.nodes.swap_remove(i);
+            self.nodes[n.idx()].end(&cores, now, held.until, &amount);
+            self.pass.valid = false;
+        }
+        if held.nodes.is_empty() {
+            let (until, throttle) = (held.until, held.throttle);
+            self.held.remove(&job);
+            self.by_end.remove(&(until, job));
+            if let Some(t) = throttle.and_then(|a| self.throttles.get_mut(&a)) {
+                t.0 = t.0.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Changes when a running job is expected to end. For guests it only matters whether that
+    /// is at once.
+    pub fn set_end(&mut self, job: JobId, now: Time, until: Time) {
+        let Some(held) = self.held.get_mut(&job) else {
+            if until <= now + INSTANT {
+                self.guest_leaves(job);
+            }
+            return;
+        };
+        let old = held.until;
+        if old == until {
+            return;
+        }
+        for (n, _, amount) in &held.nodes {
+            let base = &mut self.nodes[n.idx()].base;
+            if until > old {
+                base.take(old.max(now), until, amount);
+            } else {
+                base.give(until.max(now), old, amount);
+            }
+        }
+        held.until = until;
+        self.by_end.remove(&(old, job));
+        self.by_end.insert((until, job));
+        self.pass.valid = false;
+    }
+
+    // --- nodes ----------------------------------------------------------------------
+
+    /// Marks a node as in or out of service.
+    pub fn set_usable(&mut self, node: NodeIdx, usable: bool) {
+        self.change_service(node, |n| n.usable = usable);
+    }
+
+    /// Says that a node which is out of service will be back any moment. Nothing starts there
+    /// until then, but jobs are told that they wait for it as for a busy one.
+    pub fn set_expected(&mut self, node: NodeIdx, expected: bool) {
+        self.change_service(node, |n| n.expected = expected);
+    }
+
+    fn change_service(&mut self, node: NodeIdx, change: impl Fn(&mut Node)) {
+        let Some(n) = self.nodes.get_mut(node.idx()) else {
+            return;
+        };
+        let before = (n.usable, n.expected);
+        change(n);
+        if before == (n.usable, n.expected) {
+            return;
+        }
+        self.pass.valid = false;
+        self.nodes_state += 1;
+        match (n.is_away(), self.away.binary_search(&node)) {
+            (true, Err(at)) => self.away.insert(at, node),
+            (false, Ok(at)) => _ = self.away.remove(at),
+            _ => {}
+        }
+    }
+
+    /// The nodes on which nothing can start because they are down, drained, not answering or no
+    /// longer configured, in order.
+    pub fn out_of_service(&self) -> &[NodeIdx] {
+        &self.away
+    }
+
+    /// True if no node is out of service or kept for anybody.
+    fn all_there(&self) -> bool {
+        self.away.is_empty() && self.holders.is_empty()
+    }
+
+    /// The nodes that each job could use which waits because too many of them are out of service
+    /// or kept for others, in order and once for each partition where that is so. Many of the
+    /// lists are the same one.
+    pub fn reaches(&self) -> Vec<(JobId, Arc<[NodeIdx]>)> {
+        if self.all_there() {
+            return Vec::new();
+        }
+        let queues = [&self.queue, self.guests.queue()];
+        let waiting = queues.into_iter().flat_map(Queue::iter);
+        let waiting = waiting.filter(|e| e.reason.is_for_absent_nodes());
+        let reach = |e: &Entry| (e.job, self.shapes[e.shape as usize].reach());
+        waiting.map(reach).collect()
+    }
+
+    /// Sets which cores of a node share a last-level cache. Only new placements are affected.
+    pub fn set_caches(&mut self, node: NodeIdx, caches: Vec<BitSet>) {
+        if let Some(n) = self.nodes.get_mut(node.idx()) {
+            n.set_caches(caches);
+        }
+    }
+
+    /// Sets where the devices of a node sit, by position. Only new placements are affected.
+    pub fn set_spots(&mut self, node: NodeIdx, spots: Vec<Spot>) {
+        if let Some(n) = self.nodes.get_mut(node.idx()) {
+            n.set_spots(spots);
+        }
+    }
+
+    /// Says which devices of a node are slowed down. Others are preferred.
+    pub fn set_slowed(&mut self, node: NodeIdx, slowed: Vec<bool>) {
+        if let Some(n) = self.nodes.get_mut(node.idx()) {
+            n.set_slowed(slowed);
+        }
+    }
+
+    /// True if a waiting job is planned to use the node.
+    pub fn is_planned(&self, node: NodeIdx) -> bool {
+        self.nodes.get(node.idx()).is_some_and(Node::has_plan)
+    }
+
+    /// Free cores, free memory in MB, and the free units of every other dimension.
+    pub fn free_now(&self, node: NodeIdx) -> Option<&[u32]> {
+        self.nodes.get(node.idx()).map(|n| n.base.current())
+    }
+}
+
+#[cfg(test)]
+mod tests;

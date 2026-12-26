@@ -1,0 +1,99 @@
+//! `--throwaway`: the tasks of the job on this node see its working directory through a view
+//! that keeps what is written there in memory, and drops it with the job.
+
+use std::ffi::OsString;
+use std::io;
+use std::os::unix::ffi::OsStringExt as _;
+use std::path::{Path, PathBuf};
+
+use purr_sys::spawn::Identity;
+use purr_sys::view::{self, Step, View};
+
+/// Makes the view of `cwd`, in which what is written takes at most `bytes` of memory, with its
+/// layers on `scratch`; `owner` if the daemon is root.
+pub(super) fn make(
+    cwd: &str,
+    scratch: &Path,
+    bytes: u64,
+    owner: Option<&Identity>,
+) -> io::Result<View> {
+    let cannot = |why: String| io::Error::other(format!("no throwaway view of {cwd}: {why}"));
+    match std::fs::create_dir(scratch) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(cannot(e.to_string())),
+        _ => {}
+    }
+    let name = super::step::c_string(cwd)?;
+    let made = view::make(&name, scratch, bytes, owner).map_err(|(step, e)| {
+        let denied = e.kind() == io::ErrorKind::PermissionDenied;
+        let why = match step {
+            // Only asked for without root. Ubuntu forbids it to most programs.
+            Step::Namespaces if denied => "user namespaces are not allowed to this program \
+                (kernel.apparmor_restrict_unprivileged_userns); a daemon run by root needs none"
+                .to_owned(),
+            Step::Namespaces => format!("cannot make the namespaces: {}", super::reason(&e)),
+            Step::Scratch => format!("cannot mount the memory for it: {}", super::reason(&e)),
+            Step::Directory => format!("cannot enter it: {}", super::reason(&e)),
+            Step::Overlay => format!("cannot mount an overlay on it: {}", super::reason(&e)),
+        };
+        cannot(why)
+    })?;
+    if made.dir == Path::new("/") {
+        return Err(cannot("it is the whole machine".to_owned()));
+    }
+    // An overlay shows only the directory's own filesystem: what is mounted below would be
+    // empty in the view.
+    let mounts = std::fs::read("/proc/self/mountinfo")?;
+    if let Some(point) = mounted_below(&mounts, &made.dir) {
+        let point = point.display();
+        return Err(cannot(format!("{point} is mounted below it")));
+    }
+    Ok(made)
+}
+
+/// The first filesystem mounted below `dir`, as `/proc/self/mountinfo` lists them.
+fn mounted_below(mountinfo: &[u8], dir: &Path) -> Option<PathBuf> {
+    mountinfo
+        .split(|&b| b == b'\n')
+        .filter_map(|line| line.split(|&b| b == b' ').nth(4))
+        .map(|point| PathBuf::from(OsString::from_vec(unescape(point))))
+        .find(|point| point != dir && point.starts_with(dir))
+}
+
+/// Undoes the octal escapes with which the kernel writes blanks and backslashes.
+fn unescape(field: &[u8]) -> Vec<u8> {
+    let octal = |digits: &[u8]| u8::from_str_radix(std::str::from_utf8(digits).ok()?, 8).ok();
+    let mut out = Vec::with_capacity(field.len());
+    let mut rest = field;
+    while let Some((&first, tail)) = rest.split_first() {
+        if let Some(byte) = tail.get(..3).and_then(octal).filter(|_| first == b'\\') {
+            out.push(byte);
+            rest = &tail[3..];
+        } else {
+            out.push(first);
+            rest = tail;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filesystems_below_a_directory_are_found() {
+        let list = b"21 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+            22 21 0:5 / /home/alice rw shared:1 - tmpfs tmpfs rw\n\
+            23 21 0:6 / /home/alice/bench rw - tmpfs tmpfs rw\n\
+            24 21 0:7 / /home/alice/work\\040space/data\\134x rw - nfs s:/d rw\n";
+        let below = |dir: &str| mounted_below(list, Path::new(dir));
+        assert_eq!(below("/home/alice/benc"), None, "not by its spelling");
+        assert_eq!(below("/home/alice/bench"), None, "the directory itself");
+        assert_eq!(
+            below("/home/alice/work space"),
+            Some("/home/alice/work space/data\\x".into())
+        );
+        assert_eq!(below("/home/alice"), Some("/home/alice/bench".into()));
+        assert_eq!(below("/srv"), None);
+    }
+}

@@ -1,0 +1,22 @@
+# The title of a pull request becomes the message of its commit on main.
+name: Title
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  title:
+    runs-on: ubuntu-slim
+    steps:
+      - name: It follows Conventional Commits, see CONTRIBUTING.md
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          types='feat|fix|docs|style|refactor|perf|test|chore|ci|build|revert'
+          if [[ ! $TITLE =~ ^($types)(\([a-z0-9./-]+\))?!?:\ .+ ]]; then
+            echo "::error::'$TITLE' should be like 'fix(node): rest while a slow client reads'"
+            exit 1
+          fi

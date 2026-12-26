@@ -1,0 +1,462 @@
+//! What this machine looks like.
+//!
+//! The controller hands out cores by position. A position is one core of `Topology::cores`,
+//! and nothing is assumed about how the kernel numbers CPUs: sockets, SMT, caches and which
+//! CPUs may be used all come from the kernel.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use purr_core::bits::BitSet;
+use purr_core::cluster::SelectBy;
+use purr_core::msg::{FoundGpu, Hardware};
+use purr_core::time::Time;
+use serde::{Deserialize, Serialize};
+
+use crate::gpu::Slice;
+use crate::meter::{self, Described};
+
+/// How long the meter may take to say what the drivers know.
+const DESCRIBE: Duration = Duration::from_secs(10);
+
+/// The cores of a node in the order of their positions.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Topology {
+    pub(crate) sockets: u16,
+    pub(crate) cores_per_socket: u16,
+    pub(crate) threads: u16,
+    /// The CPU numbers of each core.
+    pub(crate) cores: Vec<Vec<usize>>,
+    /// Groups of positions that share a last-level cache.
+    pub(crate) caches: Vec<BitSet>,
+}
+
+/// Reads a small file of the kernel.
+pub(crate) fn text(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(text.trim().to_owned())
+}
+
+/// Parses a CPU list such as `0-3,8,10-11`.
+fn cpu_list(list: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for range in list.split(',') {
+        let (first, last) = range.split_once('-').unwrap_or((range, range));
+        if let (Ok(first), Ok(last)) = (first.trim().parse(), last.trim().parse::<usize>()) {
+            // The kernel does not build for more, so a longer range is nonsense.
+            out.extend((first..=last).take(1 << 16));
+        }
+    }
+    out
+}
+
+/// The last-level cache of a CPU, as the list of CPUs that share it.
+fn last_cache(cpu: &Path) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
+    for index in std::fs::read_dir(cpu.join("cache")).ok()?.flatten() {
+        let dir = index.path();
+        let Some(level) = text(&dir.join("level")).and_then(|l| l.parse().ok()) else {
+            continue;
+        };
+        if text(&dir.join("type")).is_some_and(|t| t == "Instruction") {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(b, _)| level > *b)
+            && let Some(shared) = text(&dir.join("shared_cpu_list"))
+        {
+            best = Some((level, shared));
+        }
+    }
+    best.map(|(_, shared)| shared)
+}
+
+/// Reads the topology from a mounted sysfs, restricted to the CPUs in `allowed` (all online
+/// ones if it is empty).
+pub(crate) fn topology(sys: &Path, allowed: &[usize]) -> Topology {
+    let cpus = sys.join("devices/system/cpu");
+    let online = text(&cpus.join("online")).map_or_else(|| allowed.to_vec(), |l| cpu_list(&l));
+    let usable = online
+        .into_iter()
+        .filter(|c| allowed.is_empty() || allowed.contains(c));
+    // Cores by (socket, first CPU of the core).
+    let mut cores: BTreeMap<(i64, usize), Vec<usize>> = BTreeMap::new();
+    for cpu in usable {
+        let dir = cpus.join(format!("cpu{cpu}")).join("topology");
+        let socket = text(&dir.join("physical_package_id")).and_then(|t| t.parse().ok());
+        // Some machines report -1 for "there is only one".
+        let socket = socket.unwrap_or(0).max(0);
+        let siblings = text(&dir.join("thread_siblings_list"))
+            .or_else(|| text(&dir.join("core_cpus_list")))
+            .map(|l| cpu_list(&l));
+        let first = siblings.and_then(|s| s.into_iter().min()).unwrap_or(cpu);
+        cores.entry((socket, first)).or_default().push(cpu);
+    }
+
+    let mut per_socket: BTreeMap<i64, (usize, usize)> = BTreeMap::new();
+    for ((socket, _), threads) in &cores {
+        let entry = per_socket.entry(*socket).or_default();
+        entry.0 += 1;
+        entry.1 += threads.len();
+    }
+    let threads = cores.values().map(Vec::len).max().unwrap_or(1);
+    let even_threads = cores.values().all(|c| c.len() == threads);
+    let (list, threads): (Vec<Vec<usize>>, usize) = if even_threads {
+        (cores.into_values().collect(), threads)
+    } else {
+        // Cores of different sizes, or siblings that may not be used: there is no number of
+        // threads per core to report, so every CPU is handed out by itself.
+        (cores.into_values().flatten().map(|c| vec![c]).collect(), 1)
+    };
+    // Sockets are only reported if they are all alike; their product must be what there is.
+    let sizes: Vec<usize> = per_socket
+        .values()
+        .map(|&(n, cpus)| if even_threads { n } else { cpus })
+        .collect();
+    let even = sizes.windows(2).all(|w| w[0] == w[1]);
+    let sockets = if even { sizes.len().max(1) } else { 1 };
+    let mut found = Topology {
+        sockets: sockets as u16,
+        cores_per_socket: (list.len() / sockets) as u16,
+        threads: threads as u16,
+        caches: Vec::new(),
+        cores: list,
+    };
+
+    let mut caches: BTreeMap<String, BitSet> = BTreeMap::new();
+    for (position, core) in found.cores.iter().enumerate() {
+        let shared = core
+            .first()
+            .and_then(|c| last_cache(&cpus.join(format!("cpu{c}"))));
+        if let Some(shared) = shared {
+            caches.entry(shared).or_default().insert(position);
+        }
+    }
+    found.caches = caches.into_values().collect();
+    // In the order of the cores they hold, not of their spelling.
+    found.caches.sort_by_key(|group| group.iter().next());
+    found
+}
+
+impl Topology {
+    /// The CPUs behind the positions an allocation holds, which stand for `cpus` CPUs.
+    pub(crate) fn cpus_of(&self, held: &BitSet, cpus: u32, select: SelectBy) -> Vec<usize> {
+        let per = (cpus as usize / held.len().max(1)).max(1);
+        // The configuration may hand out fewer threads per core than there are: then one
+        // position is one CPU, and they are taken from different cores first.
+        let across = select == SelectBy::Core && per == 1;
+        let order: Vec<usize> = if across {
+            (0..usize::from(self.threads))
+                .flat_map(|t| self.cores.iter().filter_map(move |c| c.get(t).copied()))
+                .collect()
+        } else {
+            self.cores.iter().flatten().copied().collect()
+        };
+        let mut out: Vec<usize> = held
+            .iter()
+            .flat_map(|p| order.iter().skip(p.saturating_mul(per)).take(per))
+            .copied()
+            .collect();
+        out.sort_unstable();
+        out
+    }
+}
+
+/// GPU device files found under `dev`, in the order of their numbers.
+pub(crate) fn gpus_in(dev: &Path, sys: &Path) -> Vec<PathBuf> {
+    let numbered = |dir: &Path, prefix: &str| {
+        let mut found: Vec<(u32, String)> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter_map(|name| Some((name.strip_prefix(prefix)?.parse().ok()?, name)))
+            .collect();
+        found.sort_unstable();
+        found
+    };
+    let nvidia = numbered(dev, "nvidia");
+    if !nvidia.is_empty() {
+        return nvidia.into_iter().map(|(_, n)| dev.join(n)).collect();
+    }
+    let drm = sys.join("class/drm");
+    numbered(&drm, "renderD")
+        .into_iter()
+        // AMD's vendor number; other render nodes are displays, not accelerators.
+        .filter(|(_, n)| text(&drm.join(n).join("device/vendor")).is_some_and(|v| v == "0x1002"))
+        .map(|(_, n)| dev.join("dri").join(n))
+        .collect()
+}
+
+/// The device files of the GPUs, in the order in which the configuration numbers them.
+pub fn gpus() -> Vec<PathBuf> {
+    gpus_in(Path::new("/dev"), Path::new("/sys"))
+}
+
+/// The PCI address that the kernel gives the device whose directory in sysfs this is.
+pub(crate) fn pci_of(device: &Path) -> Option<String> {
+    let uevent = std::fs::read_to_string(device.join("uevent")).ok()?;
+    let line = uevent
+        .lines()
+        .find_map(|l| l.strip_prefix("PCI_SLOT_NAME="));
+    line.map(ToOwned::to_owned)
+}
+
+/// `dddd:bb:dd.f` in hexadecimal digits, as the kernel names PCI devices.
+fn is_pci_address(name: &str) -> bool {
+    let parts: Vec<&str> = name.split([':', '.']).collect();
+    let digits = |p: &&str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_hexdigit());
+    parts.len() == 4 && parts.iter().all(digits)
+}
+
+/// Where a PCI device sits, as sysfs has it.
+#[derive(Debug, Default)]
+struct Place {
+    /// The bridges that lead to it, from the root port on, and itself.
+    bridges: Vec<String>,
+    /// Its NUMA node, where the machine numbers them.
+    node: Option<u32>,
+    /// The CPUs next to it.
+    cpus: Vec<usize>,
+}
+
+fn place(sys: &Path, address: &str) -> Place {
+    // It becomes part of a path, so it has to be an address and nothing else.
+    if !is_pci_address(address) {
+        return Place::default();
+    }
+    let device = sys.join("bus/pci/devices").join(address);
+    let real = std::fs::canonicalize(&device).unwrap_or_default();
+    let names = real.iter().filter_map(|c| c.to_str());
+    Place {
+        bridges: names
+            .filter(|c| is_pci_address(c))
+            .map(ToOwned::to_owned)
+            .collect(),
+        // -1, which is no number here, says that there are no nodes.
+        node: text(&device.join("numa_node")).and_then(|n| n.parse().ok()),
+        cpus: text(&device.join("local_cpulist")).map_or_else(Vec::new, |l| cpu_list(&l)),
+    }
+}
+
+/// How close two GPUs are, as [`FoundGpu::links`] counts it.
+fn closeness(a: &Place, b: &Place, nvlinks: u8) -> u8 {
+    if nvlinks > 0 {
+        nvlinks.saturating_add(2)
+    } else if !a.bridges.is_empty() && a.bridges.first() == b.bridges.first() {
+        2
+    } else {
+        match (a.node, b.node) {
+            (Some(a), Some(b)) => u8::from(a == b),
+            // Without numbers for the nodes, the CPUs next to each say as much.
+            _ => u8::from(!a.cpus.is_empty() && a.cpus == b.cpus),
+        }
+    }
+}
+
+/// The GPUs with these device files: what the drivers said about them, and where sysfs says
+/// they are. A card that MIG has divided gives its place to its slices.
+fn found_in(
+    sys: &Path,
+    files: &[PathBuf],
+    described: &[Described],
+    topology: &Topology,
+) -> (Vec<FoundGpu>, Vec<Slice>) {
+    let about = |file: &Path| described.iter().find(|d| d.file == file).cloned();
+    // Each GPU as the node hands it out, with the file of its card and what that is.
+    let mut all: Vec<(Described, &PathBuf, Described)> = Vec::new();
+    let mut slices = Vec::new();
+    for file in files {
+        let card = about(file).unwrap_or_default();
+        let before = all.len();
+        for slice in described {
+            let Some(of) = slice.slice.as_ref().filter(|of| of.card == *file) else {
+                continue;
+            };
+            slices.push(Slice {
+                file: slice.file.clone(),
+                card: file.clone(),
+                instance: of.instance.clone(),
+                uuid: of.uuid.clone(),
+            });
+            all.push((slice.clone(), file, card.clone()));
+        }
+        if all.len() == before {
+            let gpu = Described {
+                file: file.clone(),
+                ..card.clone()
+            };
+            all.push((gpu, file, card));
+        }
+    }
+    let places: Vec<Place> = all
+        .iter()
+        .map(|(_, file, card)| {
+            // A render node is found in sysfs even if nobody describes it.
+            let address = Some(card.pci.clone()).filter(|a| !a.is_empty());
+            let address = address
+                .or_else(|| pci_of(&sys.join("class/drm").join(file.file_name()?).join("device")));
+            place(sys, &address.unwrap_or_default())
+        })
+        .collect();
+    let found = |(i, (gpu, _, card)): (usize, &(Described, &PathBuf, Described))| {
+        let next_to = |cpus: &[usize]| cpus.iter().any(|c| places[i].cpus.contains(c));
+        let cores = topology.cores.iter().enumerate();
+        // Slices of one card are as close as a card is to itself.
+        let link = |(j, (_, other, _)): (usize, &(Described, &PathBuf, Described))| {
+            let nvlinks = card.nvlinks.iter().find(|(peer, _)| peer == *other);
+            if i == j {
+                return 0;
+            }
+            closeness(&places[i], &places[j], nvlinks.map_or(0, |(_, n)| *n))
+        };
+        FoundGpu {
+            file: gpu.file.to_string_lossy().into_owned(),
+            model: gpu.model.clone(),
+            mem_mb: gpu.mem_mb,
+            cores: cores
+                .filter(|(_, cpus)| next_to(cpus))
+                .map(|(position, _)| position)
+                .collect(),
+            links: all.iter().enumerate().map(link).collect(),
+        }
+    };
+    (all.iter().enumerate().map(found).collect(), slices)
+}
+
+/// The GPUs of this machine and where they sit, for a node whose cores are `topology`; in the
+/// links of each, its own entry is 0. Slices of divided cards are among them and listed once
+/// more with their files. What only the drivers know comes from one call of the meter,
+/// `program` if the site has one of its own. Without GPU device files nothing is started.
+pub(crate) fn found_gpus(
+    topology: &Topology,
+    program: Option<&str>,
+) -> (Vec<FoundGpu>, Vec<Slice>) {
+    let files = gpus();
+    if files.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let described = meter::describe(program, DESCRIBE);
+    found_in(Path::new("/sys"), &files, &described, topology)
+}
+
+/// The lines of `gres.conf` for these slices, as `slurmd -G` prints them.
+fn gres_lines(gpus: &[FoundGpu], slices: &[Slice]) -> String {
+    let line = |slice: &Slice| {
+        let gpu = gpus.iter().find(|g| Path::new(&g.file) == slice.file)?;
+        let files = [&slice.card, &slice.instance, &slice.file].map(|f| f.display().to_string());
+        let files = files.join(",");
+        let model = if gpu.model.is_empty() {
+            String::new()
+        } else {
+            format!(" Type={}", gpu.model)
+        };
+        Some(format!("Name=gpu{model} MultipleFiles={files}\n"))
+    };
+    slices.iter().filter_map(line).collect()
+}
+
+/// The lines of `gres.conf` for the slices of this machine's divided GPUs; empty without any.
+pub fn slice_lines() -> String {
+    let (gpus, slices) = found_gpus(&own_topology(), None);
+    gres_lines(&gpus, &slices)
+}
+
+/// The name of the processors, from the text of `/proc/cpuinfo`. Where it has none, as on
+/// most ARM machines, the numbers that identify their design.
+fn cpu_model(cpuinfo: &str) -> Option<String> {
+    let value = |key: &str| {
+        let lines = cpuinfo.lines().filter_map(|l| l.split_once(':'));
+        let mut found = lines.filter(|(k, v)| k.trim() == key && !v.trim().is_empty());
+        found.next().map(|(_, v)| v.trim().to_owned())
+    };
+    // x86 and old ARM, MIPS, POWER and RISC-V.
+    let named = ["model name", "cpu model", "cpu", "uarch"];
+    named.into_iter().find_map(value).or_else(|| {
+        let implementer = value("CPU implementer")?;
+        let part = value("CPU part")?;
+        Some(format!("ARM implementer {implementer} part {part}"))
+    })
+}
+
+/// The version of the kernel module that drives a GPU, if it says: the first of `gpus` that
+/// does. NVIDIA's is the version of the whole driver; the modules of the kernel itself have
+/// none.
+pub(crate) fn gpu_driver(sys: &Path, gpus: &[FoundGpu]) -> String {
+    let version = |gpu: &FoundGpu| {
+        let name = Path::new(&gpu.file).file_name()?.to_str()?;
+        let module = if name.starts_with("nvidia") {
+            sys.join("module/nvidia")
+        } else {
+            sys.join("class/drm")
+                .join(name)
+                .join("device/driver/module")
+        };
+        text(&module.join("version")).filter(|v| !v.is_empty())
+    };
+    gpus.iter().find_map(version).unwrap_or_default()
+}
+
+/// A number of kB from `/proc/meminfo`, in MB.
+pub(crate) fn meminfo(key: &str) -> u64 {
+    let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    text.lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
+        .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
+        .map_or(0, |kb| kb / 1024)
+}
+
+/// The memory limit of the cgroups this process is in, which binds a container.
+fn cgroup_limit(mount: &Path, own: &str) -> Option<u64> {
+    let path = own.lines().find_map(|l| l.strip_prefix("0::/"))?;
+    Path::new(path)
+        .ancestors()
+        .filter_map(|p| text(&mount.join(p).join("memory.max"))?.parse::<u64>().ok())
+        .min()
+        .map(|bytes| bytes >> 20)
+}
+
+fn boot_time() -> Time {
+    let stat = std::fs::read_to_string("/proc/stat").unwrap_or_default();
+    let secs = stat.lines().find_map(|l| l.strip_prefix("btime "));
+    Time::from_secs(secs.and_then(|s| s.trim().parse().ok()).unwrap_or(0))
+}
+
+/// Describes the machine for a node whose cores are `topology`.
+pub(crate) fn describe(topology: &Topology) -> Hardware {
+    let system = rustix::system::uname();
+    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let limit = cgroup_limit(Path::new("/sys/fs/cgroup"), &own);
+    let total = meminfo("MemTotal");
+    let tmp = rustix::fs::statvfs("/tmp").map_or(0, |s| (s.f_blocks * s.f_frsize) >> 20);
+    Hardware {
+        sockets: topology.sockets,
+        cores_per_socket: topology.cores_per_socket,
+        threads_per_core: topology.threads,
+        mem_mb: limit.map_or(total, |l| l.min(total)),
+        tmp_mb: tmp,
+        caches: topology.caches.clone(),
+        // A daemon fills these with `found_gpus`; commands must not start the meter.
+        gpus: Vec::new(),
+        os: system.release().to_string_lossy().into_owned(),
+        arch: system.machine().to_string_lossy().into_owned(),
+        cpu: cpu_model(&std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default())
+            .unwrap_or_else(|| system.machine().to_string_lossy().into_owned()),
+        gpu_driver: String::new(),
+        booted: boot_time(),
+        enforcement: purr_core::msg::Enforcement::default(),
+    }
+}
+
+/// The topology of the CPUs this process may use.
+pub(crate) fn own_topology() -> Topology {
+    topology(Path::new("/sys"), &purr_sys::process::affinity())
+}
+
+/// What this machine looks like. What can be enforced is only known to a running daemon.
+pub fn detect() -> Hardware {
+    describe(&own_topology())
+}
+
+#[cfg(test)]
+mod tests;
