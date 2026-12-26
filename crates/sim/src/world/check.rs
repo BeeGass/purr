@@ -208,9 +208,10 @@ impl World<'_> {
             Some((core, job.filter(|j| j.run() == run)?))
         };
         // Whoever the controller does not know, or is not there to say anything about, may be
-        // anything.
-        let is_lending = |run| known(run).is_none_or(|(core, job)| lends(core, job));
-        let leaves = |run| known(run).is_none_or(|(_, job)| job.ending.is_some());
+        // anything. So may a run that it has given up with its node, which goes on there.
+        let stray = |run| self.facts.strays.contains(&run);
+        let is_lending = |run| stray(run) || known(run).is_none_or(|(core, job)| lends(core, job));
+        let leaves = |run| stray(run) || known(run).is_none_or(|(_, job)| job.ending.is_some());
         for node in &self.nodes {
             if let Err(e) = node.check(is_lending, leaves) {
                 return self.fail(e);
