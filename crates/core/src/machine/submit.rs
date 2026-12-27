@@ -40,6 +40,40 @@ fn limit_in(spec: &JobSpec, part: &PartitionConfig) -> Span {
     limit.max(SHORTEST)
 }
 
+/// `10 days`, `36 hours` or `90 minutes`: in the largest unit that it is a multiple of.
+fn in_words(time: Span) -> String {
+    let minutes = time.0 / 60_000;
+    let (n, unit) = match minutes {
+        m if m % 1440 == 0 => (m / 1440, "day"),
+        m if m % 60 == 0 => (m / 60, "hour"),
+        m => (m, "minute"),
+    };
+    let s = if n == 1 { "" } else { "s" };
+    format!("{n} {unit}{s}")
+}
+
+/// What a limit of a partition has against a job, if that is why the job is blocked there.
+fn over(part: &PartitionConfig, limit: Span, blocked: Reason) -> Option<ApiError> {
+    let name = &part.name;
+    let (code, detail) = match blocked {
+        Reason::PartitionTimeLimit => {
+            let (asked, most) = (in_words(limit), in_words(part.max_time));
+            let detail = format!("{asked} requested, partition {name} allows {most}");
+            (ErrorCode::TimeLimit, detail)
+        }
+        Reason::PartitionNodeLimit => {
+            let detail = format!("partition {name} does not allow as many nodes, or as few");
+            (ErrorCode::NodeCount, detail)
+        }
+        Reason::MaxMemPerLimit => {
+            let detail = format!("partition {name} does not allow as much memory");
+            (ErrorCode::Memory, detail)
+        }
+        _ => return None,
+    };
+    Some(ApiError::new(code, detail))
+}
+
 /// `weight * part / whole`, with the fraction kept between zero and one.
 fn share(weight: u32, part: i64, whole: i64) -> i64 {
     let whole = whole.max(1);
@@ -48,9 +82,26 @@ fn share(weight: u32, part: i64, whole: i64) -> i64 {
 }
 
 impl Core {
+    /// Why a job must be refused, or would wait for ever because it is over the limits of every
+    /// partition that it asks for. Unless `EnforcePartLimits` is set the latter is accepted, as
+    /// in Slurm: the limits may be changed.
+    pub fn never_starts(&self, who: &Caller, mut spec: JobSpec) -> Option<ApiError> {
+        spec.scope = spec.scope.or_else(|| who.scope.clone());
+        self.admit_within(EnforceLimits::Any, who, &spec).err()
+    }
+
     /// Finds the partitions a job could run in and its time limit, or why it must be refused.
     pub(super) fn admit(
         &self,
+        who: &Caller,
+        spec: &JobSpec,
+    ) -> Result<(Vec<PartIdx>, Span), ApiError> {
+        self.admit_within(self.cfg.params.enforce, who, spec)
+    }
+
+    fn admit_within(
+        &self,
+        enforce: EnforceLimits,
         who: &Caller,
         spec: &JobSpec,
     ) -> Result<(Vec<PartIdx>, Span), ApiError> {
@@ -111,22 +162,17 @@ impl Core {
         }
 
         // Partition limits are policy: by default the job may wait for them to change.
-        let broken: Vec<ErrorCode> = good
-            .iter()
-            .filter_map(|(_, _, blocked)| match blocked {
-                Some(Reason::PartitionTimeLimit) => Some(ErrorCode::TimeLimit),
-                Some(Reason::PartitionNodeLimit) => Some(ErrorCode::NodeCount),
-                Some(Reason::MaxMemPerLimit) => Some(ErrorCode::Memory),
-                _ => None,
-            })
-            .collect();
-        let reject = match self.cfg.params.enforce {
+        let broken = |(idx, limit, blocked): &(PartIdx, Span, Option<Reason>)| {
+            over(self.part_config(*idx)?, *limit, (*blocked)?)
+        };
+        let mut broken: Vec<ApiError> = good.iter().filter_map(broken).collect();
+        let reject = match enforce {
             EnforceLimits::No => false,
             EnforceLimits::Any => !broken.is_empty() && broken.len() == good.len(),
             EnforceLimits::All => !broken.is_empty(),
         };
         if reject {
-            return Err(self.with_remedies(who, spec, broken[0].into()));
+            return Err(self.with_remedies(who, spec, broken.swap_remove(0)));
         }
         match (good.first(), why_not) {
             (Some((_, limit, _)), _) => Ok((good.iter().map(|g| g.0).collect(), *limit)),

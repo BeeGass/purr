@@ -181,6 +181,7 @@ fn controller() {
             script: Some(b"#!/bin/sh\ntrue\n".to_vec()),
             env: b"A=1\0".to_vec(),
             test: false,
+            strict: false,
         });
     }
     for _ in 0..JOBS {
@@ -205,6 +206,7 @@ fn controller() {
                 script: Some(b"#!/bin/sh\ntrue\n".to_vec()),
                 env: b"A=1\0".to_vec(),
                 test: false,
+                strict: false,
             });
         } else {
             client.send(&ClientMsg::Query(Query::Ping));

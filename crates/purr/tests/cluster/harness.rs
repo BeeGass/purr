@@ -238,7 +238,7 @@ impl Cluster {
     pub(crate) fn started(self) -> Self {
         let c = self.launched();
         c.wait("all nodes are there", |c| {
-            let idle = c.run("sinfo", &["-h", "-N", "-o", "%T"]).out;
+            let idle = c.run("sinfo", &["-h", "-N", "-p", "main", "-o", "%T"]).out;
             idle.lines().filter(|l| *l == "idle").count() == c.nodes.len()
         });
         c

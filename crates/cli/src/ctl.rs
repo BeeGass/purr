@@ -200,13 +200,14 @@ impl Controller {
         self.reply(&ClientMsg::Request(request))
     }
 
-    /// Submits a job, or only checks it.
+    /// Submits a job, or only checks it. If it is `strict`, one that could never start because of
+    /// the limits of its partitions is refused, and not left waiting as Slurm does.
     pub fn submit(
         &mut self,
         spec: JobSpec,
         script: Option<Vec<u8>>,
         env: Vec<u8>,
-        test: bool,
+        (test, strict): (bool, bool),
     ) -> Result<Reply, CtlError> {
         let spec = Box::new(spec);
         self.reply(&ClientMsg::Submit {
@@ -214,6 +215,7 @@ impl Controller {
             script,
             env,
             test,
+            strict,
         })
     }
 

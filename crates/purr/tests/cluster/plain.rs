@@ -2,7 +2,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 
-use crate::harness::{Cluster, Said, can_run};
+use crate::harness::{Cluster, Plan, Said, can_run};
 
 /// What a small job asks for.
 const SMALL: [&str; 6] = ["--cpus", "1", "--mem", "50M", "--time", "5m"];
@@ -25,6 +25,35 @@ fn batch(c: &Cluster, rest: &[&str]) -> u32 {
 
 fn about(c: &Cluster, command: &str, job: u32) -> Said {
     c.run("purr", &[command, &job.to_string()])
+}
+
+#[test]
+fn what_could_never_start_is_refused() {
+    if !can_run() {
+        return;
+    }
+    let c = Cluster::new(Plan {
+        conf: "PartitionName=short Nodes=ALL MaxTime=4\n".into(),
+        ..Plan::default()
+    });
+    let true_in_short = ["-p", "short", "--", "true"];
+    for (command, what) in [
+        ("run", "Unable to allocate resources"),
+        ("batch", "Batch job submission failed"),
+    ] {
+        let said = c.run("purr", &start(command, &true_in_short));
+        let expected = format!(
+            "purr {command}: error: {what}: Requested time limit is invalid (missing or \
+             exceeds some limit)\n\
+             purr {command}: error: 5 minutes requested, partition short allows 4 minutes\n"
+        );
+        assert_eq!((said.code, said.err), (1, expected));
+    }
+    // Slurm lets it wait for a longer limit, and so does what is called as in Slurm.
+    let job = c.sbatch(&["-p", "short", "-t", "5"], "true");
+    c.wait_state(job, &["PENDING"]);
+    let waits = c.run("squeue", &["-h", "-o", "%i %r"]).ok();
+    assert_eq!(waits, format!("{job} PartitionTimeLimit\n"));
 }
 
 #[test]

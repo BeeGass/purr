@@ -76,11 +76,13 @@ pub(crate) fn try_submit(
     env: &[u8],
     test: bool,
 ) -> Result<Reply, Failure> {
+    // The commands that Slurm does not have need not do as Slurm does.
+    let strict = matches!(cmd, Cmd::Run | Cmd::Batch | Cmd::AgentRun);
     let mut attempt = 0;
     loop {
         attempt += 1;
         let script = script.map(<[u8]>::to_vec);
-        match ctl.submit(spec.clone(), script, env.to_vec(), test)? {
+        match ctl.submit(spec.clone(), script, env.to_vec(), (test, strict))? {
             Reply::Refused(e) if e.code == ErrorCode::TooManyJobs && attempt < ATTEMPTS => {
                 cmd.complain(e.code.text());
                 std::thread::sleep(Duration::from_secs(attempt));

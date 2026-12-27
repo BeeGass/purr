@@ -143,6 +143,34 @@ fn hopeless_requests_are_refused_at_once() {
 }
 
 #[test]
+fn whoever_asks_is_told_that_a_job_could_never_start() {
+    let mut cfg = config(1);
+    cfg.partitions[0].max_time = Span::from_mins(90);
+    let long = PartitionConfig::simple("long", vec!["n0".into()]);
+    cfg.partitions.push(PartitionConfig {
+        default: false,
+        ..long
+    });
+    let mut w = World::with(cfg);
+    let hours = |hours: i64, partitions: &[&str]| JobSpec {
+        limit: Some(Span::from_mins(60 * hours)),
+        partitions: partitions.iter().map(|&p| p.into()).collect(),
+        ..batch(1)
+    };
+    // As in Slurm it is queued, since the limit may be raised.
+    let id = w.submit(hours(48, &[]));
+    assert_eq!(w.state(id).1, Reason::PartitionTimeLimit);
+    let never = |spec| w.core.never_starts(&cred(USER).into(), spec);
+    let why = never(hours(48, &[])).unwrap();
+    assert_eq!(why.code, ErrorCode::TimeLimit);
+    let detail = "2 days requested, partition main allows 90 minutes";
+    assert_eq!(why.detail.as_deref(), Some(detail));
+    assert_eq!(never(hours(1, &[])), None);
+    assert_eq!(never(hours(48, &["main", "long"])), None, "one will do");
+    assert_eq!(never(batch(33)).unwrap().code, ErrorCode::NodeConfig);
+}
+
+#[test]
 fn a_down_partition_takes_jobs_but_does_not_start_them() {
     let mut w = World::new();
     let set = |state| Request::UpdatePartition {

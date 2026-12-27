@@ -51,6 +51,7 @@ impl Client {
             script: Some(b"#!/bin/sh\n# a typical small wrapper\nexec true\n".to_vec()),
             env: env.to_vec(),
             test: false,
+            strict: false,
         };
         match self.ask(&message) {
             ServerMsg::Reply(Reply::Submitted { job, .. }) => job,

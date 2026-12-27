@@ -298,6 +298,7 @@ impl Client {
             script,
             env: b"A=1\0".to_vec(),
             test: false,
+            strict: false,
         });
         self.reply()
     }

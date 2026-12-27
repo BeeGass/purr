@@ -225,10 +225,15 @@ impl Server {
                 script,
                 env,
                 test,
+                strict,
             } => {
                 if caller.cred.uid == u32::MAX || caller.cred.gid == u32::MAX {
                     let answer = refused(ErrorCode::WrongUser, "this cluster has no such user");
                     return self.owe(id, &answer, answers);
+                }
+                let never = |spec: &JobSpec| self.core.never_starts(&caller, spec.clone());
+                if let Some(why) = strict.then(|| never(&spec)).flatten() {
+                    return self.owe(id, &ServerMsg::Reply(Reply::Refused(why)), answers);
                 }
                 match self.prepare(&caller, spec, script, env, test) {
                     Ok(spec) => {

@@ -117,6 +117,7 @@ fn after_a_refused_entry_nothing_is_carried_out() {
         script: Some(b"#!/bin/sh\n".to_vec()),
         env: Vec::new(),
         test: false,
+        strict: false,
     });
     late.conn
         .queue(&ClientMsg::Query(Query::Jobs(JobFilter::default())));

@@ -71,6 +71,8 @@ pub enum ClientMsg {
         env: Vec<u8>,
         /// Check only.
         test: bool,
+        /// Refuse a job that could never start because it is over the limits of its partitions.
+        strict: bool,
     },
     /// Anything else that changes something. `Submit` and `TestSubmit` are not accepted here.
     Request(Request),

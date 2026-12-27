@@ -63,9 +63,10 @@ A job always says what it needs. There are no defaults, and no number without a 
 | `--after 12,15` | Once these jobs have succeeded. It is cancelled if one of them does not |
 | `--name`, `--partition`, `--clusters` | What to call it, and where to run it |
 
-A request that is too small ends the job, one that is too large keeps it waiting. [`purr fit`](#purr-fit)
-shows what earlier jobs really used. Whoever wants more than this, such as arrays or several nodes,
-takes `sbatch` and `srun`: they work on the same jobs.
+A request that is too small ends the job, and one that is too large keeps it waiting. One for more than
+any machine has, or than the partition allows, is refused at once. [`purr fit`](#purr-fit) shows what
+earlier jobs really used. Whoever wants more than this, such as arrays or several nodes, takes `sbatch`
+and `srun`: they work on the same jobs.
 
 ## purr queue
 

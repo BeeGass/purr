@@ -75,6 +75,7 @@ fn what_a_refused_submission_stored_is_written_out() {
         script: Some(vec![b'#'; 1 << 20]),
         env: Vec::new(),
         test: false,
+        strict: false,
     });
     assert!(matches!(client.reply(), Reply::Refused(_)));
     until("the script has left memory for the log", || {
@@ -176,6 +177,7 @@ fn answers_come_in_the_order_of_the_questions() {
             script: script.clone(),
             env: Vec::new(),
             test: false,
+            strict: false,
         });
         client
             .conn

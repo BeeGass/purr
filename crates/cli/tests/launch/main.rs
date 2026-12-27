@@ -274,6 +274,7 @@ impl Scripted {
             script,
             env,
             test,
+            ..
         } = self.receive()
         else {
             panic!("expected a submission");

@@ -36,6 +36,7 @@ fn a_deeply_nested_request_does_not_bring_the_controller_down() {
             script: Some(Vec::new()),
             env: Vec::new(),
             test: false,
+            strict: false,
         },
         &mut plain,
     );
@@ -106,6 +107,7 @@ fn submit(client: &mut Client, spec: JobSpec, env: &[u8]) -> Reply {
         script,
         env: env.to_vec(),
         test: false,
+        strict: false,
     });
     client.reply()
 }
