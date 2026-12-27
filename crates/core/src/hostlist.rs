@@ -37,43 +37,43 @@ pub fn expand(list: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// `3` or `08-11`: the first number, the last one, and how many digits they have at least.
+fn range(text: &str) -> Option<(u64, u64, usize)> {
+    let (first, last) = text.split_once('-').unwrap_or((text, text));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(first) || !digits(last) {
+        return None;
+    }
+    let (from, to): (u64, u64) = (first.parse().ok()?, last.parse().ok()?);
+    (from <= to && to - from < MAX_NAMES as u64).then_some((from, to, first.len()))
+}
+
+/// Adds the names that one item stands for. Several bracket groups multiply.
 fn expand_one(item: &str, out: &mut Vec<String>) -> Option<()> {
-    let Some(open) = item.find('[') else {
-        if item.contains(']') {
+    let mut names = vec![String::new()];
+    let mut rest = item;
+    while let Some((head, tail)) = rest.split_once('[') {
+        let (body, tail) = tail.split_once(']')?;
+        let ranges = body.split(',').map(range).collect::<Option<Vec<_>>>()?;
+        let count: u64 = ranges.iter().map(|(from, to, _)| to - from + 1).sum();
+        if head.contains(']') || count.saturating_mul(names.len() as u64) > MAX_NAMES as u64 {
             return None;
         }
-        out.push(item.to_owned());
-        return Some(());
-    };
-    let close = open + item[open..].find(']')?;
-    let (head, body) = (&item[..open], &item[open + 1..close]);
-    // Several bracket groups multiply; expand the rest for each number.
-    let mut tails = Vec::new();
-    if close + 1 == item.len() {
-        tails.push(String::new());
-    } else {
-        expand_one(&item[close + 1..], &mut tails)?;
+        let numbers = || {
+            ranges
+                .iter()
+                .flat_map(|&(from, to, w)| (from..=to).map(move |n| (n, w)))
+        };
+        let longer = names
+            .iter()
+            .flat_map(|name| numbers().map(move |(n, w)| format!("{name}{head}{n:0w$}")));
+        names = longer.collect();
+        rest = tail;
     }
-    for range in body.split(',') {
-        let (first, last) = range.split_once('-').unwrap_or((range, range));
-        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-        if !digits(first) || !digits(last) {
-            return None;
-        }
-        let width = first.len();
-        let (from, to): (u64, u64) = (first.parse().ok()?, last.parse().ok()?);
-        if to < from || (to - from) as usize >= MAX_NAMES {
-            return None;
-        }
-        for n in from..=to {
-            for tail in &tails {
-                out.push(format!("{head}{n:0width$}{tail}"));
-            }
-            if out.len() > MAX_NAMES {
-                return None;
-            }
-        }
+    if rest.contains(']') {
+        return None;
     }
+    out.extend(names.into_iter().map(|name| name + rest));
     Some(())
 }
 
@@ -170,9 +170,25 @@ mod tests {
         assert_eq!(all("n[08-11]"), "n08 n09 n10 n11");
         assert_eq!(all("r[1-2]n[1-2]"), "r1n1 r1n2 r2n1 r2n2");
         assert_eq!(all(""), "");
-        for bad in ["n[1-", "n[a-b]", "n[3-1]", "n]1", "n[]", "n[0-99999999]"] {
+        assert_eq!(all("r[1-2]n[1,3]-ib"), "r1n1-ib r1n3-ib r2n1-ib r2n3-ib");
+        for bad in [
+            "n[1-",
+            "n[a-b]",
+            "n[3-1]",
+            "n]1",
+            "a]n[1]",
+            "n[]",
+            "n[0-99999999]",
+            "n[0-9999][0-9999]",
+        ] {
             assert_eq!(expand(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn many_groups_take_no_more_stack_than_one() {
+        let long = "[1]".repeat(100_000);
+        assert_eq!(expand(&long).unwrap(), ["1".repeat(100_000)]);
     }
 
     #[test]

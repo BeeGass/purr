@@ -190,7 +190,7 @@ proptest! {
         while !rest.is_empty() {
             let n = (*cuts.next().unwrap()).min(rest.len());
             inbox.space(100)[..n].copy_from_slice(&rest[..n]);
-            inbox.filled(100, n);
+            inbox.filled(n);
             rest = &rest[n..];
             while let Some(m) = inbox.next().unwrap() { got.push(m); }
         }

@@ -97,38 +97,43 @@ impl postcard::ser_flavors::Flavor for Bounded<'_> {
 /// Bytes received but not yet decoded.
 #[derive(Debug, Default)]
 pub(crate) struct Inbox {
+    /// They are at `from..to`. What is behind them is room.
     buf: Vec<u8>,
     from: usize,
+    to: usize,
 }
 
 impl Inbox {
-    /// Room for at least `n` more bytes, to be shortened with [`Self::filled`].
-    pub(crate) fn space(&mut self, n: usize) -> &mut [u8] {
-        if self.from > 0 && (self.from == self.buf.len() || self.from > 1 << 16) {
-            self.buf.drain(..self.from);
-            self.from = 0;
-        }
-        let len = self.buf.len();
-        self.buf.resize(len + n, 0);
-        &mut self.buf[len..]
+    fn bytes(&self) -> &[u8] {
+        &self.buf[self.from..self.to]
     }
 
-    /// Says how many bytes of the last `space(n)` were used.
-    pub(crate) fn filled(&mut self, n: usize, used: usize) {
-        let len = self.buf.len();
-        self.buf.truncate(len - n + used);
+    /// Room for `n` more bytes. [`Self::filled`] says afterwards how many have come.
+    pub(crate) fn space(&mut self, n: usize) -> &mut [u8] {
+        if self.from > 0 && (self.from == self.to || self.from > 1 << 16) {
+            self.buf.copy_within(self.from..self.to, 0);
+            (self.from, self.to) = (0, self.to - self.from);
+        }
+        // Room that is there is not cleared again: a large message comes in many pieces.
+        if self.buf.len() < self.to + n {
+            self.buf.resize(self.to + n, 0);
+        }
+        &mut self.buf[self.to..self.to + n]
+    }
+
+    /// Says how many bytes of the last [`Self::space`] were used.
+    pub(crate) const fn filled(&mut self, used: usize) {
+        self.to += used;
     }
 
     /// Bytes received and not yet decoded.
-    pub(crate) fn buffered(&self) -> usize {
-        self.buf.len() - self.from
+    pub(crate) const fn buffered(&self) -> usize {
+        self.to - self.from
     }
 
     /// The raw length field of the next frame.
     pub(crate) fn peek_len(&self) -> Option<u32> {
-        self.buf[self.from..]
-            .first_chunk()
-            .map(|h| u32::from_le_bytes(*h))
+        self.bytes().first_chunk().map(|h| u32::from_le_bytes(*h))
     }
 
     /// Takes a frame whose length field carries an extra mark.
@@ -150,7 +155,7 @@ impl Inbox {
 
     /// How many bytes are missing until the next frame is complete.
     pub(crate) fn missing(&self) -> Result<usize, WireError> {
-        let rest = &self.buf[self.from..];
+        let rest = self.bytes();
         let Some(head) = rest.first_chunk::<HEADER>() else {
             return Ok(HEADER - rest.len());
         };
@@ -166,15 +171,14 @@ impl Inbox {
         if self.missing()? > 0 {
             return Ok(None);
         }
-        let rest = &self.buf[self.from..];
-        let len = rest.first_chunk().map_or(0, |h| u32::from_le_bytes(*h)) as usize;
-        let body = &rest[HEADER..HEADER + len];
-        let msg = postcard::take_from_bytes(body).map_err(|_| WireError::Malformed)?;
-        if !msg.1.is_empty() {
+        let len = self.peek_len().unwrap_or(0) as usize;
+        let body = &self.bytes()[HEADER..][..len];
+        let (msg, rest) = postcard::take_from_bytes(body).map_err(|_| WireError::Malformed)?;
+        if !rest.is_empty() {
             return Err(WireError::Malformed);
         }
         self.from += HEADER + len;
-        Ok(Some(msg.0))
+        Ok(Some(msg))
     }
 
     /// Takes the next message but decodes only the value it begins with. That still works if
@@ -184,7 +188,7 @@ impl Inbox {
             return Ok(None);
         }
         let len = self.peek_len().unwrap_or(0) as usize;
-        let body = &self.buf[self.from + HEADER..][..len];
+        let body = &self.bytes()[HEADER..][..len];
         let (start, _) = postcard::take_from_bytes(body).map_err(|_| WireError::Malformed)?;
         self.from += HEADER + len;
         Ok(Some(start))
@@ -192,20 +196,53 @@ impl Inbox {
 
     /// Bytes that arrived and were not decoded, for passing a connection on.
     pub(crate) fn take_rest(&mut self) -> Vec<u8> {
-        let rest = self.buf.split_off(self.from);
-        self.buf.clear();
-        self.from = 0;
+        let rest = self.bytes().to_vec();
+        *self = Self::default();
         rest
     }
 
     pub(crate) fn put_back(&mut self, bytes: &[u8]) {
-        self.buf.splice(self.from..self.from, bytes.iter().copied());
+        let all = [bytes, self.bytes()].concat();
+        (self.from, self.to) = (0, all.len());
+        self.buf = all;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lets some bytes arrive.
+    fn arrive(inbox: &mut Inbox, bytes: &[u8]) {
+        inbox.space(100)[..bytes.len()].copy_from_slice(bytes);
+        inbox.filled(bytes.len());
+    }
+
+    #[test]
+    fn room_is_not_cleared_again_for_every_piece_that_comes() {
+        let mut inbox = Inbox::default();
+        inbox.space(100)[99] = 7;
+        inbox.filled(10);
+        assert_eq!(inbox.space(90)[89], 7);
+        assert_eq!(inbox.buffered(), 10, "room is no content");
+    }
+
+    #[test]
+    fn what_was_taken_out_can_be_put_back() {
+        let mut inbox = Inbox::default();
+        let mut frames = Vec::new();
+        encode("first", &mut frames);
+        encode("second", &mut frames);
+        arrive(&mut inbox, &frames);
+        assert_eq!(inbox.next::<String>().unwrap().as_deref(), Some("first"));
+        let rest = inbox.take_rest();
+        assert_eq!(rest, frames[4 + 1 + 5..], "header, length, letters");
+        assert_eq!((inbox.buffered(), inbox.peek_len()), (0, None));
+        arrive(&mut inbox, &rest[3..]);
+        inbox.put_back(&rest[..3]);
+        assert_eq!(inbox.next::<String>().unwrap().as_deref(), Some("second"));
+        assert_eq!(inbox.missing().unwrap(), HEADER);
+    }
 
     #[test]
     fn a_frame_within_bounds_is_the_frame_and_a_longer_one_is_not_built() {
