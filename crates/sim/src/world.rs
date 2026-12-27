@@ -5,6 +5,7 @@
 //!
 //! One seed decides everything, so a failing history plays again exactly.
 
+mod accounting;
 mod agent;
 mod books;
 mod chaos;
@@ -183,11 +184,16 @@ struct World<'a> {
 impl<'a> World<'a> {
     fn new(seed: u64, trace: Option<&'a mut Vec<String>>) -> Self {
         let mut rng = Rng::new(seed);
-        let setup = Setup::new(&mut rng);
-        let config = setup::config(&setup, &mut rng);
+        let mut setup = Setup::new(&mut rng);
+        let mut config = setup::config(&setup, &mut rng);
         let nodes = (setup.nodes.iter().enumerate())
             .map(|(i, shape)| node::Node::new(i, *shape, &mut rng))
             .collect();
+        let mut books = Rng::new(seed ^ 0x6163_636f_756e_7473);
+        setup.accounting = books.percent(35);
+        if setup.accounting {
+            accounting::configure(&mut config, &mut books);
+        }
         Self {
             rng,
             now: START,
@@ -248,6 +254,9 @@ impl<'a> World<'a> {
 
     fn boot(&mut self) {
         self.start_ctl();
+        if self.setup.accounting {
+            self.open_accounts();
+        }
         for node in 0..self.nodes.len() {
             let soon = Span(self.rng.range(0, 500));
             self.later(soon, Action::DaemonStart { node, life: 0 });

@@ -400,6 +400,18 @@ pub struct JobSpec {
     pub tied: bool,
     /// `--throwaway`: what it writes to its working directory is gone when it ends.
     pub throwaway: bool,
+    /// `--qos`; once the job is queued, the one it has.
+    #[serde(
+        deserialize_with = "crate::format::since_2",
+        skip_serializing_if = "crate::format::omit_from_grant"
+    )]
+    pub qos: Option<String>,
+    /// The association it is charged to, zero for none. Set by the controller.
+    #[serde(
+        deserialize_with = "crate::format::since_2",
+        skip_serializing_if = "crate::format::omit_from_grant"
+    )]
+    pub assoc: u32,
 }
 
 #[cfg(test)]

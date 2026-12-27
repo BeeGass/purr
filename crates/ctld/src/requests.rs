@@ -1,9 +1,10 @@
 //! What clients send: who they are, submissions, requests and questions.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use purr_core::cluster::ClusterConfig;
-use purr_core::ids::{BlobId, ConnId, JobId};
+use purr_core::ids::{BlobId, ConnId, JobId, NodeIdx};
 use purr_core::machine::{Caller, Input};
 use purr_core::msg::{ApiError, CtlMsg, ErrorCode, PROTOCOL, Reply, Request};
 use purr_core::news::NewsFilter;
@@ -19,6 +20,7 @@ use crate::admit;
 use crate::query::{self, Context};
 use crate::quota::{self, Size};
 use crate::reader::{Question, Work};
+use crate::report;
 use crate::server::{Is, Server, now};
 use crate::sight::{self, Viewer};
 
@@ -70,6 +72,7 @@ fn kind_of(request: &Request) -> &'static str {
         Request::ResumeScope(_) => "resume scope",
         Request::Reserve(_) => "reserve",
         Request::Unreserve(_) => "delete reservation",
+        Request::Account { .. } => "accounts",
     }
 }
 
@@ -93,8 +96,22 @@ fn barred(uid: u32, own: u32, operators: &[u32]) -> bool {
 }
 
 impl Server {
+    /// The login name of a user, which accounts go by.
+    fn login_name(&mut self, uid: u32) -> Option<Arc<str>> {
+        if let Some(name) = self.names.get(&uid) {
+            return Some(Arc::clone(name));
+        }
+        let name: Arc<str> = purr_sys::user::by_uid(uid)?.name.into();
+        self.names.insert(uid, Arc::clone(&name));
+        Some(name)
+    }
+
     /// The first frame of a connection says what it is for.
     pub(crate) fn greet(&mut self, id: u64, hello: Hello) {
+        let Some(uid) = self.peers.get(&id).map(|p| p.end.cred().uid) else {
+            return;
+        };
+        let name = self.login_name(uid);
         let Some(peer) = self.peers.get_mut(&id) else {
             return;
         };
@@ -107,6 +124,7 @@ impl Server {
         let current = hello.protocol == PROTOCOL;
         let caller = Caller {
             guest,
+            name,
             ..cred.clone().into()
         };
         peer.role = match hello.role {
@@ -232,8 +250,7 @@ impl Server {
                     let answer = refused(ErrorCode::WrongUser, "this cluster has no such user");
                     return self.owe(id, &answer, answers);
                 }
-                let never = |spec: &JobSpec| self.core.never_starts(&caller, spec.clone());
-                if let Some(why) = strict.then(|| never(&spec)).flatten() {
+                if strict && let Some(why) = self.core.never_starts(&caller, (*spec).clone()) {
                     return self.owe(id, &ServerMsg::Reply(Reply::Refused(why)), answers);
                 }
                 match self.prepare(&caller, spec, script, env, test) {
@@ -485,6 +502,11 @@ impl Server {
                 let question = Question::History(filter, history);
                 return self.ask_reader(id, question, viewer, now, length);
             }
+            Query::Report(filter) => {
+                let snapshot = Box::new(self.report_snapshot(now));
+                let question = Question::Report(filter, self.store.history(), snapshot);
+                return self.ask_reader(id, question, viewer, now, length);
+            }
             Query::Cluster => {
                 let view = query::cluster(&self.core, now, &viewer);
                 (ServerMsg::Answer(Answer::Cluster(view)), "query cluster")
@@ -503,6 +525,21 @@ impl Server {
             Query::Stats => {
                 let stats = Box::new(self.stats(now));
                 (ServerMsg::Answer(Answer::Stats(stats)), "query stats")
+            }
+            Query::Accounts => {
+                let view = Box::new(self.core.accounts_view());
+                (ServerMsg::Answer(Answer::Accounts(view)), "query accounts")
+            }
+            Query::Priorities => {
+                let view = Box::new(self.core.priorities(|job| viewer.sees(job, false)));
+                (
+                    ServerMsg::Answer(Answer::Priorities(view)),
+                    "query priorities",
+                )
+            }
+            Query::Accounting => {
+                let active = Answer::Accounting(self.core.accounting_active());
+                (ServerMsg::Answer(active), "query accounting")
             }
             Query::Script(job) => (self.script(job, &viewer, caller), "query script"),
             Query::News(filter) => return self.follow(id, filter, answers),
@@ -581,6 +618,19 @@ impl Server {
             throttles: arrays
                 .filter_map(|id| Some((id, meta.get(&id)?.max_running?)))
                 .collect(),
+        }
+    }
+
+    /// What a report needs of the state besides the jobs.
+    fn report_snapshot(&self, now: Time) -> report::Snapshot {
+        let nodes = (0..self.core.state().node_names.len())
+            .map(|i| self.core.node_config(NodeIdx(i as u32)).cloned())
+            .collect();
+        report::Snapshot {
+            now,
+            names: self.layout.names.clone(),
+            nodes,
+            reservations: self.core.state().reservations.values().cloned().collect(),
         }
     }
 

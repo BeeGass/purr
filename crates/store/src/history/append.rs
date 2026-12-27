@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use crate::StoreError;
 use crate::blobs::locked;
 use crate::format::{
-    Frames, HEAD, HEADER, Kind, Next, OpenFile, STATE, create, header, must, note, patiently,
-    random, seal,
+    Frames, HEAD, HEADER, Kind, Next, OpenFile, STATE, VERSION, create, header, must, note,
+    patiently, random, seal,
 };
 
 use super::index::{Keys, Segment, read_index, scan, write_index};
@@ -77,7 +77,10 @@ impl Appender {
                 }
                 file = Some(Arc::new(open));
                 scan(dir, number)?
-            } else if let Some(saved) = read_index(dir, number, size) {
+            } else if let Some(saved) = {
+                let version = Frames::open(&path, Kind::History, number)?.version;
+                read_index(dir, number, size, version)
+            } {
                 saved
             } else {
                 let segment = scan(dir, number)?;
@@ -144,7 +147,9 @@ impl Appender {
                 // A segment is also full when its first records are half as old as records
                 // are kept, or it could not be removed while records are added to it.
                 let aged = keep > 0 && s.oldest < now().saturating_sub(keep / 2);
-                (s.number, s.salt, s.len, s.len >= self.limit || aged)
+                // One of an earlier version is not appended to either.
+                let full = s.len >= self.limit || aged || s.version != VERSION;
+                (s.number, s.salt, s.len, full)
             })
         };
         if let (Some(file), Some((_, salt, len, false))) = (&self.file, newest) {

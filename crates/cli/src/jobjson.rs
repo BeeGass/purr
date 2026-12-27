@@ -6,7 +6,7 @@ use purr_core::job::{Alloc, DeviceAlloc, Job, JobState, NodeAlloc};
 use purr_core::spec::{JobKind, Per};
 use purr_core::time::Time;
 
-use crate::facts::{self, Facts, QOS, Row, Stream};
+use crate::facts::{self, Facts, Row, Stream};
 use crate::json::{Json, Num};
 use crate::text;
 
@@ -95,7 +95,7 @@ fn job(j: &mut Json, row: &Row<'_>, facts: &Facts<'_>) {
     j.num("array_max_tasks", Some(facts.throttle(job).unwrap_or(0)));
     let set = folded.map(|t| text::task_set(t, facts.throttle(job), 0));
     j.str("array_task_string", &set.unwrap_or_default());
-    j.raw("association_id", 0);
+    j.raw("association_id", facts::association(job));
     j.str("batch_features", "");
     j.raw("batch_flag", batch);
     j.str("batch_host", facts.batch_host(job).unwrap_or(""));
@@ -204,7 +204,7 @@ fn job(j: &mut Json, row: &Row<'_>, facts: &Facts<'_>) {
     j.num("priority", Some(facts::priority(job)));
     j.arr("priority_by_partition", |_| {});
     j.strs("profile", ["NOT_SET"]);
-    j.str("qos", QOS);
+    j.str("qos", facts::qos(job));
     j.raw("reboot", false);
     j.str("required_nodes", &text::node_list(&spec.res.nodelist));
     j.raw("required_switches", 0);

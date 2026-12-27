@@ -376,7 +376,7 @@ pub(crate) fn environment(
         "SLURM_JOB_ACCOUNT",
         spec.account.clone().unwrap_or_default(),
     );
-    set("SLURM_JOB_QOS", String::new());
+    set("SLURM_JOB_QOS", spec.qos.clone().unwrap_or_default());
     let partition = job.parts.first().and_then(|p| st.part_names.get(p.idx()));
     set(
         "SLURM_JOB_PARTITION",

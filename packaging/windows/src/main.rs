@@ -10,13 +10,15 @@ use std::path::Path;
 use std::process::Command;
 
 /// The commands of Slurm that this program can be called as.
-const COMMANDS: [&str; 9] = [
-    "sacct", "salloc", "sbatch", "scancel", "scontrol", "sdiag", "sinfo", "squeue", "srun",
+const COMMANDS: [&str; 13] = [
+    "sacct", "sacctmgr", "salloc", "sbatch", "scancel", "scontrol", "sdiag", "sinfo", "sprio",
+    "squeue", "sreport", "sshare", "srun",
 ];
 
 /// Variables that begin like this mean something to the commands.
-const VARIABLES: [&str; 9] = [
-    "PURR_", "SACCT_", "SALLOC_", "SBATCH_", "SCANCEL_", "SINFO_", "SLURM_", "SQUEUE_", "SRUN_",
+const VARIABLES: [&str; 10] = [
+    "PURR_", "SACCT_", "SALLOC_", "SBATCH_", "SCANCEL_", "SINFO_", "SLURM_", "SPRIO_", "SQUEUE_",
+    "SRUN_",
 ];
 
 fn main() {
@@ -121,6 +123,9 @@ mod tests {
         assert_eq!(command(r"C:\Programs\purr\sbatch.exe"), Some("sbatch"));
         assert_eq!(command("SQUEUE.EXE"), Some("squeue"));
         assert_eq!(command("srun"), Some("srun"));
+        for name in ["sacctmgr", "sprio", "sreport", "sshare"] {
+            assert_eq!(command(&format!("{name}.exe")), Some(name));
+        }
         assert_eq!(command(r"C:\Programs\purr\purr.exe"), None);
     }
 
@@ -149,5 +154,9 @@ mod tests {
         let both = shared(Some("GOPATH/p".into()), names.clone().into_iter());
         assert_eq!(both, "GOPATH/p:SBATCH_PARTITION/u:PURR_AGENT/u");
         assert_eq!(shared(None, names.into_iter().take(1)), "");
+        assert_eq!(
+            shared(None, ["SPRIO_FORMAT".into()].into_iter()),
+            "SPRIO_FORMAT/u"
+        );
     }
 }

@@ -145,6 +145,7 @@ pub(super) fn select<'a>(look: &Look<'a>) -> Vec<Row<'a>> {
                 &options.accounts,
                 spec.account.as_deref().unwrap_or_default(),
             )
+            && same(&options.qos, facts::qos(job))
             && same(
                 &options.reservations,
                 spec.res.reservation.as_deref().unwrap_or_default(),

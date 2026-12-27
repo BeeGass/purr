@@ -36,6 +36,7 @@ impl Scontrol {
             }
             Some("reservations" | "reservationname") => self.show_reservations(value),
             Some("licenses") => crate::emit("No licenses configured\n"),
+            Some("assoc_mgr") => self.show_assoc_mgr(words.get(1..).unwrap_or_default()),
             _ => self.fail(format_args!("invalid entity:{entity} for keyword:show")),
         }
     }

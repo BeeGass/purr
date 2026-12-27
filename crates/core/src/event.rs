@@ -219,4 +219,6 @@ pub enum Event {
     Reserved(Box<Reservation>),
     /// A reservation was deleted, or is over.
     Unreserved(String),
+    /// The accounts or what they used changed.
+    Accounts(Box<crate::acct::Change>),
 }

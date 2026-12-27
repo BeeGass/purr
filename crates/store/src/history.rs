@@ -10,7 +10,7 @@
 //! snapshot needs it to recover. Old segments can also be removed while the controller is
 //! stopped.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -25,7 +25,7 @@ use purr_core::scope::is_within;
 use purr_core::view::{HistoryFilter, Names};
 
 use crate::blobs::locked;
-use crate::format::{HEAD, Kind, decode, frame, le64};
+use crate::format::{HEAD, Kind, decode_as, frame, le64};
 
 use index::{Index, hashed};
 
@@ -47,8 +47,8 @@ const READ: usize = 64 << 10;
 /// the first record.
 pub(crate) type Position = (u64, u64);
 
-/// A segment to read in a query: its number, salt and the blocks that may match.
-type Reading = (u64, u32, Vec<(u64, u64)>);
+/// A segment to read in a query: its number, salt, version and the blocks that may match.
+type Reading = (u64, u32, u32, Vec<(u64, u64)>);
 
 /// Milliseconds since the epoch, as records have their times.
 fn now() -> i64 {
@@ -113,6 +113,52 @@ impl History {
         most: usize,
         tails: bool,
     ) -> io::Result<Option<Vec<Arc<Job>>>> {
+        // Keyed by job and attempt, so a record that was written twice appears once.
+        let mut found: BTreeMap<(u32, u32), (usize, Job)> = BTreeMap::new();
+        let mut held = 0_usize;
+        let complete = self.scan(filter, names, |mut size, mut job| {
+            if !tails && let Some(tail) = job.tail.take() {
+                size = size.saturating_sub(tail.text.len());
+            }
+            if let Some((before, _)) = found.insert((job.id.0, job.attempt), (size, job)) {
+                held -= before;
+            }
+            held = held.saturating_add(size);
+            held <= most
+        })?;
+        if !complete {
+            return Ok(None);
+        }
+        let found = found.into_values();
+        Ok(Some(found.map(|(_, job)| Arc::new(job)).collect()))
+    }
+
+    /// Visits the records that match, once for each attempt and in no particular order, so
+    /// that as many as there are can be added up.
+    pub fn visit(
+        &self,
+        filter: &HistoryFilter,
+        names: &Names,
+        mut each: impl FnMut(Job),
+    ) -> io::Result<()> {
+        let mut seen = HashSet::new();
+        self.scan(filter, names, |_, job| {
+            if seen.insert((job.id.0, job.attempt)) {
+                each(job);
+            }
+            true
+        })?;
+        Ok(())
+    }
+
+    /// Reads the records that match, one at a time, with the length each takes, until `each`
+    /// says to stop. False if it did.
+    fn scan(
+        &self,
+        filter: &HistoryFilter,
+        names: &Names,
+        mut each: impl FnMut(usize, Job) -> bool,
+    ) -> io::Result<bool> {
         let shared = &*self.shared;
         let target = shared.committed.load(Ordering::Acquire);
         let cutoff = self.cutoff();
@@ -129,17 +175,15 @@ impl History {
                 .map(|s| {
                     let blocks = s.blocks.iter();
                     let blocks = blocks.filter(|b| b.may_hold(filter, scope, cutoff));
-                    (s.number, s.salt, blocks.map(|b| (b.at, b.len)).collect())
+                    let blocks = blocks.map(|b| (b.at, b.len)).collect();
+                    (s.number, s.salt, s.version, blocks)
                 })
-                .filter(|(_, _, blocks): &Reading| !blocks.is_empty())
+                .filter(|(.., blocks): &Reading| !blocks.is_empty())
                 .collect();
             (spans, Arc::clone(&index.later))
         };
-        // Keyed by job and attempt, so a record that was written twice appears once.
-        let mut found: BTreeMap<(u32, u32), (usize, Job)> = BTreeMap::new();
-        let mut held = 0_usize;
         let mut data = Vec::new();
-        for (number, salt, blocks) in spans {
+        for (number, salt, version, blocks) in spans {
             let path = Kind::History.path(&shared.dir, number);
             let file = match File::open(&path) {
                 Ok(file) => file,
@@ -166,33 +210,23 @@ impl History {
                         .ok_or_else(damaged)?;
                     data.resize(HEAD + body, 0);
                     file.read_exact(&mut data[HEAD..])?;
-                    let job = frame(&data, salt).and_then(decode::<Job>);
-                    let mut job = job.ok_or_else(damaged)?;
+                    let job = frame(&data, salt).and_then(|body| decode_as::<Job>(version, body));
+                    let job = job.ok_or_else(damaged)?;
                     at += (HEAD + body) as u64;
-                    let key = (job.id.0, job.attempt);
-                    let followed = later.get(&key.0).is_some_and(|&last| key.1 < last);
+                    let followed = later.get(&job.id.0).is_some_and(|&last| job.attempt < last);
                     if job.end.is_some_and(|end| end.0 < cutoff)
                         || (!filter.duplicates && followed)
                         || !matches(&job, filter, names)
                     {
                         continue;
                     }
-                    let mut size = body;
-                    if !tails && let Some(tail) = job.tail.take() {
-                        size = size.saturating_sub(tail.text.len());
-                    }
-                    if let Some((before, _)) = found.insert(key, (size, job)) {
-                        held -= before;
-                    }
-                    held = held.saturating_add(size);
-                    if held > most {
-                        return Ok(None);
+                    if !each(body, job) {
+                        return Ok(false);
                     }
                 }
             }
         }
-        let found = found.into_values();
-        Ok(Some(found.map(|(_, job)| Arc::new(job)).collect()))
+        Ok(true)
     }
 }
 

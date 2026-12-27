@@ -14,7 +14,7 @@ use purr_core::time::{Span, Time};
 use super::append::oldest_named;
 use super::index::{Segment, read_index, write_index};
 use super::*;
-use crate::format::{HEADER, create, encode, header, seal};
+use crate::format::{HEADER, VERSION, create, encode, header, seal};
 use crate::{Options, Store};
 
 fn job(id: u32, scope: Option<&str>, end: i64) -> Job {
@@ -264,17 +264,17 @@ fn an_index_written_before_there_were_scopes_is_still_read() {
     })
     .expect("index");
 
-    let read = read_index(dir.path(), 1, segment.len).expect("read");
+    let read = read_index(dir.path(), 1, segment.len, VERSION).expect("read");
     let any = Some(hashed("elsewhere"));
     let all = HistoryFilter::default();
     assert!(read.blocks[0].may_hold(&all, any, i64::MIN));
     // Written again, it still says nothing about scopes.
     write_index(dir.path(), false, &read).expect("index");
-    let again = read_index(dir.path(), 1, segment.len).expect("read");
+    let again = read_index(dir.path(), 1, segment.len, VERSION).expect("read");
     assert!(again.blocks[0].may_hold(&all, any, i64::MIN));
     // One that was built from the records says what they are.
     write_index(dir.path(), false, &segment).expect("index");
-    let built = read_index(dir.path(), 1, segment.len).expect("read");
+    let built = read_index(dir.path(), 1, segment.len, VERSION).expect("read");
     assert!(!built.blocks[0].may_hold(&all, any, i64::MIN));
     assert!(built.blocks[0].may_hold(&all, Some(hashed("sweep")), i64::MIN));
 }

@@ -252,7 +252,8 @@ impl What {
             | Event::ScopeSpent { .. }
             | Event::ScopesForgotten { .. }
             | Event::Reserved(_)
-            | Event::Unreserved(_) => return None,
+            | Event::Unreserved(_)
+            | Event::Accounts(_) => return None,
         };
         let known = st.jobs.get(job)?;
         let attempt = match event {

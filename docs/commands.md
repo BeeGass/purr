@@ -2,9 +2,10 @@
 
 Two ways lead to the same jobs.
 
-The **commands of Slurm**, `sbatch`, `srun`, `salloc`, `squeue`, `scancel`, `sinfo`, `scontrol`, `sacct` and
-`sdiag`, take the options and print the columns that they have there. Their manual pages apply,
-except for what [Compatibility](compatibility.md) lists.
+The **commands of Slurm**, `sbatch`, `srun`, `salloc`, `squeue`, `scancel`, `sinfo`, `scontrol`, `sacct`,
+`sacctmgr`, `sshare`, `sprio`, `sreport` and `sdiag`, take the options and print the columns that they
+have there. Their manual pages apply, except for what [Compatibility](compatibility.md) lists.
+[Accounts](configuration.md#accounts-and-fair-share) explains how to set up accounts, limits and fair share.
 
 The **plain commands** need no knowledge of Slurm: say what something needs, run it, and follow it.
 
@@ -141,6 +142,15 @@ Job 4 was submitted last and runs already: it is over before job 2 needs its cor
 but it would be with a shorter time limit, so `scontrol update JobId=3 TimeLimit=5:59:00` starts it
 at once. For a job that does not wait any more, `purr why` says what became of it, and what to ask
 for if it ran out of time or memory.
+
+A job that a limit holds hears which limit, of which account, user or QOS, and how far it is from
+it:
+
+```console
+$ purr why 4
+Job 4 (third, alice) is waiting.
+  It cannot start: MaxJobs=1 of user alice of account sci is reached: 1 such job runs.
+```
 
 ## purr gpus
 

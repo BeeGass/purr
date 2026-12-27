@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::acct::Exceeded;
 use crate::bits::BitSet;
 use crate::ids::{GresIdx, JobId, NodeIdx, PartIdx, Run};
 use crate::spec::JobSpec;
@@ -171,6 +172,18 @@ pub enum Reason {
     ReservationDeleted,
     /// Nodes that it needs are kept for a reservation that it is not in.
     NodesReserved,
+    /// A limit of an association or a QOS.
+    Limit(Exceeded),
+    /// Its partition does not take jobs of its account.
+    AccountNotAllowed,
+    /// Its partition does not take jobs of its QOS.
+    QosNotAllowed,
+    /// Its fair share is below `UsageThreshold` of its QOS.
+    QosUsageThreshold,
+    /// Its association no longer exists.
+    InvalidAccount,
+    /// Its QOS no longer exists.
+    InvalidQos,
 }
 
 impl Reason {
@@ -186,7 +199,7 @@ impl Reason {
         match self {
             Self::Resources => 0,
             Self::Priority => 1,
-            Self::JobArrayTaskLimit => 2,
+            Self::JobArrayTaskLimit | Self::Limit(_) | Self::QosUsageThreshold => 2,
             Self::Reservation => 3,
             Self::NodesReserved => 4,
             Self::ReqNodeNotAvail => 5,
@@ -232,6 +245,13 @@ impl Reason {
             Self::ScopeEnded => "ScopeEnded",
             Self::Reservation => "Reservation",
             Self::ReservationDeleted => "ReservationDeleted",
+            Self::Limit(limit) => limit.name(),
+            // What Slurm says where a partition refuses an account.
+            Self::AccountNotAllowed => "PartitionConfig",
+            Self::QosNotAllowed => "QOSNotAllowed",
+            Self::QosUsageThreshold => "QOSUsageThreshold",
+            Self::InvalidAccount => "InvalidAccount",
+            Self::InvalidQos => "InvalidQOS",
         }
     }
 }
@@ -434,6 +454,18 @@ pub struct Alloc {
     /// How long a guest may take to leave. That is settled when it starts, whatever becomes of
     /// its partition.
     pub grace: Span,
+    /// The billing resources it is charged for.
+    #[serde(
+        deserialize_with = "crate::format::since_2",
+        skip_serializing_if = "crate::format::omit_from_grant"
+    )]
+    pub billing: u64,
+    /// The association it is charged to in the partition it started in, zero for none.
+    #[serde(
+        deserialize_with = "crate::format::since_2",
+        skip_serializing_if = "crate::format::omit_from_grant"
+    )]
+    pub assoc: u32,
 }
 
 impl Alloc {
@@ -486,6 +518,8 @@ pub enum EndCause {
     GpuIdle,
     /// The scope of the job is over.
     ScopeEnded,
+    /// It reached a limit on usage over time (`GrpTRESMins`, `GrpWall`).
+    UsageLimit,
 }
 
 /// A run on its way out: the job no longer does useful work, but at least one

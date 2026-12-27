@@ -11,8 +11,6 @@ const TYPO: Verdict = (true, "unknown setting; is it a typo?");
 /// Comma separated values may name several of them.
 #[rustfmt::skip]
 const EXPECTED: &[(&str, &str, bool, &str)] = &[
-    ("AccountingStorageEnforce", "none", true, "no association, limit or QOS is enforced"),
-    ("AccountingStorageType", "accounting_storage/none", false, "purr keeps its own history"),
     ("AllowSpecResourcesUsage", "no 0", false, "has no effect in purr"),
     ("DisableRootJobs", "no 0", true, "root may run jobs"),
     ("InactiveLimit", "0", false, "interactive jobs end when their client goes away"),
@@ -24,10 +22,6 @@ const EXPECTED: &[(&str, &str, bool, &str)] = &[
     ("MpiDefault", "none", true, "no PMI is provided to MPI programs"),
     ("PreemptMode", "off", true, "no job is preempted"),
     ("PreemptType", "preempt/none", true, "no job is preempted"),
-    ("PriorityWeightAssoc", "0", true, "associations do not exist here"),
-    ("PriorityWeightFairshare", "0", true, "there is no fair share"),
-    ("PriorityWeightQOS", "0", true, "QOS does not exist here"),
-    ("PriorityWeightTRES", "", true, "the resources a job asks for do not change its priority"),
     ("PrivateData", "none", true, "every user sees every job"),
     ("ProctrackType", "proctrack/cgroup", false, "processes are tracked with cgroups"),
     ("PrologFlags", "alloc contain", false, "only Alloc and Contain are provided"),
@@ -76,15 +70,14 @@ const IRRELEVANT: &str = "
     AuthAltParameters AuthAltTypes AuthInfo BatchStartTimeout BcastExclude BcastParameters
     CertgenParameters CertgenType CertmgrParameters CertmgrType CliFilterParameters
     CommunicationParameters CompleteWait CpuFreqDef CpuFreqGovernors CredType CryptoType
-    DebugFlags EioTimeout EpilogMsgTime EpilogTimeout FairShareDampeningFactor
+    DebugFlags EioTimeout EpilogMsgTime EpilogTimeout
     FederationParameters GpuFreqDef GroupUpdateForce GroupUpdateTime HashPlugin
     HttpParserType InteractiveStepOptions
     JobAcctGatherParams JobCompHost JobCompLoc JobCompParams JobCompPass JobCompPassScript
     JobCompPort JobCompUser LaunchParameters LogTimeFormat MCSParameters MailDomain MailProg
     MaxDBDMsgs MaxJobId MaxNodeCount MaxStepCount MaxTasksPerNode MessageTimeout MetricsType
     MpiParams PluginDir PrEpParameters PrEpPlugins PreemptExemptTime PreemptParameters
-    PriorityCalcPeriod PriorityDecayHalfLife PriorityFlags PriorityParameters
-    PrioritySiteFactorParameters PrioritySiteFactorPlugin PriorityUsageResetPeriod
+    PriorityParameters PrioritySiteFactorParameters PrioritySiteFactorPlugin
     PrologEpilogTimeout PrologTimeout PropagatePrioProcess PropagateResourceLimitsExcept
     RebootProgram ReconfigFlags ResumeFailProgram ResumeProgram ResumeRate ResumeTimeout
     SchedulerTimeSlice ScronParameters SlurmSchedLogFile
@@ -177,8 +170,6 @@ pub(crate) fn partition(key: &str, value: &str) -> Option<Verdict> {
     #[rustfmt::skip]
     const KEPT: &[(&str, &str, &str)] = &[
         ("AllocNodes", "all", "any host may submit to the partition"),
-        ("AllowAccounts", "all", "there are no accounts; everyone may use the partition"),
-        ("AllowQos", "all", "there is no QOS; everyone may use the partition"),
         ("DisableRootJobs", "no", "root may run jobs"),
         ("ExclusiveTopo", "no", "nodes are shared"),
         ("ExclusiveUser", "no", "users share nodes"),
@@ -187,9 +178,9 @@ pub(crate) fn partition(key: &str, value: &str) -> Option<Verdict> {
         ("PreemptMode", "off", "no job is preempted"),
 
     ];
-    const LOST: &str = "DefCpuPerGPU DenyAccounts DenyQos OverTimeLimit QOS SelectTypeParameters";
+    const LOST: &str = "DefCpuPerGPU OverTimeLimit SelectTypeParameters";
     const MINOR: &str = "Alternate CpuBind GraceTime JobDefaults LLN PowerDownOnIdle
-        ResumeTimeout SuspendTime SuspendTimeout TRESBillingWeights Topology";
+        ResumeTimeout SuspendTime SuspendTimeout Topology";
     if let Some((_, allowed, why)) = KEPT.iter().find(|k| k.0.eq_ignore_ascii_case(key)) {
         return (!keeps(value, allowed)).then_some((true, why));
     }

@@ -157,6 +157,7 @@ impl Shepherd {
                     }
                     EndCause::Yield => return self.leave(false),
                     EndCause::GpuIdle => Some("DUE TO IDLE GPUS"),
+                    EndCause::UsageLimit => Some("DUE TO TIME LIMIT"),
                     EndCause::ScopeEnded => Some("DUE TO THE END OF ITS SCOPE"),
                     EndCause::ClientGone => {
                         // What is over already has ended by itself, wherever its client is.

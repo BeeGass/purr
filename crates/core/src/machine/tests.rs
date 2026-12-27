@@ -1,5 +1,6 @@
 //! Scenarios played against the state machine with a scripted node on the other side.
 
+mod accounting;
 mod clients;
 mod configure;
 mod guests;
@@ -128,6 +129,8 @@ impl World {
         assert_eq!(st.nodes, live.nodes);
         assert_eq!((&st.scopes, &st.keys), (&live.scopes, &live.keys));
         assert_eq!(st.reservations, live.reservations);
+        assert_eq!(st.accounts, live.accounts);
+        assert_eq!(st.usage, live.usage);
     }
 
     fn wait(&mut self, secs: i64) {

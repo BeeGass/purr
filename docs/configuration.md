@@ -74,6 +74,35 @@ Partition=notebooks  Lend=yes  IdleGpuWarn=30m  IdleGpuEnd=2h
 
 [Keeping GPUs busy](gpus.md) explains the last two lines.
 
+## Accounts and fair share
+
+Accounts need no database. The settings go into `slurm.conf`, the accounts, users and QOS are made
+with `sacctmgr` as root or as the user of the controller:
+
+```
+# /etc/slurm/slurm.conf
+AccountingStorageEnforce=associations,limits,qos
+PriorityType=priority/multifactor
+PriorityWeightFairshare=10000
+PriorityWeightAge=1000
+PriorityWeightQOS=1000
+PriorityDecayHalfLife=7-0
+```
+
+```console
+$ sacctmgr -i add account sci description=research
+$ sacctmgr -i add user alice account=sci
+$ sacctmgr -i modify account sci set grptres=cpu=256 maxjobs=20
+$ sacctmgr -i add qos high priority=1000 maxtresperuser=cpu=64
+$ sacctmgr -i modify user alice set qos+=high
+$ sbatch --qos=high train.sh
+$ sshare -a
+```
+
+Jobs of users without an association are refused once `associations` is enforced. Those who keep
+accounts in Slurm carry them over with `sacctmgr dump` there and `sacctmgr load` here. The
+[design](design/accounts.md) says how limits and fair share work.
+
 ## purr.conf
 
 Durations are written like `30s`, `5m`, `2h` or `00:05:00`. A number alone means seconds for
@@ -111,9 +140,10 @@ or asks for what happens anyway.
 |---|---|
 | The cluster | `Include`, `ClusterName`, `SlurmctldHost` (or `ControlMachine` and `ControlAddr`), `SlurmctldPort`, `SlurmdPort`, `SlurmUser`, `StateSaveLocation`, `SlurmdSpoolDir`, `SlurmctldLogFile` |
 | Nodes | `NodeName`, `NodeHostname`, `NodeAddr`, `Port`, `CPUs`, `Boards`, `Sockets`, `CoresPerSocket`, `ThreadsPerCore`, `RealMemory`, `MemSpecLimit`, `TmpDisk`, `Weight`, `Features`, `Gres`, `State`, `Reason`; `DownNodes`, `NodeSet` |
-| Partitions | `PartitionName`, `Nodes`, `Default`, `State`, `DefaultTime`, `MaxTime`, `MinNodes`, `MaxNodes`, `DefMemPerCPU` and its relatives, `PriorityTier`, `PriorityJobFactor`, `OverSubscribe=EXCLUSIVE`, `AllowGroups`, `Hidden`, `RootOnly`, `ReqResv` |
+| Partitions | `PartitionName`, `Nodes`, `Default`, `State`, `DefaultTime`, `MaxTime`, `MinNodes`, `MaxNodes`, `DefMemPerCPU` and its relatives, `PriorityTier`, `PriorityJobFactor`, `OverSubscribe=EXCLUSIVE`, `AllowGroups`, `Hidden`, `RootOnly`, `ReqResv`, `AllowAccounts`, `DenyAccounts`, `AllowQos`, `DenyQos`, `QOS`, `TRESBillingWeights` |
 | Jobs | `FirstJobId`, `MaxJobCount`, `MaxArraySize`, `MinJobAge`, `KillWait`, `OverTimeLimit`, `JobRequeue`, `MaxBatchRequeue`, `EnforcePartLimits`, `DefMemPerCPU` and its relatives |
 | Scheduling | `SelectTypeParameters` (cores or threads, with or without memory), `SchedulerParameters` (`bf_max_job_test`, `kill_invalid_depend`), `PriorityType`, `PriorityWeightAge`, `PriorityWeightJobSize`, `PriorityWeightPartition`, `PriorityMaxAge`, `PriorityFavorSmall`, `DependencyParameters` |
+| Accounts and fair share | `AccountingStorageEnforce` (`associations`, `limits`, `qos`, `safe`), `PriorityWeightFairshare`, `PriorityWeightQOS`, `PriorityWeightAssoc`, `PriorityWeightTRES`, `PriorityDecayHalfLife`, `PriorityUsageResetPeriod`, `PriorityCalcPeriod`, `PriorityFlags` (`ACCRUE_ALWAYS`, `NO_FAIR_TREE`, `MAX_TRES`, `SMALL_RELATIVE_TO_TIME`, `NO_NORMAL_*`), `FairShareDampeningFactor` |
 | Nodes that fail | `SlurmdTimeout`, `ReturnToService`, `HealthCheckProgram`, `HealthCheckInterval`, `HealthCheckNodeState`, `UnkillableStepTimeout` |
 | Programs around jobs | `Prolog`, `Epilog`, `PrologSlurmctld`, `EpilogSlurmctld`, `TaskProlog`, `TaskEpilog` |
 | Measuring | `JobAcctGatherFrequency`, `GresTypes` |

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use super::node::{self, Node};
 use super::shape::{Candidates, Example, Shape, ShapeGres, ShapeMem};
 use super::{INSTANT, Impossible, SHORTEST, Scheduler};
+use crate::acct::Overrides;
 use crate::ids::{GresIdx, NodeIdx, PartIdx};
 use crate::job::Reason;
 use crate::reserve::Stay;
@@ -32,21 +33,25 @@ pub(super) struct Template {
     /// The shape without a limit, its `blocked` saying only what is wrong at any limit, or
     /// why the request can never run there.
     shape: Result<Shape, Impossible>,
-    /// The longest limit the partition allows, and what is wrong with a job within it.
+    /// The longest limit the partition allows.
     max_time: Span,
-    then: Option<Reason>,
+    /// Whether the request asks for more nodes than it allows, and for fewer.
+    outside: (bool, bool),
     /// Nodes that would do if they were empty.
     example: Vec<NodeIdx>,
 }
 
 impl Template {
-    fn limited(&self, limit: Span, grace: Span) -> Result<Shape, Impossible> {
+    /// The shape with a time limit, under the partition limits that `over` does not set aside.
+    fn limited(&self, limit: Span, grace: Span, over: Overrides) -> Result<Shape, Impossible> {
         let mut shape = self.shape.clone()?;
         if shape.blocked.is_none() {
-            shape.blocked = if limit > self.max_time {
+            let (more, fewer) = self.outside;
+            shape.blocked = if limit > self.max_time && !over.time {
                 Some(Reason::PartitionTimeLimit)
             } else {
-                self.then
+                let outside = more && !over.max_nodes || fewer && !over.min_nodes;
+                outside.then_some(Reason::PartitionNodeLimit)
             };
         }
         // A job without any duration would not keep others away from what it uses, and one
@@ -71,11 +76,27 @@ impl Scheduler {
         gres: &dyn Fn(&str) -> Option<GresIdx>,
         node_name: &dyn Fn(&str) -> Option<NodeIdx>,
     ) -> Result<Shape, Impossible> {
+        let over = Overrides::default();
+        self.shape_as(part, res, limit, one_client, over, gres, node_name)
+    }
+
+    /// [`Self::shape`] for a job whose QOS sets partition limits aside.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn shape_as(
+        &self,
+        part: PartIdx,
+        res: &Resources,
+        limit: Span,
+        one_client: bool,
+        over: Overrides,
+        gres: &dyn Fn(&str) -> Option<GresIdx>,
+        node_name: &dyn Fn(&str) -> Option<NodeIdx>,
+    ) -> Result<Shape, Impossible> {
         match self.known(part, res, one_client) {
-            Some(t) => t.limited(limit, self.grace),
+            Some(t) => t.limited(limit, self.grace, over),
             None => self
                 .template(part, res, one_client, gres, node_name)
-                .limited(limit, self.grace),
+                .limited(limit, self.grace, over),
         }
     }
 
@@ -130,7 +151,7 @@ impl Scheduler {
             one_client,
             shape: Err(why),
             max_time: Span::UNLIMITED,
-            then: None,
+            outside: (false, false),
             example: Vec::new(),
         };
         let found = self.work_out(part, res, one_client, gres, node_name);
@@ -219,8 +240,10 @@ impl Scheduler {
         } else {
             None
         };
-        let outside = p.cfg.max_nodes.is_some_and(|m| min_nodes > m) || max_nodes < p.cfg.min_nodes;
-        let then = outside.then_some(Reason::PartitionNodeLimit);
+        let outside = (
+            p.cfg.max_nodes.is_some_and(|m| min_nodes > m),
+            max_nodes < p.cfg.min_nodes,
+        );
 
         let mut shape = Shape {
             part,
@@ -285,7 +308,7 @@ impl Scheduler {
             one_client,
             shape: Ok(shape),
             max_time: p.cfg.max_time,
-            then,
+            outside,
             example,
         })
     }
@@ -433,6 +456,7 @@ impl Scheduler {
         // Requests are worked out again when somebody makes them.
         self.templates.clear();
         self.lists.clear();
+        self.ledger.forget_shapes();
         let mut queue = std::mem::take(&mut self.queue);
         let mut guests = std::mem::take(self.guests.queue_mut());
         let mut numbers: HashMap<u32, u32> = HashMap::new();
@@ -471,6 +495,25 @@ impl Scheduler {
         node_name: &dyn Fn(&str) -> Option<NodeIdx>,
     ) -> Result<Option<Reason>, Impossible> {
         self.shape(part, res, limit, one_client, gres, node_name)
+            .map(|s| s.blocked)
+    }
+
+    /// [`Self::check`] for a job of a profile, whose QOS may set partition limits aside.
+    ///
+    /// # Errors
+    /// Says what rules it out.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_as(
+        &self,
+        (part, profile): (PartIdx, u32),
+        res: &Resources,
+        limit: Span,
+        one_client: bool,
+        gres: &dyn Fn(&str) -> Option<GresIdx>,
+        node_name: &dyn Fn(&str) -> Option<NodeIdx>,
+    ) -> Result<Option<Reason>, Impossible> {
+        let over = self.ledger.over(profile);
+        self.shape_as(part, res, limit, one_client, over, gres, node_name)
             .map(|s| s.blocked)
     }
 }

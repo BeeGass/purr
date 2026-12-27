@@ -9,6 +9,7 @@
 
 pub mod grammar;
 
+mod accounting;
 mod describe;
 mod gres;
 mod load;
@@ -25,7 +26,7 @@ use std::path::{Path, PathBuf};
 use purr_core::cluster::{ClusterConfig, DeviceConfig, NodeConfig, PartitionConfig};
 use purr_core::spec::MemReq;
 
-pub use describe::{describe, or_never};
+pub use describe::{accounting_settings, describe, or_never};
 pub use load::{load, load_peers};
 
 /// What the configuration files say.

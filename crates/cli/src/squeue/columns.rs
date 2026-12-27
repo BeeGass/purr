@@ -7,11 +7,11 @@ use purr_core::spec::{JobKind, Per};
 use purr_core::time::Time;
 
 use super::options::Options;
-use crate::facts::{self, Facts, QOS, Row, Stream};
+use crate::facts::{self, Facts, Row, Stream};
 use crate::text::{self, TimeStyle};
 
 pub(super) const COLUMNS: &str = "\
-a:Account:ACCOUNT A:JobID:JOBID b:tres-per-node:TRES_PER_NODE -:Gres:TRES_PER_NODE \
+a:Account:ACCOUNT -:AssocID:ASSOC_ID A:JobID:JOBID b:tres-per-node:TRES_PER_NODE -:Gres:TRES_PER_NODE \
 B:BatchHost:EXEC_HOST c:MinCPUs:MIN_CPUS C:NumCPUs:CPUS d:MinTmpDisk:MIN_TMP_DISK \
 D:NumNodes:NODES e:EndTime:END_TIME E:Dependency:DEPENDENCY f:Feature:FEATURES \
 F:ArrayJobId:ARRAY_JOB_ID g:GroupName:GROUP G:GroupId:GROUP h:OverSubscribe:OVER_SUBSCRIBE \
@@ -97,6 +97,7 @@ pub(super) fn job_value<'a>(name: &str, row: &Row<'a>, look: &Look<'a>) -> (Cow<
     let exit = |e| Cow::from(text::exit_pair(e));
     let text: Cow<'a, str> = match name {
         "Account" => or_null(spec.account.as_deref()),
+        "AssocID" => facts::association(job).to_string().into(),
         "JobID" => if row.folded.is_some() { base } else { job.id }
             .to_string()
             .into(),
@@ -171,7 +172,7 @@ pub(super) fn job_value<'a>(name: &str, row: &Row<'a>, look: &Look<'a>) -> (Cow<
         }
         "PriorityLong" => facts::priority(job).to_string().into(),
         "Partition" => facts.partitions(job).into(),
-        "QOS" => QOS.into(),
+        "QOS" => facts::qos(job).into(),
         "Reason" => reasons(row).into(),
         "ReasonList" => {
             let waits = matches!(

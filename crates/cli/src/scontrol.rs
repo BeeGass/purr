@@ -12,6 +12,7 @@ use crate::ctl::{Controller, CtlError, Target};
 use crate::multi;
 use crate::text;
 
+mod assoc_mgr;
 mod control;
 mod query;
 mod reservations;
@@ -36,6 +37,7 @@ Commands, which may be abbreviated:
   show job|node|partition|step [id]
   show config
   show reservation [name]
+  show assoc_mgr [accounts=..] [users=..] [qos=..] [flags=users,assoc,qos]
   show hostnames|hostlist|hostlistsorted <list>
   create reservation key=value ...
   delete ReservationName=..
@@ -89,6 +91,7 @@ const ENTITIES: &[(&str, usize)] = &[
     ("reservations", 3),
     ("reservationname", 12),
     ("licenses", 2),
+    ("assoc_mgr", 5),
 ];
 
 fn keyword(table: &[(&'static str, usize)], word: &str) -> Option<&'static str> {

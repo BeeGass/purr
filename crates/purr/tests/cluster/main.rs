@@ -9,6 +9,7 @@
 
 mod harness;
 
+mod accounts;
 mod agents;
 mod clusters;
 mod nodes;

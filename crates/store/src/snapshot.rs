@@ -14,7 +14,7 @@ use purr_core::state::State;
 use crate::StoreError;
 use crate::blobs::{Blobs, Place, Source, locked};
 use crate::format::{
-    BLOB, Frames, HEAD, HEADER, Kind, Next, OpenFile, STATE, create, decode, encode, header,
+    BLOB, Frames, HEAD, HEADER, Kind, Next, OpenFile, STATE, create, decode_as, encode, header,
     is_full, must, note, random, seal, sync_dir,
 };
 use crate::history::Position;
@@ -144,8 +144,10 @@ pub(crate) fn load(dir: &Path, last: u64) -> Result<Loaded, StoreError> {
     // Blobs stay where they are and are read through this handle.
     let file = Arc::new(OpenFile::open(path.clone()).map_err(StoreError::io(&path))?);
 
+    let version = frames.version;
     let (at, payload) = expect(&mut frames, STATE, &path)?;
-    let Some((history, count, state)) = decode::<(Position, u64, State)>(payload) else {
+    let Some((history, count, state)) = decode_as::<(Position, u64, State)>(version, payload)
+    else {
         return Err(StoreError::damaged(
             &path,
             at,

@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::acct::Policy;
 use crate::spec::{MemReq, Resources};
 use crate::time::Span;
 
@@ -193,6 +194,20 @@ pub struct PartitionConfig {
     pub require_scope: bool,
     /// `ReqResv`: only jobs that name a reservation.
     pub require_reservation: bool,
+    /// `AllowAccounts`: only these accounts and those below them; empty means all.
+    pub allow_accounts: Vec<String>,
+    /// `DenyAccounts`, which `AllowAccounts` silences.
+    pub deny_accounts: Vec<String>,
+    /// `AllowQos`; empty means all.
+    pub allow_qos: Vec<String>,
+    /// `DenyQos`, which `AllowQos` silences.
+    pub deny_qos: Vec<String>,
+    /// `QOS`, whose limits hold for every job of the partition.
+    pub qos: Option<String>,
+    /// `TRESBillingWeights`: what a unit of each resource is billed, in units of 2^-32, so
+    /// that the usual weights such as 0.25 for a GiB of memory are exact. Memory is in MB.
+    /// If there are none, processors are billed.
+    pub billing_weights: Vec<(String, u64)>,
 }
 
 /// How the jobs of a partition share what is reserved but idle; see
@@ -243,6 +258,12 @@ impl PartitionConfig {
             sharing: Sharing::default(),
             require_scope: false,
             require_reservation: false,
+            allow_accounts: Vec::new(),
+            deny_accounts: Vec::new(),
+            allow_qos: Vec::new(),
+            deny_qos: Vec::new(),
+            qos: None,
+            billing_weights: Vec::new(),
         }
     }
 }
@@ -304,6 +325,12 @@ pub struct PriorityWeights {
     pub job_size: u32,
     /// `PriorityWeightPartition`.
     pub partition: u32,
+    /// `PriorityWeightFairshare`.
+    pub fairshare: u32,
+    /// `PriorityWeightQOS`.
+    pub qos: u32,
+    /// `PriorityWeightAssoc`.
+    pub assoc: u32,
     /// `PriorityMaxAge`: waiting longer than this earns nothing more.
     pub max_age: Span,
     /// `PriorityFavorSmall`.
@@ -316,6 +343,9 @@ impl Default for PriorityWeights {
             age: 0,
             job_size: 0,
             partition: 0,
+            fairshare: 0,
+            qos: 0,
+            assoc: 0,
             max_age: Span::from_mins(7 * 24 * 60),
             favor_small: false,
         }
@@ -325,7 +355,7 @@ impl Default for PriorityWeights {
 impl PriorityWeights {
     /// True if priorities never change with time.
     pub const fn is_fifo(&self) -> bool {
-        self.age == 0
+        self.age == 0 && self.fairshare == 0
     }
 }
 
@@ -382,6 +412,8 @@ pub struct Params {
     pub ctld_prolog: Vec<String>,
     /// `EpilogSlurmctld`.
     pub ctld_epilog: Vec<String>,
+    /// Accounts, priority and fair share.
+    pub accounting: Policy,
 }
 
 impl Default for Params {
@@ -411,6 +443,7 @@ impl Default for Params {
             lend_after: Span::from_mins(5),
             ctld_prolog: Vec::new(),
             ctld_epilog: Vec::new(),
+            accounting: Policy::default(),
         }
     }
 }

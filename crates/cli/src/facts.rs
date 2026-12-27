@@ -24,6 +24,17 @@ pub use resources::{Asked, Tres, gres_per, tres_per_task};
 /// Slurm's only quality of service on a cluster that does not define any.
 pub const QOS: &str = "normal";
 
+/// The quality of service of a job.
+pub fn qos(job: &Job) -> &str {
+    job.spec.qos.as_deref().unwrap_or(QOS)
+}
+
+/// The association a job is charged to, zero without one.
+pub fn association(job: &Job) -> u32 {
+    let held = job.alloc.as_ref().map_or(0, |a| a.assoc);
+    if held == 0 { job.spec.assoc } else { held }
+}
+
 /// Names of users and groups, each looked up once.
 #[derive(Debug, Default)]
 pub struct People {

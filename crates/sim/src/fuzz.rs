@@ -144,6 +144,7 @@ fn config(rng: &mut Rng) -> ClusterConfig {
             partition: weight(rng),
             favor_small: rng.percent(50),
             max_age: Span::from_mins(rng.range(0, 10_000)),
+            ..PriorityWeights::default()
         },
         ..Params::default()
     };

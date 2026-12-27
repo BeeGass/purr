@@ -206,6 +206,7 @@ fn new_job(
     let mut ctl = home
         .connect()
         .map_err(|e| launch::refused(cmd, &e.into(), test))?;
+    cmd.warn_qos(set, &mut ctl);
     let reply = launch::try_submit(cmd, &mut ctl, &spec, None, &env, test)
         .map_err(|f| launch::refused(cmd, &f, test))?;
     match reply {

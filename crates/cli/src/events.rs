@@ -106,6 +106,7 @@ fn step(j: &mut Json, step: &Step, people: &People) {
                 EndCause::Yield => "yield",
                 EndCause::GpuIdle => "gpu_idle",
                 EndCause::ScopeEnded => "scope_ended",
+                EndCause::UsageLimit => "usage_limit",
             };
             j.str("cause", word);
             if let EndCause::Cancelled(by) = cause {

@@ -260,6 +260,29 @@ impl World<'_> {
         let config = self.facts.config;
         let partition = config.and_then(|c| c.partitions.iter().find(|p| p.name == part));
         match why {
+            Reason::Limit(_) if e.limit.is_some() => e
+                .limit
+                .as_ref()
+                .map_or_else(String::new, |b| self.limit(job, b)),
+            Reason::AccountNotAllowed => {
+                let account = job.spec.account.as_deref().unwrap_or("none");
+                format!("partition {part} does not take jobs of account {account}")
+            }
+            Reason::QosNotAllowed => {
+                let qos = facts::qos(job);
+                format!("partition {part} does not take jobs of QOS {qos}")
+            }
+            Reason::InvalidAccount => {
+                "the account or association it was submitted with is no longer there".to_owned()
+            }
+            Reason::InvalidQos => {
+                let qos = facts::qos(job);
+                format!("there is no QOS {qos} any more")
+            }
+            Reason::QosUsageThreshold => {
+                let qos = facts::qos(job);
+                format!("its account has used more than the fair share that QOS {qos} asks for")
+            }
             Reason::PartitionDown => format!("partition {part} is down, so nothing starts there"),
             Reason::PartitionInactive => format!("partition {part} is inactive"),
             Reason::PartitionTimeLimit => {

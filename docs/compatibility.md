@@ -50,6 +50,25 @@ accounts, and the other flags, are refused, and so are `Users=-name` and `Nodes=
 `Nodes+=` work). `--reservation` names one reservation, not a list. `scontrol show reservation` gives no
 partition and no `SPEC_NODES` flag, and `sacct` no `ReservationId`, since purr has none of these.
 
+### Accounts and fair share
+
+Without accounts and without `AccountingStorageEnforce` nothing is kept and nothing changes. With
+them, [accounts](design/accounts.md) are part of the controller's own state.
+
+| Slurm | purr | Why |
+|---|---|---|
+| Accounts live in slurmdbd and a database | A change is an event of the controller and in effect when `sacctmgr` returns. Every cluster keeps its own; `sacctmgr dump` and `load` carry them over, also from a slurmdbd | No second daemon and no database |
+| `sacctmgr` also keeps events, federations, resources, reservations, runaway jobs, statistics, transactions and wckeys | It says that purr keeps none | They are slurmdbd's own |
+| Usage decays in steps of `PriorityCalcPeriod` | It is computed for the moment it is asked for; factors and priorities are computed every `PriorityCalcPeriod` | The numbers do not depend on how often anybody looks |
+| A job that waits for minutes of usage is looked at again and again | It starts the moment decay has made room | |
+| `sprio` shows the priority of a job in each partition | One priority for the job, on the row of each partition | purr orders a job by one priority |
+| `sreport` knows from the database when nodes were down or reserved | `Down`, `PLND Down` and `Planned` are 0, and `Reported` is what is configured times the period | No history of node states is kept |
+| Energy of jobs | Always 0 | Not measured |
+| `sacctmgr show cluster` gives the controller's address and protocol | They are empty or 0 | There is no database to register with |
+| `sacctmgr load` of the file of another cluster | With `cluster=` and the own cluster's name | A controller keeps one cluster |
+| `scontrol update` of a partition's `QOS`, `AllowQos`, `AllowAccounts` and the like | Change `slurm.conf` and `scontrol reconfigure` | |
+| Licences in `PriorityWeightTRES` | They change no priority | |
+
 ### Several clusters
 
 Works without an accounting database; see [the architecture](design/architecture.md#several-clusters).
@@ -113,6 +132,9 @@ options are only known by their full names, so that abbreviations mean what they
 
 | What | What works, and what does not |
 |---|---|
+| Accounts | `sacctmgr` adds, changes, deletes, shows, dumps and loads accounts, users, QOS, associations, coordinators, the own cluster, TRES and problems. `GrpJobsAccrue`, `MaxJobsAccrue` and their relatives of QOS are kept and shown but not enforced |
+| Preemption by QOS | `Preempt`, `PreemptMode`, `PreemptExemptTime` and `GraceTime` are kept and shown; no job is preempted for them yet |
+| `sreport` | `cluster Utilization`, `UserUtilizationByAccount`, `AccountUtilizationByUser`, `job SizesByAccount`, `user TopUsage` and `reservation Utilization`; other reports are refused |
 | Binding tasks to CPUs | A step's tasks go to their cores or threads by themselves where they fit them exactly, as with `task/affinity`. `srun --cpu-bind` and `SLURM_CPU_BIND` take `none`, `cores`, `threads`, `map_cpu:`, `mask_cpu:`, `verbose` and `quiet`. CPUs outside the job bind nothing, with a warning, where Slurm fails the step. There is no binding to sockets or NUMA domains: `--cpu-bind` refuses those forms by name, and in the variable they are passed over. |
 | `TaskProlog`, `TaskEpilog` | They run around each task, with `export`, `unset` and `print`; the epilog of a step once all its tasks are over, for at most five seconds. `--task-prolog` and `--task-epilog` of `srun` are not run. |
 | `HealthCheckProgram` | Runs when the node joins and every `HealthCheckInterval` after that, in any state of the node, and is ended after a minute. Without an interval, or with 0, it never runs, as in Slurm. |
@@ -122,7 +144,6 @@ options are only known by their full names, so that abbreviations mean what they
 
 Reported by `purr check` or by the command that is asked for it:
 
-- accounts, associations, QOS, fair share, usage limits, `sacctmgr`, `sreport`
 - preemption, except of jobs in spare partitions; licences, burst buffers
 - heterogeneous jobs, federation, backup controllers
 - the commands `sattach`, `sbcast`, `scrontab`, `sprio`, `sshare`, `sstat` and `strigger`, and `scontrol` with

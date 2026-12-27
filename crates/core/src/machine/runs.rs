@@ -77,8 +77,18 @@ impl Core {
     /// Records that a job began. What follows is left to [`Self::launch`], which runs once
     /// every start of the pass is recorded: waking the dependents of one must not queue
     /// again another that the same pass has started.
-    pub(super) fn start(&mut self, start: Start) -> Option<JobId> {
+    pub(super) fn start(&mut self, mut start: Start) -> Option<JobId> {
         let job = self.job(start.job)?;
+        if self.acct.on {
+            let part = self.part_config(start.part);
+            let part = part.map_or("", |p| p.name.as_str());
+            start.alloc.assoc = self.assoc_in(job.spec.assoc, part);
+        }
+        // What is not over counts by its first partition, which from now on is this one.
+        let moved = job.parts.first() != Some(&start.part);
+        if moved {
+            self.count_job(&job, -1);
+        }
         self.emit(Event::Started {
             run: job.run(),
             part: start.part,
@@ -87,6 +97,9 @@ impl Core {
             at: self.now,
             cut: self.cut_to_reservation(&job),
         });
+        if moved && let Some(job) = self.job(job.id) {
+            self.count_job(&job, 1);
+        }
         Some(job.id)
     }
 
@@ -239,6 +252,7 @@ impl Core {
     fn conclude(&mut self, job: &Job) {
         self.prepared.remove(&job.run());
         self.charge(job);
+        self.account_for(job);
         // Nobody waits for another attempt of a job that ends with its clients, and a scope that
         // is over starts nothing. The job may have been allowed to run again since then.
         let abandoned = self.abandoned.remove(&job.id);
@@ -290,6 +304,7 @@ impl Core {
                 (JobState::NodeFail, exit, Reason::NodeDown)
             }
             (Some(EndCause::GpuIdle), _) => (JobState::Timeout, ok, Reason::InactiveLimit),
+            (Some(EndCause::UsageLimit), _) => (JobState::Timeout, ok, Reason::None),
             (_, NodeEnd::Yielded) => (JobState::Preempted, ok, Reason::None),
             (_, NodeEnd::TimeLimit) => (JobState::Timeout, ok, Reason::TimeLimit),
             (_, NodeEnd::OutOfMemory | NodeEnd::ShardLimit) => {
@@ -346,6 +361,8 @@ impl Core {
         if let Some(end) = job.end {
             // Its record exists already.
             self.finished.remove(&(end, job.id));
+            // It counts again against the limits on submitted jobs.
+            self.count_job(job, 1);
         } else {
             // The attempt that ends here gets a record of its own.
             let mut record = Job::clone(job);
@@ -387,6 +404,7 @@ impl Core {
 
     fn finish(&mut self, job: &Job, state: JobState, exit: Exit, reason: Reason, by: Option<u32>) {
         let id = job.id;
+        self.count_job(job, -1);
         self.emit(Event::Finished {
             run: job.run(),
             state,

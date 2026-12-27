@@ -10,7 +10,7 @@ use super::fields::Line;
 use super::options::Options;
 use super::print::chosen;
 use crate::agent;
-use crate::facts::{self, People, QOS, Stream, Tres};
+use crate::facts::{self, People, Stream, Tres};
 use crate::json::{Json, Num};
 use crate::text::{self, TimeStyle};
 
@@ -48,6 +48,7 @@ pub(super) fn json(clusters: &[Cluster], options: &Options, command: &[&str]) ->
                     step: None,
                     options,
                     style: &style,
+                    qos_ids: None,
                 };
                 j.obj("", |j| json_job(j, &line));
             }
@@ -142,7 +143,7 @@ fn json_job(j: &mut Json, line: &Line<'_>) {
         j.str("cluster", cluster);
         j.str("partition", "");
         j.str("user", "");
-        j.raw("id", 0);
+        j.raw("id", facts::association(job));
     });
     j.str("block", "");
     j.str("cluster", cluster);
@@ -185,7 +186,7 @@ fn json_job(j: &mut Json, line: &Line<'_>) {
     j.str("partition", &facts.partitions(job));
     j.raw("hold", job.hold.is_some());
     j.num("priority", Some(facts::priority(job)));
-    j.str("qos", QOS);
+    j.str("qos", facts::qos(job));
     j.str("qosreq", "");
     j.obj("required", |j| {
         j.raw("CPUs", asked.cpus);

@@ -280,13 +280,19 @@ impl Scripted {
 
     /// A submission: the job, its script, its environment and whether it is only a test.
     fn submission(&mut self) -> (JobSpec, Option<String>, Vec<String>, bool) {
+        let mut asked: ClientMsg = self.receive();
+        // Before a job with a QOS of its own, the command asks whether QOS mean anything.
+        if matches!(asked, ClientMsg::Query(Query::Accounting)) {
+            self.send(&ServerMsg::Answer(Answer::Accounting(false)));
+            asked = self.receive();
+        }
         let ClientMsg::Submit {
             spec,
             script,
             env,
             test,
             ..
-        } = self.receive()
+        } = asked
         else {
             panic!("expected a submission");
         };

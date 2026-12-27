@@ -1,20 +1,25 @@
 //! Daemons are replaced by those of another version while jobs run.
 //!
-//! `PURR_OTHER_VERSION` names a binary with another `PROTOCOL` and other messages. Without
-//! it these tests do nothing.
+//! Set `PURR_PREVIOUS_VERSION` to upgrade from a released binary to this checkout, or
+//! `PURR_OTHER_VERSION` to upgrade from this checkout to a later binary.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
-use crate::harness::{Cluster, Plan, can_run};
+use crate::harness::{BINARY, Cluster, Plan, can_run};
 
-fn other_version() -> Option<PathBuf> {
-    let path = std::env::var_os("PURR_OTHER_VERSION").map(PathBuf::from);
-    if path.is_none() {
-        eprintln!("skipped: PURR_OTHER_VERSION names no binary");
-    }
-    path.filter(|_| can_run())
+fn versions() -> Option<(PathBuf, PathBuf)> {
+    let current = PathBuf::from(BINARY);
+    let pair = if let Some(old) = std::env::var_os("PURR_PREVIOUS_VERSION") {
+        (PathBuf::from(old), current)
+    } else if let Some(new) = std::env::var_os("PURR_OTHER_VERSION") {
+        (current, PathBuf::from(new))
+    } else {
+        eprintln!("skipped: no other version of purr was supplied");
+        return None;
+    };
+    can_run().then_some(pair)
 }
 
 /// An `srun` that waits for a word and repeats it.
@@ -67,10 +72,13 @@ fn job_named(c: &Cluster, name: &str) -> u32 {
 
 #[test]
 fn jobs_and_sessions_survive_an_upgrade() {
-    let Some(new) = other_version() else {
+    let Some((binary, new)) = versions() else {
         return;
     };
-    let c = Cluster::single();
+    let c = Cluster::new(Plan {
+        binary,
+        ..Plan::default()
+    });
     let batch = c.sbatch(&["-o", "batch"], "echo ready; sleep 2; echo done; exit 4");
     let session = Session::start(&c, &["-J", "session"]);
     let interactive = job_named(&c, "session");
@@ -96,11 +104,56 @@ fn jobs_and_sessions_survive_an_upgrade() {
 }
 
 #[test]
-fn hosts_can_be_upgraded_one_after_the_other() {
-    let Some(new) = other_version() else {
+fn a_new_client_can_start_a_step_with_old_shepherds() {
+    let Some((binary, new)) = versions() else {
         return;
     };
     let c = Cluster::new(Plan {
+        binary,
+        nodes: vec![2; 2],
+        ..Plan::default()
+    });
+    let job = c.sbatch(&["-N2", "-o", "batch"], "echo ready; sleep 60");
+    c.wait_file("batch", "ready");
+    c.upgrade(None, &new);
+    for node in 0..2 {
+        c.upgrade(Some(node), &new);
+    }
+    c.install_commands(&new);
+    c.wait("both nodes registered again", |c| {
+        let nodes = c.run("sinfo", &["-h", "-N", "-o", "%t"]);
+        nodes.code == 0
+            && nodes
+                .out
+                .lines()
+                .filter(|s| *s == "mix" || *s == "alloc")
+                .count()
+                == 2
+    });
+    let id = format!("--jobid={job}");
+    let args = [
+        &id[..],
+        "--overlap",
+        "-N2",
+        "-n2",
+        "sh",
+        "-c",
+        "echo $SLURM_PROCID",
+    ];
+    let output = c.run("srun", &args).ok();
+    let mut ranks: Vec<_> = output.lines().collect();
+    ranks.sort_unstable();
+    assert_eq!(ranks, ["0", "1"]);
+    c.run("scancel", &[&job.to_string()]).ok();
+}
+
+#[test]
+fn hosts_can_be_upgraded_one_after_the_other() {
+    let Some((binary, new)) = versions() else {
+        return;
+    };
+    let c = Cluster::new(Plan {
+        binary,
         nodes: vec![2; 3],
         ..Plan::default()
     });

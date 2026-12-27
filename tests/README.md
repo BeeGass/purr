@@ -4,6 +4,19 @@
 crate, whole clusters of real daemons (`crates/purr/tests`), and short runs of the simulator. What
 needs more is here.
 
+## Rolling upgrades
+
+On Linux with a systemd user session, point the cluster tests at an older purr binary.
+The tests start private daemons and replace them while jobs run. They check a running
+session, jobs on nodes at different versions and a new step in an existing allocation.
+
+```bash
+PURR_PREVIOUS_VERSION=/absolute/path/to/old/purr cargo test -p purr --test cluster upgrades::
+```
+
+Without a second binary these tests skip the upgrade. For a forward test of a newer
+binary against this checkout, set `PURR_OTHER_VERSION` instead.
+
 ## Virtual machines
 
 ```bash

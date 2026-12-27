@@ -11,7 +11,7 @@ use super::OPTIONS;
 use super::fields::{Field, all_fields, field};
 use crate::agent;
 use crate::args::{self, Args, items};
-use crate::facts::{Facts, QOS};
+use crate::facts::{self, Facts};
 use crate::text::{self, TimeStyle};
 use crate::{Stop, help, multi};
 
@@ -51,6 +51,7 @@ pub(super) struct Options {
     names: Vec<String>,
     partitions: Vec<String>,
     accounts: Vec<String>,
+    qos: Vec<String>,
     nodes: Vec<String>,
     gids: Vec<u32>,
     node_count: Option<(u64, u64)>,
@@ -277,7 +278,6 @@ pub(super) fn parse(
             .ok_or_else(|| fail(format_args!("Invalid node name {hosts}")))?,
         None => Vec::new(),
     };
-    let other_qos = |q| !items(Some(q)).any(|q| q.eq_ignore_ascii_case(QOS));
     let scripts = args.has("batch-script");
     if scripts && jobs.is_empty() {
         return Err(fatal(
@@ -311,10 +311,8 @@ pub(super) fn parse(
         limit: (span("timelimit-min")?, span("timelimit-max")?),
         reason: opt("reason"),
         constraint: opt("constraints"),
-        nothing: args.get("qos").is_some_and(other_qos)
-            || args.has("wckeys")
-            || args.has("flags")
-            || absent_state,
+        qos: owned(args.get("qos")),
+        nothing: args.has("wckeys") || args.has("flags") || absent_state,
         duplicates: args.has("duplicates"),
         array: agent || args.has("array"),
         truncate: args.has("truncate"),
@@ -381,6 +379,7 @@ pub(super) fn selected(job: &Job, facts: &Facts<'_>, options: &Options) -> bool 
             .is_none_or(|u| facts.view.asked_for(u, spec.cred.uid))
         && (options.gids.is_empty() || options.gids.contains(&spec.cred.gid))
         && same(&options.names, &spec.name)
+        && same(&options.qos, facts::qos(job))
         && same(
             &options.accounts,
             spec.account.as_deref().unwrap_or_default(),

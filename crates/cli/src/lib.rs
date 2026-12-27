@@ -11,6 +11,7 @@ mod follow;
 mod help;
 pub mod jobjson;
 pub mod json;
+pub mod limits;
 pub mod multi;
 pub mod nodes;
 pub mod opts;
@@ -19,11 +20,15 @@ pub mod text;
 
 // Asking and controlling.
 pub mod sacct;
+pub mod sacctmgr;
 pub mod scancel;
 pub mod scontrol;
 pub mod sdiag;
 pub mod sinfo;
+pub mod sprio;
 pub mod squeue;
+pub mod sreport;
+pub mod sshare;
 
 // What only purr has.
 pub mod agent;

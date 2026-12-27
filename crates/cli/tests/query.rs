@@ -277,6 +277,10 @@ impl Fake {
                 })
             }
             Query::Stats => Answer::Stats(Box::default()),
+            Query::Accounts => Answer::Accounts(Box::default()),
+            Query::Priorities => Answer::Priorities(Box::default()),
+            Query::Report(_) => Answer::Report(Box::default()),
+            Query::Accounting => Answer::Accounting(false),
             Query::Ping => Answer::Pong {
                 cluster: self.name.into(),
                 version: "0".into(),
@@ -295,6 +299,7 @@ impl Fake {
                 start: None,
                 after: Vec::new(),
                 changes: Vec::new(),
+                limit: None,
             }]),
         }
     }

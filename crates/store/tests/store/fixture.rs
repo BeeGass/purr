@@ -336,6 +336,8 @@ fn alloc() -> Arc<Alloc> {
         }],
         guest: true,
         grace: Span(25_000),
+        billing: 0,
+        assoc: 0,
     })
 }
 

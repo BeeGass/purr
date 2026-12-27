@@ -160,7 +160,7 @@ fn whoever_asks_is_told_that_a_job_could_never_start() {
     // As in Slurm it is queued, since the limit may be raised.
     let id = w.submit(hours(48, &[]));
     assert_eq!(w.state(id).1, Reason::PartitionTimeLimit);
-    let never = |spec| w.core.never_starts(&cred(USER).into(), spec);
+    let mut never = |spec| w.core.never_starts(&cred(USER).into(), spec);
     let why = never(hours(48, &[])).unwrap();
     assert_eq!(why.code, ErrorCode::TimeLimit);
     let detail = "2 days requested, partition main allows 90 minutes";

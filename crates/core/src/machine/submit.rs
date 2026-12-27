@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::{Caller, Core, SHORTEST};
+use crate::acct::Grant;
 use crate::cluster::{EnforceLimits, PartitionConfig};
 use crate::event::Event;
 use crate::ids::{JobId, PartIdx};
@@ -11,10 +12,7 @@ use crate::job::Reason;
 use crate::msg::{ApiError, ErrorCode, Remedy, Reply};
 use crate::sched::Impossible;
 use crate::spec::{ArraySpec, JobKind, JobSpec};
-use crate::time::{Span, Time};
-
-/// Priority of every job as long as no factor has a weight.
-const BASE_PRIORITY: i64 = 1_000_000;
+use crate::time::Span;
 
 /// In partitions with more nodes than this nobody looks for changes that would help.
 const SEARCHED: usize = 4096;
@@ -69,42 +67,43 @@ fn over(part: &PartitionConfig, limit: Span, blocked: Reason) -> Option<ApiError
             let detail = format!("partition {name} does not allow as much memory");
             (ErrorCode::Memory, detail)
         }
+        Reason::AccountNotAllowed => return Some(ErrorCode::InvalidAccount.into()),
+        Reason::QosNotAllowed => return Some(ErrorCode::InvalidQos.into()),
         _ => return None,
     };
     Some(ApiError::new(code, detail))
 }
 
-/// `weight * part / whole`, with the fraction kept between zero and one.
-fn share(weight: u32, part: i64, whole: i64) -> i64 {
-    let whole = whole.max(1);
-    let scaled = i128::from(weight) * i128::from(part.clamp(0, whole)) / i128::from(whole);
-    scaled as i64
+/// What a job that is taken gets.
+pub(super) struct Admitted {
+    /// The partitions it could run in.
+    pub(super) parts: Vec<PartIdx>,
+    /// Its time limit.
+    pub(super) limit: Span,
+    /// Its account, QOS and association, where accounting has a say.
+    pub(super) grant: Option<Grant>,
 }
 
 impl Core {
     /// Why a job must be refused, or would wait for ever because it is over the limits of every
     /// partition that it asks for. Unless `EnforcePartLimits` is set the latter is accepted, as
     /// in Slurm: the limits may be changed.
-    pub fn never_starts(&self, who: &Caller, mut spec: JobSpec) -> Option<ApiError> {
+    pub fn never_starts(&mut self, who: &Caller, mut spec: JobSpec) -> Option<ApiError> {
         spec.scope = spec.scope.or_else(|| who.scope.clone());
         self.admit_within(EnforceLimits::Any, who, &spec).err()
     }
 
     /// Finds the partitions a job could run in and its time limit, or why it must be refused.
-    pub(super) fn admit(
-        &self,
-        who: &Caller,
-        spec: &JobSpec,
-    ) -> Result<(Vec<PartIdx>, Span), ApiError> {
+    pub(super) fn admit(&mut self, who: &Caller, spec: &JobSpec) -> Result<Admitted, ApiError> {
         self.admit_within(self.cfg.params.enforce, who, spec)
     }
 
     fn admit_within(
-        &self,
+        &mut self,
         enforce: EnforceLimits,
         who: &Caller,
         spec: &JobSpec,
-    ) -> Result<(Vec<PartIdx>, Span), ApiError> {
+    ) -> Result<Admitted, ApiError> {
         if spec.res.gres.len() > GRES {
             let why = format!("more than {GRES} generic resources are asked for");
             return Err(ApiError::new(ErrorCode::Gres, why));
@@ -123,7 +122,7 @@ impl Core {
             return Err(ApiError::new(ErrorCode::InvalidPartition, why));
         }
 
-        let mut good: Vec<(PartIdx, Span, Option<Reason>)> = Vec::new();
+        let mut open: Vec<(PartIdx, Span)> = Vec::new();
         let mut why_not: Option<ApiError> = None;
         for name in names {
             let idx = self.st.part(name);
@@ -143,21 +142,48 @@ impl Core {
                 }
                 None => Ok(()),
             });
-            let checked = allowed.and_then(|()| {
-                self.sched
-                    .check(
-                        idx,
-                        &spec.res,
-                        limit,
-                        spec.kind == JobKind::Run,
-                        &|n| self.st.gres(n),
-                        &|n| self.node_ids.get(n).copied(),
-                    )
-                    .map_err(refusal)
-            });
-            match checked {
-                Ok(blocked) => good.push((idx, limit, blocked)),
+            match allowed {
+                Ok(()) => open.push((idx, limit)),
                 Err(e) => why_not = Some(e),
+            }
+        }
+
+        let mut good: Vec<(PartIdx, Span, Option<Reason>)> = Vec::new();
+        let mut grant = None;
+        for (idx, mut limit) in open {
+            let mut profile = 0;
+            if self.acct.on {
+                match self.account_in(who, spec, idx) {
+                    Ok((granted, known)) => {
+                        profile = known;
+                        grant.get_or_insert(granted);
+                    }
+                    Err(e) => {
+                        why_not = Some(e);
+                        continue;
+                    }
+                }
+                // Without `--time` a job gets no more than it may have.
+                if spec.limit.is_none()
+                    && let Some(most) = self.sched.ledger().max_wall(profile)
+                {
+                    limit = limit.min(most).max(SHORTEST);
+                }
+            }
+            let checked = self.sched.check_as(
+                (idx, profile),
+                &spec.res,
+                limit,
+                spec.kind == JobKind::Run,
+                &|n| self.st.gres(n),
+                &|n| self.node_ids.get(n).copied(),
+            );
+            match checked {
+                Ok(blocked) => {
+                    let blocked = blocked.or_else(|| self.sched.ledger().blocked(profile));
+                    good.push((idx, limit, blocked));
+                }
+                Err(e) => why_not = Some(refusal(e)),
             }
         }
 
@@ -175,7 +201,14 @@ impl Core {
             return Err(self.with_remedies(who, spec, broken.swap_remove(0)));
         }
         match (good.first(), why_not) {
-            (Some((_, limit, _)), _) => Ok((good.iter().map(|g| g.0).collect(), *limit)),
+            (Some(&(_, limit, _)), _) => {
+                let parts = good.iter().map(|g| g.0).collect();
+                Ok(Admitted {
+                    parts,
+                    limit,
+                    grant,
+                })
+            }
             (None, Some(e)) => Err(self.with_remedies(who, spec, e)),
             (None, None) => Err(ErrorCode::InvalidPartition.into()),
         }
@@ -277,7 +310,12 @@ impl Core {
             let why = "only a single batch job can end with those who wait for it";
             return Err(ApiError::new(ErrorCode::BatchOnly, why));
         }
-        let (parts, limit) = self.admit(who, &spec)?;
+        let Admitted {
+            parts,
+            limit,
+            grant,
+        } = self.admit(who, &spec)?;
+        self.take_grant(&mut spec, grant);
         let first = JobId(self.st.next_job);
         if let Some(dep) = &spec.dependency {
             self.check_dependency(first, dep)?;
@@ -291,12 +329,13 @@ impl Core {
             return Err(ErrorCode::TooManyJobs.into());
         }
         self.admit_to_scope(who, &spec, limit, count)?;
+        self.check_submit(&spec, &parts, limit, count as u64)?;
         let uid = spec.cred.uid;
         if let Some(path) = &spec.scope {
             self.count_submission(uid, path);
         }
 
-        let priority = self.priority(&spec, &parts, self.now);
+        let priority = self.priority(&spec, &parts, limit, self.now);
         let array = tasks.len() as u32;
         self.emit(Event::Submitted {
             first,
@@ -309,6 +348,7 @@ impl Core {
         });
         for id in (first.0..first.0 + count as u32).map(JobId) {
             if let Some(job) = self.job(id) {
+                self.count_job(&job, 1);
                 self.index_dependency(&job);
                 self.refresh(id);
             }
@@ -324,13 +364,20 @@ impl Core {
     ) -> Result<Reply, ApiError> {
         spec.cred = who.cred.clone();
         spec.scope = spec.scope.or_else(|| who.scope.clone());
-        let (parts, limit) = self.admit(who, &spec)?;
+        let Admitted {
+            parts,
+            limit,
+            grant,
+        } = self.admit(who, &spec)?;
+        self.take_grant(&mut spec, grant);
         self.admit_to_scope(who, &spec, limit, 1)?;
+        self.check_submit(&spec, &parts, limit, 1)?;
         let (cost, left) = self.quote(who.cred.uid, &spec, limit);
+        let profiles = self.profiles(&spec, &parts);
         let (st, ids) = (&self.st, &self.node_ids);
-        for part in parts {
+        for (i, part) in parts.into_iter().enumerate() {
             let found = self.sched.estimate(
-                part,
+                (part, profiles.get(i).copied().unwrap_or(0)),
                 &spec.res,
                 limit,
                 spec.kind == JobKind::Run,
@@ -351,55 +398,5 @@ impl Core {
             }
         }
         Err(ErrorCode::NodeConfig.into())
-    }
-
-    pub(super) fn priority(&self, spec: &JobSpec, parts: &[PartIdx], submit: Time) -> u32 {
-        let w = &self.cfg.params.weights;
-        let mut p = BASE_PRIORITY - i64::from(spec.nice);
-        p += share(w.age, (self.now - submit).0, w.max_age.0);
-        if w.job_size > 0 {
-            let total: u32 = self.nodes.iter().flatten().map(|n| n.cpus()).sum();
-            let tasks = spec.res.ntasks.unwrap_or(1).max(spec.res.min_nodes).max(1);
-            let want = i64::from(tasks) * i64::from(spec.res.cpus_per_task.unwrap_or(1));
-            let size = share(w.job_size, want, i64::from(total));
-            p += if w.favor_small {
-                i64::from(w.job_size) - size
-            } else {
-                size
-            };
-        }
-        if w.partition > 0 {
-            let factor = |p: &PartitionConfig| i64::from(p.priority_factor);
-            let most = self.parts.iter().flatten().map(factor).max();
-            let mine = parts
-                .iter()
-                .filter_map(|i| self.part_config(*i).map(factor));
-            p += share(w.partition, mine.max().unwrap_or(0), most.unwrap_or(1));
-        }
-        p.clamp(1, i64::from(u32::MAX) - 1) as u32
-    }
-
-    /// Brings priorities that depend on waiting time up to date.
-    pub(super) fn reprioritize(&mut self) {
-        let mut changed = Vec::new();
-        for j in self.st.jobs.iter() {
-            if j.state == crate::job::JobState::Pending && !j.priority_fixed {
-                let p = self.priority(&j.spec, &j.parts, j.submit);
-                if p != j.priority {
-                    changed.push((j.id, p));
-                }
-            }
-        }
-        if changed.is_empty() {
-            return;
-        }
-        let ids: Vec<JobId> = changed.iter().map(|c| c.0).collect();
-        self.emit(Event::Reprioritized(changed));
-        for id in ids {
-            // One that has its place does not have to compete for it again.
-            if self.sched.is_queued(id) && !self.sched.is_arriving(id) {
-                self.refresh(id);
-            }
-        }
     }
 }

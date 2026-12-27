@@ -5,8 +5,10 @@ mod fields;
 mod options;
 mod print;
 
+use std::collections::BTreeMap;
+
 use purr_core::cluster::ClusterConfig;
-use purr_core::view::{ClusterView, HistoryFilter, JobsView};
+use purr_core::view::{Answer, ClusterView, HistoryFilter, JobsView, Query};
 
 use self::document::{json, lines};
 use self::options::{Options, parse};
@@ -31,6 +33,8 @@ struct Cluster {
     config: Option<Box<ClusterConfig>>,
     /// Needed to count shares of GPUs for a program.
     nodes: Option<ClusterView>,
+    /// The numbers of the QOS, if `QOSRAW` is asked for.
+    qos: BTreeMap<String, u32>,
 }
 
 fn ask(controller: &mut Controller, options: &Options) -> Result<Cluster, CtlError> {
@@ -49,10 +53,18 @@ fn ask(controller: &mut Controller, options: &Options) -> Result<Cluster, CtlErr
     } else {
         None
     };
+    let mut qos = BTreeMap::new();
+    if options.fields.iter().any(|f| f.name == "QOSRAW")
+        && let Answer::Accounts(accounts) = controller.ask(Query::Accounts)?
+    {
+        let all = accounts.accounts.all_qos();
+        qos = all.map(|(id, q)| (q.name.clone(), id)).collect();
+    }
     Ok(Cluster {
         view,
         config: Some(controller.config()?),
         nodes,
+        qos,
     })
 }
 

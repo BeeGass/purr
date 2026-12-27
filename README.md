@@ -157,8 +157,8 @@ their sessions go on while daemons are restarted or upgraded.
   <img src="docs/assets/footprint-light.svg" width="100%" alt="Memory, wakeups, daemons and lines of code of purr and Slurm">
 </picture>
 
-Part of the reason is that purr does less: there are no accounts, no fair share, no plugins and no
-PMI for MPI programs yet. The [list](docs/compatibility.md#not-supported) is complete.
+Part of the reason is that purr does less: there are no plugins and no PMI for MPI programs yet.
+The [list](docs/compatibility.md#not-supported) is complete.
 
 ## Safe for programs
 

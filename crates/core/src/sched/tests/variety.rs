@@ -636,7 +636,8 @@ proptest! {
             };
             let main = PartIdx(0);
             let (gres, names) = (&gres, &node_name);
-            let at = empty.estimate(main, res, Span(*limit), false, gres, names, Time(now));
+            let asked = (main, 0);
+            let at = empty.estimate(asked, res, Span(*limit), false, gres, names, Time(now));
             let expected = if !is_on(res, now, *limit) {
                 Reason::Reservation
             } else if !could_run(&s, res, *limit) {

@@ -64,6 +64,7 @@ struct Filters {
     partitions: Vec<String>,
     states: Vec<JobState>,
     account: Option<String>,
+    qos: Option<String>,
     reservation: Option<String>,
     nodes: Vec<String>,
     /// A filter on something purr does not have: nothing matches it.
@@ -200,12 +201,7 @@ fn parse(args: Vec<String>, env: &dyn Fn(&str) -> Option<String>) -> Result<Opti
     }
     if let Some(qos) = value("qos", "SCANCEL_QOS") {
         said("qos", &qos);
-        if !qos.eq_ignore_ascii_case(crate::facts::QOS) {
-            filters.nothing = true;
-            options
-                .warnings
-                .push(format!("--qos={qos}: there is only the QOS normal"));
-        }
+        filters.qos = Some(qos);
     }
     for (name, var, why) in [
         ("wckey", "SCANCEL_WCKEY", "there are no wckeys"),
@@ -255,7 +251,14 @@ impl Filters {
             && (self.states.is_empty() || self.states.contains(&job.state))
             && self.uid.is_none_or(|u| view.asked_for(&[u], spec.cred.uid))
             && self.name.as_ref().is_none_or(|n| *n == spec.name)
-            && (self.account.is_none() || self.account == spec.account)
+            && self.account.as_ref().is_none_or(|wanted| {
+                let account = spec.account.as_deref();
+                account.is_some_and(|a| a.eq_ignore_ascii_case(wanted))
+            })
+            && self
+                .qos
+                .as_ref()
+                .is_none_or(|q| q.eq_ignore_ascii_case(crate::facts::qos(job)))
             && (self.reservation.is_none() || self.reservation == spec.res.reservation)
             && (self.partitions.is_empty()
                 || (job.parts.iter()).any(|p| listed(&self.partitions, partitions, p.idx())))

@@ -18,6 +18,9 @@ use crate::msg::RunInfo;
 use crate::spec::{GresReq, MemReq, Stdio, TaskOptions};
 use crate::time::Span;
 
+#[cfg(test)]
+mod tests;
+
 /// The first message of a client on the node daemon's socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Knock {
@@ -124,6 +127,7 @@ pub enum FromStep {
     /// The step may run.
     Granted {
         /// The job.
+        #[serde(with = "crate::format::grant")]
         info: Arc<RunInfo>,
         /// The step's number.
         step: u32,

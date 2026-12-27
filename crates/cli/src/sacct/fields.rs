@@ -1,11 +1,13 @@
 //! The fields `sacct` can print, and what each says about a job or one of its steps.
 
+use std::collections::BTreeMap;
+
 use purr_core::job::{JobState, Step, StepId, Usage};
 use purr_core::spec::JobKind;
 use purr_core::time::Time;
 
 use super::options::Options;
-use crate::facts::{self, Facts, QOS, Row, Stream, Tres};
+use crate::facts::{self, Facts, Row, Stream, Tres};
 use crate::text::{self, TimeStyle};
 
 /// Every field and its default width, in the order of `--helpformat` and `-o ALL`.
@@ -75,6 +77,8 @@ pub(super) struct Line<'a> {
     pub(super) step: Option<&'a Step>,
     pub(super) options: &'a Options,
     pub(super) style: &'a TimeStyle,
+    /// The numbers of the QOS of the job's cluster.
+    pub(super) qos_ids: Option<&'a BTreeMap<String, u32>>,
 }
 
 impl Line<'_> {
@@ -215,8 +219,16 @@ impl Line<'_> {
                 waited(cpus).map(|p| p.to_string()).unwrap_or_default()
             }
             "Priority" => facts::priority(job).to_string(),
-            "QOS" => QOS.to_owned(),
-            "QOSRAW" => "1".to_owned(),
+            "QOS" => facts::qos(job).to_owned(),
+            "QOSRAW" => {
+                let name = facts::qos(job);
+                let known = self.qos_ids.and_then(|ids| ids.get(name));
+                let normal = (name == facts::QOS).then_some(1);
+                known
+                    .copied()
+                    .or(normal)
+                    .map_or_else(String::new, |id| id.to_string())
+            }
             "Reason" if job.alloc.is_some() => "None".to_owned(),
             "Reason" => job.reason.name().to_owned(),
             "ReqMem" => self.memory(facts.requested(job).mem_mb, 2),
@@ -348,7 +360,8 @@ impl Line<'_> {
                     None => self.tres(&held, true),
                 }
             }
-            "AssocID" | "ConsumedEnergy" | "ConsumedEnergyRaw" => "0".to_owned(),
+            "AssocID" => facts::association(job).to_string(),
+            "ConsumedEnergy" | "ConsumedEnergyRaw" => "0".to_owned(),
             "Cluster" => facts.view.names.cluster.clone(),
             "CPUTime" => text::long_duration(cpu_seconds()),
             "CPUTimeRAW" => cpu_seconds().to_string(),

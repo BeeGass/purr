@@ -84,6 +84,8 @@ pub(super) struct Setup {
     pub(super) scopes: bool,
     /// An operator makes reservations, and users ask for them.
     pub(super) reservations: bool,
+    /// The cluster keeps accounts, with limits that change.
+    pub(super) accounting: bool,
 }
 
 fn shape(rng: &mut Rng) -> Shape {
@@ -120,6 +122,8 @@ impl Setup {
             guests: rng.percent(60),
             scopes: rng.percent(50),
             reservations: rng.percent(45),
+            // Decided apart, so that histories without it stay what they were.
+            accounting: false,
         }
     }
 }
@@ -190,6 +194,7 @@ pub(super) fn config(setup: &Setup, rng: &mut Rng) -> ClusterConfig {
             favor_small: rng.percent(50),
             partition: if rng.percent(50) { 300 } else { 0 },
             max_age: Span::from_mins(60),
+            ..PriorityWeights::default()
         };
     }
 

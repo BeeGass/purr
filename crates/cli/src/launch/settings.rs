@@ -78,6 +78,7 @@ pub(crate) struct Settings {
     pub(crate) parsable: bool,
     pub(crate) partitions: Vec<String>,
     pub(crate) propagate: Option<String>,
+    pub(crate) qos: Option<String>,
     pub(crate) pty: bool,
     pub(crate) quiet: bool,
     pub(crate) quit_on_interrupt: bool,
@@ -137,7 +138,6 @@ fn moot(name: &str, value: &str) -> bool {
         "no-kill" => value == "off",
         // Out of memory, the kernel ends one process and leaves the others.
         "oom-kill-step" => value == "0",
-        "qos" => value == "normal",
         _ => false,
     }
 }
@@ -300,6 +300,7 @@ impl Settings {
         };
         match key {
             Key::Account => self.account = Some(v),
+            Key::Qos => self.qos = Some(v),
             Key::Array => match grammar::array(&v) {
                 Ok(array) => self.array = Some(array),
                 Err(e) => self.fail_later("Invalid job array specification", e.0),

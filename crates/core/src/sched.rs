@@ -18,6 +18,7 @@
 
 mod explain;
 mod guests;
+mod ledger;
 mod locality;
 mod node;
 mod openings;
@@ -34,9 +35,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 pub use explain::{Change, Explanation, Lookups};
+pub use ledger::{Broken, Holding, Ledger, Timed};
 pub use locality::Spot;
 pub use skyline::Skyline;
 
+use crate::acct::Profile;
 use crate::bits::BitSet;
 use crate::cluster::{NodeConfig, PartitionConfig, SelectBy};
 use crate::ids::{GresIdx, JobId, NodeIdx, PartIdx};
@@ -222,6 +225,8 @@ pub struct Scheduler {
     plain: bool,
     /// How much may still be looked at before others get their turn; any amount if none.
     budget: Option<usize>,
+    /// Limits of accounts and QOS, and what runs against them.
+    ledger: Ledger,
 }
 
 /// A node as given to [`Scheduler::new`].
@@ -248,6 +253,7 @@ impl Scheduler {
         now: Time,
     ) -> Self {
         let absent = NodeConfig::simple("", 0, 1, 0);
+        let cfgs = nodes.iter().map(|n| n.cfg.clone()).collect();
         let nodes: Vec<Node> = nodes
             .iter()
             .map(|n| {
@@ -274,8 +280,13 @@ impl Scheduler {
             .collect();
         let threads_most = nodes.iter().map(|n| n.threads).max().unwrap_or(1).max(1);
         let away = (0..nodes.len()).filter(|i| nodes[*i].is_away());
+        let smallest_core = match select {
+            SelectBy::Core => nodes.iter().map(|n| n.threads).min().unwrap_or(1),
+            SelectBy::Cpu => 1,
+        };
         Self {
             away: away.map(|i| NodeIdx(i as u32)).collect(),
+            ledger: Ledger::new(cfgs, smallest_core),
             nodes,
             threads_most,
             parts,
@@ -351,6 +362,55 @@ impl Scheduler {
         !self.pass.valid || self.pass.next < self.queue.slots() || self.guests.is_stale()
     }
 
+    // --- accounting -----------------------------------------------------------------
+
+    /// The limits of accounts and QOS.
+    pub const fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    /// The same, to say what profiles there are and what was used.
+    pub const fn ledger_mut(&mut self) -> &mut Ledger {
+        &mut self.ledger
+    }
+
+    /// The number of a profile of limits, to queue or hold a job under.
+    pub fn profile(&mut self, profile: Profile) -> u32 {
+        self.ledger.profile(profile)
+    }
+
+    /// Why the least that a request could get in a partition breaks a limit of a profile,
+    /// whatever else runs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn over_alone(
+        &self,
+        (part, profile): (PartIdx, u32),
+        res: &Resources,
+        limit: Span,
+        one_client: bool,
+        gres: &dyn Fn(&str) -> Option<GresIdx>,
+        node_name: &dyn Fn(&str) -> Option<NodeIdx>,
+    ) -> Option<Reason> {
+        let over = self.ledger.over(profile);
+        let shape = self.shape_as(part, res, limit, one_client, over, gres, node_name);
+        let config = self.parts.get(part.idx()).and_then(Option::as_ref);
+        let weights = config.map_or(&[][..], |p| &p.cfg.billing_weights);
+        let least = self.ledger.least_of(&shape.ok()?, weights);
+        self.ledger.alone(profile, &least, limit)
+    }
+
+    /// Counts a job that holds its place against the limits of a profile until `end`.
+    pub fn book(&mut self, job: JobId, profile: u32, alloc: &Alloc, end: Time) {
+        let amounts = self.ledger.amounts(alloc);
+        self.ledger.book(job, profile, amounts, end);
+    }
+
+    /// Lets a pass look at everything again, after something but a job or a node changed.
+    pub fn look_again(&mut self) {
+        self.pass.valid = false;
+        self.guests.look_again();
+    }
+
     // --- queue ----------------------------------------------------------------------
 
     /// Adds an eligible job. `throttle` names its array and how many tasks may run at once.
@@ -368,13 +428,46 @@ impl Scheduler {
         gres: &dyn Fn(&str) -> Option<GresIdx>,
         node_name: &dyn Fn(&str) -> Option<NodeIdx>,
     ) {
+        self.enqueue_as(
+            job,
+            priority,
+            parts,
+            &[],
+            res,
+            limit,
+            one_client,
+            throttle,
+            gres,
+            node_name,
+        );
+    }
+
+    /// [`Self::enqueue`] for a job that limits hold for: `profiles` names those of each of
+    /// `parts`, see [`Self::profile`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_as(
+        &mut self,
+        job: JobId,
+        priority: u32,
+        parts: &[PartIdx],
+        profiles: &[u32],
+        res: &Resources,
+        limit: Span,
+        one_client: bool,
+        throttle: Option<(JobId, u32)>,
+        gres: &dyn Fn(&str) -> Option<GresIdx>,
+        node_name: &dyn Fn(&str) -> Option<NodeIdx>,
+    ) {
         if let Some((array, max)) = throttle {
             self.throttles.entry(array).or_insert((0, max)).1 = max;
         }
         let mut ranks = Vec::with_capacity(parts.len());
-        for part in parts {
+        for (i, part) in parts.iter().enumerate() {
+            let profile = profiles.get(i).copied().unwrap_or(0);
+            let over = self.ledger.over(profile);
             self.learn(*part, res, one_client, gres, node_name);
-            let Ok(shape) = self.shape(*part, res, limit, one_client, gres, node_name) else {
+            let found = self.shape_as(*part, res, limit, one_client, over, gres, node_name);
+            let Ok(shape) = found else {
                 continue;
             };
             let tier = self.parts[part.idx()]
@@ -382,7 +475,8 @@ impl Scheduler {
                 .map_or(1, |p| p.cfg.priority_tier);
             let shape = self.intern(shape);
             let rank = Rank::new(tier, priority, job);
-            let entry = Entry::new(rank, job, shape, throttle.map(|t| t.0));
+            let mut entry = Entry::new(rank, job, shape, throttle.map(|t| t.0));
+            entry.profile = profile;
             if self.is_spare(*part) {
                 self.guests.enqueue(entry);
                 continue;
@@ -403,11 +497,13 @@ impl Scheduler {
     }
 
     /// When and where a job would start if it were queued now, and how many hardware threads
-    /// it would get. For a guest nobody can tell, unless there is room for it now.
+    /// it would get. For a guest nobody can tell, unless there is room for it now. A job of a
+    /// profile has its partition limits set aside as that says; other limits of it, which
+    /// running jobs decide, are not looked at.
     #[allow(clippy::too_many_arguments)]
     pub fn estimate(
         &mut self,
-        part: PartIdx,
+        (part, profile): (PartIdx, u32),
         res: &Resources,
         limit: Span,
         one_client: bool,
@@ -415,8 +511,9 @@ impl Scheduler {
         node_name: &dyn Fn(&str) -> Option<NodeIdx>,
         now: Time,
     ) -> Option<(Time, Vec<NodeIdx>, u32)> {
+        let over = self.ledger.over(profile);
         let shape = self
-            .shape(part, res, limit, one_client, gres, node_name)
+            .shape_as(part, res, limit, one_client, over, gres, node_name)
             .ok()
             .filter(|s| s.blocked.is_none())?;
         let (at, places) = if self.is_spare(part) {
@@ -467,6 +564,21 @@ impl Scheduler {
             }
         }
         true
+    }
+
+    /// Gives queued jobs other priorities. Much cheaper than queueing each again when many
+    /// change, as with fair share.
+    pub fn reprioritize(&mut self, new: &HashMap<JobId, u32>) {
+        self.queue.rerank(new);
+        self.guests.queue_mut().rerank(new);
+        for (job, priority) in new {
+            for rank in self.ranks.get_mut(job).into_iter().flatten() {
+                *rank = rank.with_priority(*priority);
+            }
+            self.guests.reprioritize(*job, *priority);
+        }
+        self.pass.valid = false;
+        self.guests.look_again();
     }
 
     /// Changes how many tasks of an array may run at once.
@@ -550,6 +662,7 @@ impl Scheduler {
             let (until, throttle) = (held.until, held.throttle);
             self.held.remove(&job);
             self.by_end.remove(&(until, job));
+            self.ledger.release(job);
             if let Some(t) = throttle.and_then(|a| self.throttles.get_mut(&a)) {
                 t.0 = t.0.saturating_sub(1);
             }
@@ -559,6 +672,10 @@ impl Scheduler {
     /// Changes when a running job is expected to end. For guests it only matters whether that
     /// is at once.
     pub fn set_end(&mut self, job: JobId, now: Time, until: Time) {
+        // A stopped job has no end; its limits count what it had left.
+        if until < Time::FAR {
+            self.ledger.set_end(job, until);
+        }
         let Some(held) = self.held.get_mut(&job) else {
             if until <= now + INSTANT {
                 self.guest_leaves(job);

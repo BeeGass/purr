@@ -14,7 +14,7 @@ const WIDTH: usize = 80;
 #[rustfmt::skip]
 const fn about(key: Key) -> Option<(&'static str, &'static str)> {
     Some(match key {
-        Key::Account => ("NAME", "recorded with the job"),
+        Key::Account => ("NAME", "the account it is charged to"),
         Key::Array => ("TASKS", "a job for each of these, as in 0-9 or 1-99%10"),
         Key::Begin => ("TIME", "start no sooner: 16:00, tomorrow, now+1hour"),
         Key::Bell => ("", "ring the bell when the job has started"),
@@ -71,6 +71,7 @@ const fn about(key: Key) -> Option<(&'static str, &'static str)> {
         Key::Overlap => ("", "a step that shares CPUs with others"),
         Key::Parsable => ("", "print only the job's id"),
         Key::Partition => ("NAMES", "the partition, or several to choose from"),
+        Key::Qos => ("NAME", "the quality of service it runs with"),
         Key::Propagate => ("LIMITS", "resource limits that it takes from this shell"),
         Key::Pty => ("", "a terminal for the first task"),
         Key::Quiet => ("", "say nothing but errors"),

@@ -206,9 +206,17 @@ fn update_values_become_changes() {
         made("Partition=a,b"),
         Ok(JobChange::Partitions(owned(&["a", "b"])))
     );
+    assert_eq!(made("QOS=high"), Ok(JobChange::Qos("high".into())));
     assert_eq!(
-        made("QOS=high"),
-        Err("Update of this parameter is not supported: QOS=high\nRequest aborted".into())
+        made("Account=sci"),
+        Ok(JobChange::Account {
+            name: "sci".into(),
+            assoc: 0,
+        })
+    );
+    assert_eq!(
+        made("WCKey=w"),
+        Err("Update of this parameter is not supported: WCKey=w\nRequest aborted".into())
     );
     assert!(made("Priority=high").is_err());
 }

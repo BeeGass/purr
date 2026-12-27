@@ -375,7 +375,7 @@ impl<'a> World<'a> {
                 let part = self.parts_of(job)[0];
                 let node_name = self.node_name();
                 let answer = self.sched.estimate(
-                    part,
+                    (part, 0),
                     &job.res,
                     Span(job.limit),
                     job.one_client,

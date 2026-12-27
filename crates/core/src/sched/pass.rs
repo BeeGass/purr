@@ -1,13 +1,14 @@
 //! The pass: the queue from its head, what starts, what is planned, and why the rest waits.
 
 use super::guests::Place;
+use super::ledger::{Amounts, Broken};
 use super::node::{self, Demand, Node};
 use super::openings;
 use super::queue::Entry;
 use super::shape::Shape;
 use super::{INSTANT, Pass, Scheduler, Start, Waiting};
 use crate::bits::BitSet;
-use crate::ids::{NodeIdx, PartIdx};
+use crate::ids::{JobId, NodeIdx, PartIdx};
 use crate::job::{Alloc, NodeAlloc, Reason};
 use crate::time::{Span, Time};
 
@@ -135,8 +136,13 @@ impl Scheduler {
         {
             return Err(Reason::JobArrayTaskLimit);
         }
+        // A job that a limit holds is not planned, and holds nobody else up.
+        if let Some(reason) = self.over_limit(entry.profile, entry.shape, now) {
+            return Err(reason);
+        }
 
-        let may_plan = self.pass.plans < self.reserve_depth;
+        let may_plan = self.pass.plans < self.reserve_depth
+            && self.ledger.plans(entry.profile, entry.rank.priority());
         let hopeless = !self.plain && self.known_to_fail(id);
         if hopeless && !may_plan {
             self.stats.remembered += 1;
@@ -153,18 +159,25 @@ impl Scheduler {
         };
         let result = match found {
             Some(Place::Free(places)) => {
-                let start = self.start(&entry, &shape, places, now, false);
-                for (n, cores, amount) in self.held.get(&start.job).iter().flat_map(|h| &h.nodes) {
-                    self.nodes[n.idx()].moves_in(cores, amount, shape.lends);
+                let started = self.start(&entry, &shape, places, now, false);
+                if let Ok(start) = &started {
+                    let held = self.held.get(&start.job);
+                    for (n, cores, amount) in held.iter().flat_map(|h| &h.nodes) {
+                        self.nodes[n.idx()].moves_in(cores, amount, shape.lends);
+                    }
                 }
-                Ok(start)
+                started.map_err(Some)
             }
             Some(Place::Occupied(places)) => {
                 // For everybody behind it, it has started.
-                let start = self.start(&entry, &shape, places, now, true);
-                self.arrive(start, &shape);
-                self.pass.starts.push((entry.job, now + INSTANT));
-                Err(Some(Reason::Resources))
+                match self.start(&entry, &shape, places, now, true) {
+                    Ok(start) => {
+                        self.arrive(start, &shape);
+                        self.pass.starts.push((entry.job, now + INSTANT));
+                        Err(Some(Reason::Resources))
+                    }
+                    Err(reason) => Err(Some(reason)),
+                }
             }
             None => {
                 if !hopeless {
@@ -369,7 +382,8 @@ impl Scheduler {
         }
     }
 
-    /// Gives a job its place from now on. `waits` says that guests have to leave it first.
+    /// Gives a job its place from now on, unless what it would get there breaks a limit.
+    /// `waits` says that guests have to leave it first.
     fn start(
         &mut self,
         entry: &Entry,
@@ -377,14 +391,15 @@ impl Scheduler {
         places: Vec<(NodeIdx, Demand)>,
         now: Time,
         waits: bool,
-    ) -> Start {
+    ) -> Result<Start, Reason> {
+        let wait = if waits { self.patience } else { Span(0) };
+        let until = shape.stay.until_late(now, wait);
+        let (alloc, held) = self.allocate(places, shape.part, waits);
+        let taken = self.within_limits(entry.profile, &alloc, shape, now)?;
         // A plan made for it under another of its partitions would go on holding that place.
         if self.pass.starts.iter().any(|(job, _)| *job == entry.job) {
             self.pass.valid = false;
         }
-        let wait = if waits { self.patience } else { Span(0) };
-        let until = shape.stay.until_late(now, wait);
-        let (alloc, held) = self.allocate(places, shape.part, waits);
         for (idx, cores, amount) in &held {
             let node = &mut self.nodes[idx.idx()];
             node.start(cores, now, until, amount);
@@ -394,14 +409,75 @@ impl Scheduler {
             .throttle
             .and_then(|a| self.throttles.get(&a).map(|t| (a, t.1)));
         self.track(entry.job, held, until, throttle);
+        self.book_start(entry.job, taken, entry.profile, shape, now);
         self.guests.dequeue(entry.job);
         for rank in self.ranks.remove(&entry.job).unwrap_or_default() {
             self.queue.remove(rank);
         }
-        Start {
+        Ok(Start {
             job: entry.job,
             part: shape.part,
             alloc,
+        })
+    }
+
+    /// Why a limit keeps the least that a job of a shape could be from starting now.
+    pub(super) fn over_limit(&mut self, profile: u32, shape: u32, now: Time) -> Option<Reason> {
+        if profile == 0 {
+            return None;
+        }
+        let s = &self.shapes[shape as usize];
+        let part = self.parts.get(s.part.idx()).and_then(Option::as_ref);
+        let weights = part.map_or(&[][..], |p| &p.cfg.billing_weights);
+        let least = self.ledger.least(shape, s, weights);
+        let limit = Span(s.stay.limit.0 - self.grace.0);
+        self.ledger.check(profile, &least, limit, now)
+    }
+
+    /// What the limit that [`Self::over_limit`] names counts.
+    pub(super) fn limit_broken(&mut self, profile: u32, shape: u32, now: Time) -> Option<Broken> {
+        if profile == 0 {
+            return None;
+        }
+        let s = &self.shapes[shape as usize];
+        let part = self.parts.get(s.part.idx()).and_then(Option::as_ref);
+        let weights = part.map_or(&[][..], |p| &p.cfg.billing_weights);
+        let least = self.ledger.least(shape, s, weights);
+        let limit = Span(s.stay.limit.0 - self.grace.0);
+        self.ledger.broken(profile, &least, limit, now)
+    }
+
+    /// What an allocation comes to against the limits of a profile, if they let it be.
+    pub(super) fn within_limits(
+        &mut self,
+        profile: u32,
+        alloc: &Alloc,
+        shape: &Shape,
+        now: Time,
+    ) -> Result<Option<Amounts>, Reason> {
+        if profile == 0 {
+            return Ok(None);
+        }
+        let taken = self.ledger.amounts(alloc);
+        let limit = Span(shape.stay.limit.0 - self.grace.0);
+        match self.ledger.check(profile, &taken, limit, now) {
+            Some(reason) => Err(reason),
+            None => Ok(Some(taken)),
+        }
+    }
+
+    /// Counts a job that has just taken its place.
+    pub(super) fn book_start(
+        &mut self,
+        job: JobId,
+        taken: Option<Amounts>,
+        profile: u32,
+        shape: &Shape,
+        now: Time,
+    ) {
+        if let Some(taken) = taken {
+            let end = now + Span(shape.stay.limit.0 - self.grace.0);
+            self.ledger.book(job, profile, taken, end);
         }
     }
 
@@ -443,6 +519,9 @@ impl Scheduler {
             });
             held.push((idx, cores, d.amount));
         }
+        let config = self.parts.get(part.idx()).and_then(Option::as_ref);
+        let weights = config.map_or(&[][..], |p| &p.cfg.billing_weights);
+        alloc.billing = self.ledger.billing(&alloc, weights);
         (alloc, held)
     }
 }

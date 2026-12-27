@@ -15,6 +15,7 @@ use purr_node as node;
 const LINKS: &[&str] = &[
     "purr",
     "sacct",
+    "sacctmgr",
     "salloc",
     "sbatch",
     "scancel",
@@ -24,7 +25,10 @@ const LINKS: &[&str] = &[
     // For `slurmd -C` and `-G`, which say what a machine that runs jobs has.
     #[cfg(target_os = "linux")]
     "slurmd",
+    "sprio",
     "squeue",
+    "sreport",
+    "sshare",
     "srun",
 ];
 

@@ -10,6 +10,8 @@ use purr_core::spec::{Constraint, DepTerm, Dependency, JobKind, JobSpec};
 use purr_core::state::State;
 use purr_core::view::Query;
 
+mod accounts;
+
 /// Names of jobs, accounts, partitions, nodes, hosts, resources and features.
 const NAME: usize = 1024;
 /// No longer path can be opened.
@@ -56,6 +58,8 @@ const TAIL: u32 = 64 << 10;
 const RESERVATION: usize = 64;
 /// Users or groups that a reservation is for.
 const MEMBERS: usize = 4096;
+/// Operations of a file that `sacctmgr load` sends.
+const LOADED: usize = 1 << 17;
 
 type Check = Result<(), String>;
 
@@ -294,6 +298,7 @@ pub(crate) fn request(request: &mut Request, st: &State) -> Result<usize, String
             partitions(&mut limits.partitions).map(|()| 0)
         }
         Request::EndScope(path) | Request::ResumeScope(path) => scope_path(path).map(|()| 0),
+        Request::Account { op, .. } => accounts::operation(op).map(|()| 0),
         Request::Submit(_)
         | Request::TestSubmit(_)
         | Request::Watch(_)
@@ -336,7 +341,11 @@ pub(crate) fn query(query: &Query, st: &State) -> Check {
         | Query::Stats
         | Query::Script(_)
         | Query::Ping
+        | Query::Accounts
+        | Query::Priorities
+        | Query::Accounting
         | Query::Explain(_) => Ok(()),
         Query::Scopes(f) => optional_scope(f.within.as_deref()),
+        Query::Report(f) => at_most(f.sizes.len(), MEMBERS, "job sizes"),
     }
 }

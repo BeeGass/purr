@@ -1,5 +1,7 @@
 //! Eligible jobs in the order they are considered.
 
+use std::collections::HashMap;
+
 use super::Waiting;
 use crate::ids::JobId;
 use crate::job::Reason;
@@ -13,6 +15,17 @@ impl Rank {
         let tier = (u16::MAX - tier) as u64;
         Self(tier << 32 | (u32::MAX - priority) as u64, job.0)
     }
+
+    pub(super) const fn priority(self) -> u32 {
+        u32::MAX - self.0 as u32
+    }
+
+    /// The same job in the same tier with another priority.
+    #[must_use]
+    pub(super) const fn with_priority(self, priority: u32) -> Self {
+        let tier = self.0 & !(u32::MAX as u64);
+        Self(tier | (u32::MAX - priority) as u64, self.1)
+    }
 }
 
 /// One job in one partition.
@@ -23,6 +36,8 @@ pub(super) struct Entry {
     pub(super) shape: u32,
     /// Job id of the array if the array limits how many tasks run at once.
     pub(super) throttle: Option<JobId>,
+    /// The limits that hold for it, zero for none.
+    pub(super) profile: u32,
     /// Last reason reported for the job.
     pub(super) reason: Reason,
     dead: bool,
@@ -35,6 +50,7 @@ impl Entry {
             job,
             shape,
             throttle,
+            profile: 0,
             reason: Reason::None,
             dead: false,
         }
@@ -117,6 +133,16 @@ impl Queue {
             entry.dead = true;
             self.dead += 1;
         }
+    }
+
+    /// Gives jobs other priorities, and puts all in order at once. Positions change.
+    pub(super) fn rerank(&mut self, new: &HashMap<JobId, u32>) {
+        for entry in &mut self.entries {
+            if let Some(&priority) = new.get(&entry.job) {
+                entry.rank = entry.rank.with_priority(priority);
+            }
+        }
+        self.entries.sort_by_key(|e| e.rank);
     }
 
     /// Gives the shapes of all entries other numbers.

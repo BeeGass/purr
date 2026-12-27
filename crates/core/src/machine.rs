@@ -4,9 +4,11 @@
 //! stores the events and only then carries out the effects. Nothing here waits, reads a
 //! clock or talks to anyone.
 
+mod accounting;
 mod configure;
 mod depend;
 mod nodes;
+mod priority;
 mod requests;
 mod reserve;
 mod runs;
@@ -14,6 +16,7 @@ mod scopes;
 mod submit;
 #[cfg(test)]
 mod tests;
+mod usage;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -27,13 +30,11 @@ use crate::sched::{Explanation, Lookups, SHORTEST, Scheduler};
 use crate::spec::{Cred, JobKind};
 use crate::state::{Inconsistent, State};
 use crate::time::{Span, Time};
+use accounting::Accounting;
 use scopes::{Presence, Yardstick};
 
 /// How long an interactive job may be without its client after the controller restarted.
 const ORPHAN_GRACE: Span = Span::from_secs(60);
-
-/// How often priorities that depend on time are recomputed.
-const PRIORITY_PERIOD: Span = Span::from_mins(5);
 
 /// Jobs started in one go before events are handed out.
 const START_BATCH: usize = 4096;
@@ -52,6 +53,8 @@ pub struct Caller {
     pub guest: bool,
     /// The scope that the caller is confined to, with the rights of an ordinary user.
     pub scope: Option<String>,
+    /// The name of the user, if the host knows one. Accounts are by name.
+    pub name: Option<Arc<str>>,
 }
 
 impl From<Cred> for Caller {
@@ -60,6 +63,7 @@ impl From<Cred> for Caller {
             cred,
             guest: false,
             scope: None,
+            name: None,
         }
     }
 }
@@ -118,6 +122,9 @@ pub enum Input {
     Outdated(String),
     /// The configuration was read again.
     Configured(Box<ClusterConfig>),
+    /// `PriorityUsageResetPeriod` has come: all usage starts anew. Whoever knows the local
+    /// calendar says so.
+    ResetUsage,
 }
 
 /// Something to be done outside the controller, once the events are stored.
@@ -181,6 +188,8 @@ enum Timer {
     Reservations,
     /// A node has rested, or it is no longer expected back any moment.
     Rested(NodeIdx),
+    /// Usage has decayed enough for a job to start, or has reached a limit.
+    Usage,
 }
 
 /// The connection to a node and what it last said.
@@ -248,6 +257,8 @@ pub struct Core {
     presence: Presence,
     /// Tells what a request takes.
     yardstick: Yardstick,
+    /// What is kept about accounts.
+    acct: Accounting,
 
     /// Interactive jobs of this batch whose client has not heard whether they started.
     announce: Vec<JobId>,
@@ -287,6 +298,7 @@ impl Core {
             owners: BTreeMap::new(),
             presence: Presence::default(),
             yardstick: Yardstick::default(),
+            acct: Accounting::default(),
             announce: Vec::new(),
             prepared: BTreeSet::new(),
             finished: BTreeSet::new(),
@@ -429,6 +441,7 @@ impl Core {
                 }
             }
             Input::Configured(cfg) => self.configure(*cfg),
+            Input::ResetUsage => self.reset_usage(),
         }
     }
 
@@ -446,6 +459,9 @@ impl Core {
         }
         let mut waiting = Vec::new();
         self.sched.refill(LOOKED_AT);
+        if self.sched.is_stale() {
+            self.say_usage();
+        }
         while self.sched.is_stale() && !self.sched.is_tired() && self.out.fatal.is_none() {
             let mut starts = Vec::new();
             self.sched
@@ -463,6 +479,7 @@ impl Core {
                 self.refresh(owner);
             }
         }
+        self.watch_usage();
         for w in waiting {
             // There may be less in its way in another partition.
             let reason = self.sched.reason(w.job).unwrap_or(w.reason);
@@ -506,6 +523,17 @@ impl Core {
             Event::Changed { job, .. } => self.track_scope(*job),
             _ => {}
         }
+        // What running jobs add to usage changes with these.
+        self.acct.moved |= matches!(
+            event,
+            Event::Started { .. }
+                | Event::Finished { .. }
+                | Event::Requeued { .. }
+                | Event::Changed { .. }
+                | Event::Suspended { .. }
+                | Event::Resumed { .. }
+                | Event::Accounts(_)
+        );
         self.out.events.push(event);
     }
 
@@ -545,10 +573,11 @@ impl Core {
             }
             Timer::Scopes => self.attend_scopes(),
             Timer::Reservations => self.turn_reservations(),
+            Timer::Usage => self.usage_due(),
             Timer::Purge => self.purge(),
             Timer::Priorities => {
                 self.reprioritize();
-                self.timer(self.now + PRIORITY_PERIOD, Timer::Priorities);
+                self.arm_priorities();
             }
         }
     }

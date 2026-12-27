@@ -1,0 +1,397 @@
+//! The promises that limits make, held against the jobs themselves and apart from the
+//! controller's bookkeeping: a job starts within every limit on it, is queued within every
+//! limit on submission, waits for a limit only while it would break it, and what the
+//! controller counts of each group is what its jobs come to.
+
+use std::collections::BTreeMap;
+
+use purr_core::acct::{Accounts, Amount, Bound, Count, Limits, QosFlags, TresClass, Whose};
+use purr_core::event::Event;
+use purr_core::ids::PartIdx;
+use purr_core::job::{Job, Reason};
+use purr_core::machine::Core;
+use purr_core::state::State;
+use purr_core::time::Span;
+
+/// One limit on a job: what, on the jobs of which group, and how much. No group stands for a
+/// limit on each job by itself.
+#[derive(Clone, Copy, Debug)]
+struct Limit {
+    bound: Bound,
+    group: Option<Whose>,
+    max: u64,
+}
+
+/// A job waiting for guests to leave already counts in its chosen partition, for the CPUs
+/// of its actual allocation. Until it starts that allocation is only in the scheduler.
+fn holding(core: &Core, db: &Accounts, job: &Job) -> Option<(Vec<Whose>, u64)> {
+    let (part, alloc) = if job.holds_resources() {
+        (*job.parts.first()?, job.alloc.as_deref()?)
+    } else {
+        let start = core.scheduler().arrival(job.id)?;
+        (start.part, &start.alloc)
+    };
+    let groups = groups_in(core, db, job, assoc_of(job), Some(part));
+    let cpus = alloc.nodes.iter().map(|n| u64::from(n.cpus)).sum();
+    Some((groups, cpus))
+}
+
+/// The most that an allocation of a job can take of processors: whole cores may double what
+/// it asks for. None for a job that takes whole nodes.
+fn at_most(job: &Job) -> Option<u64> {
+    let res = &job.spec.res;
+    let tasks = u64::from(res.ntasks.unwrap_or(res.min_nodes).max(res.min_nodes));
+    (!res.exclusive).then(|| 2 * tasks * u64::from(res.cpus_per_task.unwrap_or(1)))
+}
+
+/// What a job takes of processors, together and on the node where it takes most.
+#[derive(Clone, Copy)]
+struct Takes {
+    all: u64,
+    most: u64,
+}
+
+/// The association a job is charged to.
+fn assoc_of(job: &Job) -> u32 {
+    let held = job.alloc.as_ref().map_or(0, |a| a.assoc);
+    if held == 0 { job.spec.assoc } else { held }
+}
+
+/// The QOS a job is under in a partition, in order of precedence.
+fn qos_of(core: &Core, db: &Accounts, job: &Job, part: Option<PartIdx>) -> Vec<u32> {
+    let id = |name: Option<&str>| name.and_then(|n| db.qos_id(n));
+    let part = part.and_then(|p| core.part_config(p));
+    let of_part = id(part.and_then(|p| p.qos.as_deref()));
+    let own = id(job.spec.qos.as_deref());
+    let over = own.and_then(|q| db.qos(q));
+    let over = over.is_some_and(|q| q.flags.has(QosFlags::OVER_PART_QOS));
+    let order = if over { [own, of_part] } else { [of_part, own] };
+    let mut list: Vec<u32> = order.into_iter().flatten().collect();
+    list.dedup();
+    list
+}
+
+/// Every group that a job charged to `assoc` counts in.
+fn groups(core: &Core, db: &Accounts, job: &Job, assoc: u32) -> Vec<Whose> {
+    groups_in(core, db, job, assoc, job.parts.first().copied())
+}
+
+/// The same in a partition.
+fn groups_in(
+    core: &Core,
+    db: &Accounts,
+    job: &Job,
+    assoc: u32,
+    part: Option<PartIdx>,
+) -> Vec<Whose> {
+    let account = db.assoc(assoc).map_or(0, |a| a.parent);
+    let mut out: Vec<Whose> = db.path(assoc).map(|(id, _)| Whose::Assoc(id)).collect();
+    for q in qos_of(core, db, job, part) {
+        let uid = job.spec.cred.uid;
+        out.extend([
+            Whose::Qos(q),
+            Whose::QosUser(q, uid),
+            Whose::QosAccount(q, account),
+        ]);
+    }
+    out
+}
+
+/// The limits on a job in a partition by Slurm's precedence: of each kind what the first QOS
+/// says that has one, and else what the associations say.
+fn limits_on(core: &Core, db: &Accounts, job: &Job, part: Option<PartIdx>) -> Vec<Limit> {
+    let assoc = assoc_of(job);
+    let account = db.assoc(assoc).map_or(0, |a| a.parent);
+    let uid = job.spec.cred.uid;
+    let order = qos_of(core, db, job, part);
+    let of_qos = |find: &dyn Fn(&Limits) -> Option<u64>| {
+        let mut each = order.iter().filter_map(|&q| Some((q, db.qos(q)?)));
+        each.find_map(|(id, q)| Some((id, find(&q.limits)?)))
+    };
+    let near = db.inherited(assoc);
+    let mut out = Vec::new();
+    let mut add = |bound, group, max| out.push(Limit { bound, group, max });
+    // Of a whole group: the QOS, or else every association that has one.
+    for (kind, bound) in [
+        (Count::GrpJobs, Bound::GrpJobs),
+        (Count::GrpSubmit, Bound::GrpSubmit),
+    ] {
+        match of_qos(&|l| l.count(kind)) {
+            Some((q, max)) => add(bound, Some(Whose::Qos(q)), max),
+            None => {
+                for (id, a) in db.path(assoc) {
+                    if let Some(max) = a.limits.count(kind) {
+                        add(bound, Some(Whose::Assoc(id)), max);
+                    }
+                }
+            }
+        }
+    }
+    match of_qos(&|l| l.amount(Amount::GrpTres, "cpu")) {
+        Some((q, max)) => add(Bound::GrpTres, Some(Whose::Qos(q)), max),
+        None => {
+            for (id, a) in db.path(assoc) {
+                if let Some(max) = a.limits.amount(Amount::GrpTres, "cpu") {
+                    add(Bound::GrpTres, Some(Whose::Assoc(id)), max);
+                }
+            }
+        }
+    }
+    // Of each user: the QOS, or else the association.
+    for (of_qos_kind, kind, qos_bound, bound) in [
+        (
+            Count::MaxJobsPu,
+            Count::MaxJobs,
+            Bound::MaxJobsPu,
+            Bound::MaxJobs,
+        ),
+        (
+            Count::MaxSubmitPu,
+            Count::MaxSubmit,
+            Bound::MaxSubmitPu,
+            Bound::MaxSubmit,
+        ),
+    ] {
+        match of_qos(&|l| l.count(of_qos_kind)) {
+            Some((q, max)) => add(qos_bound, Some(Whose::QosUser(q, uid)), max),
+            None => {
+                if let Some(max) = near.count(kind) {
+                    add(bound, Some(Whose::Assoc(assoc)), max);
+                }
+            }
+        }
+    }
+    for (kind, bound) in [
+        (Count::MaxJobsPa, Bound::MaxJobsPa),
+        (Count::MaxSubmitPa, Bound::MaxSubmitPa),
+    ] {
+        if let Some((q, max)) = of_qos(&|l| l.count(kind)) {
+            add(bound, Some(Whose::QosAccount(q, account)), max);
+        }
+    }
+    if let Some((q, max)) = of_qos(&|l| l.amount(Amount::MaxTresPu, "cpu")) {
+        add(Bound::MaxTresPu, Some(Whose::QosUser(q, uid)), max);
+    }
+    if let Some((q, max)) = of_qos(&|l| l.amount(Amount::MaxTresPa, "cpu")) {
+        add(Bound::MaxTresPa, Some(Whose::QosAccount(q, account)), max);
+    }
+    // Of each job.
+    for (kind, bound) in [
+        (Amount::MaxTresPj, Bound::MaxTresPj),
+        (Amount::MaxTresPn, Bound::MaxTresPn),
+    ] {
+        let max = of_qos(&|l| l.amount(kind, "cpu")).map(|(_, max)| max);
+        if let Some(max) = max.or_else(|| near.amount(kind, "cpu")) {
+            add(bound, None, max);
+        }
+    }
+    let wall = of_qos(&|l| l.count(Count::MaxWall)).map(|(_, max)| max);
+    if let Some(max) = wall.or_else(|| near.count(Count::MaxWall)) {
+        add(Bound::MaxWall, None, max);
+    }
+    out
+}
+
+/// True if a limit on submitted jobs.
+const fn of_submission(bound: Bound) -> bool {
+    matches!(
+        bound,
+        Bound::GrpSubmit | Bound::MaxSubmit | Bound::MaxSubmitPu | Bound::MaxSubmitPa
+    )
+}
+
+/// True if a job that takes so much breaks a limit on starting beside the running jobs of its
+/// group.
+fn breaks(
+    core: &Core,
+    db: &Accounts,
+    state: &State,
+    job: &Job,
+    limit: Limit,
+    takes: Takes,
+) -> bool {
+    let running = || {
+        let others = state.jobs.iter().filter(|j| j.id != job.id);
+        others.filter_map(|j| {
+            let (groups, cpus) = holding(core, db, j)?;
+            groups.contains(&limit.group?).then_some(cpus)
+        })
+    };
+    match limit.bound {
+        Bound::GrpJobs | Bound::MaxJobs | Bound::MaxJobsPu | Bound::MaxJobsPa => {
+            running().count() as u64 >= limit.max
+        }
+        Bound::GrpTres | Bound::MaxTresPu | Bound::MaxTresPa => {
+            let held = running().sum::<u64>();
+            takes.all > 0 && held + takes.all > limit.max
+        }
+        Bound::MaxTresPj => takes.all > limit.max,
+        Bound::MaxTresPn => takes.most > limit.max,
+        Bound::MaxWall => job.limit > Span::from_mins(limit.max as i64),
+        _ => false,
+    }
+}
+
+/// A job that starts is within every limit on it, and one that is queued within every limit on
+/// submission.
+pub(in crate::world) fn decision(core: &Core, state: &State, event: &Event) -> Result<(), String> {
+    if !core.accounting_active() || !core.config().params.accounting.enforce.limits {
+        return Ok(());
+    }
+    let db = &state.accounts;
+    match event {
+        Event::Started {
+            run, part, alloc, ..
+        } => {
+            let Some(job) = state.jobs.get(run.job) else {
+                return Ok(());
+            };
+            let each = alloc.nodes.iter().map(|n| u64::from(n.cpus));
+            let takes = Takes {
+                all: each.clone().sum(),
+                most: each.max().unwrap_or(0),
+            };
+            let limits = limits_on(core, db, job, Some(*part));
+            let mut each = limits.iter().filter(|l| !of_submission(l.bound));
+            match each.find(|&&l| breaks(core, db, state, job, l, takes)) {
+                Some(l) => Err(format!("job {} started over {l:?}", job.id)),
+                None => Ok(()),
+            }
+        }
+        Event::Submitted { first, .. } => {
+            let Some(job) = state.jobs.get(*first) else {
+                return Ok(());
+            };
+            // With a QOS on a partition, which partition took the job says which limit holds.
+            let mut parts = job.parts.iter().filter_map(|p| core.part_config(*p));
+            if parts.any(|p| p.qos.is_some()) {
+                return Ok(());
+            }
+            let limits = limits_on(core, db, job, None);
+            let mut each = limits.iter().filter(|l| of_submission(l.bound));
+            // The new jobs are all there: with them a group may not have more than its limit.
+            let over = each.find(|l| {
+                let queued = state.jobs.iter().filter(|j| j.end.is_none());
+                let inside = queued.filter(|j| {
+                    let groups = groups(core, db, j, j.spec.assoc);
+                    l.group.is_some_and(|g| groups.contains(&g))
+                });
+                inside.count() as u64 > l.max
+            });
+            match over {
+                Some(l) => Err(format!("job {first} was queued over {l:?}")),
+                None => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The controller's counts are those of the jobs, and whoever waits for a limit would break it.
+pub(in crate::world) fn settled(core: &Core) -> Result<(), String> {
+    if !core.accounting_active() {
+        return Ok(());
+    }
+    counted(core)?;
+    waiting(core)?;
+    usage_adds_up(core)
+}
+
+fn counted(core: &Core) -> Result<(), String> {
+    let state = core.state();
+    let db = &state.accounts;
+    let mut held: BTreeMap<Whose, (u64, u64)> = BTreeMap::new();
+    for (groups, cpus) in state.jobs.iter().filter_map(|j| holding(core, db, j)) {
+        for group in groups {
+            let slot = held.entry(group).or_default();
+            *slot = (slot.0 + 1, slot.1 + cpus);
+        }
+    }
+    let ledger: BTreeMap<Whose, (u64, u64)> = (core.scheduler().ledger().holdings())
+        .into_iter()
+        .filter(|(_, jobs, _)| *jobs > 0)
+        .map(|(whose, jobs, tres)| {
+            let cpu = tres.iter().find(|(n, _)| *n == "cpu");
+            (whose, (jobs, cpu.map_or(0, |(_, v)| *v)))
+        })
+        .collect();
+    if held != ledger {
+        return Err(format!("the jobs hold {held:?}, the scheduler {ledger:?}"));
+    }
+    let mut queued: BTreeMap<Whose, u64> = BTreeMap::new();
+    for job in state.jobs.iter().filter(|j| j.end.is_none()) {
+        for group in groups(core, db, job, job.spec.assoc) {
+            *queued.entry(group).or_default() += 1;
+        }
+    }
+    let view = core.accounts_view();
+    let kept: BTreeMap<Whose, u64> = (view.submitted.into_iter())
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    if queued != kept {
+        return Err(format!("{queued:?} jobs are queued, {kept:?} counted"));
+    }
+    Ok(())
+}
+
+fn waiting(core: &Core) -> Result<(), String> {
+    let state = core.state();
+    let db = &state.accounts;
+    for job in state.jobs.iter().filter(|j| j.end.is_none()) {
+        let Reason::Limit(said) = job.reason else {
+            continue;
+        };
+        let checked = matches!(
+            said.bound,
+            Bound::GrpJobs
+                | Bound::MaxJobs
+                | Bound::MaxJobsPu
+                | Bound::MaxJobsPa
+                | Bound::GrpTres
+                | Bound::MaxTresPu
+                | Bound::MaxTresPa
+                | Bound::MaxTresPj
+                | Bound::MaxTresPn
+                | Bound::MaxWall
+        );
+        let most = at_most(job).filter(|_| checked && said.tres == TresClass::Cpu);
+        let Some(most) =
+            most.filter(|_| !job.holds_resources() && !core.scheduler().is_arriving(job.id))
+        else {
+            continue;
+        };
+        let takes = Takes { all: most, most };
+        let held = job.parts.iter().any(|&p| {
+            let limits = limits_on(core, db, job, Some(p));
+            let mut each = limits.into_iter().filter(|l| l.bound == said.bound);
+            each.any(|l| breaks(core, db, state, job, l, takes))
+        });
+        if !held {
+            let limits = limits_on(core, db, job, job.parts.first().copied());
+            return Err(format!(
+                "job {} waits for {:?}, which it does not break: {limits:?}",
+                job.id, said.bound
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Without decay an account has used at least what is below it has, exactly and at all times.
+fn usage_adds_up(core: &Core) -> Result<(), String> {
+    if core.config().params.accounting.half_life.0 != 0 {
+        return Ok(());
+    }
+    let view = core.accounts_view();
+    let billing = |id| view.usage.assocs.get(&id).map_or(0, |u| u.billing);
+    for (id, _) in view.accounts.assocs() {
+        let below: u128 = view.accounts.below(id).map(billing).sum();
+        if below > billing(id) {
+            return Err(format!(
+                "association {id} has used {}, and those below it {below}",
+                billing(id)
+            ));
+        }
+    }
+    Ok(())
+}

@@ -25,6 +25,7 @@ fn explanation(start: i64, after: &[u32], changes: Vec<Change>) -> Explanation {
         start: Some((at(start), vec![NodeIdx(0)])),
         after: after.iter().map(|id| JobId(*id)).collect(),
         changes,
+        limit: None,
     }
 }
 
@@ -45,7 +46,7 @@ fn said_with(
         .map(|(id, e)| (JobId(id), vec![e]))
         .collect();
     let people = People::of(&[(1000, "alice")]);
-    let config = (&fixture::config(), cluster);
+    let config = (&fixture::config(), cluster, None);
     render(&view, config, &people, &options, &explained)
 }
 
@@ -283,7 +284,7 @@ fn a_constraint_is_named_with_the_nodes_it_leaves() {
     let explained = vec![(JobId(2), vec![explanation(1500, &[], Vec::new())])];
     let (out, _) = render(
         &view,
-        (&config, &cluster()),
+        (&config, &cluster(), None),
         &People::of(&[]),
         &asked,
         &explained,

@@ -246,7 +246,7 @@ impl Cluster {
 
     /// Starts the daemons and does not wait for anything.
     pub(crate) fn launched(mut self) -> Self {
-        self.install_commands(Path::new(BINARY));
+        self.install_commands(&self.plan.binary);
         let several = self.nodes.len() > 1;
         self.controller = Some(if several {
             self.daemon("ctld", "ctl", None)
@@ -349,6 +349,7 @@ impl Cluster {
         cmd.args(args)
             .current_dir(self.dir.path())
             .env("PURR_RUN_DIR", &self.from)
+            .env("SLURM_CONF", self.path("slurm.conf"))
             .env("XDG_STATE_HOME", self.path("home"))
             .env("PATH", format!("{}:{path}", self.bin().display()))
             .stdin(Stdio::null())

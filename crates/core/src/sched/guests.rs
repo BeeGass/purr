@@ -102,6 +102,13 @@ impl Guests {
         ranks.is_some()
     }
 
+    /// Keeps up with a priority that was changed in the queue.
+    pub(super) fn reprioritize(&mut self, job: JobId, priority: u32) {
+        for rank in self.ranks.get_mut(&job).into_iter().flatten() {
+            *rank = rank.with_priority(priority);
+        }
+    }
+
     /// Waiting guests have to be looked at again.
     pub(super) const fn look_again(&mut self) {
         self.stale = true;
@@ -265,7 +272,13 @@ impl Scheduler {
 
     /// True if an owner has its place and waits for guests to leave it.
     pub fn is_arriving(&self, job: JobId) -> bool {
-        self.guests.arriving.iter().any(|a| a.start.job == job)
+        self.arrival(job).is_some()
+    }
+
+    /// The place already charged to an owner while it waits for guests to leave.
+    pub fn arrival(&self, job: JobId) -> Option<&Start> {
+        let mut arriving = self.guests.arriving.iter();
+        arriving.find(|a| a.start.job == job).map(|a| &a.start)
     }
 
     /// Owners that are going to start on a node.
@@ -277,9 +290,11 @@ impl Scheduler {
 
     /// Where an owner is going to start.
     pub(super) fn destination(&self, job: JobId) -> Option<(PartIdx, Vec<NodeIdx>)> {
-        let mut arriving = self.guests.arriving.iter();
-        let arrival = arriving.find(|a| a.start.job == job)?;
-        Some((arrival.start.part, arrival.nodes()))
+        let start = self.arrival(job)?;
+        Some((
+            start.part,
+            start.alloc.nodes.iter().map(|n| n.node).collect(),
+        ))
     }
 
     /// Takes the place back from an owner that has not started there yet. False if it has none.
@@ -412,6 +427,7 @@ impl Scheduler {
         if guest.nodes.is_empty() {
             let throttle = guest.throttle;
             self.guests.running.remove(&job);
+            self.ledger.release(job);
             if let Some(t) = throttle.and_then(|a| self.throttles.get_mut(&a)) {
                 t.0 = t.0.saturating_sub(1);
             }
@@ -485,6 +501,9 @@ impl Scheduler {
         if throttle.is_some_and(|(_, running, max)| running >= max) {
             return Err(Reason::JobArrayTaskLimit);
         }
+        if let Some(reason) = self.over_limit(entry.profile, entry.shape, now) {
+            return Err(reason);
+        }
         let known = self.guests.failed.contains(&entry.shape);
         let found = (!known).then(|| self.place(&shape, View::Guest(now)));
         let Some(places) = found.flatten() else {
@@ -493,10 +512,12 @@ impl Scheduler {
             return Err(obstacle.unwrap_or(Reason::Resources));
         };
         let (alloc, nodes) = self.allocate(places, shape.part, false);
+        let taken = self.within_limits(entry.profile, &alloc, &shape, now)?;
         for (n, cores, amount) in &nodes {
             self.nodes[n.idx()].guest_comes(cores, amount);
         }
         self.track_guest(entry.job, nodes, throttle.map(|(a, _, max)| (a, max)));
+        self.book_start(entry.job, taken, entry.profile, &shape, now);
         self.dequeue(entry.job);
         Ok(Start {
             job: entry.job,

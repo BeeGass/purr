@@ -123,8 +123,14 @@ fn a_research_cluster() {
         partition: 2000,
         max_age: Span::from_mins(7 * 1440),
         favor_small: false,
+        fairshare: 10_000,
+        ..PriorityWeights::default()
     };
     assert_eq!(p.weights, weights);
+    let enforce = p.accounting.enforce;
+    assert!(enforce.associations && enforce.limits && enforce.qos && !enforce.safe);
+    assert_eq!(p.accounting.half_life, Span::from_mins(14 * 1440));
+    assert_eq!(part("gpu").qos.as_deref(), Some("gpu"));
     assert_eq!(
         (p.max_array, p.max_jobs, p.first_job),
         (10_001, 200_000, 1000)
@@ -186,13 +192,7 @@ fn a_research_cluster() {
     ];
     assert_eq!(d.peers, peers);
     assert_eq!(l.files.len(), 6);
-    let expected = [
-        "AccountingStorageEnforce",
-        "PriorityWeightFairshare",
-        "QOS",
-        "SlurmctldHost",
-        "no-such-group-on-any-machine",
-    ];
+    let expected = ["SlurmctldHost", "no-such-group-on-any-machine"];
     assert_eq!(severe(&l), BTreeSet::from(expected), "{:#?}", l.notices);
 }
 

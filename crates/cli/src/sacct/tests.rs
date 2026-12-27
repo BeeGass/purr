@@ -25,6 +25,7 @@ fn render_jobs(args: &[&str], jobs: Vec<Job>) -> String {
         view: view(jobs),
         config: Some(Box::new(config())),
         nodes: None,
+        qos: std::collections::BTreeMap::default(),
     };
     let people = People::of(&[(1000, "alice")]);
     if options.json {
@@ -364,6 +365,7 @@ fn in_agent_mode_records_are_lines_of_json() {
         view: view(vec![running, job(82, JobState::Pending)]),
         config: Some(Box::new(config())),
         nodes: None,
+        qos: std::collections::BTreeMap::default(),
     };
     let text = lines(&[cluster], &options);
     let states: Vec<bool> = text

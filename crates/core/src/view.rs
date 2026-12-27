@@ -15,6 +15,8 @@ use crate::sched::{Explanation, Stats};
 use crate::scope::ScopeView;
 use crate::time::Time;
 
+pub mod accounting;
+
 /// A read-only question.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Query {
@@ -38,6 +40,14 @@ pub enum Query {
     News(NewsFilter),
     /// Scopes.
     Scopes(ScopeFilter),
+    /// The accounts and what they have used.
+    Accounts,
+    /// The factors of the priority of every waiting job.
+    Priorities,
+    /// What `sreport` adds up.
+    Report(accounting::ReportFilter),
+    /// Whether accounting makes a difference here.
+    Accounting,
 }
 
 /// In a question: whoever asks, who may have another number where they are than in the cluster
@@ -126,6 +136,14 @@ pub enum Answer {
     News(NewsView),
     /// To `Scopes`, by user and path: the controller's clock, and the scopes.
     Scopes(Time, Vec<ScopeView>),
+    /// To `Accounts`.
+    Accounts(Box<accounting::AccountsView>),
+    /// To `Priorities`.
+    Priorities(Box<accounting::PrioritiesView>),
+    /// To `Report`.
+    Report(Box<accounting::ReportView>),
+    /// To `Accounting`.
+    Accounting(bool),
 }
 
 /// Names behind the indices in job records.

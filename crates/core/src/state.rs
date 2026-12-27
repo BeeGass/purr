@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::acct::{Accounts, Books};
 use crate::bits::BitSet;
 use crate::cluster::PartitionState;
 use crate::event::{Event, NameKind};
@@ -99,6 +100,12 @@ pub struct State {
     pub next_job: u32,
     /// Number of events applied so far.
     pub applied: u64,
+    /// Accounts, users, associations and QOS.
+    #[serde(deserialize_with = "crate::format::since_2")]
+    pub accounts: Arc<Accounts>,
+    /// What they have used.
+    #[serde(deserialize_with = "crate::format::since_2")]
+    pub usage: Arc<Books>,
 }
 
 pub use crate::table::JobTable;
@@ -257,7 +264,7 @@ impl State {
                     EndCause::NodeFail => job.state = JobState::NodeFail,
                     EndCause::Released(exit) => job.exit = *exit,
                     EndCause::Yield => job.state = JobState::Preempted,
-                    EndCause::GpuIdle => job.state = JobState::Timeout,
+                    EndCause::GpuIdle | EndCause::UsageLimit => job.state = JobState::Timeout,
                     EndCause::Done | EndCause::Requeue { .. } => {}
                 }
             }
@@ -384,6 +391,12 @@ impl State {
                 Some(p) => *p = Some(*state),
                 None => return wrong(format!("partition {part} does not exist")),
             },
+            Event::Accounts(change) => {
+                if let Err(why) = Arc::make_mut(&mut self.accounts).apply(change) {
+                    return wrong(why);
+                }
+                Arc::make_mut(&mut self.usage).apply(&self.accounts, change);
+            }
             Event::Reprioritized(list) => {
                 for (id, priority) in list {
                     self.job(*id)?.priority = *priority;
@@ -672,6 +685,11 @@ impl State {
             JobChange::Partitions(p) => Arc::make_mut(spec).partitions.clone_from(p),
             JobChange::Requeue(r) => Arc::make_mut(spec).requeue = Some(*r),
             JobChange::Reservation(r) => Arc::make_mut(spec).res.reservation.clone_from(r),
+            JobChange::Account { name, assoc } => {
+                let spec = Arc::make_mut(spec);
+                (spec.account, spec.assoc) = (Some(name.clone()), *assoc);
+            }
+            JobChange::Qos(name) => Arc::make_mut(spec).qos = Some(name.clone()),
             JobChange::Throttle(_) => {}
         }
         Ok(())

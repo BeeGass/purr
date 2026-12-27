@@ -6,6 +6,7 @@ mod nodes;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use purr_core::event::Event;
@@ -148,6 +149,8 @@ pub(crate) struct Server {
     blocked: BTreeSet<u64>,
     /// The connection to each registered node.
     nodes: HashMap<NodeIdx, u64>,
+    /// Login names by user id, as far as they were looked up.
+    pub(crate) names: HashMap<u32, Arc<str>>,
     pub(crate) feed: Feed,
     /// What waits for the log, oldest first.
     batches: VecDeque<Batch>,
@@ -158,7 +161,9 @@ pub(crate) struct Server {
     /// Answers of the readers that wait for the log.
     read: Vec<Answered>,
     /// What the controller has to tell the state machine next.
-    inbox: Vec<Input>,
+    pub(crate) inbox: Vec<Input>,
+    /// When usage is reset next (`PriorityUsageResetPeriod`).
+    pub(crate) reset_at: Option<Time>,
     /// Connections that may have messages left to decode.
     resume: Vec<u64>,
     /// Connections with output to send.
@@ -256,12 +261,14 @@ impl Server {
             fresh: VecDeque::new(),
             blocked: BTreeSet::new(),
             nodes: HashMap::new(),
+            names: HashMap::new(),
             feed,
             batches: VecDeque::new(),
             committed: 0,
             stored: false,
             read: Vec::new(),
             inbox: Vec::new(),
+            reset_at: None,
             resume: Vec::new(),
             dirty: BTreeSet::new(),
             hooks,
@@ -277,6 +284,7 @@ impl Server {
         if let Some(node) = server.options.node.take() {
             server.take_in(Endpoint::new(node)?);
         }
+        server.plan_reset();
         // What the state machine noted while it took in the configuration.
         server.commit(Vec::new(), Vec::new());
         server.release();
@@ -357,6 +365,7 @@ impl Server {
                 self.advance(id, &mut asked, &mut answers);
             }
         }
+        self.reset_when_due();
         for input in std::mem::take(&mut self.inbox) {
             self.core.handle(now(), input);
         }
@@ -377,14 +386,16 @@ impl Server {
         if !self.resume.is_empty() || !self.inbox.is_empty() {
             return Some(Duration::ZERO);
         }
-        let timer = self.core.next_deadline().map(|at| {
+        let until = |at: Time| {
             let wait = (at.0 - now().0).max(0) as u64;
             Instant::now() + Duration::from_millis(wait)
-        });
+        };
+        let timer = self.core.next_deadline().map(until);
         let blocked = self.blocked.iter().filter_map(|id| self.peers.get(id));
         let stalled = blocked.filter_map(|p| p.blocked).min();
         let next = [
             timer,
+            self.reset_at.map(until),
             stalled.map(|since| since + STALLED),
             self.fresh.front().map(|(since, _)| *since + QUIET),
             self.hooks.deadline(),
@@ -586,6 +597,7 @@ impl Server {
         self.core
             .handle(now(), Input::Configured(Box::new(cluster)));
         self.layout = Layout::of(&self.core);
+        self.plan_reset();
         self.name_nodes();
         self.log.line("configuration read again");
         Ok(())

@@ -1,6 +1,7 @@
 //! The records of `scontrol show`. Each is a list of lines; the caller indents them or joins
 //! them into one.
 
+use purr_core::acct::Enforce;
 use purr_core::cluster::{ClusterConfig, EnforceLimits, PartitionConfig, PartitionState, SelectBy};
 use purr_core::job::{Job, NodeAlloc, Step, StepId};
 use purr_core::msg::GpuUse;
@@ -8,10 +9,10 @@ use purr_core::spec::{JobKind, MemReq, Per};
 use purr_core::time::{Span, Time};
 use purr_core::view::{ClusterView, NodeView};
 
-use crate::facts::{self, Facts, People, QOS, Row, Stream};
+use crate::facts::{self, Facts, People, Row, Stream};
 use crate::json::{Json, Num};
 use crate::nodes::{self, State};
-use crate::{jobjson, sinfo, text};
+use crate::{jobjson, limits, sinfo, text};
 
 fn or_null(value: impl Into<String>) -> String {
     let value = value.into();
@@ -61,10 +62,11 @@ pub(super) fn job(row: &Row<'_>, facts: &Facts<'_>, details: bool) -> Vec<String
         "UserId={user}({uid}) GroupId={group}({gid}) MCS_label=N/A"
     ));
     out.push(format!(
-        "Priority={} Nice={} Account={} QOS={QOS}",
+        "Priority={} Nice={} Account={} QOS={}",
         facts::priority(job),
         spec.nice,
         or_null(spec.account.as_deref().unwrap_or_default()),
+        facts::qos(job),
     ));
     out.push(format!(
         "JobState={} Reason={} Dependency={}",
@@ -554,6 +556,15 @@ fn memory(which: &str, mem: Option<MemReq>) -> (String, String) {
     (format!("{which}MemPer{per}"), value)
 }
 
+/// `AllowX=a,b`, or `DenyX=c` where only that says who is kept out.
+fn allowed(what: &str, allow: &[String], deny: &[String]) -> String {
+    if allow.is_empty() && !deny.is_empty() {
+        return format!("Deny{what}={}", deny.join(","));
+    }
+    let listed = Some(allow.join(",")).filter(|a| !a.is_empty());
+    format!("Allow{what}={}", listed.unwrap_or_else(|| "ALL".to_owned()))
+}
+
 /// `scontrol show partition`.
 pub(super) fn partition(p: &PartitionConfig, view: &ClusterView, people: &People) -> Vec<String> {
     let groups = if p.allow_gids.is_empty() {
@@ -579,8 +590,16 @@ pub(super) fn partition(p: &PartitionConfig, view: &ClusterView, people: &People
     };
     let mut out = vec![
         format!("PartitionName={}", p.name),
-        format!("AllowGroups={groups} AllowAccounts=ALL AllowQos=ALL"),
-        format!("AllocNodes=ALL Default={} QoS=N/A", yes(p.default)),
+        format!(
+            "AllowGroups={groups} {} {}",
+            allowed("Accounts", &p.allow_accounts, &p.deny_accounts),
+            allowed("Qos", &p.allow_qos, &p.deny_qos)
+        ),
+        format!(
+            "AllocNodes=ALL Default={} QoS={}",
+            yes(p.default),
+            p.qos.as_deref().unwrap_or("N/A")
+        ),
         format!(
             "DefaultTime={default_time} DisableRootJobs=NO ExclusiveUser=NO ExclusiveTopo=NO GraceTime={grace} Hidden={}",
             yes(p.hidden)
@@ -608,8 +627,16 @@ pub(super) fn partition(p: &PartitionConfig, view: &ClusterView, people: &People
         ),
         "JobDefaults=(null)".to_owned(),
         format!("{def_key}={def_value} {max_key}={max_value}"),
-        format!("TRES={}", tres.listing(true, true)),
+        format!(
+            "TRES={},billing={}",
+            tres.listing(true, false),
+            limits::billing(&p.billing_weights, &tres)
+        ),
     ];
+    if !p.billing_weights.is_empty() {
+        let weights = limits::billing_weights(&p.billing_weights);
+        out.push(format!("TRESBillingWeights={weights}"));
+    }
     // What `purr.conf` adds, where it differs from the default.
     let sharing = &p.sharing;
     let lasts =
@@ -626,6 +653,29 @@ pub(super) fn partition(p: &PartitionConfig, view: &ClusterView, people: &People
         out.push(own.join(" "));
     }
     out
+}
+
+/// Adds what the configuration says about accounts and fair share, if it says anything.
+fn add_accounting(main: &mut Vec<(&str, String)>, config: &ClusterConfig) {
+    let p = &config.params;
+    let (acct, w) = (&p.accounting, &p.weights);
+    let weighed = w.fairshare > 0 || w.qos > 0 || w.assoc > 0 || !acct.tres_weights.is_empty();
+    if acct.enforce == Enforce::default() && !weighed {
+        return;
+    }
+    for (name, value) in purr_conf::accounting_settings(config) {
+        let before = match name {
+            "AccountingStorageEnforce" => "AccountingStorageType",
+            "FairShareDampeningFactor" => "FirstJobId",
+            "PriorityDecayHalfLife" | "PriorityCalcPeriod" => "PriorityFavorSmall",
+            "PriorityFlags" => "PriorityMaxAge",
+            "PriorityUsageResetPeriod" => "PriorityWeightAge",
+            "PriorityWeightAssoc" | "PriorityWeightFairShare" => "PriorityWeightJobSize",
+            _ => "PrologSlurmctld[0]",
+        };
+        let at = main.iter().position(|(k, _)| *k == before);
+        main.insert(at.unwrap_or(main.len()), (name, value));
+    }
 }
 
 /// `scontrol show config`: the settings purr has, under Slurm's names.
@@ -719,6 +769,8 @@ pub(super) fn config(config: &ClusterConfig, host: &str, started: Time, now: Tim
         let each = entries.iter().map(|(k, v)| format!("{k:<23} = {v}\n"));
         each.collect::<String>()
     };
+    let mut main = main.to_vec();
+    add_accounting(&mut main, config);
     format!(
         "Configuration data as of {}\n{}\nCgroup Support Configuration:\n{}\nSlurmctld(primary) at {host} is UP\n",
         text::timestamp(now),

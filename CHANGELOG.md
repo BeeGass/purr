@@ -3,6 +3,11 @@
 Versions follow [semantic versioning](https://semver.org). Until 1.0, a minor version may change
 how something behaves; what it stores stays readable for every later version.
 
+## Unreleased
+
+- **Accounts without a database** support users, associations, QOS, limits and fair share through
+  `sacctmgr`, `sshare`, `sprio` and `sreport`.
+
 ## 0.1.0 (2026-12-26)
 
 The first public release runs jobs on Linux. It includes a macOS client and a

@@ -332,6 +332,11 @@ impl World<'_> {
         self.facts.held_up.clear();
         self.slow_log_until = self.now;
         self.config = self.original.clone();
+        for part in &mut self.config.partitions {
+            // Nobody is kept out any more by account or QOS.
+            part.allow_accounts.clear();
+            part.deny_qos.clear();
+        }
         self.note(|| "CALM: no more faults".into());
         for n in 0..self.nodes.len() {
             self.nodes[n].cut_off = false;
@@ -360,6 +365,11 @@ impl World<'_> {
 
     /// An operator releases, resumes and, where a job can never run, cancels.
     pub(super) fn tidy(&mut self) {
+        // Again for a while, since a request that was on its way may set a limit again.
+        let lately = (self.calm).is_some_and(|since| self.now - since < Span::from_mins(2));
+        if self.setup.accounting && lately && self.ctl.is_some() {
+            self.open_up();
+        }
         let Some(ctl) = &self.ctl else {
             return self.later(Span::from_secs(30), Action::Tidy);
         };
@@ -378,6 +388,8 @@ impl World<'_> {
             }
             let hopeless = job.state == JobState::Pending
                 && (job.reason == Reason::DependencyNeverSatisfied
+                    // Its association is gone, and another of that name is not the same.
+                    || job.reason == Reason::InvalidAccount
                     || !job.parts.iter().any(|p| {
                         let res = &job.spec.res;
                         let one = job.spec.kind == JobKind::Run;

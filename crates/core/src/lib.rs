@@ -3,9 +3,11 @@
 //! Nothing in this crate performs I/O, reads a clock or draws a random number, so the
 //! same code runs in the controller, in the simulator and in the model checks.
 
+pub mod acct;
 pub mod bits;
 pub mod cluster;
 pub mod event;
+pub mod format;
 pub mod hostlist;
 pub mod ids;
 pub mod job;

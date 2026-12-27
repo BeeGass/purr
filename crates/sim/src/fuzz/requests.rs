@@ -158,6 +158,8 @@ impl Fuzz {
         });
         caller.guest = self.rng.percent(5);
         caller.scope = self.rng.percent(10).then(|| self.scope_path());
+        // Now and then the host knows no name for the user.
+        caller.name = (!self.rng.percent(3)).then(|| crate::login_name(uid));
         caller
     }
 

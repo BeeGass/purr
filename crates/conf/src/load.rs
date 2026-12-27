@@ -12,8 +12,8 @@ use purr_sys::user;
 
 use crate::syntax::{Line, Place, Source};
 use crate::{
-    CONTROLLER_PORT, ConfError, DaemonConfig, Loaded, Notice, PeerCluster, grammar, gres, nodes,
-    settings,
+    CONTROLLER_PORT, ConfError, DaemonConfig, Loaded, Notice, PeerCluster, accounting, grammar,
+    gres, nodes, settings,
 };
 
 /// One setting, with what is needed to complain about it.
@@ -236,6 +236,26 @@ impl Builder {
                 }
             }
             "priorityweightage" => params.weights.age = f.number()?,
+            "priorityweightfairshare" => params.weights.fairshare = f.number()?,
+            "priorityweightqos" => params.weights.qos = f.number()?,
+            "priorityweightassoc" => params.weights.assoc = f.number()?,
+            "priorityweighttres" => self.tres_weights(f)?,
+            "accountingstorageenforce" => self.enforce(f)?,
+            "accountingstoragetype" => {
+                if !f.text.eq_ignore_ascii_case("accounting_storage/none") {
+                    let why = "purr keeps the accounts and the history itself";
+                    self.notice(f.place, f.key, false, why);
+                }
+            }
+            "prioritydecayhalflife" => {
+                let half = f.duration()?;
+                // Zero and unlimited both keep all usage.
+                params.accounting.half_life = if half.is_unlimited() { Span(0) } else { half };
+            }
+            "priorityusageresetperiod" => params.accounting.reset = accounting::reset_period(f)?,
+            "prioritycalcperiod" => params.accounting.calc_period = f.duration()?,
+            "priorityflags" => self.priority_flags(f)?,
+            "fairsharedampeningfactor" => params.accounting.dampening = f.number()?,
             "priorityweightjobsize" => params.weights.job_size = f.number()?,
             "priorityweightpartition" => params.weights.partition = f.number()?,
             "prioritymaxage" => params.weights.max_age = f.duration()?,
@@ -621,6 +641,7 @@ pub fn load(path: &Path) -> Result<Loaded, ConfError> {
     params.node.over_time = params.over_time;
     if b.first_come {
         params.weights = purr_core::cluster::PriorityWeights::default();
+        params.accounting.tres_weights.clear();
     }
     // A line for a hundred nodes would otherwise say the same thing a hundred times.
     let mut said = HashSet::new();

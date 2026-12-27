@@ -459,6 +459,7 @@ fn allocate(args: &[String]) -> Result<i32, Halt> {
     let home = set.clusters.as_deref().map(choose).transpose()?;
     let home = home.unwrap_or_else(Target::own);
     let mut ctl = home.connect().map_err(|e| refused(e.into()))?;
+    CMD.warn_qos(&set, &mut ctl);
     let reply = launch::try_submit(CMD, &mut ctl, &spec, None, &env, false).map_err(refused)?;
     let Reply::Submitted { job, .. } = reply else {
         return Err(CMD.fail("Unexpected message received"));

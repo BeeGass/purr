@@ -52,6 +52,11 @@ pub(super) fn change(pair: &Pair<'_>, limit: Span, now: Time) -> Result<JobChang
         }
         "name" | "jobname" => JobChange::Name(value.to_owned()),
         "comment" => JobChange::Comment((!value.is_empty()).then(|| value.to_owned())),
+        "account" => JobChange::Account {
+            name: value.to_owned(),
+            assoc: 0,
+        },
+        "qos" => JobChange::Qos(value.to_owned()),
         "reservationname" | "reservation" => {
             JobChange::Reservation((!value.is_empty()).then(|| value.to_owned()))
         }

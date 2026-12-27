@@ -1,5 +1,6 @@
 //! `scontrol show config`.
 
+use purr_core::acct::ResetPeriod;
 use purr_core::cluster::{ClusterConfig, EnforceLimits, SelectBy};
 use purr_core::spec::MemReq;
 use purr_core::time::Span;
@@ -38,6 +39,74 @@ fn memory(limit: &str, value: Option<MemReq>) -> (String, String) {
         Some(MemReq::WholeNode) | None => ("Node", "UNLIMITED".into()),
     };
     (format!("{limit}MemPer{unit}"), mb)
+}
+
+/// A span as `D-HH:MM:SS`.
+fn days(span: Span) -> String {
+    let secs = span.secs();
+    let (days, hours, mins) = (secs / 86_400, secs / 3600 % 24, secs / 60 % 60);
+    format!("{days}-{hours:02}:{mins:02}:{:02}", secs % 60)
+}
+
+/// What the configuration says about accounts and fair share, in Slurm's names and in the
+/// order `scontrol show config` lists them.
+pub fn accounting_settings(cluster: &ClusterConfig) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    let mut set = |name, value| out.push((name, value));
+    let policy = &cluster.params.accounting;
+    let w = &cluster.params.weights;
+    let enforce = policy.enforce;
+    let enforced = [
+        (enforce.associations, "associations"),
+        (enforce.limits, "limits"),
+        (enforce.qos, "qos"),
+        (enforce.safe, "safe"),
+    ];
+    let listed = |all: &[(bool, &str)]| {
+        let on = all.iter().filter(|(on, _)| *on).map(|(_, name)| *name);
+        on.collect::<Vec<_>>().join(",")
+    };
+    let enforced = listed(&enforced);
+    let enforced = Some(enforced).filter(|e| !e.is_empty());
+    set(
+        "AccountingStorageEnforce",
+        enforced.unwrap_or("none".into()),
+    );
+    set("FairShareDampeningFactor", policy.dampening.to_string());
+    let calc = policy.calc_period.secs();
+    let calc = format!("{:02}:{:02}:{:02}", calc / 3600, calc / 60 % 60, calc % 60);
+    set("PriorityCalcPeriod", calc);
+    set("PriorityDecayHalfLife", days(policy.half_life));
+    let flags = policy.flags;
+    let flags = [
+        (flags.accrue_always, "ACCRUE_ALWAYS"),
+        (flags.max_tres, "MAX_TRES"),
+        (flags.classic_fair_share, "NO_FAIR_TREE"),
+        (flags.raw_assoc, "NO_NORMAL_ASSOC"),
+        (flags.raw_partition, "NO_NORMAL_PART"),
+        (flags.raw_qos, "NO_NORMAL_QOS"),
+        (flags.raw_tres, "NO_NORMAL_TRES"),
+        (flags.small_relative_to_time, "SMALL_RELATIVE_TO_TIME"),
+    ];
+    set("PriorityFlags", listed(&flags));
+    let reset = match policy.reset {
+        ResetPeriod::None => "NONE",
+        ResetPeriod::Now => "NOW",
+        ResetPeriod::Daily => "DAILY",
+        ResetPeriod::Weekly => "WEEKLY",
+        ResetPeriod::Monthly => "MONTHLY",
+        ResetPeriod::Quarterly => "QUARTERLY",
+        ResetPeriod::Yearly => "YEARLY",
+    };
+    set("PriorityUsageResetPeriod", reset.into());
+    set("PriorityWeightAssoc", w.assoc.to_string());
+    set("PriorityWeightFairShare", w.fairshare.to_string());
+    set("PriorityWeightQOS", w.qos.to_string());
+    let tres = policy.tres_weights.iter();
+    let tres = tres.map(|(name, weight)| format!("{name}={weight}"));
+    let tres = tres.collect::<Vec<_>>().join(",");
+    set("PriorityWeightTRES", or_null(Some(tres)));
+    out
 }
 
 /// Every setting in effect as (name, value) in Slurm's names and spelling. Those of the
@@ -98,10 +167,10 @@ pub fn describe(cluster: &ClusterConfig, daemon: Option<&DaemonConfig>) -> Vec<(
     set("OverTimeLimit", over);
     set("PreemptMode", "OFF".into());
     set("PriorityFavorSmall", yes(w.favor_small));
-    let age = w.max_age.secs();
-    let (days, hours, mins) = (age / 86_400, age / 3600 % 24, age / 60 % 60);
-    let max_age = format!("{days}-{hours:02}:{mins:02}:{:02}", age % 60);
-    set("PriorityMaxAge", max_age);
+    set("PriorityMaxAge", days(w.max_age));
+    for (name, value) in accounting_settings(cluster) {
+        set(name, value);
+    }
     set("PriorityType", "priority/multifactor".into());
     set("PriorityWeightAge", w.age.to_string());
     set("PriorityWeightJobSize", w.job_size.to_string());

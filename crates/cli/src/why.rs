@@ -11,6 +11,7 @@ use purr_core::msg::JobSel;
 use purr_core::sched::Explanation;
 use purr_core::spec::DepTerm;
 use purr_core::time::{Span, Time};
+use purr_core::view::accounting::AccountsView;
 use purr_core::view::{Answer, ClusterView, JobsView, Query};
 
 use crate::agent;
@@ -21,6 +22,7 @@ use crate::json::Json;
 use crate::{Stop, text};
 
 mod document;
+mod limits;
 mod report;
 mod words;
 
@@ -98,6 +100,8 @@ struct Missing<'a> {
 struct World<'a> {
     facts: Facts<'a>,
     cluster: &'a ClusterView,
+    /// The accounts, when a limit holds one of the jobs.
+    accounts: Option<&'a AccountsView>,
 }
 
 impl<'a> World<'a> {
@@ -206,19 +210,26 @@ fn answer(controller: &mut Controller, options: &Options) -> Result<(String, i32
         ctl::latest(&mut view.jobs);
     }
     let (config, cluster) = (controller.config()?, controller.cluster()?);
-    Ok(render(
-        &view,
-        (&config, &cluster),
-        &people,
-        options,
-        &explained,
-    ))
+    let limited = explained
+        .iter()
+        .flat_map(|(_, parts)| parts)
+        .any(|e| e.limit.is_some());
+    let accounts = if limited {
+        match controller.ask(Query::Accounts)? {
+            Answer::Accounts(view) => Some(view),
+            _ => return Err(CtlError::Unexpected),
+        }
+    } else {
+        None
+    };
+    let cluster = (&*config, &cluster, accounts.as_deref());
+    Ok(render(&view, cluster, &people, options, &explained))
 }
 
 /// The output and the exit status.
 fn render(
     view: &JobsView,
-    (config, cluster): (&ClusterConfig, &ClusterView),
+    (config, cluster, accounts): (&ClusterConfig, &ClusterView, Option<&AccountsView>),
     people: &People,
     options: &Options,
     explained: &[(JobId, Vec<Explanation>)],
@@ -228,7 +239,11 @@ fn render(
         config: Some(config),
         people,
     };
-    let world = World { facts, cluster };
+    let world = World {
+        facts,
+        cluster,
+        accounts,
+    };
     let mut reports = Vec::new();
     let mut status = 0;
     for sel in &options.jobs {

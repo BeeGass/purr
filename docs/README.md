@@ -27,4 +27,5 @@
 | **[Architecture](design/architecture.md)** | How it works, and why |
 | **[Spare capacity](design/spare-capacity.md)** | The rules for using what is reserved but idle |
 | **[Agent mode](design/agent-mode.md)** | The rules for scopes, keys and answers for programs |
+| **[Accounts](design/accounts.md)** | What is kept, how limits hold jobs, and how usage and fair share are computed |
 | **[Contributing](../CONTRIBUTING.md)** | Please read it before you read any of Slurm's source code |

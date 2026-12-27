@@ -77,6 +77,9 @@ impl World<'_> {
         if self.setup.reservations && self.rng.percent(12) {
             return self.reservation_request();
         }
+        if self.setup.accounting && self.rng.percent(10) {
+            return self.accounting_request();
+        }
         if self.setup.scopes && self.rng.percent(30) {
             if self.rng.percent(80) {
                 let uid = *self.rng.pick(&USERS).unwrap_or(&USERS[0]);
@@ -223,7 +226,10 @@ impl World<'_> {
             },
             // The answer to giving the allocation back.
             (Role::Session(_), Reply::Failed(list)) => !list.is_empty(),
-            (Role::Session(_), Reply::Reserved(_) | Reply::Estimate { .. })
+            (
+                Role::Session(_),
+                Reply::Reserved(_) | Reply::Estimate { .. } | Reply::Accounted(_),
+            )
             | (Role::Agent(_), _) => false,
         };
         let run = match &c.role {

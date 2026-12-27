@@ -110,6 +110,15 @@ pub enum JobChange {
     Throttle(u32),
     /// `ReservationName`.
     Reservation(Option<String>),
+    /// `Account`.
+    Account {
+        /// The account.
+        name: String,
+        /// The job's association in it, zero for none. Filled in by the controller.
+        assoc: u32,
+    },
+    /// `QOS`.
+    Qos(String),
 }
 
 /// What `scontrol update NodeName=... State=...` asks for.
@@ -213,6 +222,13 @@ pub enum Request {
     Reserve(Box<ReserveSpec>),
     /// Delete a reservation.
     Unreserve(String),
+    /// Change the accounts, as `sacctmgr` does. Answered by [`Reply::Accounted`].
+    Account {
+        /// What to do.
+        op: Box<crate::acct::op::Op>,
+        /// False only says what would be done.
+        commit: bool,
+    },
 }
 
 /// What `scontrol create reservation` and `scontrol update ReservationName=...` say.
@@ -327,6 +343,12 @@ pub enum ErrorCode {
     ReservationAccess,
     /// Jobs or other reservations are in the way of a reservation, or jobs run in it.
     ReservationBusy,
+    /// The user has no such account, or none for the partition.
+    InvalidAccount,
+    /// There is no such QOS, or the user may not use it.
+    InvalidQos,
+    /// A limit of an association or a QOS would be broken.
+    AccountingPolicy,
 }
 
 impl ErrorCode {
@@ -371,6 +393,9 @@ impl ErrorCode {
             Self::Reservation => "RESERVATION",
             Self::ReservationAccess => "RESERVATION_ACCESS",
             Self::ReservationBusy => "RESERVATION_BUSY",
+            Self::InvalidAccount => "INVALID_ACCOUNT",
+            Self::InvalidQos => "INVALID_QOS",
+            Self::AccountingPolicy => "ACCOUNTING_POLICY",
         }
     }
 
@@ -415,6 +440,12 @@ impl ErrorCode {
             Self::Reservation => "Requested reservation is invalid",
             Self::ReservationAccess => "Access denied to requested reservation",
             Self::ReservationBusy => "Requested nodes are busy",
+            Self::InvalidAccount => "Invalid account or account/partition combination specified",
+            Self::InvalidQos => "Invalid qos specification",
+            Self::AccountingPolicy => {
+                "Job violates accounting/QOS policy (job submit limit, user's size and/or time \
+                 limits)"
+            }
         }
     }
 }
@@ -439,6 +470,8 @@ pub struct ApiError {
     pub detail: Option<String>,
     /// What each by itself would help, if anything obvious does.
     pub remedies: Vec<Remedy>,
+    /// The limit that a submission would break.
+    pub limit: Option<Reason>,
 }
 
 impl ApiError {
@@ -464,6 +497,7 @@ impl From<ErrorCode> for ApiError {
             code,
             detail: None,
             remedies: Vec::new(),
+            limit: None,
         }
     }
 }
@@ -511,6 +545,8 @@ pub enum Reply {
     Failed(Vec<(JobSel, ApiError)>),
     /// Something happened to a watched job.
     Event(JobEvent),
+    /// What a change to the accounts did, or would do.
+    Accounted(Result<crate::acct::Outcome, String>),
 }
 
 /// News about a job for its client.

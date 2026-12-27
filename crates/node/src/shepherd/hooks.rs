@@ -14,13 +14,14 @@ use crate::env::Env;
 impl Shepherd {
     /// The environment of the node's prolog and epilog: nothing of the user's.
     fn hook_env(&self, context: &str) -> Env {
-        const COPIED: [&str; 10] = [
+        const COPIED: [&str; 11] = [
             "SLURM_JOB_ID",
             "SLURM_JOBID",
             "SLURM_JOB_UID",
             "SLURM_JOB_GID",
             "SLURM_JOB_ACCOUNT",
             "SLURM_JOB_PARTITION",
+            "SLURM_JOB_QOS",
             "SLURM_JOB_NODELIST",
             "SLURM_JOB_NUM_NODES",
             "SLURM_JOB_CPUS_PER_NODE",

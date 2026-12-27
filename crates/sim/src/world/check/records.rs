@@ -175,6 +175,11 @@ impl World<'_> {
                     return wrong("its GPUs sat idle");
                 }
             }
+            Some(EndCause::UsageLimit) => {
+                if !matches!(state, JobState::Timeout | JobState::NodeFail) {
+                    return wrong("it reached a limit on usage");
+                }
+            }
             Some(EndCause::Cancelled(_) | EndCause::ScopeEnded) => {
                 if (state, exit) != (JobState::Cancelled, ok) {
                     return wrong("it was cancelled");

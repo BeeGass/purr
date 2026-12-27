@@ -42,8 +42,8 @@ fn only_options_that_lose_something_are_reported() {
         "--oom-kill-step",
         "true",
     ];
-    let said = "srun: warning: ignoring --distribution, --hint, --qos, --mail-type, \
-                --oom-kill-step: no effect with purr\n";
+    let said = "srun: warning: ignoring --distribution, --hint, --mail-type, --oom-kill-step: \
+                no effect with purr\nsrun: warning: ignoring --qos: no effect with purr\n";
     assert_eq!(said_on_submission(&site, &lost), said);
 }
 

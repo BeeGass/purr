@@ -1,5 +1,6 @@
 //! The promises, and the facts needed to hold the controller to them.
 
+mod limits;
 mod records;
 mod starts;
 mod waiting;
@@ -18,6 +19,7 @@ use purr_core::time::Time;
 
 use super::{World, client, ids};
 
+pub(super) use limits::{decision as within_limits, settled as counts_right};
 pub(super) use starts::decision;
 pub(super) use waiting::disturbs;
 
@@ -183,6 +185,12 @@ pub(super) fn difference(a: &State, b: &State) -> Option<String> {
     }
     if a.outcomes != b.outcomes {
         return Some(format!("outcomes {:?} and {:?}", a.outcomes, b.outcomes));
+    }
+    if a.accounts != b.accounts {
+        return Some("accounts".into());
+    }
+    if a.usage != b.usage {
+        return Some(format!("usage {:?} and {:?}", a.usage, b.usage));
     }
     if a.jobs.len() != b.jobs.len() {
         return Some(format!("{} and {} jobs", a.jobs.len(), b.jobs.len()));

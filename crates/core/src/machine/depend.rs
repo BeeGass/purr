@@ -251,18 +251,32 @@ impl Core {
         let was_queued = self.sched.dequeue(id);
         match self.readiness(&job) {
             Ready::Now => {
-                if !was_queued && let Some(j) = self.st.jobs.get_mut(id) {
+                // It could not have started until now if something else was in its way.
+                let waited = matches!(
+                    job.reason,
+                    Reason::Dependency
+                        | Reason::DependencyNeverSatisfied
+                        | Reason::BeginTime
+                        | Reason::ScopeStopped
+                        | Reason::ReservationDeleted
+                );
+                if waited
+                    && !was_queued
+                    && let Some(j) = self.st.jobs.get_mut(id)
+                {
                     j.eligible = self.now;
                 }
                 if !job.reason.is_for_nodes() {
                     self.set_reason(id, Reason::None);
                 }
                 let throttle = self.throttle(&job);
+                let profiles = self.profiles(&job.spec, &job.parts);
                 let (st, ids) = (&self.st, &self.node_ids);
-                self.sched.enqueue(
+                self.sched.enqueue_as(
                     id,
                     job.priority,
                     &job.parts,
+                    &profiles,
                     &job.spec.res,
                     job.limit,
                     job.spec.kind == JobKind::Run,

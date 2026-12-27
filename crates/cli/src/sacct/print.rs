@@ -1,6 +1,7 @@
 //! The table of `sacct`: its lines, their order and how each field is fitted in its column.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use purr_core::job::{Job, Step};
@@ -119,6 +120,14 @@ pub(super) fn chosen<'a>(
     all
 }
 
+/// The numbers of the QOS of the cluster that facts are of.
+fn ids_of<'a>(clusters: &'a [Cluster], facts: &Facts<'_>) -> Option<&'a BTreeMap<String, u32>> {
+    let found = clusters
+        .iter()
+        .find(|c| std::ptr::eq(&raw const c.view, facts.view));
+    found.map(|c| &c.qos)
+}
+
 pub(super) fn render(
     clusters: &[Cluster],
     people: &People,
@@ -146,6 +155,7 @@ pub(super) fn render(
                 step,
                 options,
                 style,
+                qos_ids: ids_of(clusters, facts),
             };
             write_line(&mut out, options, |f| {
                 let never = among(NEVER_CUT, f.name);

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::{Core, Link, PRIORITY_PERIOD, Timer, Yardstick};
+use super::{Core, Link, Yardstick};
 use crate::bits::BitSet;
 use crate::cluster::{ClusterConfig, NodeAdmin, NodeConfig};
 use crate::event::{Event, NameKind};
@@ -158,10 +158,7 @@ impl Core {
         }
         self.rebuild();
         self.take_back();
-        self.timers.retain(|(_, t)| *t != Timer::Priorities);
-        if !self.cfg.params.weights.is_fifo() {
-            self.timer(self.now + PRIORITY_PERIOD, Timer::Priorities);
-        }
+        self.arm_priorities();
     }
 
     /// Builds everything that is derived from the configuration and the state.
@@ -219,6 +216,7 @@ impl Core {
             let expected = !self.is_usable(node) && self.is_expected(node);
             self.sched.set_expected(node, expected);
         }
+        self.start_accounting();
         self.dependents.clear();
         self.singletons.clear();
         for job in jobs.iter() {
@@ -242,6 +240,7 @@ impl Core {
                 let until = self.expected_end(job);
                 let throttle = self.throttle(job);
                 self.sched.hold(job.id, &held, self.now, until, throttle);
+                self.book(job);
                 if self.lends(job) {
                     self.sched.lend(job.id);
                 }

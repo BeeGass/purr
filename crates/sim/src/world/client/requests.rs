@@ -194,6 +194,9 @@ impl World<'_> {
         if self.setup.reservations && self.rng.percent(12) {
             return self.reservation_change();
         }
+        if self.setup.accounting && self.rng.percent(12) {
+            return self.bill_anew();
+        }
         match self.rng.weighted(&[25, 8, 6, 14, 3, 6, 8, 8, 6, 10]) {
             0 => JobChange::Limit(Span(self.rng.range(1, 1_200) * 1000)),
             1 => JobChange::Priority(self.rng.below(2_000_000) as u32),
@@ -399,6 +402,9 @@ impl World<'_> {
             ..JobSpec::default()
         };
         spec.tasks.kill_on_bad_exit = self.rng.percent(50);
+        if self.setup.accounting {
+            self.bill_to(&mut spec);
+        }
         spec
     }
 }

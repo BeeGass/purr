@@ -59,15 +59,16 @@ fn missing_things_match_nothing_and_say_so() {
     let o = options("--wckey=w 5").unwrap();
     assert!(o.filters.nothing);
     assert_eq!(o.warnings, ["--wckey=w: there are no wckeys"]);
-    assert!(!options("-q normal").unwrap().filters.nothing);
-    assert!(options("-q high").unwrap().filters.nothing);
+    // Every job has a QOS, so that filter is a real one.
+    assert!(!options("-q high").unwrap().filters.nothing);
 }
 
 #[test]
 fn filters_pick_the_live_jobs_that_match_all_of_them() {
     let mut running = fixture::job(1, JobState::Running);
     fixture::start(&mut running, 1, NOW - 10);
-    let pending = fixture::job(2, JobState::Pending);
+    let mut pending = fixture::job(2, JobState::Pending);
+    std::sync::Arc::make_mut(&mut pending.spec).qos = Some("high".into());
     let done = fixture::job(3, JobState::Completed);
     let view = fixture::view(vec![running, pending, done]);
     let pick = |line: &str| {
@@ -83,6 +84,8 @@ fn filters_pick_the_live_jobs_that_match_all_of_them() {
     assert_eq!(pick("-w n1"), [] as [u32; 0]);
     assert_eq!(pick("-A nobody"), [] as [u32; 0]);
     assert_eq!(pick("-n other"), [] as [u32; 0]);
+    assert_eq!(pick("-q HIGH"), [2]);
+    assert_eq!(pick("-q normal"), [1]);
 }
 
 #[test]

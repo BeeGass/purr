@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use purr_core::job::Reason;
 use purr_core::msg::{ErrorCode, Reply};
 use purr_core::spec::JobSpec;
 use purr_core::time::Time;
@@ -52,6 +53,8 @@ pub(crate) fn choose_cluster(
 #[derive(Debug)]
 pub(crate) struct Failure {
     pub(crate) why: String,
+    /// The limit that the job would break, which Slurm names first.
+    pub(crate) limit: Option<&'static str>,
     pub(crate) detail: Option<String>,
     /// The same for a program.
     error: Box<agent::Error>,
@@ -61,6 +64,7 @@ impl From<CtlError> for Failure {
     fn from(e: CtlError) -> Self {
         Self {
             why: e.to_string(),
+            limit: None,
             detail: None,
             error: Box::new(agent::Error::from(&e)),
         }
@@ -90,6 +94,7 @@ pub(crate) fn try_submit(
             Reply::Refused(e) => {
                 return Err(Failure {
                     why: e.code.text().to_owned(),
+                    limit: e.limit.map(Reason::name),
                     detail: ctl::detail(&e).map(str::to_owned),
                     error: Box::new(agent::Error::refused(&e, Some(spec))),
                 });
@@ -106,7 +111,12 @@ pub(crate) fn refused(cmd: Cmd, failure: &Failure, test: bool) -> Halt {
         failure.error.report(None);
         return Halt(exit_error());
     }
-    let Failure { why, detail, .. } = failure;
+    let Failure {
+        why, limit, detail, ..
+    } = failure;
+    if let Some(limit) = limit {
+        cmd.complain(limit);
+    }
     if test {
         print(&format!("allocation failure: {why}"));
     } else {
@@ -131,6 +141,7 @@ pub(crate) fn check_values(cmd: Cmd, set: &Settings) -> Result<(), Halt> {
             error.detail = Some(detail.clone());
             let failure = Failure {
                 why: (*why).to_owned(),
+                limit: None,
                 detail: Some(detail.clone()),
                 error: Box::new(error),
             };

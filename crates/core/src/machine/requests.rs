@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use super::{Caller, Core, Effect, SHORTEST};
+use crate::acct::Admin;
 use crate::cluster::{NodeAdmin, PartitionState};
 use crate::event::Event;
 use crate::ids::{ConnId, JobId, PartIdx};
@@ -30,15 +31,17 @@ const fn moves(change: &JobChange) -> bool {
 }
 
 impl Core {
-    /// True for root and the configured operators of this cluster.
+    /// True for root, the configured operators of this cluster and users with an
+    /// `AdminLevel`.
     pub fn is_operator(&self, who: &Caller) -> bool {
-        let uid = who.cred.uid;
-        let confined = who.guest || who.scope.is_some();
-        !confined && (uid == 0 || self.cfg.params.operators.contains(&uid))
+        self.runs_cluster(who) || self.admin_level(who) >= Admin::Operator
     }
 
     fn may_touch(&self, who: &Caller, job: &Job) -> bool {
-        (job.spec.cred.uid == who.cred.uid || self.is_operator(who)) && Self::is_in_reach(who, job)
+        let theirs = job.spec.cred.uid == who.cred.uid
+            || self.is_operator(who)
+            || self.coordinates(who, job.spec.account.as_deref());
+        theirs && Self::is_in_reach(who, job)
     }
 
     /// Whether a caller may wait for a job. One that has a key is there for all of its user.
@@ -91,6 +94,7 @@ impl Core {
                 Err(e) => Reply::Refused(e),
             },
             Request::Unreserve(name) => done(self.unreserve(who, &name)),
+            Request::Account { op, commit } => self.account_request(who, &op, commit),
             Request::OpenScope { path, limits } => done(self.open_scope(who, path, *limits)),
             Request::EndScope(path) => done(self.end_scope_for(who, &path)),
             Request::ResumeScope(path) => done(self.resume_scope(who, &path)),
@@ -337,6 +341,10 @@ impl Core {
                 job: job.id,
                 hold: None,
             });
+            // It could not have started while it was held.
+            if let Some(j) = self.st.jobs.get_mut(job.id) {
+                j.eligible = self.now;
+            }
             self.refresh(job.id);
         }
         Ok(())
@@ -349,6 +357,10 @@ impl Core {
         if job.end.is_some() {
             if incomplete {
                 return Err(ErrorCode::AlreadyDone);
+            }
+            // An association created later under the same name has a different identity.
+            if job.spec.assoc != 0 && self.st.accounts.assoc(job.spec.assoc).is_none() {
+                return Err(ErrorCode::InvalidAccount);
             }
             self.may_repeat(job)?;
             self.back_to_queue(job, hold.then_some(Hold::User), Reason::None, 0);
@@ -404,6 +416,9 @@ impl Core {
                 *limit = (*limit).max(SHORTEST);
             }
         }
+        for change in &mut changes {
+            *change = self.accounted_change(who, job, change)?;
+        }
         // Check everything before changing anything.
         for change in &changes {
             let allowed = match change {
@@ -422,6 +437,8 @@ impl Core {
                     | JobChange::Dependency(_)
                     | JobChange::Partitions(_)
                     | JobChange::Reservation(_)
+                    | JobChange::Account { .. }
+                    | JobChange::Qos(_)
             );
             if needs_pending && !pending {
                 return Err(ErrorCode::JobState);
@@ -434,6 +451,14 @@ impl Core {
 
         if pending {
             self.forget_dependency(job);
+        }
+        // A reservation can change the first partition and hence the QOS that counts the job.
+        let recounted = parts.is_some()
+            || changes
+                .iter()
+                .any(|c| matches!(c, JobChange::Account { .. } | JobChange::Qos(_)));
+        if recounted {
+            self.count_job(job, -1);
         }
         for change in &changes {
             self.emit(Event::Changed {
@@ -461,9 +486,13 @@ impl Core {
         let Some(new) = self.job(job.id) else {
             return Ok(());
         };
+        if recounted {
+            self.count_job(&new, 1);
+        }
         if pending {
             if !new.priority_fixed {
-                let p = self.priority(&new.spec, &new.parts, new.submit);
+                let since = self.age_from(&new);
+                let p = self.priority(&new.spec, &new.parts, new.limit, since);
                 if p != new.priority {
                     self.emit(Event::Reprioritized(vec![(new.id, p)]));
                 }
@@ -480,7 +509,7 @@ impl Core {
 
     /// The partitions a job can run in after changes that say where, if there are any.
     fn parts_after(
-        &self,
+        &mut self,
         who: &Caller,
         job: &Job,
         changes: &[JobChange],
@@ -503,10 +532,11 @@ impl Core {
         // As if its owner did it, but with no more rights than the caller has.
         let owner = Caller {
             cred: job.spec.cred.clone(),
+            name: self.owner_name(who, job),
             ..who.clone()
         };
         let admitted = self.admit(&owner, &spec).map_err(|e| e.code)?;
-        Ok(Some(admitted.0))
+        Ok(Some(admitted.parts))
     }
 
     fn update_node(

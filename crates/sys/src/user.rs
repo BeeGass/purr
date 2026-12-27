@@ -17,6 +17,8 @@ pub struct User {
     pub home: String,
     /// Login shell.
     pub shell: String,
+    /// The comment field, whose first part is by custom the full name.
+    pub gecos: String,
 }
 
 /// Runs a `get..._r` function with a growing buffer until the entry fits.
@@ -63,6 +65,7 @@ fn read_user(pw: &libc::passwd) -> User {
         gid: pw.pw_gid,
         home: text(pw.pw_dir),
         shell: text(pw.pw_shell),
+        gecos: text(pw.pw_gecos),
     }
 }
 

@@ -123,6 +123,7 @@ impl World<'_> {
         let scope = self.ctl.as_ref().and_then(|c| c.confined.get(&conn));
         Caller {
             scope: scope.cloned(),
+            name: Some(crate::login_name(cred.uid)),
             ..cred.into()
         }
     }
@@ -280,6 +281,12 @@ impl World<'_> {
             if let Err(e) = check::decision(&ctl.core, &ctl.replay, &self.facts, now, event) {
                 self.fail(e);
             }
+            if self.setup.accounting
+                && let Some(ctl) = &self.ctl
+                && let Err(e) = check::within_limits(&ctl.core, &ctl.replay, event)
+            {
+                self.fail(e);
+            }
             let patience = self.patience();
             let Some(ctl) = &self.ctl else {
                 return;
@@ -408,6 +415,12 @@ impl World<'_> {
         ctl.core.settle(now);
         let out = ctl.core.take();
         self.absorb(out);
+        if self.setup.accounting
+            && let Some(ctl) = &self.ctl
+            && let Err(e) = check::counts_right(&ctl.core)
+        {
+            self.fail(e);
+        }
         self.check_promise();
         self.check_owners();
         if let Some(ctl) = &self.ctl

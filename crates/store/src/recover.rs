@@ -17,8 +17,8 @@ use purr_core::state::State;
 use crate::StoreError;
 use crate::blobs::{Place, Source};
 use crate::format::{
-    BLOB, EVENT, Frames, HEAD, HEADER, HISTORY, Kind, Next, OpenFile, create, decode, frame, le64,
-    note, random, split_record, sync_dir, sync_parent,
+    BLOB, EVENT, Frames, HEAD, HEADER, HISTORY, Kind, Next, OpenFile, VERSION, create, decode_as,
+    encode, frame, le64, note, random, split_record, sync_dir, sync_parent,
 };
 use crate::history::{Appender, Keys};
 use crate::snapshot::{self, Loaded};
@@ -163,7 +163,7 @@ impl Replay {
             loop {
                 match frames.next().map_err(&io)? {
                     Next::Frame(at) => self
-                        .frame(&frames.body, at + HEAD as u64, &file)
+                        .frame(frames.version, &frames.body, at + HEAD as u64, &file)
                         .map_err(|what| StoreError::damaged(&path, at, what))?,
                     Next::Bad(at) => {
                         let torn = i + 1 == logs.len()
@@ -184,7 +184,8 @@ impl Replay {
                 }
             }
             self.log_bytes += frames.pos - HEADER as u64;
-            newest = Some(Segment {
+            // A segment of an earlier version is read, but never appended to.
+            newest = (frames.version == VERSION).then(|| Segment {
                 file,
                 first,
                 salt: frames.salt,
@@ -195,8 +196,14 @@ impl Replay {
         Ok(newest)
     }
 
-    /// Applies the body of one log frame, which is at `at` in `file`.
-    fn frame(&mut self, body: &[u8], at: u64, file: &Arc<OpenFile>) -> Result<(), String> {
+    /// Applies the body of one log frame written by `version`, which is at `at` in `file`.
+    fn frame(
+        &mut self,
+        version: u32,
+        body: &[u8],
+        at: u64,
+        file: &Arc<OpenFile>,
+    ) -> Result<(), String> {
         let expected = self.last + 1;
         let (first, upto) = (le64(body), body.get(8..).map_or(0, le64));
         if first != expected || upto < first {
@@ -207,12 +214,20 @@ impl Replay {
             let (tag, payload, next) = split_record(rest).ok_or("a record is cut short")?;
             match tag {
                 EVENT => {
-                    let event: Event = decode(payload).ok_or("an event cannot be decoded")?;
+                    let event: Event =
+                        decode_as(version, payload).ok_or("an event cannot be decoded")?;
                     self.state.apply(&event).map_err(|e| e.to_string())?;
                 }
                 HISTORY => {
-                    let job: Job = decode(payload).ok_or("a job record cannot be decoded")?;
-                    self.finished.push((payload.to_vec(), Keys::of(&job)));
+                    let job: Job =
+                        decode_as(version, payload).ok_or("a job record cannot be decoded")?;
+                    // What goes into the history is of the version of its segment.
+                    let mut record = payload.to_vec();
+                    if version != VERSION {
+                        record.clear();
+                        encode(&job, &mut record);
+                    }
+                    self.finished.push((record, Keys::of(&job)));
                 }
                 BLOB => {
                     let (id, content) = payload.split_first_chunk().ok_or("a blob is cut short")?;

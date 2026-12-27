@@ -118,8 +118,12 @@ pub(crate) fn restrict(query: &mut Query, caller: &Caller, operator: bool) {
         }
         // Of jobs, the viewer decides job by job, also about those that use a GPU. The rest
         // says what the machine and the controller do, not anybody's work: a program needs it
-        // to ask for what it can get.
+        // to ask for what it can get. The accounts are everybody's to look at.
         Query::Jobs(_)
+        | Query::Accounts
+        | Query::Priorities
+        | Query::Report(_)
+        | Query::Accounting
         | Query::Explain(_)
         | Query::Script(_)
         | Query::Cluster

@@ -11,7 +11,7 @@ use purr_core::view::ME;
 use super::OPTIONS;
 use super::columns::{COLUMNS, STEP_COLUMNS};
 use crate::args::{self, Args, items};
-use crate::facts::{self, QOS};
+use crate::facts;
 use crate::table::{self, Heading, Layout};
 use crate::{Stop, agent, help, multi};
 
@@ -91,6 +91,7 @@ pub(super) struct Options {
     pub(super) partitions: Vec<String>,
     pub(super) names: Vec<String>,
     pub(super) accounts: Vec<String>,
+    pub(super) qos: Vec<String>,
     pub(super) reservations: Vec<String>,
     pub(super) nodes: Vec<String>,
     /// Letter, column name and whether it sorts downwards.
@@ -239,17 +240,10 @@ pub(super) fn parse(
 
     // Filters on things purr does not have are answered, and match nothing.
     let mut nothing = false;
-    let other_qos = |q: &String| !items(Some(q)).any(|q| q.eq_ignore_ascii_case(QOS));
-    let absent = [
-        (
-            opt("licenses").or_else(|| var("SQUEUE_LICENSES")),
-            "licenses: there are no licenses",
-        ),
-        (
-            opt("qos").or_else(|| var("SQUEUE_QOS")).filter(other_qos),
-            "qos: the only QOS is normal",
-        ),
-    ];
+    let absent = [(
+        opt("licenses").or_else(|| var("SQUEUE_LICENSES")),
+        "licenses: there are no licenses",
+    )];
     for (given, what) in absent {
         if given.is_some() {
             nothing = true;
@@ -278,6 +272,7 @@ pub(super) fn parse(
         partitions: owned(opt("partition").or_else(|| var("SQUEUE_PARTITION"))),
         names: owned(opt("name").or_else(|| var("SQUEUE_NAMES"))),
         accounts: owned(opt("account").or_else(|| var("SQUEUE_ACCOUNT"))),
+        qos: owned(opt("qos").or_else(|| var("SQUEUE_QOS"))),
         reservations: owned(opt("reservation")),
         nodes,
         sort,

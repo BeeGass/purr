@@ -11,12 +11,14 @@ use std::time::{Duration, Instant};
 
 use purr_core::msg::{ApiError, ErrorCode, Reply};
 use purr_core::state::JobTable;
+use purr_core::view::accounting::ReportFilter;
 use purr_core::view::{Answer, HistoryFilter, JobFilter};
 use purr_net::poll::Waker;
 use purr_net::{MAX_FRAME, ServerMsg};
 use purr_store::History;
 
 use crate::query::{self, Context};
+use crate::report::{self, Snapshot};
 use crate::sight::Viewer;
 
 /// Two, so that a long search of the history does not hold up a listing of the queue.
@@ -28,6 +30,7 @@ pub(crate) const TOO_MUCH: &str = "too many jobs to answer at once; ask for fewe
 pub(crate) enum Question {
     Jobs(JobFilter),
     History(HistoryFilter, History),
+    Report(ReportFilter, History, Box<Snapshot>),
 }
 
 pub(crate) struct Work {
@@ -207,6 +210,18 @@ fn answer(work: Work) -> Answered {
                 Err(e) => {
                     let why = format!("the history cannot be read: {e}");
                     (refused(why.clone()), "query history", Some(why))
+                }
+            }
+        }
+        Question::Report(filter, history, snapshot) => {
+            match report::report(&snapshot, &work.jobs, &history, &filter, &viewer) {
+                Ok(view) => {
+                    let view = ServerMsg::Answer(Answer::Report(Box::new(view)));
+                    (view, "query report", None)
+                }
+                Err(e) => {
+                    let why = format!("the history cannot be read: {e}");
+                    (refused(why.clone()), "query report", Some(why))
                 }
             }
         }

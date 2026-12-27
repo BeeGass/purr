@@ -445,7 +445,15 @@ fn an_estimate_knows_what_has_just_become_free() {
     let when = |s: &mut Scheduler, now| {
         let res = cpus(4, 1);
         let now = Time(now);
-        let found = s.estimate(PartIdx(0), &res, Span(50), false, &gres, &node_name, now);
+        let found = s.estimate(
+            (PartIdx(0), 0),
+            &res,
+            Span(50),
+            false,
+            &gres,
+            &node_name,
+            now,
+        );
         found.unwrap().0
     };
     assert_eq!(when(&mut s, 50), Time(500));

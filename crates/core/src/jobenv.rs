@@ -87,6 +87,9 @@ pub fn job_env(info: &RunInfo, rank: Option<usize>) -> Vec<(String, String)> {
     if let Some(account) = &spec.account {
         set("SLURM_JOB_ACCOUNT", account.clone());
     }
+    if let Some(qos) = &spec.qos {
+        set("SLURM_JOB_QOS", qos.clone());
+    }
     if let Some(reservation) = &res.reservation {
         set("SLURM_JOB_RESERVATION", reservation.clone());
     }

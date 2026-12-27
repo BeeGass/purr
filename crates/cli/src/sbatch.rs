@@ -273,6 +273,7 @@ impl Job {
             .as_ref()
             .map_or_else(Controller::connect, Target::connect);
         let mut ctl = connected.map_err(|e| launch::refused(cmd, &e.into(), test))?;
+        cmd.warn_qos(&self.set, &mut ctl);
         let reply = self
             .send(cmd, &mut ctl, test)
             .map_err(|f| launch::refused(cmd, &f, test))?;

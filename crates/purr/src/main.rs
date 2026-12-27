@@ -17,15 +17,19 @@ use purr_cli::plain;
 
 type Command = fn(Vec<String>) -> i32;
 
-const COMMANDS: [(&str, Command); 9] = [
+const COMMANDS: [(&str, Command); 13] = [
     ("sacct", purr_cli::sacct::run),
+    ("sacctmgr", purr_cli::sacctmgr::run),
     ("salloc", purr_cli::salloc::run),
     ("sbatch", purr_cli::sbatch::run),
     ("scancel", purr_cli::scancel::run),
     ("scontrol", purr_cli::scontrol::run),
     ("sdiag", purr_cli::sdiag::run),
     ("sinfo", purr_cli::sinfo::run),
+    ("sprio", purr_cli::sprio::run),
     ("squeue", purr_cli::squeue::run),
+    ("sreport", purr_cli::sreport::run),
+    ("sshare", purr_cli::sshare::run),
     ("srun", purr_cli::srun::run),
 ];
 
@@ -63,7 +67,7 @@ For whoever looks after the machine
   links DIR   create links named after the Slurm commands in DIR
   version     print the version
 The commands of Slurm
-  sacct salloc sbatch scancel scontrol sdiag sinfo squeue srun
+  sacct sacctmgr salloc sbatch scancel scontrol sdiag sinfo sprio squeue sreport sshare srun
 
 Each of them explains its options with --help.
 ";

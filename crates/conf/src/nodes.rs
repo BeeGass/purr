@@ -9,7 +9,7 @@ use purr_sys::user;
 
 use crate::load::{Builder, Field, list};
 use crate::syntax::{Line, Place};
-use crate::{ConfError, grammar, settings};
+use crate::{ConfError, accounting, grammar, settings};
 
 /// Slurm's own limit, and well past anything this has to handle.
 const MAX_NODES: usize = 65_536;
@@ -332,6 +332,17 @@ fn node_sets(b: &mut Builder, lines: &[Line]) -> Result<BTreeMap<String, Vec<Str
 }
 
 /// `AllowGroups`, as group ids. Nobody, rather than everybody, if none of them exists.
+/// The names of accounts or QOS, which are kept in lower case; `nothing` stands for none.
+fn names(f: Field<'_>, nothing: &str) -> Vec<String> {
+    if f.text.eq_ignore_ascii_case(nothing) {
+        return Vec::new();
+    }
+    list(f.text)
+        .iter()
+        .map(|n| n.to_ascii_lowercase())
+        .collect()
+}
+
 fn groups(b: &mut Builder, f: Field<'_>) -> Vec<u32> {
     if f.text.eq_ignore_ascii_case("ALL") {
         return Vec::new();
@@ -405,6 +416,12 @@ fn partition(
             "rootonly" => p.root_only = f.flag()?,
             "reqresv" => p.require_reservation = f.flag()?,
             "allowgroups" => p.allow_gids = groups(b, f),
+            "allowaccounts" => p.allow_accounts = names(f, "ALL"),
+            "denyaccounts" => p.deny_accounts = names(f, "NONE"),
+            "allowqos" => p.allow_qos = names(f, "ALL"),
+            "denyqos" => p.deny_qos = names(f, "NONE"),
+            "qos" => p.qos = names(f, "N/A").into_iter().next(),
+            "tresbillingweights" => p.billing_weights = accounting::billing_weights(f)?,
             _ => {
                 if let Some((severe, text)) = settings::partition(f.key, f.text) {
                     b.notice(f.place, f.key, severe, text);

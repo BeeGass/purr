@@ -12,6 +12,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
 
 use purr_core::spec::{JobKind, JobSpec, Resources, Stdio, TaskOptions};
+use purr_core::view::{Answer, Query};
 use purr_net::paths;
 use purr_net::poll::Waker;
 use rustix::fs::Access;
@@ -25,6 +26,7 @@ pub(crate) use options::{Given, Key, read_args, read_env};
 pub(crate) use settings::{Settings, Source};
 pub(crate) use submit::{Failure, check_values, choose_cluster, estimate, refused, try_submit};
 
+use crate::ctl::Controller;
 use crate::opts::Mistake;
 use crate::text;
 
@@ -157,6 +159,20 @@ impl Cmd {
             let list: Vec<String> = set.ignored.iter().map(|n| format!("--{n}")).collect();
             let list = list.join(", ");
             self.warn(&format!("ignoring {list}: no effect with purr"));
+        }
+    }
+
+    /// A cluster without accounting has no QOS to give a job, so `--qos` does nothing there.
+    pub(crate) fn warn_qos(self, set: &Settings, ctl: &mut Controller) {
+        let named = set
+            .qos
+            .as_deref()
+            .filter(|q| !q.eq_ignore_ascii_case("normal"));
+        if named.is_none() || set.quiet {
+            return;
+        }
+        if matches!(ctl.ask(Query::Accounting), Ok(Answer::Accounting(false))) {
+            self.warn("ignoring --qos: no effect with purr");
         }
     }
 
@@ -453,6 +469,7 @@ impl Settings {
             array: self.array.clone(),
             comment: self.comment.clone(),
             account: self.account.clone(),
+            qos: self.qos.clone(),
             submit_line: line.join(" "),
             submit_host: hostname(),
             key: self.key.clone(),

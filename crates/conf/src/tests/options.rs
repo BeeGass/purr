@@ -1,5 +1,6 @@
 //! What single settings mean: peer clusters, sharing, history, selection and priority.
 
+use purr_core::acct::ResetPeriod;
 use purr_core::cluster::{PriorityWeights, SelectBy, Sharing};
 use purr_core::time::Span;
 
@@ -226,4 +227,35 @@ fn the_users_purr_conf_is_among_their_configuration_files() {
     assert_eq!(found("", "/h"), usual);
     assert_eq!(found("relative", "/h"), usual);
     assert_eq!(found("", ""), None);
+}
+
+#[test]
+fn accounting_and_fair_share() {
+    let lines = "AccountingStorageEnforce=safe,wckeys\n\
+        PriorityDecayHalfLife=0\nPriorityCalcPeriod=1\n\
+        PriorityUsageResetPeriod=Monthly\nPriorityFlags=NO_FAIR_TREE,NO_NORMAL_ALL\n\
+        PriorityWeightTRES=CPU=1000,Mem=2000,GRES/gpu=3000\nPriorityWeightQOS=7\n\
+        NodeName=n\n\
+        PartitionName=p Nodes=n TRESBillingWeights=\"CPU=1.0,Mem=0.25G\" QOS=Gpu \
+        AllowAccounts=Physics,math DenyQos=High";
+    let loaded = minimal(lines);
+    let params = &loaded.cluster.params;
+    let policy = &params.accounting;
+    let enforce = policy.enforce;
+    assert!(enforce.associations && enforce.limits && enforce.safe && !enforce.qos);
+    assert_eq!((policy.half_life, params.weights.qos), (Span(0), 7));
+    assert_eq!(policy.calc_period, Span::from_mins(1));
+    assert_eq!(policy.reset, ResetPeriod::Monthly);
+    let flags = policy.flags;
+    assert!(flags.classic_fair_share && flags.raw_qos && flags.raw_tres);
+    let weight = |name: &str, weight| (name.to_owned(), weight);
+    let tres = [("cpu", 1000), ("mem", 2000), ("gres/gpu", 3000)];
+    assert_eq!(policy.tres_weights, tres.map(|(n, w)| weight(n, w)));
+    let part = &loaded.cluster.partitions[0];
+    // A quarter for each GB is a quarter of 1/1024 for each MB.
+    let billed = [("cpu".to_owned(), 1 << 32), ("mem".to_owned(), 1 << 20)];
+    assert_eq!(part.billing_weights, billed);
+    assert_eq!(part.qos.as_deref(), Some("gpu"));
+    assert_eq!(part.allow_accounts, ["physics", "math"]);
+    assert_eq!(part.deny_qos, ["high"]);
 }

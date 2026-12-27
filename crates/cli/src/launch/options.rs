@@ -19,6 +19,7 @@ const ALL: u8 = B | R | A;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Key {
     Account,
+    Qos,
     Array,
     Begin,
     Bell,
@@ -215,7 +216,7 @@ const TABLE: &[(Opt<Key>, u8)] = &[
     (value("prolog", None, Key::Hook("prolog")), R),
     (maybe("propagate", None, Key::Propagate), B | R),
     (maybe("pty", None, Key::Pty), R),
-    (value("qos", Some('q'), Note("qos")), ALL),
+    (value("qos", Some('q'), Key::Qos), ALL),
     (flag("quiet", Some('Q'), Key::Quiet), ALL),
     (flag("quit-on-interrupt", None, Key::QuitOnInterrupt), R),
     (flag("reboot", None, Note("reboot")), ALL),

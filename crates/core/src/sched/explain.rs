@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use super::guests::Place;
+use super::ledger::Broken;
 use super::node::{Demand, View};
 use super::queue::Entry;
 use super::{
@@ -55,6 +56,8 @@ pub struct Explanation {
     pub after: Vec<JobId>,
     /// Changes of which any single one would let it start now.
     pub changes: Vec<Change>,
+    /// The limit that holds it, if one does.
+    pub limit: Option<Broken>,
 }
 
 impl Explanation {
@@ -68,6 +71,7 @@ impl Explanation {
             start: None,
             after: Vec::new(),
             changes: Vec::new(),
+            limit: None,
         }
     }
 }
@@ -186,13 +190,22 @@ impl Scheduler {
         if told.blocked.is_some() {
             return told;
         }
+        if let Some(reason) = self.over_limit(entry.profile, entry.shape, now) {
+            told.blocked = Some(reason);
+            told.limit = self.limit_broken(entry.profile, entry.shape, now);
+            // Asking for less may be within the limit.
+            let asked = (shape.part, entry.profile);
+            told.changes = self.changes(asked, res, limit, one_client, lookups, now);
+            return told;
+        }
         if self.absence(entry.shape as usize, now) == Some(Reason::ReqNodeNotAvail) {
             told.blocked = Some(Reason::ReqNodeNotAvail);
             let mut missing = shape.reach().to_vec();
             missing.retain(|n| self.away.binary_search(n).is_ok());
             told.missing = missing;
             // Something smaller may find room on the nodes that are left.
-            told.changes = self.changes(shape.part, res, limit, one_client, lookups, now);
+            let asked = (shape.part, entry.profile);
+            told.changes = self.changes(asked, res, limit, one_client, lookups, now);
             return told;
         }
         let names = |places: Vec<(NodeIdx, Demand)>| -> Vec<NodeIdx> {
@@ -221,7 +234,8 @@ impl Scheduler {
                     told.after.extend(before.map(|p| p.0));
                     told.start = Some((at, nodes));
                 }
-                told.changes = self.changes(shape.part, res, limit, one_client, lookups, now);
+                let asked = (shape.part, entry.profile);
+                told.changes = self.changes(asked, res, limit, one_client, lookups, now);
             }
         }
         told
@@ -237,10 +251,10 @@ impl Scheduler {
         ends.map(|(_, job)| *job).filter(here).collect()
     }
 
-    /// Changes of which any single one lets a job start now.
+    /// Changes of which any single one lets a job of a profile start now.
     fn changes(
         &mut self,
-        part: PartIdx,
+        (part, profile): (PartIdx, u32),
         res: &Resources,
         limit: Span,
         one_client: bool,
@@ -248,15 +262,23 @@ impl Scheduler {
         now: Time,
     ) -> Vec<Change> {
         let guest = self.is_spare(part);
+        let over = self.ledger.over(profile);
+        let config = self.parts.get(part.idx()).and_then(Option::as_ref);
+        let weights = config.map_or_else(Vec::new, |p| p.cfg.billing_weights.clone());
         single_changes(res, limit, self.largest_memory(), |res, limit| {
-            let shape = self.shape(part, res, limit, one_client, gres, node_name);
+            let shape = self.shape_as(part, res, limit, one_client, over, gres, node_name);
             let shape = shape.ok().filter(|s| s.blocked.is_none());
             shape.is_some_and(|s| {
-                if guest {
-                    self.place(&s, View::Guest(now)).is_some()
-                } else {
-                    self.has_place(&s, now)
-                }
+                let within = profile == 0 || {
+                    let least = self.ledger.least_of(&s, &weights);
+                    self.ledger.check(profile, &least, limit, now).is_none()
+                };
+                within
+                    && if guest {
+                        self.place(&s, View::Guest(now)).is_some()
+                    } else {
+                        self.has_place(&s, now)
+                    }
             })
         })
     }
