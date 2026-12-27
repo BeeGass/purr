@@ -8,7 +8,7 @@ use purr_conf::grammar;
 use purr_core::job::{Job, JobState, Reason};
 use purr_core::spec::MemReq;
 use purr_core::time::{Span, Time};
-use purr_core::view::{HistoryFilter, JobFilter, JobsView};
+use purr_core::view::{HistoryFilter, JobFilter, JobsView, ME};
 
 use super::{cluster, failed};
 use crate::args::Args;
@@ -36,9 +36,8 @@ fn limit(job: &Job) -> String {
 }
 
 /// True if one of the jobs is somebody else's, so that it has to be said whose each one is.
-fn mixed<'a>(mut jobs: impl Iterator<Item = &'a Job>) -> bool {
-    let me = rustix::process::getuid().as_raw();
-    jobs.any(|job| job.spec.cred.uid != me)
+fn mixed<'a>(view: &JobsView, mut jobs: impl Iterator<Item = &'a Job>) -> bool {
+    jobs.any(|job| job.spec.cred.uid != view.me)
 }
 
 /// Lays out rows; the second column is the name, which says whose the job is if that is not
@@ -129,14 +128,14 @@ pub(super) fn render_queue(facts: &Facts<'_>) -> String {
         return "Nothing runs and nothing waits.\n".to_owned();
     }
     rows.sort_by_key(|row| standing(row.job));
-    let whose = mixed(rows.iter().map(|row| row.job));
+    let whose = mixed(facts.view, rows.iter().map(|row| row.job));
     let line = |row: &Row<'_>| {
         let job = row.job;
         let elapsed = job.start.map_or_else(
             || "-".to_owned(),
             |_| text::short_duration(job.elapsed(facts.view.now).secs()),
         );
-        let user = facts.people.user(job.spec.cred.uid);
+        let user = facts.user(job.spec.cred.uid);
         let cells = vec![
             facts.id_text(row, 40),
             job.spec.name.clone(),
@@ -178,9 +177,8 @@ pub fn queue(args: Vec<String>) -> i32 {
         Ok(home) => home,
         Err(status) => return status,
     };
-    let me = args.has("me").then(|| rustix::process::getuid().as_raw());
     let filter = JobFilter {
-        uids: me.into_iter().collect(),
+        uids: args.has("me").then_some(ME).into_iter().collect(),
         brief: true,
         ..JobFilter::default()
     };
@@ -292,7 +290,7 @@ pub(super) fn render_history(facts: &Facts<'_>, jobs: &[&Job]) -> String {
     if jobs.is_empty() {
         return "There are no such jobs.\n".to_owned();
     }
-    let whose = mixed(jobs.iter().copied());
+    let whose = mixed(facts.view, jobs.iter().copied());
     let line = |job: &&Job| {
         let job = *job;
         let now = facts.view.now;
@@ -330,7 +328,7 @@ pub(super) fn render_history(facts: &Facts<'_>, jobs: &[&Job]) -> String {
             gpus(facts, job),
             exit,
         ];
-        (facts.people.user(job.spec.cred.uid), cells)
+        (facts.user(job.spec.cred.uid), cells)
     };
     let head = [
         "JOB", "NAME", "STATE", "ENDED", "TIME", "LIMIT", "CPUS", "MEMORY", "GPU", "EXIT",
@@ -357,9 +355,8 @@ pub fn history(args: Vec<String>) -> i32 {
         Ok(home) => home,
         Err(status) => return status,
     };
-    let me = (!args.has("all")).then(|| rustix::process::getuid().as_raw());
     let filter = HistoryFilter {
-        uids: me.into_iter().collect(),
+        uids: (!args.has("all")).then_some(ME).into_iter().collect(),
         since: Some(wanted.since),
         ..HistoryFilter::default()
     };

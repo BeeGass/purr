@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use purr_conf::grammar;
 use purr_core::spec::Per;
-use purr_core::view::{Answer, JobFilter, Query};
+use purr_core::view::{Answer, JobFilter, ME, Query};
 
 use crate::args::{Args, items};
 use crate::ctl::Controller;
@@ -318,7 +318,7 @@ fn sweep(dir: &Path, ctl: &mut Controller) {
     let _ = std::fs::write(&last, "");
     // One that has printed nothing for two weeks may still be running.
     let filter = JobFilter {
-        uids: vec![rustix::process::getuid().as_raw()],
+        uids: vec![ME],
         brief: true,
         ..JobFilter::default()
     };

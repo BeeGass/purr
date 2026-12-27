@@ -2,7 +2,10 @@
 
 purr reads the files that Slurm reads, and one more for what Slurm has no word for. All of them lie
 in the same directory: that of the file named by `--config` or `SLURM_CONF`, otherwise
-`/etc/slurm`.
+`/etc/slurm`. A host that belongs to no cluster, such as [a laptop](installation.md#a-laptop), has
+only a `purr.conf` with `PeerCluster` lines: `--config` or `SLURM_CONF` may name it, and without
+either `purr login` takes the first of `/etc/slurm/slurm.conf`, `/etc/purr/purr.conf` and
+`~/.config/purr/purr.conf` (or below `$XDG_CONFIG_HOME`) that there is.
 
 | File | What is in it |
 |---|---|
@@ -74,7 +77,8 @@ Partition=notebooks  Lend=yes  IdleGpuWarn=30m  IdleGpuEnd=2h
 ## purr.conf
 
 Durations are written like `30s`, `5m`, `2h` or `00:05:00`. A number alone means seconds for
-`SampleInterval` and `GraceTime`, and minutes for the others.
+`SampleInterval` and `GraceTime`, and minutes for the others. A relative `KeyFile` is meant from the
+directory of this file.
 
 | Setting | Meaning | Without it |
 |---|---|---|

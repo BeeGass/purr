@@ -433,8 +433,11 @@ fn resolve(
             Some(Target { name, socket })
         })
         .collect();
-    // Without an answer the own cluster is still there, only its name is not.
-    let name = own_name().unwrap_or_default();
+    // Without an answer the own cluster is still there, only its name is not. Where this host
+    // belongs to none, its own socket leads to one of the others, which is listed once.
+    let name = paths::leads_to(run_dir).or_else(own_name);
+    let name = name.unwrap_or_default();
+    known.retain(|t| !t.name.eq_ignore_ascii_case(&name));
     known.push(Target {
         name,
         socket: paths::controller(run_dir),

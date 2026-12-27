@@ -201,7 +201,7 @@ fn json_job(j: &mut Json, line: &Line<'_>) {
         j.num("memory_per_cpu", memory(per_cpu));
         j.num("memory_per_node", memory(per_node));
     });
-    let by = job.cancelled_by.map(|uid| facts.people.user(uid));
+    let by = job.cancelled_by.map(|uid| facts.user(uid));
     j.str("kill_request_user", by.as_deref().unwrap_or(""));
     j.raw("restart_cnt", job.attempt);
     let reservation = spec.res.reservation.as_deref().unwrap_or_default();
@@ -242,7 +242,7 @@ fn json_job(j: &mut Json, line: &Line<'_>) {
         tres_list(j, "requested", &facts.requested(job), true);
     });
     j.str("used_gres", "");
-    j.str("user", &facts.people.user(spec.cred.uid));
+    j.str("user", &facts.user(spec.cred.uid));
     j.obj("wckey", |j| {
         j.str("wckey", "");
         j.arr("flags", |_| {});

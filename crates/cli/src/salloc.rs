@@ -57,12 +57,13 @@ fn status(exit: Exit) -> i32 {
     }
 }
 
+/// How the command ended, as the record of a job says it.
 fn exit_of(status: WaitStatus) -> Option<Exit> {
     if let Some(code) = status.exit_status() {
         let code = code as u8;
         return Some(Exit { code, signal: 0 });
     }
-    let signal = status.terminating_signal()? as u8;
+    let signal = purr_sys::signal::to_linux(status.terminating_signal()?) as u8;
     Some(Exit { code: 0, signal })
 }
 
@@ -360,8 +361,9 @@ impl Allocation<'_> {
             } else {
                 Signal::TERM
             };
-            let signal = Signal::from_named_raw(signal).unwrap_or(default);
-            let _ = rustix::process::kill_process(command, signal);
+            // The option is read as a number of Linux, and the command is here.
+            let signal = purr_sys::signal::from_linux(signal).and_then(Signal::from_named_raw);
+            let _ = rustix::process::kill_process(command, signal.unwrap_or(default));
         }
     }
 

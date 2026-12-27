@@ -169,6 +169,10 @@ fn closed_input_is_empty_input() {
 
 /// Output that cannot be written must not go missing with nothing said about it.
 fn srun_says_when_it_cannot_write_the_output() {
+    // macOS has no device that is always full.
+    if cfg!(target_os = "macos") {
+        return;
+    }
     let site = Site::new();
     let script = "exec \"$0\" \"$@\" > /dev/full";
     let srun = Running::quiet(site.shell(script, "srun", &["true"]));

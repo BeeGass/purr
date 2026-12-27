@@ -265,7 +265,7 @@ fn a_long_answer_arrives_whole_although_much_was_left_unread() {
 #[test]
 fn a_connection_that_ended_is_not_kept() {
     let net = net(true);
-    let open = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let open = || std::fs::read_dir("/dev/fd").unwrap().count();
     let mut client = net.call();
     client.send(&"x").unwrap();
     receive(&mut net.answer());
@@ -430,7 +430,9 @@ fn a_host_that_cannot_be_reached_is_named_once() {
         let answer = Conn::connect(&door).unwrap().recv::<String>();
         assert_eq!(answer.ok().flatten(), None);
     }
-    let away = format!("cannot reach {addr}: Connection refused (os error 111)");
+    // The number of the error differs between systems.
+    let refused = io::Error::from(rustix::io::Errno::CONNREFUSED);
+    let away = format!("cannot reach {addr}: {refused}");
     assert_eq!(*said.lock().unwrap(), std::slice::from_ref(&away));
 
     let service = Listener::bind(&dir.path().join("service"), 0o600).unwrap();
@@ -638,7 +640,8 @@ fn another_cluster_cannot_take_every_connection() {
     here.enter_cluster(door, addr, pair);
     let calls: Vec<_> = (0..600)
         .map(|_| {
-            let mut call = Conn::connect(&at("clusters/west.sock")).unwrap();
+            // Not every system keeps callers waiting until there is room: some turn them away.
+            let mut call = wait(|| Conn::connect(&at("clusters/west.sock")).ok());
             call.send(&"mine").unwrap();
             call
         })

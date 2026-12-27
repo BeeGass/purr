@@ -4,6 +4,8 @@
 //! tests say so and do nothing.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// These start the daemons of a cluster, which run Linux.
+#![cfg(target_os = "linux")]
 
 mod harness;
 

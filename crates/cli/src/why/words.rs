@@ -19,7 +19,7 @@ impl World<'_> {
         self.job(id).map_or_else(
             || format!("job {id}"),
             |j| {
-                let user = self.facts.people.user(j.spec.cred.uid);
+                let user = self.facts.user(j.spec.cred.uid);
                 format!("job {id} ({}, {user})", j.spec.name)
             },
         )
@@ -104,7 +104,7 @@ impl World<'_> {
             }
             JobState::Failed => format!("failed{ended} with exit code {}", job.exit.code),
             JobState::Cancelled => {
-                let by = job.cancelled_by.map(|uid| facts.people.user(uid));
+                let by = job.cancelled_by.map(|uid| facts.user(uid));
                 let by = by.map_or_else(String::new, |u| format!(" by {u}"));
                 let before = if job.start.is_none() {
                     " before it started"

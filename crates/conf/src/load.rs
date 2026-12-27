@@ -101,9 +101,23 @@ pub(crate) struct Builder {
     first_come: bool,
     /// `SlurmctldHost` lines seen; only the first controller is used.
     controllers: u32,
+    /// The directory of the files, from which a relative `KeyFile` is meant.
+    dir: PathBuf,
 }
 
 impl Builder {
+    fn new(dir: &Path) -> Self {
+        Self {
+            cluster: ClusterConfig::default(),
+            daemon: DaemonConfig::default(),
+            notices: Vec::new(),
+            node_port: 6818,
+            first_come: false,
+            controllers: 0,
+            dir: dir.to_owned(),
+        }
+    }
+
     pub(crate) fn notice(&mut self, place: &Place, key: &str, severe: bool, text: &str) {
         self.notices.push(Notice {
             place: place.to_string(),
@@ -366,7 +380,9 @@ impl Builder {
             match key.to_ascii_lowercase().as_str() {
                 "peercluster" => peer.name = text.to_ascii_lowercase(),
                 "controller" => peer.controller = Some(host_port(text).ok_or_else(|| f.wrong())?),
-                "keyfile" => peer.key_file = text.into(),
+                // Without a name of a file there is none, rather than that of the directory.
+                "keyfile" if !text.is_empty() => peer.key_file = self.dir.join(text),
+                "keyfile" => {}
                 _ => self.notice(place, key, true, "not a setting of a PeerCluster line"),
             }
         }
@@ -425,7 +441,7 @@ impl Builder {
     fn own(&mut self, f: Field<'_>) -> Result<(), ConfError> {
         let limits = &mut self.cluster.params.node;
         match f.key.to_ascii_lowercase().as_str() {
-            "keyfile" => self.daemon.key_file = Some(f.text.into()),
+            "keyfile" => self.daemon.key_file = Some(self.dir.join(f.text)),
             "keephistory" => self.cluster.params.keep_history = f.kept()?,
             "enforceshards" => limits.enforce_shards = f.flag()?,
             "sampleinterval" => limits.sample_every = f.seconds().or_else(|_| f.exact())?,
@@ -497,6 +513,36 @@ fn host_port(text: &str) -> Option<String> {
     }
 }
 
+/// True if the first pair of a line has this key.
+fn is(line: &Line, key: &str) -> bool {
+    line.pairs
+        .first()
+        .is_some_and(|(k, _)| k.eq_ignore_ascii_case(key))
+}
+
+/// Reads a `purr.conf` that [stands alone](crate::stands_alone): the clusters that this host
+/// may use, and none of its own. What it returns has no nodes and no partitions.
+pub fn load_peers(path: &Path) -> Result<Loaded, ConfError> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut source = Source::new(dir);
+    source.read(path)?;
+    let mut b = Builder::new(dir);
+    for line in source.take() {
+        if is(&line, "PeerCluster") {
+            b.peer(&line)?;
+        } else if let Some((key, _)) = line.pairs.first() {
+            let why = "means nothing on a host that belongs to no cluster";
+            b.notice(&line.place, key, false, why);
+        }
+    }
+    Ok(Loaded {
+        cluster: b.cluster,
+        daemon: b.daemon,
+        notices: b.notices,
+        files: source.files,
+    })
+}
+
 /// Reads `slurm.conf` and the files beside it.
 pub fn load(path: &Path) -> Result<Loaded, ConfError> {
     let dir = path.parent().unwrap_or(Path::new("."));
@@ -504,11 +550,6 @@ pub fn load(path: &Path) -> Result<Loaded, ConfError> {
     source.read(path)?;
     let mut lines = source.take();
     // Lines that describe nodes and partitions are read after the settings they depend on.
-    let is = |line: &Line, key: &str| {
-        line.pairs
-            .first()
-            .is_some_and(|(k, _)| k.eq_ignore_ascii_case(key))
-    };
     let mut take = |key: &str| -> Vec<Line> {
         let (found, rest) = std::mem::take(&mut lines)
             .into_iter()
@@ -519,14 +560,7 @@ pub fn load(path: &Path) -> Result<Loaded, ConfError> {
     let (node_lines, down_lines) = (take("NodeName"), take("DownNodes"));
     let (set_lines, partition_lines) = (take("NodeSet"), take("PartitionName"));
 
-    let mut b = Builder {
-        cluster: ClusterConfig::default(),
-        daemon: DaemonConfig::default(),
-        notices: Vec::new(),
-        node_port: 6818,
-        first_come: false,
-        controllers: 0,
-    };
+    let mut b = Builder::new(dir);
     b.each(&lines, Builder::setting)?;
     let start = Place {
         file: path.to_owned().into(),

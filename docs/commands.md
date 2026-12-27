@@ -210,7 +210,8 @@ $ purr shell 2 nproc
 ```
 
 opens a shell in a running job, or runs a command there, with the job's cores, memory, GPUs and
-environment and beside whatever the job is doing. `-w NODE` chooses one of its nodes.
+environment and beside whatever the job is doing. `-w NODE` chooses one of its nodes. The shell is
+the one you use, except from a Mac, where it is `bash`.
 
 ## purr replay
 

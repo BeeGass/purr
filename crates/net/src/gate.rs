@@ -21,10 +21,10 @@ use std::time::{Duration, Instant};
 use purr_core::ids::JobId;
 use purr_core::msg::{PROTOCOL, Reply};
 use purr_core::step::{FromStep, Knock};
-use rustix::net::SendFlags;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::conn::NO_SIGNAL;
 use crate::poll::{Poller, Waker};
 use crate::seats::more_descriptors;
 use crate::{ClientMsg, Endpoint, Hello, Listener, Role, ServerMsg, encode};
@@ -254,7 +254,7 @@ fn say<T: Serialize>(stream: &UnixStream, message: &T) -> io::Result<()> {
 /// Writes it all. A reader that has gone is an error, never a signal.
 fn send(stream: &UnixStream, mut bytes: &[u8]) -> io::Result<()> {
     while !bytes.is_empty() {
-        match rustix::net::send(stream, bytes, SendFlags::NOSIGNAL) {
+        match rustix::net::send(stream, bytes, NO_SIGNAL) {
             Ok(n) => bytes = &bytes[n..],
             Err(rustix::io::Errno::INTR) => {}
             Err(e) => return Err(e.into()),

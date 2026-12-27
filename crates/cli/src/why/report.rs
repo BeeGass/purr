@@ -161,7 +161,7 @@ impl<'a> World<'a> {
             job: job.id,
             label,
             name: spec.name.clone(),
-            user: self.facts.people.user(spec.cred.uid),
+            user: self.facts.user(spec.cred.uid),
             state: facts::state(job).0,
             over: (!waiting).then(|| self.over(job)),
             advice: self.advice(job),

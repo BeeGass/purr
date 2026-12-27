@@ -6,7 +6,7 @@ use std::sync::Arc;
 use purr_conf::grammar;
 use purr_core::job::{Job, JobState};
 use purr_core::time::{Span, Time};
-use purr_core::view::{ClusterView, HistoryFilter, JobsView};
+use purr_core::view::{ClusterView, HistoryFilter, JobsView, ME};
 
 use crate::agent;
 use crate::args::{self, Args};
@@ -223,7 +223,7 @@ fn lines(view: &JobsView, cluster: &ClusterView, people: &People) -> Vec<Line> {
         .map(|((uid, name), g)| {
             let of = |pick: fn(&Run) -> f64| typical_and_most(g.runs.iter().map(pick));
             Line {
-                user: people.user(uid),
+                user: people.user_in(view, uid),
                 name: name.to_owned(),
                 jobs: g.runs.len(),
                 out_of_memory: g.out_of_memory,
@@ -361,10 +361,10 @@ fn parse(args: Vec<String>, now: Time) -> Result<Options, Stop> {
     let uid = if args.has("all") {
         None
     } else if let Some(user) = args.get("user") {
-        let uid = args::uid(user);
+        let uid = args::whose(user);
         Some(uid.ok_or_else(|| fail(format!("Invalid user id: {user}")))?)
     } else {
-        Some(rustix::process::getuid().as_raw())
+        Some(ME)
     };
     Ok(Options {
         uid,

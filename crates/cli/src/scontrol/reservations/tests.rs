@@ -84,9 +84,9 @@ fn a_change_adds_and_takes_away() {
     let spec = request("duration=30 flags-=daily", Some(&old)).unwrap();
     assert_eq!((spec.uids, spec.nodes, spec.every), (None, None, None));
     // Users and groups cannot both be named, unless the change takes the users away.
-    let spec = request("groups=root", Some(&old)).unwrap();
+    let spec = request("groups=0", Some(&old)).unwrap();
     assert!(both(&spec, Some(&old)));
-    let spec = request("users= groups=root", Some(&old)).unwrap();
+    let spec = request("users= groups=0", Some(&old)).unwrap();
     assert!(!both(&spec, Some(&old)));
 }
 

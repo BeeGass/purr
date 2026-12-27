@@ -71,7 +71,7 @@ fn job(j: &mut Json, row: &Row<'_>, facts: &Facts<'_>) {
     let job = row.job;
     let spec = &job.spec;
     let asked = facts.asked(job);
-    let user = facts.people.user(spec.cred.uid);
+    let user = facts.user(spec.cred.uid);
     let batch = spec.kind == JobKind::Batch;
     let folded = row.folded.as_ref().map(|(tasks, _)| tasks);
     let task = job.array.map(|a| a.task).filter(|_| folded.is_none());

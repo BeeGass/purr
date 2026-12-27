@@ -58,7 +58,7 @@ fn parse(args: Vec<String>) -> Result<Options, Stop> {
     let jobs = list("jobs")
         .map(|word| grammar::job_sel(word).map_err(|_| fail(format!("Invalid job id: {word}"))));
     let uids = list("user").map(|name| {
-        let uid = args::uid(name);
+        let uid = args::whose(name);
         uid.ok_or_else(|| fail(format!("Invalid user: {name}")))
     });
     let since = args.get("since").map(|p| {

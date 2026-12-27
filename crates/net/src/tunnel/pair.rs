@@ -114,7 +114,11 @@ pub(super) enum Voucher {
 /// Ids below this are those of system accounts and services, and this one is nobody's own.
 /// Another cluster has no business to be any of them.
 const FIRST_USER: u32 = 1000;
-const OVERFLOW_UID: u32 = 65534;
+const OVERFLOW_UID: u32 = if cfg!(target_os = "macos") {
+    u32::MAX - 1
+} else {
+    65534
+};
 
 /// Decides who a connection from another host may be.
 pub(super) fn admit(voucher: Voucher, guest: bool) -> io::Result<Vouch> {
@@ -302,8 +306,7 @@ impl Pair {
             && !self.guest
             && let Some(tcp) = &self.tcp
         {
-            let silence = u32::try_from(self.silence.as_millis()).unwrap_or(u32::MAX);
-            sockopt::set_tcp_user_timeout(tcp, silence)?;
+            limit_unanswered(tcp, self.silence)?;
         }
         // The entering side starts by saying whom it speaks for.
         if let Some((voucher, received)) = self.first.take() {
@@ -498,6 +501,21 @@ fn broken(e: snow::Error) -> io::Error {
         ),
         e => io::Error::other(e.to_string()),
     }
+}
+
+/// Gives up on a connection of which the other side has acknowledged nothing for this long.
+#[cfg(target_os = "linux")]
+fn limit_unanswered(tcp: &TcpStream, silence: Duration) -> io::Result<()> {
+    let silence = u32::try_from(silence.as_millis()).unwrap_or(u32::MAX);
+    Ok(sockopt::set_tcp_user_timeout(tcp, silence)?)
+}
+
+/// macOS has no such setting and goes by its own patience with what is not acknowledged, which
+/// is a matter of minutes. A connection with nothing on its way is still asked after.
+#[cfg(target_os = "macos")]
+#[allow(clippy::unnecessary_wraps)]
+fn limit_unanswered(_: &TcpStream, _: Duration) -> io::Result<()> {
+    Ok(())
 }
 
 /// Makes a connection ready to be watched. A host that has been silent for so long is gone, also

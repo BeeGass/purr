@@ -58,7 +58,8 @@ fn srun_holds_nodes_back_that_share_the_output_file() {
     assert!(matches!(knock, Knock::Attach(_)));
     drop(fds);
     srun.signal(Signal::USR1);
-    let usr1 = ToStep::Signal(Signal::USR1.as_raw());
+    // Under the number that it has where the tasks run.
+    let usr1 = ToStep::Signal(10);
     assert_eq!(first.receive::<ToStep>(), usr1);
     thread::sleep(Duration::from_millis(100));
     assert!(site.ctl.accept().is_err(), "the second was told too early");

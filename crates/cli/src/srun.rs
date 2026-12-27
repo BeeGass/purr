@@ -59,10 +59,20 @@ pub fn shell(args: Vec<String>) -> i32 {
     let before = options.len();
     options.extend(args);
     if options.len() == before {
-        let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty());
-        options.push(shell.unwrap_or_else(|| "/bin/sh".into()));
+        options.push(default_shell());
     }
     run(options)
+}
+
+/// What `purr shell` runs if it is not told what: the shell of the user. The one that somebody
+/// has on a Mac need not be on the node, so there it is bash.
+fn default_shell() -> String {
+    let own = std::env::var("SHELL").ok().filter(|s| !s.is_empty());
+    match own {
+        _ if cfg!(target_os = "macos") => "bash".into(),
+        Some(shell) => shell,
+        None => "/bin/sh".into(),
+    }
 }
 
 /// True if the option describes the enclosing job, whose steps inherit it.

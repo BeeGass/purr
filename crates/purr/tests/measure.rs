@@ -3,6 +3,8 @@
 
 // Helpers of tests fail their test by panicking, as the tests themselves may.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// These start the daemons of a cluster, which run Linux.
+#![cfg(target_os = "linux")]
 
 mod common;
 

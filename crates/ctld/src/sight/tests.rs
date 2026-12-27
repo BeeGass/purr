@@ -7,7 +7,7 @@ use purr_core::msg::JobSel;
 use purr_core::spec::{Cred, JobSpec};
 use purr_core::state::State;
 use purr_core::time::{Span, Time};
-use purr_core::view::{HistoryFilter, ScopeFilter};
+use purr_core::view::{HistoryFilter, JobFilter, ScopeFilter};
 
 use super::*;
 
@@ -141,6 +141,24 @@ fn a_confined_question_is_narrowed_to_the_caller_and_their_scope() {
     assert_eq!(restricted(scopes(None, Some("x"))), nothing);
     let others = scopes(Some(NOBODY), Some("a/b"));
     assert_eq!(restricted(scopes(Some(1), None)), others);
+}
+
+#[test]
+fn whoever_asks_may_leave_their_number_to_the_controller() {
+    let mut caller = confined(1000, "a");
+    let mut query = history(&[ME], None, &[]);
+    restrict(&mut query, &caller, false);
+    assert_eq!(query, history(&[1000], Some("a"), &[]));
+    caller.scope = None;
+    let mut query = Query::Jobs(JobFilter {
+        uids: vec![7, ME],
+        ..JobFilter::default()
+    });
+    restrict(&mut query, &caller, false);
+    let Query::Jobs(filter) = query else {
+        unreachable!()
+    };
+    assert_eq!(filter.uids, [7, 1000]);
 }
 
 #[test]

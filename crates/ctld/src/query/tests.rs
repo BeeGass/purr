@@ -3,6 +3,7 @@
 use purr_core::event::{Event, NameKind};
 use purr_core::ids::{PartIdx, Run};
 use purr_core::job::{Exit, JobState, Reason};
+use purr_core::machine::Caller;
 use purr_core::msg::JobSel;
 use purr_core::spec::{Cred, JobSpec, TaskRange};
 use purr_core::time::Span;
@@ -146,4 +147,28 @@ fn memory_is_filtered_as_the_store_filters_its_records() {
             .collect();
         assert_eq!(memory, stored, "{filter:?}");
     }
+}
+
+#[test]
+fn a_guest_is_told_who_the_users_are() {
+    let mut st = State::default();
+    let submitted = Event::Submitted {
+        first: JobId(1),
+        spec: Arc::new(JobSpec::default()),
+        tasks: Vec::new(),
+        parts: Vec::new(),
+        limit: Span::from_mins(1),
+        priority: 1,
+        at: Time(0),
+    };
+    st.apply(&submitted).unwrap();
+    let told = |guest| {
+        let caller = Caller {
+            guest,
+            ..Cred::default().into()
+        };
+        users(st.jobs.iter(), &Viewer::new(&caller, false))
+    };
+    assert_eq!(told(true), [(0, "root".to_owned())]);
+    assert_eq!(told(false), []);
 }

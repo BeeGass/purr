@@ -30,6 +30,24 @@ jobs:
       # What needs root or a systemd session of the user is skipped here, see tests/vm.
       - run: cargo test --workspace
 
+  # The commands and `purr login`. Jobs run on Linux, and so does all that starts them.
+  macos:
+    runs-on: macos-latest
+    env:
+      CLIENT: -p purr-core -p purr-conf -p purr-net -p purr-sys -p purr-cli
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy $CLIENT -p purr --all-targets -- -D warnings
+      - run: cargo test $CLIENT --no-fail-fast
+      - run: cargo test -p purr --bins
+      - name: The program answers, and says what is missing
+        run: |
+          target/debug/purr help
+          target/debug/purr links "$RUNNER_TEMP"
+          "$RUNNER_TEMP/squeue" --version
+          ! "$RUNNER_TEMP/squeue"
+
   # Other histories every time, so that the rare ones are met as well.
   simulation:
     runs-on: ubuntu-24.04
@@ -120,7 +138,7 @@ jobs:
   # What has to be green before anything is merged.
   green:
     if: always()
-    needs: [test, simulation, licences, proofs, models, root, extras, windows]
+    needs: [test, macos, simulation, licences, proofs, models, root, extras, windows]
     runs-on: ubuntu-slim
     steps:
       - run: |

@@ -11,7 +11,7 @@ use purr_core::hostlist;
 use purr_core::job::{Job, JobState};
 use purr_core::msg::{ApiError, ErrorCode, JobSel, Reply, Request, SignalScope};
 use purr_core::spec::TaskRange;
-use purr_core::view::{JobFilter, JobsView};
+use purr_core::view::{JobFilter, JobsView, ME};
 
 use crate::agent;
 use crate::args::{self, Args};
@@ -164,12 +164,12 @@ fn parse(args: Vec<String>, env: &dyn Fn(&str) -> Option<String>) -> Result<Opti
     let filters = &mut options.filters;
     let mut said = |key: &str, value: &str| filters.said.push(format!("{key}={value} "));
     if let Some(user) = value("user", "SCANCEL_USER") {
-        let uid = args::uid(&user);
+        let uid = args::whose(&user);
         filters.uid = Some(uid.ok_or_else(|| fail(format_args!("Invalid user id: {user}")))?);
         said("user_name", &user);
     }
     if args.has("me") {
-        filters.uid = Some(rustix::process::getuid().as_raw());
+        filters.uid = Some(ME);
         said("user_name", "(me)");
     }
     let name = value("name", "SCANCEL_NAME");
@@ -253,7 +253,7 @@ impl Filters {
         !self.nothing
             && live
             && (self.states.is_empty() || self.states.contains(&job.state))
-            && self.uid.is_none_or(|u| spec.cred.uid == u)
+            && self.uid.is_none_or(|u| view.asked_for(&[u], spec.cred.uid))
             && self.name.as_ref().is_none_or(|n| *n == spec.name)
             && (self.account.is_none() || self.account == spec.account)
             && (self.reservation.is_none() || self.reservation == spec.res.reservation)

@@ -19,4 +19,6 @@ The first public version.
 - **Commands that explain:** `purr why`, `gpus`, `fit`, `events`, `shell` and `replay`.
 - **Agent mode:** scopes with budgets and leases, keys that make a submission repeatable, and JSON.
 - **Several nodes and several clusters** over encrypted connections, without a database.
+- **From a laptop or a Mac:** a small `purr.conf` that names a cluster is enough to use it, and the
+  client part of purr runs on macOS.
 - **Proofs** of the scheduler in Lean 4, models of the protocol in TLA+, and a simulator.

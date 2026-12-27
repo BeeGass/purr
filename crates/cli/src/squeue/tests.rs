@@ -316,20 +316,16 @@ fn every_column_has_a_value() {
 
 #[test]
 fn my_own_jobs_are_told_apart() {
-    let me = rustix::process::getuid().as_raw();
     let mut all = jobs();
-    for job in &mut all {
-        let uid = if job.id == JobId(81) {
-            me
-        } else {
-            me.wrapping_add(1)
-        };
-        Arc::make_mut(&mut job.spec).cred.uid = uid;
-    }
-    let view = view(all);
+    let mine = all.iter_mut().find(|job| job.id == JobId(81)).unwrap();
+    Arc::make_mut(&mut mine.spec).cred.uid = 4242;
+    let mut view = view(all);
+    // It is the cluster that says who one is there, and what the others are called.
+    view.me = 4242;
+    view.users = vec![(1000, "zoe".into())];
     let ids = |args: &[&str]| list_view(args, &view);
+    assert_eq!(ids(&["-h", "-o", "%i %u", "--notme"]), "82 zoe\n");
     assert_eq!(ids(&["-h", "-O", "JobID:0|,BatchFlag:0", "--me"]), "81|1\n");
-    assert_eq!(ids(&["-h", "-o", "%i", "--notme"]), "82\n");
 }
 
 #[test]

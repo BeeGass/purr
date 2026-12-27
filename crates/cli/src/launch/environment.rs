@@ -192,7 +192,7 @@ impl Settings {
             return Ok(());
         };
         let path = match file.parse::<u32>() {
-            Ok(fd) if fd > 2 => format!("/proc/self/fd/{fd}"),
+            Ok(fd) if fd > 2 => purr_sys::os::descriptor_path(fd),
             _ => file.clone(),
         };
         let data = std::fs::read(path)

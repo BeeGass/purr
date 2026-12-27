@@ -13,7 +13,6 @@ use purr_core::spec::{JobKind, MemReq};
 use purr_core::time::{Span, Time};
 use purr_core::view::{Answer, JobsView, Query};
 use purr_net::{ClientMsg, ServerMsg};
-use rustix::process::Resource;
 
 use crate::{Running, Site, exit_code, killed, record, script};
 
@@ -368,7 +367,8 @@ fn sbatch_takes_variables_from_a_file_and_limits_from_its_caller() {
     for wanted in ["FROM_FILE=two\nlines", "B=3"] {
         assert!(env.contains(&wanted.to_owned()), "{env:?}");
     }
-    assert_eq!(spec.rlimits, [(Resource::Nofile as u32, 123)]);
+    // Numbered as the node numbers it, wherever it was asked for.
+    assert_eq!(spec.rlimits, [(7, 123)]);
     assert_eq!(sbatch.finish().code, 0);
 }
 

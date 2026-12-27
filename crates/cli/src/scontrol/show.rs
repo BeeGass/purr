@@ -56,7 +56,7 @@ pub(super) fn job(row: &Row<'_>, facts: &Facts<'_>, details: bool) -> Vec<String
     };
     out.push(format!("{id} JobName={}", spec.name));
     let (uid, gid) = (spec.cred.uid, spec.cred.gid);
-    let (user, group) = (facts.people.user(uid), facts.people.group(gid));
+    let (user, group) = (facts.user(uid), facts.people.group(gid));
     out.push(format!(
         "UserId={user}({uid}) GroupId={group}({gid}) MCS_label=N/A"
     ));

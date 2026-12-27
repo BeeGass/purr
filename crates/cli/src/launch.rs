@@ -12,6 +12,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
 
 use purr_core::spec::{JobKind, JobSpec, Resources, Stdio, TaskOptions};
+use purr_net::paths;
 use purr_net::poll::Waker;
 use rustix::fs::Access;
 use rustix::process::{Resource, Signal};
@@ -179,11 +180,17 @@ pub(crate) fn foresee(
     if set.quiet {
         return;
     }
+    // What is or is not on a host of no cluster says nothing about the job.
+    let warn = |message: String| {
+        if paths::leads_to(&paths::find_run_dir()).is_none() {
+            cmd.warn(&message);
+        }
+    };
     let dir = Path::new(dir);
     let there = dir.is_dir();
     if !there {
         let dir = dir.display();
-        cmd.warn(&format!(
+        warn(format!(
             "{dir} does not exist here; the job cannot start in it"
         ));
     }
@@ -206,7 +213,7 @@ pub(crate) fn foresee(
     missing.dedup();
     for dir in missing {
         let dir = dir.display();
-        cmd.warn(&format!(
+        warn(format!(
             "{dir} does not exist here; the job cannot write its output there"
         ));
     }
@@ -220,7 +227,7 @@ pub(crate) fn foresee(
             "does not exist"
         };
         let program = program.display();
-        cmd.warn(&format!("{program} {why} here; the job cannot run it"));
+        warn(format!("{program} {why} here; the job cannot run it"));
     }
 }
 
@@ -264,20 +271,15 @@ impl Signals {
     /// Watches the wanted signals. One that is ignored stays ignored, as in a background job
     /// of a script.
     pub(crate) fn watch(wanted: &[Signal]) -> std::io::Result<Self> {
-        let status = std::fs::read_to_string("/proc/self/status")?;
-        let ignored = status
-            .lines()
-            .find_map(|l| l.strip_prefix("SigIgn:"))
-            .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
-            .unwrap_or(0);
+        let ignored = purr_sys::signal::ignored()?;
         let wanted: Vec<i32> = wanted
             .iter()
             .map(|s| s.as_raw())
             // A child that is ignored cannot be waited for, so `SIGCHLD` is taken anyway.
-            .filter(|&s| s == Signal::CHILD.as_raw() || ignored & (1 << (s - 1)) == 0)
+            .filter(|&s| s == Signal::CHILD.as_raw() || ignored & (1 << s) == 0)
             .collect();
         let waker = Waker::new()?;
-        purr_sys::signal::watch(&wanted, waker.as_fd())?;
+        purr_sys::signal::watch(&wanted, waker.writer())?;
         Ok(Self(waker))
     }
 
@@ -308,18 +310,34 @@ pub(crate) fn in_foreground(tty: BorrowedFd<'_>) -> bool {
     rustix::termios::tcgetpgrp(tty).is_ok_and(|front| front == rustix::process::getpgrp())
 }
 
-const LIMITS: [(&str, Resource); 10] = [
-    ("CPU", Resource::Cpu),
-    ("FSIZE", Resource::Fsize),
-    ("DATA", Resource::Data),
-    ("STACK", Resource::Stack),
-    ("CORE", Resource::Core),
-    ("RSS", Resource::Rss),
-    ("NPROC", Resource::Nproc),
-    ("NOFILE", Resource::Nofile),
-    ("MEMLOCK", Resource::Memlock),
-    ("AS", Resource::As),
+/// The limits that can be passed on: their names, their numbers on Linux, where the job runs,
+/// and what they are here.
+const LIMITS: [(&str, u32, Resource); 10] = [
+    ("CPU", 0, Resource::Cpu),
+    ("FSIZE", 1, Resource::Fsize),
+    ("DATA", 2, Resource::Data),
+    ("STACK", 3, Resource::Stack),
+    ("CORE", 4, Resource::Core),
+    ("RSS", 5, RSS),
+    ("NPROC", 6, Resource::Nproc),
+    ("NOFILE", 7, Resource::Nofile),
+    ("MEMLOCK", 8, Resource::Memlock),
+    ("AS", 9, Resource::As),
 ];
+
+#[cfg(target_os = "linux")]
+const RSS: Resource = Resource::Rss;
+/// macOS has one limit under both names.
+#[cfg(target_os = "macos")]
+const RSS: Resource = Resource::As;
+
+/// What `--propagate` is without the option. The limits of a Mac are not those that anybody
+/// wants for a job on Linux, the usual 256 open files least of all.
+const PROPAGATE: &str = if cfg!(target_os = "macos") {
+    "NONE"
+} else {
+    "ALL"
+};
 
 pub(crate) fn umask() -> u32 {
     let asked = std::env::var("SLURM_UMASK").ok();
@@ -329,7 +347,7 @@ pub(crate) fn umask() -> u32 {
     // The mask can only be read by setting it.
     let mask = rustix::process::umask(rustix::fs::Mode::empty());
     rustix::process::umask(mask);
-    mask.bits()
+    mask.bits() as u32
 }
 
 impl Settings {
@@ -347,12 +365,12 @@ impl Settings {
 
     /// Soft resource limits of the caller to apply in the job, per `--propagate`.
     fn rlimits(&self, cmd: Cmd) -> Result<Vec<(u32, u64)>, Halt> {
-        let list = self.propagate.as_deref().unwrap_or("ALL");
+        let list = self.propagate.as_deref().unwrap_or(PROPAGATE);
         if list.eq_ignore_ascii_case("NONE") {
             return Ok(Vec::new());
         }
-        let wanted: Vec<Resource> = if list.eq_ignore_ascii_case("ALL") {
-            LIMITS.iter().map(|l| l.1).collect()
+        let wanted: Vec<(u32, Resource)> = if list.eq_ignore_ascii_case("ALL") {
+            LIMITS.iter().map(|l| (l.1, l.2)).collect()
         } else {
             list.split(',')
                 .map(|name| {
@@ -360,13 +378,13 @@ impl Settings {
                     let name = name.strip_prefix("RLIMIT_").unwrap_or(&name);
                     let found = LIMITS.iter().find(|l| l.0 == name);
                     found
-                        .map(|l| l.1)
+                        .map(|l| (l.1, l.2))
                         .ok_or_else(|| cmd.fail(&format!("Bad value for --propagate: {name}")))
                 })
                 .collect::<Result<_, _>>()?
         };
         let soft = |r| rustix::process::getrlimit(r).current.unwrap_or(u64::MAX);
-        Ok(wanted.into_iter().map(|r| (r as u32, soft(r))).collect())
+        Ok(wanted.into_iter().map(|(n, r)| (n, soft(r))).collect())
     }
 
     fn resources(&self, kind: JobKind) -> Resources {

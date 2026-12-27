@@ -285,7 +285,7 @@ static HELD: OnceLock<Held> = OnceLock::new();
 impl Held {
     fn begin() -> std::io::Result<Self> {
         let stderr = rustix::io::fcntl_dupfd_cloexec(rustix::stdio::stderr(), 3)?;
-        let kept = rustix::fs::memfd_create("stderr", rustix::fs::MemfdFlags::CLOEXEC)?;
+        let kept = purr_sys::os::scratch_file("stderr")?;
         rustix::stdio::dup2_stderr(&kept)?;
         Ok(Self {
             stderr,

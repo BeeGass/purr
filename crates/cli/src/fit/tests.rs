@@ -89,7 +89,7 @@ fn the_window_and_the_user_come_from_the_line() {
         parse(args, now)
     };
     let mine = parsed("").unwrap();
-    assert_eq!(mine.uid, Some(rustix::process::getuid().as_raw()));
+    assert_eq!(mine.uid, Some(ME));
     assert_eq!(mine.since, now - Span::from_secs(7 * 86_400));
     assert_eq!(parsed("-a").unwrap().uid, None);
     assert_eq!(parsed("-u 42 -S now-1days").unwrap().uid, Some(42));

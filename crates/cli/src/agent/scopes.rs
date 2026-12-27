@@ -11,10 +11,10 @@ use purr_conf::grammar;
 use purr_core::msg::{ErrorCode, Reply, Request};
 use purr_core::scope::{Cost, End, Limits, ScopeView};
 use purr_core::time::Span;
-use purr_core::view::{Answer, Query, ScopeFilter};
+use purr_core::view::{Answer, ME, Query, ScopeFilter};
 use purr_net::{Listener, gate, paths};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open};
+use rustix::process::{Pid, Signal};
 
 use crate::args::{Args, items};
 use crate::ctl::{Controller, CtlError, Target};
@@ -182,8 +182,7 @@ fn open(args: &Args) -> Result<String, Error> {
 /// A name that nobody else will come up with.
 fn made_up() -> Result<String, Error> {
     let mut bytes = [0; 4];
-    let flags = rustix::rand::GetRandomFlags::empty();
-    let got = rustix::rand::getrandom(&mut bytes, flags);
+    let got = purr_sys::os::random(&mut bytes);
     got.map_err(|e| Error::new(ErrorCode::Internal.name(), e.to_string()))?;
     Ok(format!("agent-{:08x}", u32::from_le_bytes(bytes)))
 }
@@ -223,7 +222,7 @@ fn limits(args: &Args) -> Result<Limits, Error> {
 /// The process with this id, which has to be there.
 fn process(pid: &str) -> Result<(Pid, rustix::fd::OwnedFd), Error> {
     let found = pid.parse().ok().and_then(Pid::from_raw);
-    let open = |pid| Some((pid, pidfd_open(pid, PidfdFlags::empty()).ok()?));
+    let open = |pid| Some((pid, purr_sys::os::process_end(pid).ok()?));
     let none = || invalid(format!("There is no process {pid}"));
     found.and_then(open).ok_or_else(none)
 }
@@ -232,7 +231,7 @@ fn process(pid: &str) -> Result<(Pid, rustix::fd::OwnedFd), Error> {
 
 /// Starts `purr agent keep`, which holds none of the caller's streams.
 fn leave_behind(path: &str, pid: Pid) -> Result<(), Error> {
-    let mut command = std::process::Command::new("/proc/self/exe");
+    let mut command = std::process::Command::new(purr_sys::os::this_program());
     command
         .arg0("purr")
         .args(["agent", "keep", path, &pid.as_raw_nonzero().to_string()])
@@ -301,7 +300,7 @@ fn keep(args: &[String]) -> i32 {
 fn show(args: &Args) -> Result<(), Error> {
     let wanted = named(args)?.or_else(scope);
     let filter = ScopeFilter {
-        uid: Some(rustix::process::getuid().as_raw()),
+        uid: Some(ME),
         within: wanted.clone(),
     };
     let answer = connect()?.ask(Query::Scopes(filter));

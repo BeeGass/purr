@@ -11,6 +11,7 @@ use purr_core::sched::Explanation;
 use purr_core::spec::{JobKind, JobSpec};
 use purr_core::time::Time;
 use purr_core::view::{Answer, Query, StatsView};
+use purr_net::tunnel::address;
 use purr_net::{ClientMsg, Hello, Role, ServerMsg};
 
 use crate::absent::Nodes;
@@ -180,7 +181,7 @@ impl Server {
             return self.drop_peer(id, Some(why));
         };
         // The address comes from the configuration, never from the client.
-        let (address, node) = (crate::address(&node.addr, node.port), node.name.clone());
+        let (address, node) = (address(&node.addr, node.port), node.name.clone());
         if self.options.tunnel.is_none() {
             let why = "asks for another host, which needs a cluster key".into();
             return self.drop_peer(id, Some(why));
@@ -459,7 +460,10 @@ impl Server {
         let mut query = query;
         sight::restrict(&mut query, caller, operator);
         let (answer, kind) = match query {
-            Query::Jobs(filter) if !filter.jobs.is_empty() && filter.jobs.len() <= INLINE => {
+            // To look up the names of users, which a guest is told, may take long.
+            Query::Jobs(filter)
+                if !filter.jobs.is_empty() && filter.jobs.len() <= INLINE && !viewer.guest =>
+            {
                 let picked = query::pick(self.core.state(), &filter.jobs);
                 // Whole arrays make a listing of their own.
                 if picked.len() > INLINE_JOBS {

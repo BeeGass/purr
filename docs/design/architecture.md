@@ -299,6 +299,10 @@ no limit on their number. What connects them is a list of peers in
 `clusters/<name>.sock` in its run directory, and carries what enters there to that
 cluster's controller.
 
+A host that belongs to no cluster, a laptop say, has only such a `purr.conf`, and `purr login`
+opens no door of a cluster of its own. There `ctl.sock` is a link to the door of the first peer
+with a `Controller`, so that commands without `-M` go to that cluster.
+
 `-M name,name` and `-M all` in the commands choose doors. Queries go to every
 cluster named and are printed one after the other, as Slurm does. `sbatch -M a,b`
 asks each cluster when the job would start and submits it to the one with the

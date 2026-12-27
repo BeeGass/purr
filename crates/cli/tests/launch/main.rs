@@ -57,6 +57,8 @@ mod sbatch;
 mod srun;
 mod steps;
 mod streams;
+// It makes its terminals with what only Linux has.
+#[cfg(target_os = "linux")]
 mod terminal;
 
 /// All tests, one list for each topic.
@@ -70,6 +72,7 @@ const TOPICS: &[&[Test]] = &[
     steps::TESTS,
     options::TESTS,
     salloc::TESTS,
+    #[cfg(target_os = "linux")]
     terminal::TESTS,
 ];
 

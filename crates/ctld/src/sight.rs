@@ -9,11 +9,13 @@ use purr_core::job::Job;
 use purr_core::machine::Caller;
 use purr_core::msg::{JobEvent, Reply};
 use purr_core::scope::is_within;
-use purr_core::view::Query;
+use purr_core::view::{ME, Query};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Viewer {
-    uid: u32,
+    pub(crate) uid: u32,
+    /// They are on a host of another cluster.
+    pub(crate) guest: bool,
     operator: bool,
     scope: Option<String>,
 }
@@ -23,6 +25,7 @@ impl Viewer {
     pub(crate) fn new(caller: &Caller, operator: bool) -> Self {
         Self {
             uid: caller.cred.uid,
+            guest: caller.guest,
             operator,
             scope: caller.scope.clone(),
         }
@@ -68,11 +71,22 @@ pub(crate) fn censor(reply: &mut Reply, caller: &Caller, operator: bool) {
 /// A user that no job has: a question narrowed to them finds nothing.
 const NOBODY: u32 = u32::MAX;
 
-/// Narrows a question to what its asker may see. The scopes of others are for operators, and
-/// a confined caller is shown only what is their own and in their scope. Jobs asked for by id are
-/// left to the [`Viewer`], which knows which of them they may see from outside of it.
+/// Puts the asker in the place of [`ME`], and narrows a question to what they may see. The
+/// scopes of others are for operators, and a confined caller is shown only what is their own and
+/// in their scope. Jobs asked for by id are left to the [`Viewer`], which knows which of them they
+/// may see from outside of it.
 pub(crate) fn restrict(query: &mut Query, caller: &Caller, operator: bool) {
     let uid = caller.cred.uid;
+    let uids = match query {
+        Query::Jobs(f) => &mut f.uids[..],
+        Query::History(f) => &mut f.uids[..],
+        Query::News(f) => &mut f.uids[..],
+        Query::Scopes(f) => f.uid.as_mut_slice(),
+        _ => &mut [],
+    };
+    for asked in uids.iter_mut().filter(|asked| **asked == ME) {
+        *asked = uid;
+    }
     let Some(own) = caller.scope.as_deref() else {
         if let Query::Scopes(filter) = query
             && !operator

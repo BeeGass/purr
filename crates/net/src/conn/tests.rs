@@ -48,6 +48,9 @@ fn a_bounded_fill_leaves_the_rest_for_later() {
     for _ in 0..10_000 {
         encode(&"x".repeat(100), &mut frames);
     }
+    // Not every system lets a socket hold as much as one call takes.
+    rustix::net::sockopt::set_socket_send_buffer_size(&a, 4 * CHUNK).unwrap();
+    rustix::net::sockopt::set_socket_recv_buffer_size(&b, 4 * CHUNK).unwrap();
     a.set_nonblocking(true).unwrap();
     let mut sent = 0;
     while let Ok(n) = a.write(&frames[sent..]) {

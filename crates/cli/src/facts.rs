@@ -32,6 +32,12 @@ pub struct People {
 }
 
 impl People {
+    /// The login name of a user of one of these jobs. Another cluster says itself who they are.
+    pub fn user_in(&self, view: &JobsView, uid: u32) -> Arc<str> {
+        let named = view.users.iter().find(|(known, _)| *known == uid);
+        named.map_or_else(|| self.user(uid), |(_, name)| name.as_str().into())
+    }
+
     /// The login name of a user, or the number if there is none.
     pub fn user(&self, uid: u32) -> Arc<str> {
         let find = || purr_sys::user::by_uid(uid).map_or_else(|| uid.to_string(), |u| u.name);
@@ -273,6 +279,11 @@ pub struct Facts<'a> {
 }
 
 impl<'a> Facts<'a> {
+    /// The login name of a user of one of the jobs, or the number if there is none.
+    pub fn user(&self, uid: u32) -> Arc<str> {
+        self.people.user_in(self.view, uid)
+    }
+
     /// The partitions a job asked for, or the one it runs in.
     pub fn partitions(&self, job: &Job) -> String {
         let names = &self.view.names.partitions;
@@ -496,7 +507,7 @@ impl<'a> Facts<'a> {
                 }
                 (None, '%') => out.push('%'),
                 (None, 's') => out.push_str("batch"),
-                (None, 'u') => out.push_str(&self.people.user(job.spec.cred.uid)),
+                (None, 'u') => out.push_str(&self.user(job.spec.cred.uid)),
                 (None, 'x') => out.push_str(&job.spec.name),
                 (None, 'N') => out.push_str(self.batch_host(job).unwrap_or_default()),
                 (None, _) => out.push_str(&rest[at..at + 1 + digits + letter.len_utf8()]),

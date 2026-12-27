@@ -18,8 +18,10 @@ use purr_core::time::Time;
 use purr_core::view::Answer;
 use purr_net::poll::{Poller, Ready, Waker};
 use purr_net::seats::{Seats, more_descriptors};
+use purr_net::tunnel::{node_addresses, silence};
 use purr_net::{Endpoint, Listener, ServerMsg, paths};
 use purr_store::Store;
+use purr_sys::os::sd_notify;
 use rustix::process::Signal;
 
 use crate::feed::Feed;
@@ -31,7 +33,7 @@ use crate::reader::{Answered, Readers};
 use crate::requests::{Answers, Asked, operators};
 use crate::shares::Shares;
 use crate::sight;
-use crate::{Options, Settings, sd_notify};
+use crate::{Options, Settings};
 
 pub(crate) use connections::Is;
 use connections::{Peer, QUIET, STALLED};
@@ -291,8 +293,8 @@ impl Server {
     fn name_nodes(&self) {
         if let Some(tunnel) = &self.options.tunnel {
             tunnel.cluster(&self.core.config().name);
-            tunnel.nodes(crate::node_addresses(self.core.config()));
-            tunnel.silence(crate::silence(self.core.config()));
+            tunnel.nodes(node_addresses(self.core.config()));
+            tunnel.silence(silence(self.core.config()));
         }
     }
 

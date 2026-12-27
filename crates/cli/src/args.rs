@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use purr_core::view::ME;
+
 use crate::opts::{Item, Opt, Order, Reader, Takes};
 use crate::{Stop, bad_option, text};
 
@@ -143,6 +145,14 @@ pub fn items(value: Option<&str>) -> impl Iterator<Item = &str> {
 pub fn uid(name: &str) -> Option<u32> {
     let named = || purr_sys::user::by_name(name).map(|u| u.uid);
     name.parse().ok().or_else(named)
+}
+
+/// The user whose jobs are asked for, given by number or login name. One's own name means
+/// [`ME`], since one may have another number in the cluster that is asked.
+pub fn whose(name: &str) -> Option<u32> {
+    let own = rustix::process::getuid().as_raw();
+    let by_number = name.parse().ok();
+    by_number.or_else(|| uid(name).map(|uid| if uid == own { ME } else { uid }))
 }
 
 #[cfg(test)]
