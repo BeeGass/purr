@@ -12,10 +12,18 @@ const OTHERS: usize = 64;
 /// One user may have one in this many, and as many are kept for the trusted.
 const SHARE: usize = 4;
 
+/// The most descriptors that are asked for. macOS refuses a request for more than its
+/// `OPEN_MAX`.
+const MOST: u64 = if cfg!(target_os = "macos") {
+    10_240
+} else {
+    65_536
+};
+
 /// Raises the number of descriptors that this process can have open at once, and returns it.
 pub fn more_descriptors() -> usize {
     let mut limit = getrlimit(Resource::Nofile);
-    let want = limit.maximum.unwrap_or(u64::MAX).min(65_536);
+    let want = limit.maximum.unwrap_or(u64::MAX).min(MOST);
     if limit.current.is_some_and(|c| c < want) {
         limit.current = Some(want);
         // Without it fewer clients can be served at once, which is all.

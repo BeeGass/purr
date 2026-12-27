@@ -166,3 +166,64 @@ fn a_node_timeout_of_zero_is_none() {
     assert_eq!(some.cluster.params.node_timeout, Span::from_secs(30));
     assert_eq!(shown(&some), "30 sec");
 }
+
+#[test]
+fn a_host_of_no_cluster_has_only_a_purr_conf() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("purr.conf");
+    let text = "PeerCluster=Lab Controller=lab.example.org KeyFile=lab.key\n\
+                Include more.conf\nKeyFile=own.key\n";
+    std::fs::write(&path, text).unwrap();
+    let more = "PeerCluster=west Controller=w:7000 KeyFile=/keys/west\n";
+    std::fs::write(dir.path().join("more.conf"), more).unwrap();
+    assert!(stands_alone(&path));
+    let l = load_peers(&path).unwrap();
+    let peers = l.daemon.peers.iter().map(|p| {
+        let controller = p.controller.as_deref().unwrap_or_default();
+        (p.name.as_str(), controller, p.key_file.clone())
+    });
+    let lab = dir.path().join("lab.key");
+    assert_eq!(
+        peers.collect::<Vec<_>>(),
+        [
+            ("lab", "lab.example.org:6817", lab),
+            ("west", "w:7000", "/keys/west".into()),
+        ]
+    );
+    assert!(l.cluster.nodes.is_empty() && l.cluster.partitions.is_empty());
+    assert_eq!(l.daemon.key_file, None);
+    let ignored: Vec<&str> = l.notices.iter().map(|n| n.key.as_str()).collect();
+    assert_eq!(ignored, ["KeyFile"]);
+    // Beside a slurm.conf it is the file of that cluster.
+    std::fs::write(dir.path().join("slurm.conf"), "").unwrap();
+    assert!(!stands_alone(&path));
+    assert!(!stands_alone(&dir.path().join("slurm.conf")));
+}
+
+#[test]
+fn a_relative_key_file_is_meant_from_the_files_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let conf = dir.path().join("slurm.conf");
+    std::fs::write(&conf, "NodeName=n\n").unwrap();
+    let own = "KeyFile=cluster.key\nPeerCluster=x KeyFile=peers/x.key\n";
+    std::fs::write(dir.path().join("purr.conf"), own).unwrap();
+    let daemon = load(&conf).unwrap().daemon;
+    assert_eq!(daemon.key_file, Some(dir.path().join("cluster.key")));
+    assert_eq!(daemon.peers[0].key_file, dir.path().join("peers/x.key"));
+    // A name of no file is none, and not that of the directory.
+    std::fs::write(dir.path().join("purr.conf"), "PeerCluster=x KeyFile=\"\"\n").unwrap();
+    assert!(load(&conf).is_err());
+}
+
+#[test]
+fn the_users_purr_conf_is_among_their_configuration_files() {
+    let found = |config: &str, home: &str| {
+        let set = |dir: &str| Some(OsString::from(dir)).filter(|d| !d.is_empty());
+        user_file(set(config), set(home))
+    };
+    assert_eq!(found("/c", "/h"), Some("/c/purr/purr.conf".into()));
+    let usual = Some("/h/.config/purr/purr.conf".into());
+    assert_eq!(found("", "/h"), usual);
+    assert_eq!(found("relative", "/h"), usual);
+    assert_eq!(found("", ""), None);
+}

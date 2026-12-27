@@ -144,6 +144,22 @@ fn clusters_are_found_by_name_or_all_together() {
 }
 
 #[test]
+fn where_the_own_socket_leads_to_another_cluster_that_is_listed_once() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("clusters")).unwrap();
+    for name in ["lab", "west"] {
+        std::fs::write(paths::cluster(dir.path(), name), "").unwrap();
+    }
+    paths::lead_to(dir.path(), "lab").unwrap();
+    // Also when it cannot be asked what it is called.
+    let all = resolve("all", dir.path(), || None).unwrap();
+    let names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["lab", "west"]);
+    let lab = resolve("lab", dir.path(), || None).unwrap();
+    assert_eq!(lab[0].socket, paths::controller(dir.path()));
+}
+
+#[test]
 fn a_host_without_other_clusters_knows_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let own = resolve("all", dir.path(), || None).unwrap();

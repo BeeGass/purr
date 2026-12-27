@@ -7,6 +7,7 @@ configuration file. More machines need a `slurm.conf` and a shared key.
 - [One machine](#one-machine)
 - [Replacing Slurm](#replacing-slurm), and [going back](#going-back)
 - [Several machines](#several-machines)
+- [A laptop](#a-laptop)
 - [Several clusters](#several-clusters)
 - [Windows](#windows)
 - [Upgrades](#upgrades)
@@ -133,6 +134,50 @@ connect to the controller, and those where `srun` is used connect to the nodes. 
 port range. Everything between hosts is encrypted.
 
 User and group ids have to be the same on all hosts, as with Slurm.
+
+## A laptop
+
+A laptop, or any host that belongs to no cluster, can use a cluster elsewhere with one small file.
+Your jobs run there as the user who has your name there, with that user's rights. A Mac is only a
+client: it submits and watches jobs, and they run on Linux.
+
+**Only give a peer key to a trusted host.** Anyone who can read it can act as any ordinary
+user on the cluster. For individual access, use an account on a cluster login node.
+
+1. **One key** for the two: `purr keygen ~/.config/purr/lab.key`, and a copy of it for the cluster,
+   say as `/etc/purr/peers/laptop.key`, owned by root and with mode 0600.
+
+2. **Two files.** On the laptop `~/.config/purr/purr.conf`, where `lab` is the `ClusterName` of the
+   cluster and a relative `KeyFile` lies beside this file:
+
+   ```
+   PeerCluster=lab Controller=lab.example.org KeyFile=lab.key
+   ```
+
+   On the cluster, in its `purr.conf`, a line without `Controller`:
+
+   ```
+   PeerCluster=laptop KeyFile=/etc/purr/peers/laptop.key
+   ```
+
+   Then restart the daemons of the cluster; they read keys only when they start. Jobs go on
+   meanwhile.
+
+3. **Start it:** `purr login &`, or on a Mac with Homebrew `brew services start beegass/purr/purr`.
+   Make the commands of Slurm with `purr links DIRECTORY`, and put that directory into your `PATH`.
+
+The laptop has to reach the controller's port (6817), not the nodes. Commands mean the first cluster
+of the file that has a `Controller`; further ones are reached with `-M`. Keep in mind:
+
+- A job starts in the directory of the same name on the cluster. Where there is none, say which with
+  `--chdir`: the job would start in `/tmp`, and a batch job may fail because its output file cannot
+  be made.
+- A job gets the environment of your shell, as with Slurm. From a Mac that includes a `HOME` that
+  means nothing there, so give your own with `--export=ALL,HOME=/home/you`.
+- From a Mac the limits of your shell (`ulimit`) are not passed on unless `--propagate` asks for it.
+- You are who you are on the cluster, also if you have another number there: `squeue --me` and `sacct`
+  show your jobs. To ask for those of somebody whom your laptop does not know, give their number
+  there: `squeue -u 1234`.
 
 ## Several clusters
 

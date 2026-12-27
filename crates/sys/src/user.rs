@@ -113,25 +113,46 @@ pub fn groups_of(user: &User) -> Vec<u32> {
     loop {
         let room = groups.len();
         let mut count = room as libc::c_int;
-        // SAFETY: `name` is NUL-terminated and `groups` has room for `count` entries.
+        // SAFETY: `name` is NUL-terminated and `groups` has room for `count` entries, which
+        // on macOS are signed but no different.
         let rc = unsafe {
-            libc::getgrouplist(name.as_ptr(), user.gid, groups.as_mut_ptr(), &raw mut count)
+            libc::getgrouplist(
+                name.as_ptr(),
+                user.gid as _,
+                groups.as_mut_ptr().cast(),
+                &raw mut count,
+            )
         };
         let count = usize::try_from(count).unwrap_or(0);
         if rc >= 0 {
             groups.truncate(count);
             return groups;
         }
-        // Not enough room; `count` says how much is needed.
-        if count <= room {
+        // Not enough room. `count` says how much is needed, though not on every system.
+        let want = if count > room { count } else { room * 2 };
+        if want > 1 << 16 {
             return vec![user.gid];
         }
-        groups.resize(count, 0);
+        groups.resize(want, 0);
     }
+}
+
+/// The user and group of the process at the other end of a unix socket, as of the moment it
+/// connected.
+#[cfg(target_os = "macos")]
+pub fn peer_ids(socket: BorrowedFd<'_>) -> io::Result<(u32, u32)> {
+    let (mut uid, mut gid) = (0, 0);
+    // SAFETY: both pointers are valid for writing.
+    let rc = unsafe { libc::getpeereid(socket.as_raw_fd(), &raw mut uid, &raw mut gid) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((uid, gid))
 }
 
 /// Supplementary groups of the process at the other end of a unix socket, as of the moment
 /// it connected.
+#[cfg(target_os = "linux")]
 pub fn peer_groups(socket: BorrowedFd<'_>) -> io::Result<Vec<u32>> {
     let mut groups: Vec<libc::gid_t> = vec![0; 64];
     loop {
@@ -169,7 +190,9 @@ mod tests {
     #[test]
     fn root_is_found_both_ways() {
         let root = by_uid(0).expect("every system has root");
-        assert_eq!(by_name(&root.name), Some(root));
+        // The shell may differ: macOS has root twice.
+        let again = by_name(&root.name).map(|user| (user.name, user.uid, user.gid));
+        assert_eq!(again, Some((root.name, 0, root.gid)));
         assert_eq!(by_name("no-such-user-here"), None);
         assert_eq!(group_id(&group_name(0).unwrap()), Some(0));
     }
@@ -180,6 +203,16 @@ mod tests {
         assert!(groups_of(&root).contains(&root.gid));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_own_user_is_seen_through_a_socket() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let gid = rustix::process::getegid().as_raw();
+        assert_eq!(peer_ids(a.as_fd()).unwrap(), (uid, gid));
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn own_groups_are_seen_through_a_socket() {
         let (a, _b) = UnixStream::pair().unwrap();

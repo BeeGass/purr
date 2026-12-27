@@ -1,6 +1,8 @@
 //! A signal sent to a process the moment it was started reaches its program.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// Only what runs jobs starts processes this way.
+#![cfg(target_os = "linux")]
 
 use std::ffi::CString;
 use std::io::Read;

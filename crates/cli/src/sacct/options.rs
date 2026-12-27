@@ -4,6 +4,7 @@ use purr_conf::grammar;
 use purr_core::job::{Job, JobState, StepId};
 use purr_core::msg::JobSel;
 use purr_core::time::{Span, Time};
+use purr_core::view::ME;
 use purr_sys::localtime::{self, Local};
 
 use super::OPTIONS;
@@ -135,16 +136,16 @@ fn midnight(now: Time) -> Time {
 }
 
 fn users(args: &Args, jobs: bool) -> Result<Option<Vec<u32>>, Stop> {
-    let me = rustix::process::getuid().as_raw();
     let Some(names) = args.get("uid").or_else(|| args.get("user")) else {
-        let everyone = args.has("allusers") || me == 0 || jobs || args.has("nodelist");
-        return Ok((!everyone).then(|| vec![me]));
+        let root = rustix::process::getuid().is_root();
+        let everyone = args.has("allusers") || root || jobs || args.has("nodelist");
+        return Ok((!everyone).then(|| vec![ME]));
     };
     if items(Some(names)).any(|n| n == "-1") {
         return Ok(None);
     }
     let uid =
-        |name: &str| args::uid(name).ok_or_else(|| fail(format_args!("Invalid user id: {name}")));
+        |name: &str| args::whose(name).ok_or_else(|| fail(format_args!("Invalid user id: {name}")));
     items(Some(names))
         .map(uid)
         .collect::<Result<_, _>>()
@@ -377,7 +378,7 @@ pub(super) fn selected(job: &Job, facts: &Facts<'_>, options: &Options) -> bool 
         && options
             .uids
             .as_ref()
-            .is_none_or(|u| u.contains(&spec.cred.uid))
+            .is_none_or(|u| facts.view.asked_for(u, spec.cred.uid))
         && (options.gids.is_empty() || options.gids.contains(&spec.cred.gid))
         && same(&options.names, &spec.name)
         && same(

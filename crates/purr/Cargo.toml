@@ -12,12 +12,15 @@ publish.workspace = true
 purr-cli.workspace = true
 purr-conf.workspace = true
 purr-core.workspace = true
-purr-ctld.workspace = true
 purr-net.workspace = true
-purr-node.workspace = true
 purr-sim.workspace = true
 purr-sys.workspace = true
 rustix.workspace = true
+
+# The daemons of a cluster run jobs, which takes Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+purr-ctld.workspace = true
+purr-node.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

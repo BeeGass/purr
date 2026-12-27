@@ -226,7 +226,7 @@ impl Line<'_> {
             "TimelimitRaw" if job.limit.is_unlimited() => "UNLIMITED".to_owned(),
             "TimelimitRaw" => (job.limit.secs() / 60).to_string(),
             "UID" => spec.cred.uid.to_string(),
-            "User" => facts.people.user(spec.cred.uid).to_string(),
+            "User" => facts.user(spec.cred.uid).to_string(),
             "WCKeyID" => "0".to_owned(),
             "WorkDir" => spec.cwd.clone(),
             _ => String::new(),

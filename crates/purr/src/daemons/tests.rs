@@ -5,8 +5,10 @@
 
 use std::os::unix::fs::PermissionsExt;
 
-use purr_conf::PeerCluster;
+use purr_conf::{DaemonConfig, PeerCluster};
 
+#[cfg(target_os = "linux")]
+use super::roles::load_for;
 use super::*;
 
 /// A key file in `dir` that only its owner may read.
@@ -25,6 +27,8 @@ fn peer(name: &str, key_file: PathBuf) -> PeerCluster {
     }
 }
 
+// Only daemons that run jobs read a site's file for themselves.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_trial_leaves_the_site_alone() {
     let dir = tempfile::tempdir().unwrap();

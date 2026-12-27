@@ -40,6 +40,10 @@ pub enum Query {
     Scopes(ScopeFilter),
 }
 
+/// In a question: whoever asks, who may have another number where they are than in the cluster
+/// that is asked. No user has this one.
+pub const ME: u32 = u32::MAX;
+
 /// Which jobs to return. Empty lists do not restrict anything.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobFilter {
@@ -154,6 +158,18 @@ pub struct JobsView {
     pub throttles: Vec<(JobId, u32)>,
     /// Ids that were asked for and do not exist.
     pub missing: Vec<JobSel>,
+    /// Whoever asked, as this cluster knows them.
+    pub me: u32,
+    /// Login names of the users of these jobs, for one who asks from another cluster, where
+    /// their numbers may mean others.
+    pub users: Vec<(u32, String)>,
+}
+
+impl JobsView {
+    /// True if this user is among those that were asked for, of whom one may be [`ME`].
+    pub fn asked_for(&self, uids: &[u32], uid: u32) -> bool {
+        uids.contains(&uid) || uid == self.me && uids.contains(&ME)
+    }
 }
 
 /// One node.

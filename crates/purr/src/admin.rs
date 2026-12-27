@@ -7,13 +7,25 @@ use std::path::Path;
 
 use purr_net::tunnel::Key;
 
-use crate::node;
 use crate::{daemons, say};
+#[cfg(target_os = "linux")]
+use purr_node as node;
 
-/// The names a command can be called by. `slurmd` is there for `slurmd -C` and `-G`.
-const LINKS: [&str; 11] = [
-    "purr", "sacct", "salloc", "sbatch", "scancel", "scontrol", "sdiag", "sinfo", "slurmd",
-    "squeue", "srun",
+/// The names a command can be called by.
+const LINKS: &[&str] = &[
+    "purr",
+    "sacct",
+    "salloc",
+    "sbatch",
+    "scancel",
+    "scontrol",
+    "sdiag",
+    "sinfo",
+    // For `slurmd -C` and `-G`, which say what a machine that runs jobs has.
+    #[cfg(target_os = "linux")]
+    "slurmd",
+    "squeue",
+    "srun",
 ];
 
 /// Creates links to this binary in `dir`, one for each command. Files that are not links are
@@ -58,15 +70,18 @@ pub(crate) fn links(args: &[String]) -> Result<(), String> {
 
 pub(crate) const CHECK_HELP: &str = "\
 usage: purr check [--config FILE]
-Reads slurm.conf and the files beside it, and says which settings purr does not honour and what
-that means. Without FILE it takes that of $SLURM_CONF, or /etc/slurm/slurm.conf. Ends with 1 if one
-of them was to keep jobs or the machine from harm.
+Reads slurm.conf and the files beside it, or a purr.conf that stands alone, and says which
+settings purr does not honour and what that means. Without FILE it takes that of $SLURM_CONF, or
+/etc/slurm/slurm.conf, and on a Mac also the purr.conf that `purr login` would take. Ends with 1
+if one of them was to keep jobs or the machine from harm.
 ";
 
 /// Says what of the configuration is not honoured. Fails if jobs could do, or the machine be
 /// exposed to, something the configuration was meant to prevent.
 pub(crate) fn check(args: &[String]) -> i32 {
     let path = match args {
+        // A Mac has no cluster of its own that would do instead.
+        [] if cfg!(target_os = "macos") => purr_conf::find_for_login(),
         [] => purr_conf::find(),
         [option, path] if option == "--config" => Some(path.into()),
         [path] => Some(path.strip_prefix("--config=").unwrap_or(path).into()),
@@ -89,14 +104,26 @@ pub(crate) fn check(args: &[String]) -> i32 {
     }
     let severe = loaded.notices.iter().filter(|n| n.severe).count();
     let cluster = &loaded.cluster;
-    let _ = writeln!(
-        text,
-        "cluster {}: {} node(s), {} partition(s), {} notice(s), {severe} severe",
-        cluster.name,
-        cluster.nodes.len(),
-        cluster.partitions.len(),
-        loaded.notices.len(),
-    );
+    let notices = loaded.notices.len();
+    if cluster.nodes.is_empty() {
+        let peers = loaded.daemon.peers.iter().map(|peer| {
+            let controller = peer.controller.as_deref();
+            format!("{} ({})", peer.name, controller.unwrap_or("no Controller"))
+        });
+        let peers = peers.collect::<Vec<_>>().join(", ");
+        let _ = writeln!(
+            text,
+            "no cluster of its own, others to use: {peers}; {notices} notice(s), {severe} severe"
+        );
+    } else {
+        let _ = writeln!(
+            text,
+            "cluster {}: {} node(s), {} partition(s), {notices} notice(s), {severe} severe",
+            cluster.name,
+            cluster.nodes.len(),
+            cluster.partitions.len(),
+        );
+    }
     say(&text);
     i32::from(severe > 0)
 }
@@ -133,12 +160,14 @@ pub(crate) fn keygen(args: &[String]) -> Result<(), String> {
     write().map_err(|e| format!("{file}: {e}"))
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) const HARDWARE_HELP: &str = "\
 usage: purr hardware [-C | -G]
 Prints what this machine is, as a line for slurm.conf, or with -G its GPUs.
 ";
 
 /// `slurmd -C` prints the node's line for `slurm.conf`, `-G` its GPUs.
+#[cfg(target_os = "linux")]
 pub(crate) fn hardware(args: &[String]) -> i32 {
     let hw = node::hardware::detect();
     let gpus = node::hardware::gpus();

@@ -194,7 +194,7 @@ pub(super) fn job_value<'a>(name: &str, row: &Row<'a>, look: &Look<'a>) -> (Cow<
         "StartTime" => look.stamp(facts.start(job)),
         "StateCompact" => facts::state(job).1.into(),
         "State" => facts::state(job).0.into(),
-        "UserName" => facts.people.user(spec.cred.uid).to_string().into(),
+        "UserName" => facts.user(spec.cred.uid).to_string().into(),
         "UserId" => spec.cred.uid.to_string().into(),
         "SubmitTime" => look.stamp(Some(job.submit)),
         "Nice" => spec.nice.to_string().into(),

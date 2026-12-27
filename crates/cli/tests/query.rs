@@ -24,7 +24,7 @@ use purr_core::news::NewsView;
 use purr_core::sched::Explanation;
 use purr_core::spec::{Cred, JobKind, JobSpec};
 use purr_core::time::{Span, Time};
-use purr_core::view::{Answer, ClusterView, JobFilter, JobsView, Names, NodeView, Query};
+use purr_core::view::{Answer, ClusterView, JobFilter, JobsView, ME, Names, NodeView, Query};
 use purr_net::{ClientMsg, Conn, Hello, ServerMsg};
 
 type Test = (&'static str, fn());
@@ -190,10 +190,15 @@ impl Fake {
     }
 
     fn view(&self, filter: &JobFilter) -> JobsView {
+        let me = rustix::process::getuid().as_raw();
+        let mut uids = filter.uids.clone();
+        for uid in uids.iter_mut().filter(|uid| **uid == ME) {
+            *uid = me;
+        }
         let wanted = |job: &&Job| {
             (filter.jobs.is_empty() || filter.jobs.iter().any(|s| s.job == job.id))
                 && (filter.names.is_empty() || filter.names.contains(&job.spec.name))
-                && (filter.uids.is_empty() || filter.uids.contains(&job.spec.cred.uid))
+                && (uids.is_empty() || uids.contains(&job.spec.cred.uid))
                 && (filter.states.is_empty() || filter.states.contains(&job.state))
         };
         let missing = filter.jobs.iter();
@@ -215,6 +220,8 @@ impl Fake {
                 .filter(|s| self.matching(s).next().is_none())
                 .cloned()
                 .collect(),
+            me,
+            users: Vec::new(),
         }
     }
 

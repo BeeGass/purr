@@ -34,6 +34,20 @@ const USER_FRAME: usize = 16 << 20;
 /// Most that is kept of what such a peer has sent and nobody has taken.
 const USER_HELD: usize = 2 * USER_FRAME;
 
+/// Descriptors that are received are not for what this process starts. Linux sees to that as
+/// they come in; macOS has to be told right after.
+#[cfg(target_os = "linux")]
+const ARRIVING: RecvFlags = RecvFlags::CMSG_CLOEXEC;
+#[cfg(target_os = "macos")]
+const ARRIVING: RecvFlags = RecvFlags::empty();
+
+/// Sending to a side that has gone is an error and never a signal. Linux is told with every
+/// call; on macOS the standard library has the process ignore `SIGPIPE` from its start.
+#[cfg(target_os = "linux")]
+pub(crate) const NO_SIGNAL: SendFlags = SendFlags::NOSIGNAL;
+#[cfg(target_os = "macos")]
+pub(crate) const NO_SIGNAL: SendFlags = SendFlags::empty();
+
 /// Reads what is there into `inbox`. Returns false at the end of the stream.
 fn receive(
     stream: &UnixStream,
@@ -46,7 +60,7 @@ fn receive(
     let mut control = RecvAncillaryBuffer::new(&mut space);
     let got = loop {
         let mut iov = [IoSliceMut::new(inbox.space(want))];
-        let flags = flags | RecvFlags::CMSG_CLOEXEC;
+        let flags = flags | ARRIVING;
         let result = recvmsg(stream, &mut iov, &mut control, flags);
         inbox.filled(result.as_ref().map_or(0, |m| m.bytes));
         match result {
@@ -59,6 +73,11 @@ fn receive(
         if let RecvAncillaryMessage::ScmRights(rights) = msg {
             fds.extend(rights);
         }
+    }
+    // Saying it twice does no harm.
+    #[cfg(target_os = "macos")]
+    for fd in &*fds {
+        rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?;
     }
     Ok(got > 0)
 }
@@ -76,7 +95,7 @@ fn transmit(
         return Err(Errno::TOOBIG);
     }
     loop {
-        let flags = flags | SendFlags::NOSIGNAL;
+        let flags = flags | NO_SIGNAL;
         match sendmsg(stream, &[IoSlice::new(bytes)], &mut control, flags) {
             Err(Errno::INTR) => {}
             result => return result,
@@ -111,6 +130,7 @@ pub(crate) fn vouch_frame(vouch: &Vouch) -> Vec<u8> {
 }
 
 /// Identity of the process that opened the other end.
+#[cfg(target_os = "linux")]
 fn peer_cred(stream: &UnixStream) -> io::Result<Cred> {
     let c = rustix::net::sockopt::socket_peercred(stream)?;
     Ok(Cred {
@@ -118,6 +138,16 @@ fn peer_cred(stream: &UnixStream) -> io::Result<Cred> {
         gid: c.gid.as_raw(),
         groups: purr_sys::user::peer_groups(stream.as_fd())?,
     })
+}
+
+/// Identity of whoever opened the other end. macOS tells the user and their group; the other
+/// groups they are in are those that the group database has for them.
+#[cfg(target_os = "macos")]
+fn peer_cred(stream: &UnixStream) -> io::Result<Cred> {
+    let (uid, gid) = purr_sys::user::peer_ids(stream.as_fd())?;
+    let user = purr_sys::user::by_uid(uid);
+    let groups = user.map_or_else(|| vec![gid], |user| purr_sys::user::groups_of(&user));
+    Ok(Cred { uid, gid, groups })
 }
 
 /// The blocking end of a connection.
@@ -451,6 +481,7 @@ impl AsFd for Endpoint {
 /// so that a socket for one user is never open to others and needs no change after: the gate's
 /// directory may be written to from inside a container, where a change that follows the path
 /// could be turned on any file of the user.
+#[cfg(target_os = "linux")]
 fn listen_at(path: &Path, mode: u32) -> io::Result<UnixListener> {
     use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
     let socket = rustix::net::socket_with(
@@ -463,6 +494,23 @@ fn listen_at(path: &Path, mode: u32) -> io::Result<UnixListener> {
     rustix::fs::fchmod(&socket, rustix::fs::Mode::from_raw_mode(mode))?;
     rustix::net::bind(&socket, &SocketAddrUnix::new(path)?)?;
     // As many as the kernel allows, which the standard library asks for too.
+    rustix::net::listen(&socket, -1)?;
+    Ok(UnixListener::from(socket))
+}
+
+/// The same on macOS, which makes no socket closed to children in one step and gives a socket
+/// no rights before it has a file. Nobody can connect before it listens, and by then the file
+/// has its mode, set without following a link that somebody may have put in its place.
+#[cfg(target_os = "macos")]
+fn listen_at(path: &Path, mode: u32) -> io::Result<UnixListener> {
+    use rustix::fs::{AtFlags, CWD, Mode, chmodat};
+    use rustix::io::{FdFlags, fcntl_setfd};
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
+    let socket = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+    fcntl_setfd(&socket, FdFlags::CLOEXEC)?;
+    rustix::net::bind(&socket, &SocketAddrUnix::new(path)?)?;
+    let mode = Mode::from_raw_mode(mode as _);
+    chmodat(CWD, path, mode, AtFlags::SYMLINK_NOFOLLOW)?;
     rustix::net::listen(&socket, -1)?;
     Ok(UnixListener::from(socket))
 }

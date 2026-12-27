@@ -36,6 +36,7 @@ use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use purr_core::cluster::ClusterConfig;
 use purr_core::spec::Cred;
 
 use crate::conn::{Conn, Listener, Vouch};
@@ -66,11 +67,7 @@ impl Key {
     /// Draws a new key.
     pub fn generate() -> io::Result<Self> {
         let mut key = [0; 32];
-        let mut have = 0;
-        while have < key.len() {
-            let flags = rustix::rand::GetRandomFlags::empty();
-            have += rustix::rand::getrandom(&mut key[have..], flags)?;
-        }
+        purr_sys::os::random(&mut key)?;
         Ok(Self(key))
     }
 
@@ -316,4 +313,29 @@ impl Drop for Tunnel {
             self.order(Order::Stop);
         }
     }
+}
+
+/// `host:port`, with the brackets that an IPv6 address needs.
+pub fn address(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Where the nodes of a cluster are, as [`Tunnel::nodes`] wants to be told.
+pub fn node_addresses(cluster: &ClusterConfig) -> BTreeMap<String, String> {
+    let nodes = cluster.nodes.iter();
+    nodes
+        .map(|n| (n.name.clone(), address(&n.addr, n.port)))
+        .collect()
+}
+
+/// How long another host may say nothing until it is taken to be gone. `SlurmdTimeout` begins
+/// after that for a node that was cut off, so it is small beside that, but not less than a
+/// network may need to recover.
+pub fn silence(cluster: &ClusterConfig) -> Duration {
+    let part = u64::try_from(cluster.params.node_timeout.0).unwrap_or(0) / 6;
+    Duration::from_millis(part).clamp(Duration::from_secs(5), Duration::from_secs(50))
 }

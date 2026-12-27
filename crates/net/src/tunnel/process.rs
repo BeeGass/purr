@@ -96,7 +96,36 @@ pub(super) fn pass_on(conn: &mut Conn, order: Order) -> io::Result<()> {
         Order::Retire | Order::Stop | Order::Connected(..) | Order::Admitted(..) => return Ok(()),
     };
     let fds: Vec<_> = fd.iter().map(AsFd::as_fd).collect();
-    conn.send_with(&message, &fds)
+    conn.send_with(&message, &fds)?;
+    // On macOS a descriptor that is closed here while it is on its way can be dead when it
+    // arrives, so the process says when it has it.
+    #[cfg(target_os = "macos")]
+    if !fds.is_empty() {
+        conn.recv::<Arrived>()?
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+    }
+    Ok(())
+}
+
+/// Says that a descriptor has arrived.
+#[cfg(target_os = "macos")]
+#[derive(Serialize, Deserialize)]
+struct Arrived;
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn closing_the_socket_does_not_acknowledge_a_descriptor() {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let peer = std::thread::spawn(move || {
+        let mut conn = Conn::new(theirs);
+        assert!(matches!(conn.recv().unwrap(), Some(Message::Gate)));
+        assert_eq!(conn.take_fds().len(), 1);
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Listener::bind(&dir.path().join("gate"), 0o600).unwrap();
+    let error = pass_on(&mut Conn::new(ours), Order::Gate(gate)).unwrap_err();
+    peer.join().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
 }
 
 /// The order that a message and its descriptor stand for.
@@ -140,6 +169,10 @@ pub fn serve(control: OwnedFd, log: impl Fn(String) + Send + 'static) -> io::Res
         } else {
             None
         };
+        #[cfg(target_os = "macos")]
+        if fd.is_some() && conn.send(&Arrived).is_err() {
+            break;
+        }
         if let Some(order) = unpack(message, fd) {
             tunnel.order(order);
         }

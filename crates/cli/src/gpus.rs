@@ -77,7 +77,7 @@ fn holders(
         let memory = used.and_then(|u| u.memory.iter().find(|m| usize::from(m.device) == at));
         Some(Holder {
             job: text::job_id(job),
-            user: people.user(job.spec.cred.uid),
+            user: people.user_in(jobs, job.spec.cred.uid),
             name: job.spec.name.clone(),
             since: job.start.unwrap_or_default(),
             guest: alloc.guest,

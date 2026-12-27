@@ -200,8 +200,17 @@ fn the_queue_is_in_the_order_of_turns() {
     assert_eq!(last("2"), "(Priority)");
     assert_eq!(last("3"), "(JobHeldUser)");
     assert_eq!(last("5"), "n1");
-    let me = rustix::process::getuid().as_raw();
-    assert_eq!(rows[0].contains(&"USER"), me != 1000);
+    assert!(!rows[0].contains(&"USER"), "they are all one's own");
+
+    view.me = 7;
+    let facts = Facts {
+        view: &view,
+        config: None,
+        people: &people,
+    };
+    let shown = render_queue(&facts);
+    let row = shown.lines().nth(1).unwrap();
+    assert!(row.contains(" alice "), "{shown}");
 }
 
 #[test]

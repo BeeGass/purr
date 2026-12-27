@@ -21,8 +21,10 @@ impl Session<'_> {
         }
     }
 
+    /// Passes a signal that arrived here on to the tasks, under the number it has there.
     pub(super) fn forward(&mut self, signal: Signal) {
-        self.send(&ToStep::Signal(signal.as_raw()));
+        let number = purr_sys::signal::to_linux(signal.as_raw());
+        self.send(&ToStep::Signal(number));
     }
 
     pub(super) fn hear_signals(&mut self) -> Result<(), Halt> {

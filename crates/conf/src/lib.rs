@@ -4,7 +4,8 @@
 //! purr's own `purr.conf`. A file that cannot be understood is an error. A setting
 //! that is understood but not honoured is never dropped in silence: it becomes a [`Notice`],
 //! marked severe if jobs may do something, or the machine is exposed to something, that the
-//! setting was there to prevent.
+//! setting was there to prevent. A host that belongs to no cluster has only a `purr.conf`,
+//! which [`load_peers`] reads.
 
 pub mod grammar;
 
@@ -17,14 +18,15 @@ mod syntax;
 #[cfg(test)]
 mod tests;
 
+use std::ffi::OsString;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use purr_core::cluster::{ClusterConfig, DeviceConfig, NodeConfig, PartitionConfig};
 use purr_core::spec::MemReq;
 
 pub use describe::{describe, or_never};
-pub use load::load;
+pub use load::{load, load_peers};
 
 /// What the configuration files say.
 #[derive(Clone, Debug)]
@@ -144,6 +146,35 @@ pub fn find() -> Option<PathBuf> {
     }
     let standard = PathBuf::from("/etc/slurm/slurm.conf");
     standard.exists().then_some(standard)
+}
+
+/// The configuration file of a host that only submits jobs: that of [`find`], or where there
+/// is none, a `purr.conf` of the machine or else of the user.
+pub fn find_for_login() -> Option<PathBuf> {
+    find().or_else(|| {
+        let machine = PathBuf::from("/etc/purr/purr.conf");
+        let config = std::env::var_os("XDG_CONFIG_HOME");
+        let user = user_file(config, std::env::var_os("HOME"));
+        [Some(machine), user]
+            .into_iter()
+            .flatten()
+            .find(|path| path.exists())
+    })
+}
+
+/// The `purr.conf` among the configuration files of a user.
+fn user_file(config: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let absolute = |dir: OsString| Some(PathBuf::from(dir)).filter(|d| d.is_absolute());
+    let config = config.and_then(absolute);
+    let config = config.or_else(|| Some(home.and_then(absolute)?.join(".config")));
+    Some(config?.join("purr/purr.conf"))
+}
+
+/// True if `path` is a `purr.conf` with no `slurm.conf` beside it. Such a file describes no
+/// cluster, only others that this host may use, and is read by [`load_peers`].
+pub fn stands_alone(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "purr.conf")
+        && !path.with_file_name("slurm.conf").exists()
 }
 
 /// A one-node cluster for a machine without any configuration file: one partition, memory

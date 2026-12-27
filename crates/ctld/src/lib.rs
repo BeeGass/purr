@@ -6,7 +6,6 @@
 //! disk. Events and effects of a batch are queued together; the effects are carried out in
 //! order once the store says that the commit is durable.
 
-use std::collections::BTreeMap;
 use std::io;
 use std::net::TcpListener;
 use std::os::unix::net::UnixStream;
@@ -66,31 +65,6 @@ pub struct Options {
     pub node: Option<UnixStream>,
 }
 
-/// `host:port`, with the brackets that an IPv6 address needs.
-pub fn address(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
-/// Where the nodes are, as the gate of a tunnel wants to be told.
-pub fn node_addresses(cluster: &ClusterConfig) -> BTreeMap<String, String> {
-    let nodes = cluster.nodes.iter();
-    nodes
-        .map(|n| (n.name.clone(), address(&n.addr, n.port)))
-        .collect()
-}
-
-/// How long another host may say nothing until it is taken to be gone. `SlurmdTimeout` begins
-/// after that for a node that was cut off, so it is small beside that, but not less than a
-/// network may need to recover.
-pub fn silence(cluster: &ClusterConfig) -> Duration {
-    let part = u64::try_from(cluster.params.node_timeout.0).unwrap_or(0) / 6;
-    Duration::from_millis(part).clamp(Duration::from_secs(5), Duration::from_secs(50))
-}
-
 /// Runs the controller until `stop` is woken, or a client with the right asks it to stop.
 ///
 /// `load` reads the configuration, at the start and again for every reconfiguration. A
@@ -107,22 +81,4 @@ pub fn run(
     signals: Option<Waker>,
 ) -> io::Result<()> {
     server::Server::new(Box::new(load), options, stop, signals)?.run()
-}
-
-/// Tells systemd how the process is doing, if it asked to be told: `READY=1`, `STOPPING=1`.
-pub fn sd_notify(state: &str) {
-    use std::os::linux::net::SocketAddrExt;
-    use std::os::unix::net::{SocketAddr, UnixDatagram};
-    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else {
-        return;
-    };
-    let send = || {
-        let address = match path.as_encoded_bytes().strip_prefix(b"@") {
-            Some(name) => SocketAddr::from_abstract_name(name)?,
-            None => SocketAddr::from_pathname(&path)?,
-        };
-        UnixDatagram::unbound()?.send_to_addr(state.as_bytes(), &address)
-    };
-    // There is no one to tell if this fails.
-    let _ = send();
 }

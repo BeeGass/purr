@@ -27,6 +27,16 @@ fn messages_and_descriptors_arrive_together() {
 }
 
 #[test]
+fn the_last_message_can_be_taken_after_the_sender_closes() {
+    let (a, b) = UnixStream::pair().unwrap();
+    let mut end = Endpoint::new(b).unwrap();
+    Conn::new(a).send(&"last").unwrap();
+    assert!(!end.fill().unwrap());
+    assert_eq!(end.take::<String>().unwrap().as_deref(), Some("last"));
+    assert_eq!(end.take::<String>().unwrap(), None);
+}
+
+#[test]
 fn a_large_message_survives_a_slow_reader() {
     let (a, b) = UnixStream::pair().unwrap();
     let mut end = Endpoint::new(a).unwrap();
@@ -48,6 +58,9 @@ fn a_bounded_fill_leaves_the_rest_for_later() {
     for _ in 0..10_000 {
         encode(&"x".repeat(100), &mut frames);
     }
+    // Not every system lets a socket hold as much as one call takes.
+    rustix::net::sockopt::set_socket_send_buffer_size(&a, 4 * CHUNK).unwrap();
+    rustix::net::sockopt::set_socket_recv_buffer_size(&b, 4 * CHUNK).unwrap();
     a.set_nonblocking(true).unwrap();
     let mut sent = 0;
     while let Ok(n) = a.write(&frames[sent..]) {

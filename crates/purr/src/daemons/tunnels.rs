@@ -2,7 +2,6 @@
 //! tunnel processes.
 
 use std::io;
-use std::net::TcpListener;
 use std::os::fd::AsFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -11,14 +10,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use purr_conf::{DaemonConfig, Loaded, PeerCluster};
-use purr_net::tunnel::{Key, Tunnel};
+use purr_net::tunnel::{Key, Tunnel, address, node_addresses, silence};
 use purr_net::{Listener, paths};
 
-use super::{Roles, controller_is_here, load};
+use super::load;
 
 /// Retries what fails because an address is still taken: the tunnel process of the daemon
 /// before this one lets go of its sockets a moment after that daemon is gone.
-fn once_free<T>(mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+pub(super) fn once_free<T>(mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let until = Instant::now() + Duration::from_secs(5);
     loop {
         match open() {
@@ -28,11 +27,6 @@ fn once_free<T>(mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
             opened => return opened,
         }
     }
-}
-
-fn listen(port: u16) -> Result<TcpListener, String> {
-    let any = || TcpListener::bind(("::", port)).or_else(|_| TcpListener::bind(("0.0.0.0", port)));
-    once_free(any).map_err(|e| format!("cannot listen on port {port}: {e}"))
 }
 
 fn door(path: &Path) -> Result<Listener, String> {
@@ -95,7 +89,7 @@ pub(super) fn tunnel(keys: &Keys, loaded: &Loaded, run_dir: &Path) -> Result<Arc
         std::process::exit(1);
     };
     let tunnel = Arc::new(Tunnel::spawn(program, &keys.own, ended).map_err(failed)?);
-    tunnel.silence(purr_ctld::silence(&loaded.cluster));
+    tunnel.silence(silence(&loaded.cluster));
     // Never dropped: the process is to end after this one, and only an earlier end is news.
     std::mem::forget(Arc::clone(&tunnel));
     Ok(tunnel)
@@ -110,7 +104,7 @@ pub(crate) fn carry() -> Result<(), String> {
 }
 
 /// Opens a way to every other cluster that has a controller.
-fn ways_to_peers(
+pub(super) fn ways_to_peers(
     tunnel: &Tunnel,
     keys: &Keys,
     daemon: &DaemonConfig,
@@ -126,7 +120,8 @@ fn ways_to_peers(
 }
 
 /// The ways out of a host without a controller: to the controller, to the other clusters and
-/// to the daemons of the other nodes.
+/// to the daemons of the other nodes. A host that belongs to no cluster has those to others
+/// only.
 pub(super) fn ways_out(
     tunnel: &Tunnel,
     keys: &Keys,
@@ -135,21 +130,28 @@ pub(super) fn ways_out(
 ) -> Result<(), String> {
     let daemon = &loaded.daemon;
     ways_to_peers(tunnel, keys, daemon, run_dir)?;
-    let address = daemon
+    if loaded.cluster.nodes.is_empty() {
+        // Whoever names no cluster means the first that can be reached.
+        let first = daemon.peers.iter().find(|p| p.controller.is_some());
+        let first = first.ok_or("there is no cluster to use")?;
+        let led = paths::lead_to(run_dir, &first.name);
+        return led.map_err(|e| format!("{}: {e}", paths::controller(run_dir).display()));
+    }
+    let host = daemon
         .controller_addr
         .as_ref()
         .unwrap_or(&daemon.controller_host);
     tunnel.enter(
         door(&paths::controller(run_dir))?,
-        purr_ctld::address(address, daemon.controller_port),
+        address(host, daemon.controller_port),
     );
     open_gate(tunnel, loaded, run_dir)
 }
 
 /// Opens the way to the daemons of other nodes. The gate is told where they are before it
 /// takes anybody, who would be turned away otherwise.
-fn open_gate(tunnel: &Tunnel, loaded: &Loaded, run_dir: &Path) -> Result<(), String> {
-    tunnel.nodes(purr_ctld::node_addresses(&loaded.cluster));
+pub(super) fn open_gate(tunnel: &Tunnel, loaded: &Loaded, run_dir: &Path) -> Result<(), String> {
+    tunnel.nodes(node_addresses(&loaded.cluster));
     tunnel.gate(door(&paths::gate(run_dir))?);
     Ok(())
 }
@@ -194,60 +196,10 @@ pub(super) fn read_again(config: Option<&Path>, gate: Option<&Tunnel>, trust: &T
                 eprintln!("purr: warning: {why}");
             }
             if let Some(tunnel) = gate {
-                tunnel.nodes(purr_ctld::node_addresses(&loaded.cluster));
-                tunnel.silence(purr_ctld::silence(&loaded.cluster));
+                tunnel.nodes(node_addresses(&loaded.cluster));
+                tunnel.silence(silence(&loaded.cluster));
             }
         }
         Err(e) => eprintln!("purr: error: the configuration was not changed: {e}"),
     }
-}
-
-/// A port on which other hosts reach a daemon, and the tunnel that carries them there.
-type Exit = (Arc<Tunnel>, TcpListener);
-
-/// What the controller and the main thread need of the tunnels of a daemon.
-#[derive(Default)]
-pub(super) struct Ways {
-    /// The controller's way in, opened once its socket is there.
-    pub(super) controller: Option<Exit>,
-    /// The tunnel whose gate has to be told where the nodes are when that changes. The
-    /// controller looks after its own.
-    pub(super) gate: Option<Arc<Tunnel>>,
-}
-
-/// Starts the tunnels of a daemon in a cluster with a key. The controller and the node daemon
-/// each have one, with the same key, because only the controller's lets guests in. The node
-/// daemon must be listening already.
-pub(super) fn tunnels(
-    roles: Roles,
-    keys: &Keys,
-    loaded: &Loaded,
-    name: &str,
-    run_dir: &Path,
-) -> Result<Ways, String> {
-    let (daemon, nodes) = (&loaded.daemon, &loaded.cluster.nodes);
-    let mut ways = Ways::default();
-    if roles != Roles::Node {
-        let tunnel = tunnel(keys, loaded, run_dir)?;
-        ways_to_peers(&tunnel, keys, daemon, run_dir)?;
-        // Whoever has one of their keys comes in as a guest.
-        tunnel.guests(keys.peers.clone());
-        open_gate(&tunnel, loaded, run_dir)?;
-        ways.controller = Some((tunnel, listen(daemon.controller_port)?));
-    }
-    if roles != Roles::Controller {
-        let node = nodes.iter().find(|n| n.name == name).ok_or_else(|| {
-            format!(
-                "node {name} is not in the configuration; a host that only submits jobs runs \
-                 `purr login` instead"
-            )
-        })?;
-        let tunnel = tunnel(keys, loaded, run_dir)?;
-        if roles == Roles::Node && !controller_is_here(daemon, name, nodes) {
-            ways_out(&tunnel, keys, loaded, run_dir)?;
-            ways.gate = Some(Arc::clone(&tunnel));
-        }
-        tunnel.exit(listen(node.port)?, paths::node(run_dir));
-    }
-    Ok(ways)
 }

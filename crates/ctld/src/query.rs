@@ -1,7 +1,7 @@
 //! Answers to questions about the state. Nothing here changes anything, so the large ones are
 //! worked out on another thread from a snapshot.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use purr_core::ids::{JobId, NodeIdx};
@@ -75,6 +75,16 @@ fn in_scope(job: &Job, scope: Option<&str>) -> bool {
     })
 }
 
+/// The names of the users of these jobs, if they are for somebody whose host may not know them.
+fn users<'a>(jobs: impl Iterator<Item = &'a Arc<Job>>, viewer: &Viewer) -> Vec<(u32, String)> {
+    if !viewer.guest {
+        return Vec::new();
+    }
+    let uids: BTreeSet<u32> = jobs.map(|job| job.spec.cred.uid).collect();
+    let name = |uid| Some((uid, purr_sys::user::by_uid(uid)?.name));
+    uids.into_iter().filter_map(name).collect()
+}
+
 /// The jobs of a table that selectors name, without looking at all the others.
 pub(crate) fn pick(st: &State, selectors: &[JobSel]) -> Vec<Arc<Job>> {
     let mut picked = BTreeMap::new();
@@ -146,9 +156,11 @@ pub(crate) fn jobs<'a>(
         names: cx.layout.names,
         threads: cx.layout.threads,
         missing: missing.map(|(sel, _)| sel.clone()).collect(),
+        users: users(jobs.iter(), viewer),
         jobs,
         planned,
         throttles,
+        me: viewer.uid,
     }
 }
 
@@ -195,6 +207,8 @@ pub(crate) fn history(
         planned: Vec::new(),
         throttles: Vec::new(),
         missing: Vec::new(),
+        me: viewer.uid,
+        users: users(all.values(), viewer),
     }
 }
 

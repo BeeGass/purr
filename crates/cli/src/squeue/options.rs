@@ -6,6 +6,7 @@ use purr_conf::grammar;
 use purr_core::job::{Job, JobState};
 use purr_core::msg::JobSel;
 use purr_core::time::Span;
+use purr_core::view::ME;
 
 use super::OPTIONS;
 use super::columns::{COLUMNS, STEP_COLUMNS};
@@ -85,7 +86,7 @@ pub(super) struct Options {
     pub(super) layout: Layout<Heading>,
     pub(super) jobs: Vec<JobSel>,
     pub(super) uids: Option<Vec<u32>>,
-    pub(super) not_uid: Option<u32>,
+    pub(super) not_me: bool,
     pub(super) states: Option<Vec<Wanted>>,
     pub(super) partitions: Vec<String>,
     pub(super) names: Vec<String>,
@@ -187,12 +188,11 @@ pub(super) fn parse(
         jobs.push(sel?);
     }
 
-    let me = rustix::process::getuid().as_raw();
     let users = opt("user").or_else(|| var("SQUEUE_USERS"));
     let mut uids = users.map(|users| {
         let mut uids = Vec::new();
         for name in items(Some(&users)) {
-            match args::uid(name) {
+            match args::whose(name) {
                 Some(uid) => uids.push(uid),
                 None => warnings.push(format!("squeue: error: Invalid user: {name}\n\n")),
             }
@@ -200,7 +200,7 @@ pub(super) fn parse(
         uids
     });
     if args.has("me") {
-        uids = Some(vec![me]);
+        uids = Some(vec![ME]);
     }
 
     let states = opt("states").or_else(|| var("SQUEUE_STATES"));
@@ -273,7 +273,7 @@ pub(super) fn parse(
         layout,
         jobs,
         uids,
-        not_uid: args.has("notme").then_some(me),
+        not_me: args.has("notme"),
         states,
         partitions: owned(opt("partition").or_else(|| var("SQUEUE_PARTITION"))),
         names: owned(opt("name").or_else(|| var("SQUEUE_NAMES"))),

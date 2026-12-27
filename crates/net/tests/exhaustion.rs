@@ -19,7 +19,7 @@ use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 /// Leaves no descriptor for anyone, until what this returns is dropped.
 fn take_every_descriptor() -> (Vec<File>, Rlimit) {
     let before = getrlimit(Resource::Nofile);
-    let open = std::fs::read_dir("/proc/self/fd").unwrap();
+    let open = std::fs::read_dir("/dev/fd").unwrap();
     let highest: u64 = open
         .filter_map(|e| e.unwrap().file_name().to_str()?.parse().ok())
         .max()

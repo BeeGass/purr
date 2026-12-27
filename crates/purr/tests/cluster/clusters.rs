@@ -91,3 +91,79 @@ fn a_cluster_that_is_away_is_named() {
     assert_eq!((said.code, said.out.lines().count()), (1, 1), "{said:?}");
     assert!(said.err.contains("beta"), "{said:?}");
 }
+
+/// A host that belongs to no cluster, such as a laptop, has a `purr.conf` that names one, and
+/// nothing else.
+#[test]
+fn a_laptop_needs_only_a_purr_conf() {
+    if !can_run() {
+        return;
+    }
+    let laptop = tempfile::tempdir().unwrap();
+    let at = |name: &str| laptop.path().join(name);
+    keygen(&at("lab.key"));
+    let port = free_port();
+    let lab = Plan {
+        name: "lab".into(),
+        own: format!("PeerCluster=laptop KeyFile={}\n", at("lab.key").display()),
+        ..Plan::default()
+    };
+    let mut lab = Cluster::prepared(lab, port).started();
+    let line = format!("PeerCluster=lab Controller=127.0.0.1:{port} KeyFile=lab.key\n");
+    std::fs::write(at("purr.conf"), line).unwrap();
+    // From here on the commands are typed on the laptop.
+    let _login = lab.log_in(&at("purr.conf"), &at("run"));
+    lab.wait("the laptop reaches the cluster", |lab| {
+        lab.run("sinfo", &["-h"]).code == 0
+    });
+
+    let job = lab.sbatch(&[], "echo from the laptop");
+    lab.wait_state(job, &["COMPLETED"]);
+    lab.wait_file(&format!("slurm-{job}.out"), "from the laptop\n");
+    let held = lab.sbatch(&["-H"], "true");
+    let listed = lab.run("squeue", &["-h", "-o", "%i %T"]).ok();
+    assert_eq!(listed, format!("{held} PENDING\n"));
+    lab.run("scancel", &[&held.to_string()]).ok();
+    assert!(lab.sacct(held, "State").starts_with("CANCELLED"));
+
+    let said = lab.run("srun", &["sh", "-c", "echo $SLURM_CLUSTER_NAME; exit 7"]);
+    assert_eq!((said.code, said.out.as_str()), (7, "lab\n"), "{said:?}");
+    // Named or not, it is the one cluster, and listed once.
+    let all = lab.run("squeue", &["-M", "all", "-o", "%i"]).ok();
+    assert_eq!(all, "CLUSTER: lab\nJOBID\n");
+    let said = lab.run("srun", &["-M", "lab", "echo", "by name"]);
+    assert_eq!((said.code, said.out.as_str()), (0, "by name\n"), "{said:?}");
+
+    // What is not on the laptop says nothing about the job.
+    let nowhere = [
+        "-D",
+        "/not/on/the/laptop",
+        "-o",
+        "/dev/null",
+        "--wrap",
+        "true",
+    ];
+    let said = lab.run("sbatch", &nowhere);
+    assert_eq!((said.code, said.err.as_str()), (0, ""), "{said:?}");
+
+    let inside = "srun sh -c 'echo $SLURMD_NODENAME'; echo $SLURM_CLUSTER_NAME";
+    let said = lab.run("salloc", &["sh", "-c", inside]);
+    assert_eq!((said.code, said.out.as_str()), (0, "n0\nlab\n"), "{said:?}");
+
+    let running = lab.sbatch(&[], "sleep 60");
+    lab.wait_state(running, &["RUNNING"]);
+    let id = running.to_string();
+    let said = lab.run("purr", &["shell", &id, "sh", "-c", "echo $SLURM_JOB_ID"]);
+    assert_eq!(said.out, format!("{id}\n"), "{said:?}");
+    lab.run("scancel", &[&id]).ok();
+
+    // A program on the laptop, held to a scope on the cluster.
+    lab.run("purr", &["agent", "start", "bot", "--jobs", "2"])
+        .ok();
+    let mut run = lab.command("purr", &["agent", "run", "--", "echo", "done"]);
+    run.env("PURR_SCOPE", "bot");
+    let said = lab.finish(run, "");
+    assert_eq!((said.code, said.err.as_str()), (0, ""), "{}", said.out);
+    assert!(said.out.contains(r#""scope":"bot""#), "{}", said.out);
+    assert!(said.out.contains(r#""tail":"done\n""#), "{}", said.out);
+}

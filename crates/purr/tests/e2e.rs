@@ -3,6 +3,8 @@
 
 // Helpers of tests fail their test by panicking, as the tests themselves may.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// These start the daemons of a cluster, which run Linux.
+#![cfg(target_os = "linux")]
 
 mod common;
 
@@ -121,4 +123,35 @@ fn a_login_host_runs_jobs_it_has_no_node_for() {
     let output = Site::finished(session, "srun");
     assert_eq!(output.stdout, b"done\n", "{output:?}");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// A file that only names other clusters is for `purr login`. The daemons of a cluster say so,
+/// and it can be checked like any other.
+#[test]
+fn a_file_that_names_only_other_clusters_is_for_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("purr.conf");
+    let line = "PeerCluster=lab Controller=lab.example.org KeyFile=lab.key\n";
+    std::fs::write(&path, line).unwrap();
+    let run_dir = dir.path().join("run");
+    let refused = |role: &str| {
+        let mut daemon = std::process::Command::new(env!("CARGO_BIN_EXE_purr"));
+        daemon.arg(role).arg("--config").arg(&path);
+        let ended = daemon.arg("--run-dir").arg(&run_dir).output().unwrap();
+        let why = String::from_utf8_lossy(&ended.stderr).into_owned();
+        assert_eq!(ended.status.code(), Some(1), "{role}: {why}");
+        why
+    };
+    for role in ["daemon", "ctld", "noded"] {
+        let why = refused(role);
+        assert!(why.contains("runs `purr login`"), "{role}: {why}");
+    }
+    let said = Site::binary(&["check", "--config", &path.display().to_string()]);
+    let usable = "no cluster of its own, others to use: lab (lab.example.org:6817); ";
+    assert_eq!(said, format!("{usable}0 notice(s), 0 severe\n"));
+    // Without a way to any there is nothing to log in to.
+    std::fs::write(&path, "PeerCluster=lab KeyFile=lab.key\n").unwrap();
+    let why = refused("login");
+    assert!(why.contains("there is no cluster to use"), "{why}");
+    assert!(!run_dir.exists(), "nothing was started");
 }

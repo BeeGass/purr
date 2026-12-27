@@ -10,13 +10,20 @@ use std::time::{Duration, Instant};
 pub const RUN_DIR_VAR: &str = "PURR_RUN_DIR";
 
 /// Directory used by a daemon that runs as root.
-pub const SYSTEM_RUN_DIR: &str = "/run/purr";
+pub const SYSTEM_RUN_DIR: &str = if cfg!(target_os = "macos") {
+    "/var/run/purr"
+} else {
+    "/run/purr"
+};
+
+/// The longest path that a unix socket can have.
+pub const SOCKET_PATH: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
 
 /// Directory with the daemon's sockets, for a daemon run by the current user.
 ///
-/// That is `$PURR_RUN_DIR` if set, `/run/purr` for root, and otherwise `purr` in the
-/// user's runtime directory. Nobody else can create any of them, so whoever listens there can
-/// be trusted.
+/// That is `$PURR_RUN_DIR` if set, [`SYSTEM_RUN_DIR`] for root, and otherwise `purr` in the
+/// user's runtime directory, or where macOS has none `.purr/run` in their home. Nobody else can
+/// create any of them, so whoever listens there can be trusted.
 pub fn own_run_dir(is_root: bool) -> PathBuf {
     if let Some(dir) = std::env::var_os(RUN_DIR_VAR).filter(|d| !d.is_empty()) {
         return dir.into();
@@ -25,10 +32,27 @@ pub fn own_run_dir(is_root: bool) -> PathBuf {
         return SYSTEM_RUN_DIR.into();
     }
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty());
-    // The variable is missing in cron jobs and some remote logins, the directory is not.
+    runtime.map_or_else(without_runtime_dir, |dir| PathBuf::from(dir).join("purr"))
+}
+
+/// The variable is missing in cron jobs and some remote logins, the directory is not.
+#[cfg(target_os = "linux")]
+fn without_runtime_dir() -> PathBuf {
     let uid = rustix::process::geteuid().as_raw();
-    let runtime = runtime.map_or_else(|| format!("/run/user/{uid}").into(), PathBuf::from);
-    runtime.join("purr")
+    format!("/run/user/{uid}/purr").into()
+}
+
+/// macOS has no such directory, its `$TMPDIR` is too long for the path of a socket, and `/tmp`
+/// is everybody's: the sockets are in the user's home.
+#[cfg(target_os = "macos")]
+fn without_runtime_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").filter(|d| !d.is_empty());
+    let home = home.map(PathBuf::from).or_else(|| {
+        let uid = rustix::process::geteuid().as_raw();
+        purr_sys::user::by_uid(uid).map(|user| user.home.into())
+    });
+    home.unwrap_or_else(|| "/var/empty".into())
+        .join(".purr/run")
 }
 
 /// How long a system daemon that is being restarted is waited for before it is taken for gone.
@@ -113,6 +137,32 @@ pub fn cluster(run_dir: &Path, name: &str) -> PathBuf {
     run_dir.join("clusters").join(format!("{name}.sock"))
 }
 
+/// Makes the controller's socket lead to the door of another cluster, as on a host that
+/// belongs to none: commands that name no cluster then mean that one.
+///
+/// # Errors
+/// `AddrInUse` if a daemon listens at a socket of its own there.
+pub fn lead_to(run_dir: &Path, name: &str) -> io::Result<()> {
+    let own = controller(run_dir);
+    if !own.is_symlink() && UnixStream::connect(&own).is_ok() {
+        return Err(io::ErrorKind::AddrInUse.into());
+    }
+    // In one step, so that a command finds what was there or this.
+    let new = own.with_extension("new");
+    match std::fs::remove_file(&new) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    std::os::unix::fs::symlink(cluster(Path::new(""), name), &new)?;
+    std::fs::rename(&new, &own)
+}
+
+/// The cluster that the controller's socket leads to, where this host belongs to none.
+pub fn leads_to(run_dir: &Path) -> Option<String> {
+    let door = std::fs::read_link(controller(run_dir)).ok()?;
+    Some(door.file_stem()?.to_str()?.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::net::UnixListener;
@@ -142,6 +192,31 @@ mod tests {
         std::fs::remove_file(controller(system)).unwrap();
         let _theirs = UnixListener::bind(node(system)).unwrap();
         assert!(system_serves(system, own), "a node daemon is enough");
+    }
+
+    #[test]
+    fn a_host_of_no_cluster_leads_to_the_door_of_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        assert_eq!(leads_to(dir), None);
+        left_over(dir);
+        assert_eq!(leads_to(dir), None, "a socket is not a way elsewhere");
+        std::fs::create_dir(dir.join("clusters")).unwrap();
+        let door = UnixListener::bind(cluster(dir, "lab")).unwrap();
+        lead_to(dir, "lab").unwrap();
+        assert_eq!(leads_to(dir).as_deref(), Some("lab"));
+        UnixStream::connect(controller(dir)).unwrap();
+        door.accept().unwrap();
+        lead_to(dir, "west").unwrap();
+        assert_eq!(leads_to(dir).as_deref(), Some("west"));
+    }
+
+    #[test]
+    fn a_daemon_that_listens_is_not_pushed_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let _daemon = UnixListener::bind(controller(dir.path())).unwrap();
+        let e = lead_to(dir.path(), "lab").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse);
     }
 
     #[test]

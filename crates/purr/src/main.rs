@@ -3,6 +3,8 @@
 //! Called through a link named after a Slurm command it is that command; otherwise the first
 //! argument says what to be. Nothing is set up that a command does not need, so that
 //! commands start at once.
+//!
+//! Jobs run on Linux. On macOS there is what a host needs that only submits them.
 
 mod admin;
 mod daemons;
@@ -12,7 +14,6 @@ use std::process::ExitCode;
 
 use purr_cli::agent::answer;
 use purr_cli::plain;
-use purr_node as node;
 
 type Command = fn(Vec<String>) -> i32;
 
@@ -67,6 +68,13 @@ The commands of Slurm
 Each of them explains its options with --help.
 ";
 
+/// What the list of commands does not say about this host.
+const HERE: &str = if cfg!(target_os = "linux") {
+    ""
+} else {
+    "Jobs run on Linux. From here they are submitted and watched, by way of `purr login`.\n"
+};
+
 fn command(name: &str) -> Option<Command> {
     COMMANDS
         .iter()
@@ -107,6 +115,35 @@ fn explained(help: &str, args: &[String], run: impl FnOnce() -> i32) -> i32 {
     run()
 }
 
+/// Runs what only makes sense where jobs run, or returns `None` if it is something else.
+#[cfg(target_os = "linux")]
+fn on_a_node(what: &str, args: &[String]) -> Option<i32> {
+    use daemons::{HELP, Roles};
+    let daemon = |role| explained(HELP, args, || report(daemons::run(role, args)));
+    Some(match what {
+        "daemon" => daemon(Roles::Both),
+        "ctld" => daemon(Roles::Controller),
+        "noded" => daemon(Roles::Node),
+        "hardware" | "slurmd" => explained(admin::HARDWARE_HELP, args, || admin::hardware(args)),
+        // Only daemons start these and `tunnel`, which is why the usage does not name them.
+        "shepherd" => purr_node::shepherd::main(args.to_vec()),
+        "meter" => purr_node::meter::main(args.to_vec()),
+        _ => return None,
+    })
+}
+
+/// Says that it is not possible here, or returns `None` if it is something else.
+#[cfg(target_os = "macos")]
+fn on_a_node(what: &str, _: &[String]) -> Option<i32> {
+    let known = matches!(what, "daemon" | "ctld" | "noded" | "hardware" | "slurmd");
+    known.then(|| {
+        report(Err(format!(
+            "jobs run on Linux, so there is no `{what}` here; the commands that submit and \
+             watch jobs work, by way of `purr login`"
+        )))
+    })
+}
+
 fn main() -> ExitCode {
     let mut argv = std::env::args_os().map(|a| a.to_string_lossy().into_owned());
     let program = argv.next().unwrap_or_default();
@@ -117,26 +154,20 @@ fn main() -> ExitCode {
     let mut args: Vec<String> = argv.collect();
     let status = if let Some(run) = command(&name) {
         launched(&name, run, args)
-    } else if name == "slurmd" {
-        admin::hardware(&args)
     } else {
-        let what = if args.is_empty() {
+        let what = if name == "slurmd" {
+            name
+        } else if args.is_empty() {
             String::new()
         } else {
             args.remove(0)
         };
-        let daemon = |role| explained(daemons::HELP, &args, || report(daemons::run(role, &args)));
-        let hardware = || explained(admin::HARDWARE_HELP, &args, || admin::hardware(&args));
+        if let Some(status) = on_a_node(&what, &args) {
+            return exit_code(status);
+        }
         match what.as_str() {
-            "daemon" => daemon(daemons::Roles::Both),
-            "ctld" => daemon(daemons::Roles::Controller),
-            "noded" => daemon(daemons::Roles::Node),
             "login" => explained(daemons::HELP, &args, || report(daemons::login(&args))),
-            "shepherd" => node::shepherd::main(args),
-            // Only daemons start these two, which is why the usage does not name them.
             "tunnel" => report(daemons::carry()),
-            "meter" => node::meter::main(args),
-            "hardware" | "slurmd" => hardware(),
             "links" => explained(admin::LINKS_HELP, &args, || report(admin::links(&args))),
             "check" => explained(admin::CHECK_HELP, &args, || admin::check(&args)),
             "keygen" => explained(admin::KEYGEN_HELP, &args, || report(admin::keygen(&args))),
@@ -168,6 +199,7 @@ fn main() -> ExitCode {
             }
             "help" | "--help" | "-h" => {
                 say(USAGE);
+                say(HERE);
                 0
             }
             "" => {
@@ -184,5 +216,9 @@ fn main() -> ExitCode {
             }
         }
     };
+    exit_code(status)
+}
+
+fn exit_code(status: i32) -> ExitCode {
     ExitCode::from(u8::try_from(status).unwrap_or(1))
 }

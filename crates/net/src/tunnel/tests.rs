@@ -61,6 +61,7 @@ impl Net {
     }
 }
 
+#[track_caller]
 fn wait<T>(mut f: impl FnMut() -> Option<T>) -> T {
     let start = Instant::now();
     loop {
@@ -72,6 +73,7 @@ fn wait<T>(mut f: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+#[track_caller]
 fn receive(end: &mut Endpoint) -> String {
     wait(|| {
         end.fill().unwrap();
@@ -139,6 +141,8 @@ fn connections_outlive_the_daemon() {
     there_served.join().unwrap().unwrap();
 }
 
+// On macOS each descriptor is waited for before the next is sent.
+#[cfg(target_os = "linux")]
 #[test]
 fn orders_that_arrive_together_keep_their_descriptors() {
     let dir = tempfile::tempdir().unwrap();
@@ -265,7 +269,7 @@ fn a_long_answer_arrives_whole_although_much_was_left_unread() {
 #[test]
 fn a_connection_that_ended_is_not_kept() {
     let net = net(true);
-    let open = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let open = || std::fs::read_dir("/dev/fd").unwrap().count();
     let mut client = net.call();
     client.send(&"x").unwrap();
     receive(&mut net.answer());
@@ -403,8 +407,12 @@ fn the_streams_of_a_task_may_stand_still() {
     let started = Instant::now();
     while got.is_none() || end.backlog() > 0 {
         end.flush().unwrap();
-        assert!(end.fill().unwrap(), "the input ended early");
-        got = got.or(end.take::<Vec<u8>>().unwrap());
+        if got.is_none() {
+            // The last bytes and the end of the stream can arrive in the same read.
+            let open = end.fill().unwrap();
+            got = end.take::<Vec<u8>>().unwrap();
+            assert!(open || got.is_some(), "the input ended early");
+        }
         assert!(started.elapsed() < Duration::from_secs(10), "took too long");
     }
     assert!(got.unwrap() == big, "the input was cut short");
@@ -430,7 +438,9 @@ fn a_host_that_cannot_be_reached_is_named_once() {
         let answer = Conn::connect(&door).unwrap().recv::<String>();
         assert_eq!(answer.ok().flatten(), None);
     }
-    let away = format!("cannot reach {addr}: Connection refused (os error 111)");
+    // The number of the error differs between systems.
+    let refused = io::Error::from(rustix::io::Errno::CONNREFUSED);
+    let away = format!("cannot reach {addr}: {refused}");
     assert_eq!(*said.lock().unwrap(), std::slice::from_ref(&away));
 
     let service = Listener::bind(&dir.path().join("service"), 0o600).unwrap();
@@ -608,18 +618,20 @@ fn a_gate_waits_for_a_short_name_only() {
     let tunnel = Tunnel::start(Key::generate().unwrap(), |l| println!("{l}")).unwrap();
     tunnel.gate(Listener::bind(&gate, 0o600).unwrap());
     let mut caller = UnixStream::connect(&gate).unwrap();
-    caller.write_all(&(10_u32 << 20).to_le_bytes()).unwrap();
-    // It may hang up before it has all of this.
-    let _ = caller.write_all(&vec![0; 64 << 10]);
     caller
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
+    caller.write_all(&(10_u32 << 20).to_le_bytes()).unwrap();
+    // It may hang up before it has all of this.
+    let _ = caller.write_all(&vec![0; 64 << 10]);
     let heard = caller.read(&mut [0]);
     let closed = matches!(&heard, Ok(0))
         || matches!(&heard, Err(e) if e.kind() == io::ErrorKind::ConnectionReset);
     assert!(closed, "{heard:?}");
 }
 
+// Guests come to a controller, which runs on Linux. There whoever finds a socket full waits.
+#[cfg(target_os = "linux")]
 #[test]
 fn another_cluster_cannot_take_every_connection() {
     let dir = tempfile::tempdir().unwrap();

@@ -130,5 +130,7 @@ pub(crate) fn view(jobs: Vec<Job>) -> JobsView {
         planned: Vec::new(),
         throttles: Vec::new(),
         missing: Vec::new(),
+        me: 1000,
+        users: Vec::new(),
     }
 }

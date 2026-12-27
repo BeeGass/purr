@@ -318,6 +318,19 @@ impl Cluster {
         self.from = self.path(&format!("n{i}"));
     }
 
+    /// Starts `purr login` with this file, as on a host that belongs to no cluster, and uses
+    /// its sockets from then on.
+    pub(crate) fn log_in(&mut self, config: &Path, run_dir: &Path) -> Service {
+        let args = [
+            "login".to_owned(),
+            format!("--config={}", config.display()),
+            format!("--run-dir={}", run_dir.display()),
+        ];
+        let login = Service::start(Path::new(BINARY), &args);
+        run_dir.clone_into(&mut self.from);
+        login
+    }
+
     /// A command of this cluster, with nothing of the surrounding session in it.
     pub(crate) fn command(&self, name: &str, args: &[&str]) -> Command {
         let mut cmd = Command::new(self.bin().join(name));

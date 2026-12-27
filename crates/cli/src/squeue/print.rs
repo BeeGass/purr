@@ -135,8 +135,8 @@ pub(super) fn select<'a>(look: &Look<'a>) -> Vec<Row<'a>> {
             && options
                 .uids
                 .as_ref()
-                .is_none_or(|u| u.contains(&spec.cred.uid))
-            && options.not_uid != Some(spec.cred.uid)
+                .is_none_or(|u| facts.view.asked_for(u, spec.cred.uid))
+            && !(options.not_me && spec.cred.uid == facts.view.me)
             && (options.partitions.is_empty()
                 || parts.clone().any(|p| options.partitions.contains(p)))
             && (hidden.is_empty() || !parts.all(|p| hidden.contains(&p.as_str())))
