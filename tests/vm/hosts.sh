@@ -187,19 +187,26 @@ same "a short loss of the network does not matter to a job" "COMPLETED begun end
     "$(state "$short") $(tr '\n' ' ' <$net/home/alice/short.out | sed 's/ $//')"
 
 count='echo "$(hostname) $SLURM_RESTART_COUNT" >> $HOME/runs; sleep 25'
-stale=$(on login alice sbatch --parsable --requeue -w n1 -o /dev/null --wrap 'sleep 300')
+stale=$(on login alice sbatch --parsable --requeue -w n1 -o /dev/null \
+    --wrap 'echo "${SLURM_RESTART_COUNT:-0}" >> "$HOME/attempts"; exec sleep 300')
 moved=$(on login alice sbatch --parsable --requeue -w n2 -o /dev/null --wrap "$count")
 until_true "jobs run on both nodes" sh -c "[ -s $net/home/alice/runs ]"
 until_true "on n1 too" running "$stale"
+# The controller can show RUNNING before the task reaches exec. Remember the original
+# process in the VM's PID namespace, which also sees the replacement.
+until_true "the original task started" pgrep -x -f 'sleep 300'
+original=$(pgrep -x -f 'sleep 300')
+like "one original task" '^[0-9]+$' "$original"
 ip link set vb-n1 down
 PATIENCE=30 until_true "a node that is silent for long is down" nodes_are "n1 down* n2 mix"
 like "its job waits again, for that node" "^PD .*n1" \
     "$(on ctl root squeue -h -j "$stale" -o '%t %r')"
 same "and still runs there, where nobody can stop it" 1 "$(on n1 root pgrep -c -x -f 'sleep 300')"
 ip link set vb-n1 up
-until_true "it ends once the node is back" sh -c "! pgrep -x -f 'sleep 300' || \
-    [ \$(pgrep -c -x -f 'sleep 300') -eq 1 ]"
+until_true "it ends once the node is back" test ! -e "/proc/$original"
 until_true "and is started anew" running "$stale"
+until_true "the replacement reached exec" pgrep -x -f 'sleep 300'
+same "only the second attempt ran after reconnection" "0 1" "$(paste -sd ' ' "$net/home/alice/attempts")"
 same "once" "1 1" "$(on ctl root squeue -h -j "$stale" -o %t | grep -c R) $(pgrep -c -x -f 'sleep 300')"
 on login alice scancel "$stale"
 

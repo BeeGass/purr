@@ -35,7 +35,8 @@ run() { # run SCRIPT...: all of them at once
             echo "ok      $script: $(tail -n 1 "$work/$script.log")"
         else
             echo "FAILED  $script"
-            tail -n 60 "$work/$script.log"
+            # The first failed assertion can be far above the journals of all five hosts.
+            cat "$work/$script.log"
             status=1
         fi
     done

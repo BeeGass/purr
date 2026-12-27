@@ -3,9 +3,12 @@
 Versions follow [semantic versioning](https://semver.org). Until 1.0, a minor version may change
 how something behaves; what it stores stays readable for every later version.
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-26)
 
-The first public version.
+The first public release runs jobs on Linux. It includes a macOS client and a
+Windows launcher for WSL 2. See the [packages](https://github.com/BeeGass/purr/blob/v0.1.0/docs/installation.md)
+and check [compatibility](https://github.com/BeeGass/purr/blob/v0.1.0/docs/compatibility.md)
+before moving a cluster.
 
 - **The commands of Slurm:** `sbatch`, `srun`, `salloc`, `squeue`, `scancel`, `sinfo`, `scontrol`,
   `sacct` and `sdiag`, with job arrays, dependencies, steps, requeueing, reservations, and
