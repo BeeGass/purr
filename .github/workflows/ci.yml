@@ -41,6 +41,7 @@ jobs:
       - run: cargo clippy $CLIENT -p purr --all-targets -- -D warnings
       - run: cargo test $CLIENT --no-fail-fast
       - run: cargo test -p purr --bins
+      - run: cargo build --locked -p purr --bin purr
       - name: The program answers, and says what is missing
         run: |
           target/debug/purr help

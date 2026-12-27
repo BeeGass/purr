@@ -141,6 +141,9 @@ A laptop, or any host that belongs to no cluster, can use a cluster elsewhere wi
 Your jobs run there as the user who has your name there, with that user's rights. A Mac is only a
 client: it submits and watches jobs, and they run on Linux.
 
+**Only give a peer key to a trusted host.** Anyone who can read it can act as any ordinary
+user on the cluster. For individual access, use an account on a cluster login node.
+
 1. **One key** for the two: `purr keygen ~/.config/purr/lab.key`, and a copy of it for the cluster,
    say as `/etc/purr/peers/laptop.key`, owned by root and with mode 0600.
 
@@ -160,8 +163,8 @@ client: it submits and watches jobs, and they run on Linux.
    Then restart the daemons of the cluster; they read keys only when they start. Jobs go on
    meanwhile.
 
-3. **Start it:** `purr login &`, or on a Mac with Homebrew `brew services start purr`. Make the
-   commands of Slurm with `purr links DIRECTORY`, and put that directory into your `PATH`.
+3. **Start it:** `purr login &`, or on a Mac with Homebrew `brew services start beegass/purr/purr`.
+   Make the commands of Slurm with `purr links DIRECTORY`, and put that directory into your `PATH`.
 
 The laptop has to reach the controller's port (6817), not the nodes. Commands mean the first cluster
 of the file that has a `Controller`; further ones are reached with `-M`. Keep in mind:
