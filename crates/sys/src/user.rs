@@ -190,7 +190,9 @@ mod tests {
     #[test]
     fn root_is_found_both_ways() {
         let root = by_uid(0).expect("every system has root");
-        assert_eq!(by_name(&root.name), Some(root));
+        // The shell may differ: macOS has root twice.
+        let again = by_name(&root.name).map(|user| (user.name, user.uid, user.gid));
+        assert_eq!(again, Some((root.name, 0, root.gid)));
         assert_eq!(by_name("no-such-user-here"), None);
         assert_eq!(group_id(&group_name(0).unwrap()), Some(0));
     }

@@ -71,7 +71,9 @@ pub fn ignored() -> io::Result<u64> {
 #[cfg(target_os = "macos")]
 pub fn ignored() -> io::Result<u64> {
     let mut mask = 0;
-    for signal in 1..32 {
+    // Nobody can ignore these two, and macOS takes the question for a mistake.
+    let asked = (1..32).filter(|s| ![libc::SIGKILL, libc::SIGSTOP].contains(s));
+    for signal in asked {
         // SAFETY: an all-zero `sigaction` is valid.
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         // SAFETY: nothing is changed, and what is there is written into `action`.

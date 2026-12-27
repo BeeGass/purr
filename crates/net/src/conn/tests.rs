@@ -27,6 +27,16 @@ fn messages_and_descriptors_arrive_together() {
 }
 
 #[test]
+fn the_last_message_can_be_taken_after_the_sender_closes() {
+    let (a, b) = UnixStream::pair().unwrap();
+    let mut end = Endpoint::new(b).unwrap();
+    Conn::new(a).send(&"last").unwrap();
+    assert!(!end.fill().unwrap());
+    assert_eq!(end.take::<String>().unwrap().as_deref(), Some("last"));
+    assert_eq!(end.take::<String>().unwrap(), None);
+}
+
+#[test]
 fn a_large_message_survives_a_slow_reader() {
     let (a, b) = UnixStream::pair().unwrap();
     let mut end = Endpoint::new(a).unwrap();

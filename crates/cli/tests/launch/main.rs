@@ -118,7 +118,9 @@ fn main() {
 
 /// A run directory with the sockets of a controller and a node daemon.
 struct Site {
-    dir: tempfile::TempDir,
+    _dir: tempfile::TempDir,
+    /// The directory as a process in it is told that it is called, without links.
+    path: PathBuf,
     ctl: UnixListener,
     node: UnixListener,
 }
@@ -162,11 +164,17 @@ fn tunnel(listener: &UnixListener, node: &str) -> Scripted {
 impl Site {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let ctl = listen(&dir.path().join("ctl.sock"));
-        let node = listen(&dir.path().join("node.sock"));
+        let path = dir.path().canonicalize().unwrap();
+        let ctl = listen(&path.join("ctl.sock"));
+        let node = listen(&path.join("node.sock"));
         // The daemon here is that of node n1, whatever this host is called.
-        purr_net::paths::set_local_node(dir.path(), "n1").unwrap();
-        Self { dir, ctl, node }
+        purr_net::paths::set_local_node(&path, "n1").unwrap();
+        Self {
+            _dir: dir,
+            path,
+            ctl,
+            node,
+        }
     }
 
     /// Makes this a host that people only log in to: the controller's socket and no node
@@ -178,7 +186,7 @@ impl Site {
     }
 
     fn path(&self) -> &Path {
-        self.dir.path()
+        &self.path
     }
 
     /// The environment of a command of this site, and nothing else.
