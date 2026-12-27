@@ -48,7 +48,7 @@ fn receive(
         let mut iov = [IoSliceMut::new(inbox.space(want))];
         let flags = flags | RecvFlags::CMSG_CLOEXEC;
         let result = recvmsg(stream, &mut iov, &mut control, flags);
-        inbox.filled(want, result.as_ref().map_or(0, |m| m.bytes));
+        inbox.filled(result.as_ref().map_or(0, |m| m.bytes));
         match result {
             Err(Errno::INTR) => {}
             Err(e) => return Err(e),
