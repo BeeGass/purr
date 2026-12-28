@@ -12,6 +12,11 @@ const MAX_MINUTES: u64 = 0xFFFF_FFFD;
 /// A duration as `--time` takes it: `M`, `M:S`, `H:M:S`, `D-H`, `D-H:M` or `D-H:M:S`, and
 /// beyond what Slurm takes also with units, as in `2h30m` or `1.5d`. Seconds round up to
 /// whole minutes. Zero, `-1`, `UNLIMITED` and `INFINITE` mean no limit.
+///
+/// # Errors
+///
+/// Returns `Bad` if `s` cannot be parsed as a duration or exceeds the maximum
+/// supported number of minutes (`MAX_MINUTES`).
 pub fn duration(s: &str) -> Result<Span, Bad> {
     let t = s.trim();
     if t == "-1" || t.eq_ignore_ascii_case("unlimited") || t.eq_ignore_ascii_case("infinite") {
@@ -25,6 +30,11 @@ pub fn duration(s: &str) -> Result<Span, Bad> {
 }
 
 /// A duration in a setting of our own: with units it is exact, otherwise as [`duration`] has it.
+///
+/// # Errors
+///
+/// Returns `Bad` if `s` cannot be parsed as a unit duration or [`duration`], or
+/// exceeds the maximum supported duration (`MAX_MINUTES` minutes).
 pub fn exact(s: &str) -> Result<Span, Bad> {
     match with_units(s.trim()) {
         Some(secs) if secs <= MAX_MINUTES * 60 => Ok(Span::from_secs(secs as i64)),
@@ -34,6 +44,7 @@ pub fn exact(s: &str) -> Result<Span, Bad> {
 
 /// A seconds-valued flag retains its original unit for bare numbers.
 /// Explicit units are rounded up to seconds and overflow is refused.
+#[must_use]
 pub fn seconds(value: &str) -> Option<u64> {
     let value = value.trim();
     number(value).or_else(|| with_units(value))
@@ -41,6 +52,7 @@ pub fn seconds(value: &str) -> Option<u64> {
 
 /// A finite number of minutes. Keep a zero delay or increment distinct
 /// from the unlimited sentinel used for an absolute job time limit.
+#[must_use]
 pub fn minute_count(value: &str) -> Option<u64> {
     let value = value.trim();
     minutes(value).or_else(|| Some(with_units(value)?.div_ceil(60)))
@@ -127,6 +139,11 @@ enum Piece {
 /// earlier one of its kind. With `past` false a time of day that has gone by means
 /// tomorrow and a date without a year means its next occurrence. With `past` true both
 /// refer to today and to this year.
+///
+/// # Errors
+///
+/// Returns `Bad` if `s` contains malformed syntax, combines `now` or `uts` with
+/// other pieces, or specifies a calendar time that cannot be resolved.
 pub fn instant(s: &str, now: Time, past: bool) -> Result<Time, Bad> {
     let lower = s.to_ascii_lowercase();
     let text = lower.trim();

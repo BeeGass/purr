@@ -77,12 +77,18 @@ fn decimal(s: &str) -> Option<(u128, u128)> {
 /// A memory size in MB: `16G`, `2048M`, `1024` (MB) or `500000K`, which rounds up. Beyond what
 /// Slurm takes also `1.5T` and `16GiB`. All units are binary, whatever they are called. Zero is
 /// returned as it is; for `--mem` it means all of the node.
+///
+/// # Errors
+///
+/// Returns `Bad` if `s` is not a valid non-negative decimal with a recognized
+/// binary size suffix, or if the converted value overflows `u64`.
 pub fn memory_mb(s: &str) -> Result<u64, Bad> {
     scaled_size(s, 1 << 20, 1 << 20)
         .ok_or_else(|| Bad(format!("Invalid memory specification: {s}")))
 }
 
 /// A byte-valued option. Bare numbers are bytes, unlike `--mem`.
+#[must_use]
 pub fn bytes(s: &str) -> Option<u64> {
     scaled_size(s, 1, 1)
 }
@@ -90,6 +96,7 @@ pub fn bytes(s: &str) -> Option<u64> {
 /// A budget amount, preserving bare whole watts, MiB/s or megabits/s.
 /// Explicit dimensions distinguish bits from bytes. Never round a site's
 /// upper bound up, or the charge for an individual allocation down.
+#[must_use]
 pub fn capacity(name: &str, value: &str, upper: bool) -> Option<u32> {
     if let Some(n) = number(value) {
         return Some(n);
@@ -166,6 +173,11 @@ const SIGNALS: [&str; 31] = [
 const MAX_SIGNAL: i32 = 64;
 
 /// A signal number or name, with or without `SIG`, in any case.
+///
+/// # Errors
+///
+/// Returns `Bad` if `s` is neither a signal number in `1..=64` nor a known
+/// signal name.
 pub fn signal(s: &str) -> Result<i32, Bad> {
     let t = s.trim();
     let upper = t.to_ascii_uppercase();
@@ -181,12 +193,18 @@ pub fn signal(s: &str) -> Result<i32, Bad> {
 }
 
 /// The name of a signal without `SIG`, for example "KILL".
+#[must_use]
 pub fn signal_name(n: i32) -> Option<&'static str> {
     let at = usize::try_from(n).ok()?.checked_sub(1)?;
     SIGNALS.get(at).copied()
 }
 
 /// `--signal=[{R|B}:]sig[@seconds]`. `R` is about reservations, which do not exist here.
+///
+/// # Errors
+///
+/// Returns `Bad` if the flags, signal specification, or `@seconds` offset is
+/// invalid or does not fit in `u16`.
 pub fn warn_signal(s: &str) -> Result<WarnSignal, Bad> {
     let wrong = || Bad(format!("Invalid signal specification: {s}"));
     let (flags, rest) = s.trim().split_once(':').unwrap_or(("", s.trim()));
@@ -227,6 +245,11 @@ fn task_ranges(s: &str) -> Option<Vec<TaskRange>> {
 }
 
 /// `--array`: ranges such as `0-15:4,20`, optionally `%N` for at most `N` at a time.
+///
+/// # Errors
+///
+/// Returns `Bad` if any task range or optional `%N` limit is malformed or has
+/// invalid bounds or step.
 pub fn array(s: &str) -> Result<ArraySpec, Bad> {
     let t = s.trim();
     let parsed = (|| {
@@ -244,6 +267,11 @@ pub fn array(s: &str) -> Result<ArraySpec, Bad> {
 
 /// Split job selectors without breaking a list of array indices. Reject
 /// empty items and broken brackets before a control request can take effect.
+///
+/// # Errors
+///
+/// Returns `Bad` if brackets are nested or unbalanced, any item is empty, or
+/// the list exceeds 131,072 items.
 pub fn job_items(value: &str) -> Result<Vec<&str>, Bad> {
     let bad = || Bad(format!("Invalid job list: {value}"));
     let mut parts = Vec::new();
@@ -274,6 +302,11 @@ pub fn job_items(value: &str) -> Result<Vec<&str>, Bad> {
 }
 
 /// A job as commands name it: `123`, `123_4`, `123_*` or `123_[1-3,7:2]`.
+///
+/// # Errors
+///
+/// Returns `Bad` if the job id is not positive or the task selection syntax or
+/// range is invalid.
 pub fn job_sel(s: &str) -> Result<JobSel, Bad> {
     let t = s.trim();
     let parsed = (|| {
@@ -331,6 +364,11 @@ fn name(s: &str) -> Option<&str> {
 /// `--gres` and relatives: `name[[:type]:count]`, comma separated, for example `gpu:2`,
 /// `gpu:a100:4` or `shard:24`. The TRES spelling `gres/gpu=1` works too, `none` asks for
 /// nothing and counts may end in K, M or G.
+///
+/// # Errors
+///
+/// Returns `Bad` if any item has too many fields, an invalid resource name or
+/// model, or a malformed count.
 pub fn gres(s: &str, per: Per) -> Result<Vec<GresReq>, Bad> {
     let wrong = || {
         Bad(format!(
@@ -364,6 +402,10 @@ pub fn gres(s: &str, per: Per) -> Result<Vec<GresReq>, Bad> {
 }
 
 /// The `--gpus` family: `[type:]count`, comma separated.
+///
+/// # Errors
+///
+/// Returns `Bad` if any item has an invalid GPU model name or count.
 pub fn gpus(s: &str, per: Per) -> Result<Vec<GresReq>, Bad> {
     let wrong = || Bad(format!("Invalid GPU specification: {s}"));
     let mut out = Vec::new();
@@ -387,6 +429,12 @@ const MAX_CONSTRAINT: usize = 1024;
 /// left to right, with parentheses. `feature*count` asks for so many nodes with it, and one
 /// pair of square brackets holds several counts joined by `&`, or features of which all nodes
 /// have the same one, joined by `|`.
+///
+/// # Errors
+///
+/// Returns `Bad` if `s` exceeds `MAX_CONSTRAINT`, nests parentheses too deeply,
+/// uses more than one bracket group, mixes incompatible operators, or has
+/// invalid syntax.
 pub fn constraint(s: &str) -> Result<Constraint, Bad> {
     if s.len() > MAX_CONSTRAINT {
         return bad("the constraint is too long");
@@ -527,6 +575,11 @@ fn bracket(mut s: &str) -> Option<(Constraint, &str)> {
 }
 
 /// `--nodes`: `2` means exactly two, `2-4` anything from two to four. Counts may end in K.
+///
+/// # Errors
+///
+/// Returns `Bad` if `s` contains `,` or `:`, cannot be parsed as a positive
+/// node count or range, or has an upper bound below the lower bound.
 pub fn node_count(s: &str) -> Result<(u32, Option<u32>), Bad> {
     let t = s.trim();
     if t.contains([',', ':']) {

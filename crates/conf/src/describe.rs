@@ -10,6 +10,7 @@ use purr_sys::user;
 use crate::DaemonConfig;
 
 /// Scheduler settings reported by the controller and the configuration checker.
+#[must_use]
 pub fn scheduler_parameters(p: &purr_core::cluster::Params) -> String {
     let mut values = format!(
         "bf_max_job_test={},max_switch_wait={}",
@@ -40,6 +41,7 @@ fn seconds(span: Span) -> String {
 }
 
 /// For settings in which zero stands for never.
+#[must_use]
 pub fn or_never(span: Span) -> String {
     let never = span.is_unlimited();
     seconds(if never { Span::default() } else { span })
@@ -55,6 +57,7 @@ fn or_null(text: Option<String>) -> String {
 }
 
 /// A sorted set of exit codes in the same syntax as `RequeueExit`.
+#[must_use]
 pub fn exit_codes(codes: &[u8]) -> String {
     let mut ranges = Vec::new();
     let mut codes = codes.iter().copied().peekable();
@@ -91,6 +94,7 @@ fn days(span: Span) -> String {
 
 /// What the configuration says about accounts and fair share, in Slurm's names and in the
 /// order `scontrol show config` lists them.
+#[must_use]
 pub fn accounting_settings(cluster: &ClusterConfig) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     let mut set = |name, value| out.push((name, value));
@@ -153,6 +157,7 @@ pub fn accounting_settings(cluster: &ClusterConfig) -> Vec<(&'static str, String
 /// Every setting in effect as (name, value) in Slurm's names and spelling. Those of the
 /// daemons are included if `daemon` is given. The settings of `cgroup.conf` come last,
 /// starting with `AllowedRAMSpace`.
+#[must_use]
 pub fn describe(cluster: &ClusterConfig, daemon: Option<&DaemonConfig>) -> Vec<(String, String)> {
     let p = &cluster.params;
     let w = &p.weights;

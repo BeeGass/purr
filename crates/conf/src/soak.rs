@@ -55,6 +55,7 @@ pub(crate) fn read(lines: &[Line], nodes: usize) -> Result<Option<Box<Policy>>, 
 }
 
 /// A compact policy summary shared by both configuration views.
+#[must_use]
 pub fn describe(policy: &Policy) -> String {
     format!(
         "yes Fabric={} Sensor={} Peers={} Rounds={} MemoryMiB={} MinFreeMiB={} MaxCelsius={} HeatSeconds={} TimeoutSeconds={} IntervalSeconds={}",

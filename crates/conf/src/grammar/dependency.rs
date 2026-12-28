@@ -130,6 +130,13 @@ impl Terms {
 /// `--dependency` takes `type:job[:job...]` items joined by `,` (all) or `?` (any),
 /// `singleton`, or bare job ids which mean `afterany`. `12_[1-5:2,8]` selects tasks
 /// 1, 3, 5 and 8. An empty value or `0` clears the dependency.
+///
+/// # Errors
+///
+/// Returns `Bad` if `,` and `?` are mixed, a dependency type is unknown or
+/// unsupported, a job id, array selection, delay, or `afterif` condition is
+/// invalid, or expansion exceeds `Dependency::MAX_TERMS` or the 128 KiB
+/// `SLURM_JOB_DEPENDENCY` limit.
 pub fn dependency(s: &str) -> Result<Option<Dependency>, Bad> {
     let t = s.trim();
     if t.is_empty() || t == "0" {

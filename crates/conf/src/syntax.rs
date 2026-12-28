@@ -155,6 +155,7 @@ impl Source {
 
 /// Cuts a line at the first `#` that is neither quoted nor escaped.
 fn without_comment(line: &str) -> String {
+    // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=line comes from Source::file bounded by MAX_FILE (16 MiB)
     let mut out = String::with_capacity(line.len());
     let mut quoted = false;
     let mut chars = line.chars().peekable();

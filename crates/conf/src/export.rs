@@ -85,6 +85,13 @@ impl ConfigSource {
 
     /// Returns the absolute input path, syntax and reloadable file contents.
     /// Includes have already been expanded by the normal loader.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the accepted path is not valid UTF-8, a field value
+    /// cannot be represented losslessly, a unified TOML document is missing
+    /// valid partition or down-node tables, or the exported configuration
+    /// exceeds the loader size limit.
     pub fn render(&self, view: &ClusterView) -> Result<(String, bool, String), String> {
         let path = self
             .path

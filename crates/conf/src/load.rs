@@ -133,6 +133,7 @@ impl Field<'_> {
     }
 }
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (strict, first_come, jwt)
 /// What has been read so far.
 pub(crate) struct Builder {
     /// A unified configuration cannot rely on compatibility fallbacks.
@@ -903,6 +904,11 @@ fn is(line: &Line, key: &str) -> bool {
 
 /// Reads a `purr.conf` that [stands alone](crate::stands_alone): the clusters that this host
 /// may use, and none of its own. What it returns has no nodes and no partitions.
+///
+/// # Errors
+///
+/// Returns `ConfError` if reading `path` or any included file fails, or if a
+/// `PeerCluster` entry is invalid.
 pub fn load_peers(path: &Path) -> Result<Loaded, ConfError> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut source = Source::new(dir);
@@ -926,6 +932,12 @@ pub fn load_peers(path: &Path) -> Result<Loaded, ConfError> {
 }
 
 /// Reads a self-contained `.toml` document, or `slurm.conf` and its companion files.
+///
+/// # Errors
+///
+/// Returns `ConfError` if reading the document or companion files fails, no
+/// nodes are configured, or any setting, node, partition, topology, or
+/// companion entry is invalid.
 pub fn load(path: &Path) -> Result<Loaded, ConfError> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut source = Source::new(dir);

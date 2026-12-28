@@ -31,7 +31,7 @@ pub(crate) fn params(b: &mut Builder, f: Field<'_>) -> Result<(), ConfError> {
             "topooptional" => b.cluster.topology.optional = true,
             "dragonfly" | "routepart" | "routetree" | "blockasnoderank" | "switchasnoderank"
             | "topomaxsizeunroll" => b.notice(f.place, &item, false, "has no effect in purr"),
-            _ => return Err(f.wrong()),
+            _ => return Err(f.wrong()), // exhaustive-ok: matching string parameter names
         }
     }
     Ok(())
@@ -67,8 +67,9 @@ pub(crate) fn apply(
         }
     }
     let units = match plugin {
+        Plugin::Flat => return Ok(()),
         Plugin::Tree => tree(&entries, nodes)?,
-        _ => blocks(&entries, &b.cluster.topology.block_sizes, start)?,
+        Plugin::Block => blocks(&entries, &b.cluster.topology.block_sizes, start)?,
     };
     let listed: HashSet<&str> = units
         .iter()
@@ -159,6 +160,7 @@ fn tree(entries: &[Entry], nodes: &[String]) -> Result<Vec<Unit>, ConfError> {
             return Err(e.place.error("a switch has either Nodes or Switches"));
         }
     }
+    // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=entries has at most one item per topology.conf line bounded by MAX_FILE (16 MiB)
     let mut below: Vec<Vec<usize>> = Vec::with_capacity(entries.len());
     for e in entries {
         let found = e.switches.iter().map(|s| {
