@@ -64,6 +64,114 @@ fn some_jobs() -> State {
     st
 }
 
+#[test]
+fn job_snapshots_detach_on_all_mutation_paths_and_old_arrays_remain_visible() {
+    let mut state = some_jobs();
+    let base = *state.arrays.keys().next().unwrap();
+    let frozen = state.jobs.clone();
+    assert!(frozen.same_snapshot(&state.jobs));
+    state.jobs.get_mut(base).unwrap().reason = Reason::NodeDown;
+    assert!(!frozen.same_snapshot(&state.jobs));
+    assert_ne!(frozen.get(base).unwrap().reason, Reason::NodeDown);
+    let sel = JobSel::job(base);
+    assert!(small_selection(&state, &sel, 16));
+    state.arrays.remove(&base);
+    assert!(!small_selection(&state, &sel, 16));
+    let prior = state.jobs.clone();
+    let removed = state.jobs.remove(base).unwrap();
+    assert!(!prior.same_snapshot(&state.jobs));
+    assert!(!small_selection(&state, &sel, 16));
+    let before_insert = state.jobs.clone();
+    state.jobs.insert(Job::clone(&removed));
+    assert!(!before_insert.same_snapshot(&state.jobs));
+    assert!(before_insert.get(base).is_none());
+}
+
+#[test]
+fn a_cluster_snapshot_counts_only_active_ranks_and_filters_each_viewers_gpu_rows() {
+    use purr_core::cluster::{ClusterConfig, NodeConfig};
+    use purr_core::job::{Alloc, NodeAlloc};
+    use purr_core::msg::{GpuReport, GpuUse};
+
+    let mut index = State::default();
+    index
+        .apply(&Event::Named(
+            NameKind::Node,
+            vec!["gone".into(), "a".into(), "b".into()],
+        ))
+        .unwrap();
+    let cfg = ClusterConfig {
+        nodes: vec![
+            NodeConfig::simple("a", 4, 1, 4096),
+            NodeConfig::simple("b", 4, 1, 4096),
+        ],
+        ..ClusterConfig::default()
+    };
+    let core = Core::new(cfg, index, Time(10));
+    let mut raw = inventory(&core, Time(10));
+    assert_eq!(raw.nodes[0].node, NodeIdx(1));
+    let mut state = some_jobs();
+    let job = state.jobs.get_mut(JobId(1)).unwrap();
+    let owner = job.spec.cred.clone();
+    Arc::make_mut(&mut job.spec).scope = Some("private".into());
+    job.state = JobState::Running;
+    job.end = None;
+    job.active.insert(1);
+    job.alloc = Some(Arc::new(Alloc {
+        nodes: [1, 2]
+            .into_iter()
+            .map(|id| NodeAlloc {
+                node: NodeIdx(id),
+                cpus: 2,
+                mem_mb: 2048,
+                ..NodeAlloc::default()
+            })
+            .collect(),
+        licenses: vec![("tool".into(), 2)],
+        ..Alloc::default()
+    }));
+    raw.licenses.push(LicenseView {
+        name: "tool".into(),
+        total: 3,
+        ..LicenseView::default()
+    });
+    raw.nodes[1].gpus = Some(Box::new(GpuReport {
+        devices: vec![],
+        runs: [1, 2]
+            .into_iter()
+            .map(|id| GpuUse {
+                run: Run {
+                    job: JobId(id),
+                    attempt: 0,
+                },
+                memory: vec![],
+                busy: 20,
+                idle: Span(0),
+                frozen: false,
+            })
+            .collect(),
+    }));
+    for (scope, visible) in [
+        (Some("private".into()), 1),
+        (Some("other".into()), 0),
+        (None, 2),
+    ] {
+        let caller = Caller {
+            scope,
+            ..Caller::from(owner.clone())
+        };
+        let mut response = raw.clone();
+        cluster(&mut response, &state.jobs, &Viewer::new(&caller, false));
+        assert_eq!(response.nodes[0].jobs, 0);
+        assert_eq!(response.nodes[0].alloc_cpus, 0);
+        assert_eq!(response.nodes[1].jobs, 1);
+        assert_eq!(response.nodes[1].alloc_cpus, 2);
+        assert_eq!(response.nodes[1].alloc_mem_mb, 2048);
+        assert_eq!(response.licenses[0].used, 2);
+        assert_eq!(response.nodes[1].gpus.as_ref().unwrap().runs.len(), visible);
+    }
+}
+
 fn filters() -> Vec<HistoryFilter> {
     let at = |secs| Some(Time::from_secs(secs));
     let tasks = |first, last| {

@@ -27,6 +27,10 @@ pub(crate) struct Nodes {
 }
 
 impl Nodes {
+    pub(crate) fn empty(&self) -> bool {
+        self.away.is_empty() && self.reservations.is_empty() && self.reach.is_empty()
+    }
+
     pub(crate) fn of(core: &Core) -> Self {
         let scheduler = core.scheduler();
         Self {
@@ -151,6 +155,8 @@ mod tests {
             },
             nodes: list(nodes),
             maintenance,
+            anywhere: false,
+            licenses: Vec::new(),
         };
         let (both, last) = (list(&[0, 1, 2]), list(&[2, 3]));
         let nodes = Nodes {

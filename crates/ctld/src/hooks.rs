@@ -52,6 +52,7 @@ impl Kind {
 
 /// The hooks of one kind for one run, to be run one after another.
 pub(crate) struct Hook {
+    pub(crate) measured: Option<(Time, Instant)>,
     pub(crate) kind: Kind,
     pub(crate) run: Run,
     pub(crate) scripts: VecDeque<String>,
@@ -60,6 +61,7 @@ pub(crate) struct Hook {
 
 /// How a [`Hook`] went.
 pub(crate) struct Finished {
+    pub(crate) measured: Option<(Time, Instant)>,
     pub(crate) kind: Kind,
     pub(crate) run: Run,
     pub(crate) failure: Option<String>,
@@ -233,6 +235,7 @@ impl Hooks {
                 None
             }
             Err(e) => Some(Finished {
+                measured: hook.measured,
                 kind: hook.kind,
                 run: hook.run,
                 failure: Some(format!("cannot be run: {e}")),
@@ -262,6 +265,7 @@ impl Hooks {
             Err(e) => Some(e.to_string()),
         };
         Some(Finished {
+            measured: running.hook.measured,
             kind: running.hook.kind,
             run: running.hook.run,
             failure,

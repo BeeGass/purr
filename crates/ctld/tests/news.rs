@@ -89,17 +89,19 @@ fn those_who_follow_hear_what_happens_also_after_a_restart() {
         jobs: vec![JobSel::job(first)],
         ..since(start.position)
     };
-    assert_eq!(told(follow(&cluster, one).recv()).1, life(first));
+    assert_eq!(told(follow(&cluster, one.clone()).recv()).1, life(first));
 
-    // The next controller goes on counting, but does not know what was before it.
+    // An exact cursor is silent. Older cursors replay the same names, positions
+    // and timestamps. Job selectors apply to recovered records too.
     drop(node);
     cluster.restart();
     let mut same = follow(&cluster, since(now.position));
     let (again, brief) = told(same.recv());
     assert_eq!((again.position, again.gap), (now.position, None));
     assert_eq!(brief, []);
-    let (lost, _) = told(follow(&cluster, since(start.position)).recv());
-    assert_eq!(lost.gap, Some((start.position, now.position)));
+    let (replayed, _) = told(follow(&cluster, since(start.position)).recv());
+    assert_eq!(replayed, now);
+    assert_eq!(told(follow(&cluster, one).recv()).1, life(first));
     let (ahead, _) = told(follow(&cluster, since(now.position + 1)).recv());
     assert_eq!(ahead.gap, Some((now.position + 1, now.position)));
     let run = Run {
@@ -109,6 +111,57 @@ fn those_who_follow_hear_what_happens_also_after_a_restart() {
     let mut node = Node::register(&cluster.run_dir(), vec![run], Vec::new());
     node.report(run, 0);
     assert_eq!(hear(&mut same, "Finished").1, life(second)[2..]);
+}
+
+#[test]
+fn an_outcome_immediately_before_a_retry_belongs_to_the_attempt_that_reported_it() {
+    use purr_core::job::Exit;
+    use purr_core::msg::{NodeMsg, Report};
+    use purr_core::outcome;
+
+    let mut cluster = Cluster::with(|s| s.cluster.params.requeue_exit = vec![42]);
+    let mut node = cluster.node();
+    let id = cluster.client().queue_job(batch("retried"));
+    let first = node.launch().info.run;
+    let report = Report {
+        run: first,
+        exit: Exit {
+            code: 42,
+            signal: 0,
+        },
+        note: outcome::attach(None, &[("score".into(), "7".into())]),
+        ..Report::default()
+    };
+    node.conn.send(&NodeMsg::Report(Box::new(report))).unwrap();
+    assert_eq!(node.launch().info.run.attempt, 1);
+    let read = |cluster: &Cluster| {
+        let mut client = cluster.client();
+        let filter = NewsFilter {
+            since: Some(0),
+            jobs: vec![JobSel::job(id)],
+            ..NewsFilter::default()
+        };
+        client.send(&ClientMsg::Query(Query::News(filter)));
+        told(client.recv())
+    };
+    let live = read(&cluster);
+    let sequence = live
+        .1
+        .iter()
+        .map(|(_, attempt, kind)| (*attempt, kind.as_str()));
+    assert_eq!(
+        sequence.collect::<Vec<_>>(),
+        [
+            (0, "Submitted"),
+            (0, "Started"),
+            (0, "Changed"),
+            (0, "Requeued"),
+            (1, "Started")
+        ]
+    );
+    drop(node);
+    cluster.restart();
+    assert_eq!(read(&cluster), live);
 }
 
 /// A follower that takes nothing for a while gets everything once it does, and one that

@@ -10,7 +10,9 @@ publish.workspace = true
 
 [dependencies]
 purr-core.workspace = true
+purr-conf.workspace = true
 purr-net.workspace = true
+purr-plugin.workspace = true
 purr-store.workspace = true
 purr-sys.workspace = true
 rustix.workspace = true

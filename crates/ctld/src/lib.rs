@@ -23,6 +23,8 @@ mod feed;
 mod hooks;
 mod log;
 mod periods;
+mod plugins;
+mod previous;
 mod query;
 mod quota;
 mod reader;
@@ -31,9 +33,13 @@ mod requests;
 mod server;
 mod shares;
 mod sight;
+mod sites;
+mod tokens;
+
+pub use tokens::TokenSettings;
 
 /// What the controller takes from the configuration files.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Settings {
     /// The cluster.
     pub cluster: ClusterConfig,
@@ -46,6 +52,30 @@ pub struct Settings {
     pub notices: Vec<String>,
     /// `KeepHistory`: for how long the records of finished jobs are kept, for ever if absent.
     pub keep_history: Option<Duration>,
+    /// `AuthAltTypes=auth/jwt`: tokens are accepted and made. Without it they are not.
+    pub tokens: Option<TokenSettings>,
+    /// Read by the controller, never included in the public cluster configuration.
+    pub federation_key: Option<PathBuf>,
+    /// Never included in public configuration queries.
+    pub source: Option<std::sync::Arc<purr_conf::ConfigSource>>,
+}
+
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settings")
+            .field("cluster", &self.cluster)
+            .field("log_file", &self.log_file)
+            .field("slurm_user", &self.slurm_user)
+            .field("notices", &self.notices)
+            .field("keep_history", &self.keep_history)
+            .field("tokens", &self.tokens)
+            .field(
+                "federation_key",
+                &self.federation_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("source", &self.source.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// Where the controller lives and what it reaches other hosts with.

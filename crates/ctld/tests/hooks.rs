@@ -104,6 +104,46 @@ fn the_epilog_runs_aside_and_after_the_record_is_stored() {
 }
 
 #[test]
+fn phase_times_cross_the_prolog_and_survive_history_recovery() {
+    use purr_core::trace::Kind;
+    let mut cluster = hooked(Some("exit 0"), None);
+    cluster
+        .settings
+        .lock()
+        .unwrap()
+        .cluster
+        .params
+        .node
+        .trace_phases = true;
+    cluster.restart();
+    let mut node = cluster.node();
+    let mut client = cluster.client();
+    let id = client.queue_job(batch("phased"));
+    wait_for(&cluster, "prolog.started");
+    assert!(node.quiet(Duration::from_millis(50)));
+    std::fs::write(cluster.path("prolog.release"), "").unwrap();
+    let launch = node.launch();
+    assert_eq!(launch.info.run.job, id);
+    node.report(launch.info.run, 0);
+    until("archived measured attempt", || {
+        client.history(all_history()).first().cloned()
+    });
+    let history = client.history(all_history());
+    let trace = history[0].trace.as_ref().unwrap();
+    let kinds: Vec<_> = trace.intervals.iter().map(|i| i.kind).collect();
+    assert_eq!(
+        kinds,
+        [Kind::Submit, Kind::Schedule, Kind::ControllerProlog]
+    );
+    assert!(trace.intervals[2].ok && trace.intervals[2].us >= 40_000);
+    drop(client);
+    drop(node);
+    cluster.restart();
+    let archived = cluster.client().history(all_history());
+    assert_eq!(archived[0].trace, history[0].trace);
+}
+
+#[test]
 fn a_launch_waits_for_the_prolog() {
     let cluster = hooked(Some("exit 0"), None);
     let mut node = cluster.node();
@@ -185,6 +225,37 @@ fn an_interactive_job_whose_client_left_during_the_prolog_has_no_result() {
     });
     assert_eq!(client.job(id).state, JobState::Cancelled);
     std::fs::write(cluster.path("prolog.release"), "").unwrap();
+}
+
+#[test]
+fn a_failed_prolog_with_only_one_attempt_in_the_budget_releases_the_node() {
+    use purr_core::scope::Limits;
+    use purr_core::time::Span;
+
+    let cluster = hooked(Some("exit 1"), None);
+    let mut node = cluster.node();
+    let mut client = cluster.client();
+    let limits = Limits {
+        cpu: Some(Span::from_secs(300)),
+        ..Limits::default()
+    };
+    let opened = client.request(Request::OpenScope {
+        path: "tight".into(),
+        limits: Box::new(limits),
+    });
+    assert_eq!(opened, Reply::Failed(Vec::new()));
+    let mut spec = batch("failed");
+    spec.scope = Some("tight".into());
+    spec.limit = Some(Span::from_secs(100));
+    spec.res.cpus_per_task = Some(2);
+    let id = client.queue_job(spec);
+    wait_for(&cluster, "prolog.started");
+    std::fs::write(cluster.path("prolog.release"), "").unwrap();
+    let job = until("the failed launch is withdrawn", || {
+        Some(client.job(id)).filter(|j| !j.holds_resources())
+    });
+    assert_eq!((job.state, job.hold), (JobState::Pending, Some(Hold::User)));
+    assert!(node.quiet(Duration::from_millis(100)));
 }
 
 #[test]

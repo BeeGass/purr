@@ -76,6 +76,27 @@ fn a_confined_caller_sees_their_jobs_in_their_scope_and_keyed_ones_by_id() {
 }
 
 #[test]
+fn tenant_tokens_never_reveal_unprotected_history_or_a_keyed_sibling() {
+    let ordinary = job(1000, Some("lab"), false);
+    let mut protected = job(1000, Some("lab/run"), false);
+    let mut sibling = job(1000, Some("other"), true);
+    for j in [&mut protected, &mut sibling] {
+        Arc::make_mut(&mut Arc::make_mut(j).spec).tenant = Some("sandbox".into());
+    }
+    let mut caller = confined(1000, "lab");
+    caller.scoped_token = true;
+    let mut viewer = Viewer::new(&caller, false);
+    viewer.tenant_only = true;
+    for named in [true, false] {
+        assert!(viewer.sees(&protected, named));
+        assert!(!viewer.sees(&ordinary, named));
+        assert!(!viewer.sees(&sibling, named));
+    }
+    assert!(!viewer.may_rerun(&ordinary));
+    assert!(!viewer.may_rerun(&sibling));
+}
+
+#[test]
 fn the_end_of_an_output_is_for_its_owner_and_operators() {
     let theirs = job(1001, None, false);
     let mine = job(1000, None, false);

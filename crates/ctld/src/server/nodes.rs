@@ -7,9 +7,7 @@ use std::sync::Arc;
 use purr_core::ids::{ConnId, NodeIdx};
 use purr_core::job::{Exit, Job, NodeEnd};
 use purr_core::machine::Input;
-use purr_core::msg::{
-    CtlMsg, JobSel, Launch, NodeHello, NodeMsg, Report, Request, RunInfo, SignalScope,
-};
+use purr_core::msg::{CtlMsg, Launch, NodeHello, NodeMsg, Report, RunInfo};
 use purr_core::spec::{Cred, JobKind};
 use purr_net::Endpoint;
 
@@ -25,6 +23,18 @@ impl Server {
 
     pub(super) fn node_hello(&mut self, id: u64, hello: Box<NodeHello>) {
         let name = hello.name.clone();
+        if self.core.config().params.node.gpu_scrub.contains_key(&name)
+            && !hello
+                .version
+                .ends_with(purr_core::gpu_scrub::VERSION_SUFFIX)
+        {
+            self.send(
+                id,
+                &CtlMsg::Refused("GpuScrub requires a cleanup-capable node".into()),
+            );
+            return self.close(id);
+        }
+        let cancel_capable = hello.version.ends_with(purr_core::msg::CANCEL_RELAY);
         let conn = ConnId(id);
         self.handle(Input::Hello { conn, hello }, "node registration");
         let node = self.core.state().node(&name);
@@ -32,6 +42,9 @@ impl Server {
         if let Some(peer) = self.peers.get_mut(&id) {
             // If it is turned away, the order to say why is on its way.
             peer.role = node.map_or(Is::TurnedAway, Is::Node);
+            if node.is_some() && cancel_capable {
+                self.cancels.connected(id);
+            }
         }
     }
 
@@ -55,7 +68,7 @@ impl Server {
         }
     }
 
-    fn send_node(&mut self, node: NodeIdx, message: &CtlMsg) {
+    pub(super) fn send_node(&mut self, node: NodeIdx, message: &CtlMsg) {
         if let Some(&id) = self.nodes.get(&node) {
             self.send(id, message);
         }
@@ -78,6 +91,7 @@ impl Server {
             CtlMsg::Limit { run, limit } if self.hooks.gated(run) => {
                 return self.hooks.relimit(run, limit);
             }
+            CtlMsg::End { run, cause } if self.defer_cancel(node, run, cause) => return,
             _ => {}
         }
         self.send_node(node, &message);
@@ -104,6 +118,39 @@ impl Server {
         if !wanted || !self.nodes.contains_key(&node) {
             return;
         }
+        if matches!(
+            self.core.node_status(node).admin,
+            purr_core::cluster::NodeAdmin::Soak | purr_core::cluster::NodeAdmin::Quarantine
+        ) {
+            // This launch may have been waiting for a prolog when the
+            // machine was isolated. No shepherd has received it yet.
+            return self.report_for(
+                node,
+                Report {
+                    run: info.run,
+                    end: NodeEnd::Lost,
+                    note: Some("node entered quarantine before launch".into()),
+                    ..Report::default()
+                },
+            );
+        }
+        if rank != 0
+            && let Some((weak, width, digest)) = &self.launch_seed
+            && weak.ptr_eq(&Arc::downgrade(&info))
+        {
+            // Only the original fan-out shares this Arc. A reissue after
+            // reconnect or a timeout is always delivered directly.
+            let msg = CtlMsg::Invite {
+                run: info.run,
+                rank,
+                width: *width,
+                digest: *digest,
+            };
+            let width = *width;
+            self.send_node(node, &msg);
+            self.arm_cancel(node, info.run, rank, width);
+            return;
+        }
         match self.job_files(&info, rank) {
             Ok((script, env)) => {
                 let launch = Launch {
@@ -112,7 +159,24 @@ impl Server {
                     script,
                     env,
                 };
-                self.send_node(node, &CtlMsg::Launch(Box::new(launch)));
+                let width = self.core.config().params.launch_tree;
+                if rank == 0
+                    && width > 0
+                    && launch.info.peers.len() > usize::from(width)
+                    && let Some(body) = purr_net::relay::material(&launch)
+                {
+                    self.launch_seed = Some((
+                        Arc::downgrade(&launch.info),
+                        width,
+                        purr_net::relay::digest(&body),
+                    ));
+                    let run = launch.info.run;
+                    self.cancels.prepare(&launch.info, &self.nodes);
+                    self.send_node(node, &CtlMsg::Seed(Box::new(launch), width));
+                    self.arm_cancel(node, run, rank, width);
+                } else {
+                    self.send_node(node, &CtlMsg::Launch(Box::new(launch)));
+                }
             }
             Err(e) => {
                 let note = format!("the job's script or environment cannot be read: {e}");
@@ -151,6 +215,8 @@ impl Server {
         }
         let (commands, run_dir) = (&self.options.commands, &self.options.run_dir);
         self.hooks.push(Hook {
+            measured: (params.node.trace_phases && kind == Kind::Prolog)
+                .then(|| (super::now(), std::time::Instant::now())),
             kind,
             run: job.run(),
             scripts: scripts.iter().cloned().collect(),
@@ -161,6 +227,15 @@ impl Server {
     /// A failed prolog sends a batch job back to the queue on hold, so that a broken prolog
     /// does not spin, and cancels an interactive one.
     pub(super) fn hook_done(&mut self, done: Finished) {
+        if let Some((at, clock)) = done.measured {
+            self.core.measure(
+                done.run,
+                purr_core::trace::Kind::ControllerProlog,
+                at,
+                clock.elapsed().as_micros() as u64,
+                done.failure.is_none(),
+            );
+        }
         if let Some(why) = &done.failure {
             let (hook, job) = (done.kind.name(), done.run.job);
             self.log
@@ -194,33 +269,6 @@ impl Server {
             return;
         }
         self.hooks.fail(done.run);
-        let job = self.core.state().jobs.get(done.run.job);
-        let Some(job) = job.filter(|j| j.attempt == done.run.attempt && j.end.is_none()) else {
-            return;
-        };
-        let jobs = vec![JobSel::job(job.id)];
-        let requeue = job
-            .spec
-            .requeue
-            .unwrap_or(self.core.config().params.requeue);
-        let request = if job.spec.kind == JobKind::Batch && requeue {
-            Request::Requeue {
-                jobs,
-                hold: true,
-                incomplete: false,
-            }
-        } else {
-            Request::Cancel {
-                jobs,
-                signal: None,
-                scope: SignalScope::default(),
-            }
-        };
-        // As root, to whom nothing is refused. There is no connection to answer.
-        self.inbox.push(Input::Request {
-            conn: ConnId(0),
-            caller: Cred::default().into(),
-            request,
-        });
+        self.inbox.push(Input::PrologFailed(done.run));
     }
 }
