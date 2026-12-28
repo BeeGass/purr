@@ -93,6 +93,7 @@ impl Shepherd {
             if self.order.cgroups.as_ref().is_some_and(|t| t.memory) {
                 group.set("memory.max", &MEMORY.to_string())?;
                 // A kernel without swap has no such file.
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort swap cap; kernel without swap lacks memory.swap.max
                 let _ = group.set("memory.swap.max", "0");
             }
             pmi.group = Some(group);

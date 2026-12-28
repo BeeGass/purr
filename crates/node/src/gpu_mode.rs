@@ -411,6 +411,6 @@ pub(crate) fn begin(order: &Order, group: Option<&Path>, root: bool) -> io::Resu
                 .ok_or_else(|| bad("missing MPS device"))?;
             Lease::acquire(m, info.run, file, group).map(Some)
         }
-        _ => Err(bad("wrong number of managed device units")),
+        Backend::Mig | Backend::Mps(_) => Err(bad("wrong number of managed device units")),
     }
 }

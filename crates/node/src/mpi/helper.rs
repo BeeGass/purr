@@ -321,6 +321,7 @@ impl Helper {
         if let Some(stream) = slot.stream.take()
             && slot.watched != (false, false)
         {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller deregister when closing task socket
             let _ = self.poller.remove(&stream);
         }
         slot.input = Vec::new();

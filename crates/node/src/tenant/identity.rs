@@ -100,7 +100,9 @@ fn openssl(program: &str, files: &Path, args: &[&str]) -> io::Result<()> {
             };
         }
         if start.elapsed() >= Duration::from_secs(5) {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort kill of timed-out openssl issuer process group
             let _ = purr_sys::process::kill(-(process.id() as i32), libc::SIGKILL);
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reap of killed openssl issuer
             let _ = process.wait();
             return Err(io::Error::other("tenant issuer timed out"));
         }

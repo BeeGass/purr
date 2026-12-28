@@ -148,7 +148,9 @@ impl Daemon {
             }
             Ok(Some(result)) => result.success(),
             _ => {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort kill of timed-out reboot hook process group
                 let _ = purr_sys::process::kill(-(active.child.id() as i32), libc::SIGKILL);
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reap of timed-out reboot hook
                 let _ = active.child.wait();
                 false
             }

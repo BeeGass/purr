@@ -178,6 +178,7 @@ impl Daemon {
             self.probes.due =
                 Some(Instant::now() + Duration::from_millis(policy.interval.0 as u64));
         }
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=check_health already logs, records fault, and reports to controller
         let _ = self.check_health(Trigger::Registration);
     }
 
@@ -221,6 +222,7 @@ impl Daemon {
             && let Some(policy) = self.params.soak.as_deref()
         {
             self.probes.due = Some(now + Duration::from_millis(policy.interval.0 as u64));
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=check_health already logs, records fault, and reports to controller
             let _ = self.check_health(Trigger::Periodic);
         }
         if self

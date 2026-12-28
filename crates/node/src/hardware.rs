@@ -326,6 +326,7 @@ pub(crate) fn gpus_in(dev: &Path, sys: &Path) -> Vec<PathBuf> {
 }
 
 /// The device files of the GPUs, in the order in which the configuration numbers them.
+#[must_use]
 pub fn gpus() -> Vec<PathBuf> {
     gpus_in(Path::new("/dev"), Path::new("/sys"))
 }
@@ -529,6 +530,7 @@ fn gres_lines(gpus: &[FoundGpu], slices: &[Slice]) -> String {
 }
 
 /// The lines of `gres.conf` for the slices of this machine's divided GPUs; empty without any.
+#[must_use]
 pub fn slice_lines() -> String {
     let (gpus, slices, _) = found_gpus(&own_topology(), None);
     gres_lines(&gpus, &slices)
@@ -633,6 +635,7 @@ pub(crate) fn own_topology() -> Topology {
 }
 
 /// What this machine looks like. What can be enforced is only known to a running daemon.
+#[must_use]
 pub fn detect() -> Hardware {
     describe(&own_topology())
 }

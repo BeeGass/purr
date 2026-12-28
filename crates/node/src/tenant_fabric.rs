@@ -406,6 +406,7 @@ impl Namespace<'_> {
                 &[flags, "state", "connected", "src", &host, "dst", &job],
             )
         };
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=errors propagated via ?; stdout of ss -KntH is unused
         let _ = sockets("-KntH")?;
         let remaining = sockets("-ntH")?;
         if String::from_utf8_lossy(&remaining).lines().any(|line| {
@@ -451,7 +452,11 @@ impl Namespace<'_> {
         let raw = self.command(IP, &["-j", "-d", "link", "show"])?;
         match parse(&raw).map_err(io::Error::other)? {
             Value::Array(links) => Ok(links),
-            _ => Err(bad("cannot inspect gateway links")),
+            Value::Null
+            | Value::Bool(_)
+            | Value::Number(_)
+            | Value::String(_)
+            | Value::Object(_) => Err(bad("cannot inspect gateway links")),
         }
     }
 
@@ -469,7 +474,12 @@ impl Namespace<'_> {
     }
 }
 
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves daemon CLI Result<_, String> contract
 /// Process an activation or withdrawal from a trusted tenant launcher.
+///
+/// # Errors
+/// Returns an error if arguments are invalid, namespace/policy validation fails, or a
+/// network/session command returns an error.
 pub fn run(args: &[String]) -> Result<(), String> {
     let request = Request::decode(args).map_err(|e| e.to_string())?;
     request.apply().map_err(|e| e.to_string())?;

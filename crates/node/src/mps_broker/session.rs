@@ -306,6 +306,7 @@ pub(super) fn serve(service: &Service, mut stream: UnixStream) -> io::Result<()>
     let group = Group::open(&card.site.root, &req)?;
     let mut reserved = Reserved::claim(service, group, &req)?;
     let result = reserved.supervise(&mut stream, nonce, deadline);
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort socket shutdown before releasing lease
     let _ = stream.shutdown(Shutdown::Both);
     if let Err(e) = reserved.release() {
         service.failed();

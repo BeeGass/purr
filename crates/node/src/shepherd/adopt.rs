@@ -15,6 +15,7 @@ impl Shepherd {
         match self.take_in(pid) {
             Ok(()) => {
                 client.end.queue(&FromStep::Adopted);
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort flush of Adopted reply before removing watcher
                 let _ = client.end.flush();
                 self.watcher.remove(client.token, &client.end);
             }
@@ -49,9 +50,11 @@ impl Shepherd {
             for &cpu in self.affinity.iter().filter(|c| **c < CpuSet::MAX_CPU) {
                 cpus.set(cpu);
             }
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort CPU affinity on adopted external process; cgroup is already applied
             let _ = rustix::thread::sched_setaffinity(pid, &cpus);
         }
         if let Some(nice) = self.niceness {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort niceness adjustment on adopted external process
             let _ = rustix::process::setpriority_process(pid, nice);
         }
         Ok(())

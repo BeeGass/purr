@@ -38,6 +38,7 @@ use std::path::PathBuf;
 
 use purr_net::poll::Waker;
 
+// EXHAUSTIVE-CLOSED-DOMAIN: workspace-internal config struct constructed via struct literals
 /// Where a node daemon finds things.
 #[derive(Debug)]
 pub struct NodeOptions {
@@ -55,6 +56,10 @@ pub struct NodeOptions {
 
 /// Runs the node daemon until `stop` is woken. Jobs keep running afterwards, and the next
 /// daemon with the same spool directory takes them over.
+///
+/// # Errors
+/// Returns an error if daemon setup (spool, sockets, or poller) fails or if the event loop
+/// encounters an unrecoverable I/O error.
 pub fn run(options: NodeOptions, stop: Waker) -> io::Result<()> {
     daemon::run(options, &stop)
 }

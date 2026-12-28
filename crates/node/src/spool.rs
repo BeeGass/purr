@@ -131,6 +131,7 @@ pub(crate) fn boot_time(spool: &Path, now: Time) -> Time {
         }
         _ => {
             // Without the file the value is merely less stable.
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort boot timestamp cache write
             let _ = std::fs::write(&path, format!("{id} {}\n", now.secs()));
             now
         }

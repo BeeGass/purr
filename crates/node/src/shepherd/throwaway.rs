@@ -24,7 +24,7 @@ pub(super) fn make(
     };
     match std::fs::create_dir(scratch) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(cannot(e.to_string())),
-        _ => {}
+        _ => {} // exhaustive-ok: io::Result<()> with AlreadyExists guard
     }
     let name = cwd.map(super::step::c_string).transpose()?;
     let made =
@@ -76,6 +76,7 @@ fn mounted_below(mountinfo: &[u8], dir: &Path) -> Option<PathBuf> {
 /// Undoes the octal escapes with which the kernel writes blanks and backslashes.
 fn unescape(field: &[u8]) -> Vec<u8> {
     let octal = |digits: &[u8]| u8::from_str_radix(std::str::from_utf8(digits).ok()?, 8).ok();
+    // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=field is a kernel mountinfo slice and unescape output is <= field.len() bytes
     let mut out = Vec::with_capacity(field.len());
     let mut rest = field;
     while let Some((&first, tail)) = rest.split_first() {

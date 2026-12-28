@@ -41,7 +41,9 @@ impl Nvidia<'_> {
             .take(65537)
             .read_to_end(&mut bytes);
         if read.is_err() || bytes.len() > 65536 {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort cleanup of failed or oversized nvidia-smi child
             let _ = child.kill();
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reap of killed nvidia-smi child
             let _ = child.wait();
             return Err(invalid("invalid or oversized MIG command output"));
         }

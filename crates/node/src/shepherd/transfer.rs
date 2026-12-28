@@ -284,6 +284,7 @@ impl Shepherd {
             return true;
         };
         if event.writable {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort writable flush; disconnect is detected on read
             let _ = client.end.flush();
             client.watch(&mut self.watcher);
         }
@@ -388,8 +389,10 @@ impl Shepherd {
         let timeout = Timespec::try_from(REMOVAL).ok();
         if !matches!(poll(&mut fds, timeout.as_ref()), Ok(1..)) {
             log("removing what was sent takes too long");
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort kill of timed-out discard helper
             let _ = purr_sys::process::kill(child.pid as i32, libc::SIGKILL);
         }
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reap of discard helper
         let _ = purr_sys::process::reap(child.pid);
     }
 }

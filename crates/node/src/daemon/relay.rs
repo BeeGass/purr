@@ -141,6 +141,7 @@ impl Daemon {
         let gate = paths::gate(&self.options.run_dir);
         let ticket = Arc::clone(&self.relays.forwarders);
         let run = launch.info.run;
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort relay thread spawn; recipients fall back to controller
         let _ = std::thread::Builder::new()
             .name("launch-relay".into())
             .spawn(move || {
@@ -160,6 +161,7 @@ impl Daemon {
                         continue;
                     }
                     if conn.send(&child).is_ok() {
+                        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort relay send; recipients fall back to controller
                         let _ = conn.send(&packet);
                     }
                 }

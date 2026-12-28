@@ -48,6 +48,7 @@ fn row(start: u32) -> Instance {
     }
 }
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (no_receipt, wrong_ci, lost_delete_reply)
 #[derive(Default)]
 struct Fake {
     board: Board,

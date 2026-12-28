@@ -98,6 +98,7 @@ impl Daemon {
         self.relays.clear();
         self.probes.cancel();
         if let Some(end) = self.link.take() {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller deregister on controller hangup
             let _ = self.poller.remove(&end);
         }
         self.welcomed = false;

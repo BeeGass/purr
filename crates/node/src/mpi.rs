@@ -25,8 +25,10 @@ const IGNORED: [i32; 6] = [
 ];
 
 /// Serves one step until the shepherd closes the socket that is the standard input.
+#[must_use]
 pub fn main(_: Vec<String>) -> i32 {
     let served = purr_sys::signal::ignore(&IGNORED).and_then(|()| {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort thread name decoration
         let _ = rustix::thread::set_name(c"purr-pmi");
         helper::run()
     });

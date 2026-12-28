@@ -67,6 +67,7 @@ struct Dying {
     until: Instant,
 }
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (managed, scrub, tenant)
 /// What the daemon knows about a run: one that goes on, or one whose report it keeps.
 struct Record {
     /// An exclusive hardware owner, including during preparation.

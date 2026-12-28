@@ -70,13 +70,16 @@ fn spawn(mut command: Command) -> io::Result<(Child, ChildStdout)> {
 /// in a driver does not go before the driver lets it.
 fn end(mut child: Child) {
     // It leads a process group and has not been collected, so the number is still its own.
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort kill of meter process group
     let _ = purr_sys::process::kill(-(child.id() as i32), libc::SIGKILL);
     if matches!(child.try_wait(), Ok(None)) {
         LINGERING.fetch_add(1, Ordering::SeqCst);
         // Should there be no thread to be had, the child stays a zombie, which harms nobody.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reaper thread spawn; zombie is harmless if unavailable
         let _ = std::thread::Builder::new()
             .name("meter-end".into())
             .spawn(move || {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort wait in detached meter reaper thread
                 let _ = child.wait();
                 LINGERING.fetch_sub(1, Ordering::SeqCst);
             });

@@ -91,6 +91,7 @@ impl Shepherd {
     pub(super) fn tell_daemon(&mut self, message: FromShepherd) {
         if let Some((_, end)) = &mut self.daemon {
             end.queue(&message);
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort flush to daemon; disconnect is detected on read
             let _ = end.flush();
         }
     }
@@ -144,6 +145,7 @@ impl Shepherd {
         if let Some(Ok(mut end)) = client.map(|c| Endpoint::resume(c, &[], Vec::new())) {
             let why = "the job was started by an older version of purr";
             end.queue(&FromStep::Refused(why.to_owned()));
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort flush of Refused reply for unknown daemon order
             let _ = end.flush();
         }
     }
@@ -235,6 +237,7 @@ impl Shepherd {
             .and_then(|(_, s)| s.tasks.first())
             .filter(|t| t.exit.is_none());
         if let Some(task) = script {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort signal to batch script task; process may already have exited
             let _ = purr_sys::process::kill(task.pid as i32, signal);
         }
     }

@@ -112,6 +112,7 @@ impl Daemon {
             }
             peer.queue(child);
             peer.queue(&packet);
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort nonblocking cancel relay send; controller retries
             let _ = peer.flush();
         }
         if !from_controller {

@@ -111,7 +111,7 @@ impl Pmix {
                         };
                         out.push(peer(node, &want));
                     }
-                    _ => done.answer(None),
+                    _ => done.answer(None), // exhaustive-ok: Option<u32> with node != self.setup.node guard
                 },
                 Event::Have { tag, data } => {
                     if let Some((node, theirs)) = self.asked.remove(&tag) {

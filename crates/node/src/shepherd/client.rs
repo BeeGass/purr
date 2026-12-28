@@ -299,6 +299,7 @@ impl Shepherd {
 
     pub(super) fn turn_away(&mut self, mut client: Client, why: &str) {
         client.end.queue(&FromStep::Refused(why.to_owned()));
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort flush of Refused reply before removing watcher
         let _ = client.end.flush();
         self.watcher.remove(client.token, &client.end);
     }
@@ -317,6 +318,7 @@ impl Shepherd {
             return;
         };
         if event.writable {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort writable flush; disconnect is detected on read
             let _ = client.end.flush();
             client.watch(&mut self.watcher);
             step.resume(&mut self.watcher);

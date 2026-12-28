@@ -47,6 +47,7 @@ enum Unknown {
     Deny,
 }
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (refuse_without_job, refuse_unadopted, refuse_on_failure, warn_only)
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Options {
     /// Refuse who has no job here.
@@ -328,6 +329,7 @@ fn log(message: &str) {
     // Facility `authpriv`, severity `info`.
     let line = format!("<86>purr-adopt[{}]: {message}", std::process::id());
     if let Ok(socket) = UnixDatagram::unbound() {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort syslog datagram to /dev/log
         let _ = socket.send_to(line.as_bytes(), "/dev/log");
     }
 }
@@ -338,6 +340,7 @@ fn tell(message: &str) {
 }
 
 /// Runs for one PAM call and returns the exit status.
+#[must_use]
 pub fn main(args: Vec<String>) -> i32 {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         tell(USAGE.trim_end());

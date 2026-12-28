@@ -128,7 +128,11 @@ impl Lease {
             Phase::RemovingGpu if row.compute.is_none() => {
                 self.created.pop();
             }
-            _ => return Err(bad()),
+            Phase::Building
+            | Phase::Ready
+            | Phase::RemovingCompute
+            | Phase::RemovingGpu
+            | Phase::Restoring => return Err(bad()),
         }
         self.phase = Phase::Restoring;
         Ok(())

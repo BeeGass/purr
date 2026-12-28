@@ -217,6 +217,7 @@ impl Shepherd {
             step.epilog_until = Some(now + Duration::from_millis(5));
         } else if until <= now {
             for &(pid, ..) in &step.epilogs {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort kill of epilog process group
                 let _ = purr_sys::process::kill(-(pid as i32), libc::SIGKILL);
             }
             step.signal(libc::SIGKILL);
@@ -235,8 +236,11 @@ impl Shepherd {
                 // Never follow user-controlled entries out of the work area.
                 let rank = step.tasks[task].rank;
                 let work = self.dir.join(format!("oci-{serial}-{rank}"));
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort OCI work-dir cleanup
                 let _ = std::fs::remove_file(work.join("config.json"));
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort OCI work-dir cleanup
                 let _ = std::fs::remove_dir(work.join("state"));
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort OCI work-dir cleanup
                 let _ = std::fs::remove_dir(work);
             }
             for stream in 0..2 {
@@ -334,7 +338,16 @@ impl Shepherd {
         let end = match state {
             JobState::Timeout => NodeEnd::TimeLimit,
             JobState::OutOfMemory => NodeEnd::OutOfMemory,
-            _ => self.end,
+            JobState::Pending
+            | JobState::Running
+            | JobState::Suspended
+            | JobState::Completed
+            | JobState::Cancelled
+            | JobState::Failed
+            | JobState::NodeFail
+            | JobState::Preempted
+            | JobState::BootFail
+            | JobState::Deadline => self.end,
         };
         let ended = FromStep::Ended {
             exit: step.exit,

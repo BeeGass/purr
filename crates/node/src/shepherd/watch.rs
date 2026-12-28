@@ -45,6 +45,7 @@ impl Tap {
         }
         self.client.end.queue(message);
         // One that is gone is noticed when its end of the stream is read.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort watcher flush; disconnect is detected on read
         let _ = self.client.end.flush();
         self.client.watch(watcher);
     }
@@ -187,6 +188,7 @@ impl Shepherd {
             return;
         };
         if event.writable {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort writable flush on watcher socket
             let _ = tap.client.end.flush();
             tap.client.watch(&mut self.watcher);
         }

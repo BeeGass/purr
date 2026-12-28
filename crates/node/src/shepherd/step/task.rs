@@ -83,6 +83,7 @@ impl Shepherd {
                 // Only the first task has the terminal; the others are heard by no one.
                 Some(_) if rank == 0 => Wire::Terminal,
                 _ => {
+                    // exhaustive-ok: Option<&OwnedFd> with rank == 0 guard
                     let found = match plan.tasks.pty {
                         Some(_) => Target::Nowhere,
                         None => target(plan, stream, &names),
@@ -489,7 +490,13 @@ impl Shepherd {
                 if job_step {
                     let end = match stage {
                         Stage::Cgroup => node_trouble(e).end,
-                        _ => NodeEnd::BadJob,
+                        Stage::Setup
+                        | Stage::Stdin
+                        | Stage::Stdout
+                        | Stage::Stderr
+                        | Stage::Exec
+                        | Stage::CpuBind
+                        | Stage::MemBind => NodeEnd::BadJob,
                     };
                     if self.end == NodeEnd::Ended {
                         self.end = end;

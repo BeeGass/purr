@@ -67,7 +67,12 @@ pub(in crate::shepherd) fn socket_masks(
                 spare -= take - need;
                 masks.extend(std::iter::repeat_n(cpus[..take].to_vec(), n as usize));
             }
-            _ => {
+            Kind::Cores
+            | Kind::Threads
+            | Kind::None
+            | Kind::Domains
+            | Kind::Listed(_)
+            | Kind::DomainList(_) => {
                 for chunk in cpus[..need].chunks_exact(each) {
                     let mut selected = chunk.to_vec();
                     if *kind == Kind::Cores && !one && spare != 0 {

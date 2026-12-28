@@ -474,7 +474,12 @@ fn manage(args: &[String]) -> io::Result<()> {
     }
 }
 
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves daemon CLI Result<_, String> contract
 /// Run one operator-configured transaction.
+///
+/// # Errors
+/// Returns an error if arguments are invalid, authorization fails, or the device transaction
+/// encounters an I/O error.
 pub fn run(args: &[String]) -> Result<(), String> {
     manage(args).map_err(|e| e.to_string())
 }

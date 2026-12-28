@@ -111,10 +111,12 @@ impl Watcher {
     fn remove(&mut self, token: u64, fd: impl AsFd) {
         self.sources.remove(&token);
         // It may not have been added.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller deregister; fd may not have been added
         let _ = self.poller.remove(fd);
     }
 }
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (root, ready, suspended, paused, warned, attached, terminated, unkillable, done)
 struct Shepherd {
     order: Order,
     equipment: Option<crate::equipment::Claim>,
@@ -251,6 +253,7 @@ fn clock(d: Duration) -> String {
 
 /// Runs the shepherd of the run whose directory is the last argument. The daemon starts it,
 /// with the socket to listen on as its standard input.
+#[must_use]
 pub fn main(args: Vec<String>) -> i32 {
     if let [.., word, note] = &args[..]
         && word == "--keep"
@@ -292,7 +295,9 @@ impl Shepherd {
         listener.set_nonblocking(true)?;
         rustix::stdio::dup2_stdin(std::fs::File::open("/dev/null")?)?;
         // Nothing that reaches the daemon's session or terminal reaches us.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort setsid; shepherd may already lead its session
         let _ = rustix::process::setsid();
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort process name decoration
         let _ = rustix::thread::set_name(c"purr-shepherd");
         let me = rustix::process::getpid();
         rustix::process::set_child_subreaper(Some(me))?;

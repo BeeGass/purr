@@ -178,7 +178,9 @@ impl Shepherd {
                     _ => {
                         log(format!("the epilog {path} did not end"));
                         fine = false;
+                        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort kill of timed-out epilog
                         let _ = child.kill();
+                        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reap of killed epilog
                         let _ = child.wait();
                         break;
                     }

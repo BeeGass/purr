@@ -168,6 +168,7 @@ impl Daemon {
             } else {
                 libc::SIGKILL
             };
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort signal to shepherd; process may already have exited
             let _ = purr_sys::process::kill(watching.pid as i32, signal);
         }
     }
@@ -205,6 +206,7 @@ impl Daemon {
             self.send(&NodeMsg::Delayed(run, delay));
         }
         if task_failed {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=check_health already logs, records fault, and reports to controller
             let _ = self.check_health(purr_core::soak::Trigger::Failure(run));
         }
         if unkillable {
@@ -220,6 +222,7 @@ impl Daemon {
             return;
         };
         if let Some((token, end)) = record.shepherd.take() {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller deregister on shepherd exit
             let _ = self.poller.remove(&end);
             self.shepherds.remove(&token);
         }
@@ -253,6 +256,7 @@ impl Daemon {
         });
         for dead in gone.collect::<Vec<_>>() {
             if let Some(group) = &dead.group {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort cgroup removal during bury
                 let _ = group.remove();
             }
             if let Some(record) = self.runs.get(&dead.run) {
@@ -349,6 +353,7 @@ impl Daemon {
                 }
                 report.exit.code = 1;
                 report.note = Some(why.clone());
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort UNFIT marker persistence; CleanupFailed and hardware_fault are already set
                 let _ = spool::write(&record.dir.join(spool::UNFIT), why.as_bytes());
                 keep(&record.dir, &report);
             }
@@ -371,6 +376,7 @@ impl Daemon {
                 report.end = NodeEnd::CleanupFailed;
                 report.exit.code = 1;
                 report.note = Some(why.clone());
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort UNFIT marker persistence; CleanupFailed and hardware_fault are already set
                 let _ = spool::write(&record.dir.join(spool::UNFIT), why.as_bytes());
                 keep(&record.dir, &report);
             }
@@ -385,6 +391,7 @@ impl Daemon {
                 report.end = NodeEnd::CleanupFailed;
                 report.exit.code = 1;
                 report.note = Some(why.clone());
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort UNFIT marker persistence; CleanupFailed and tenant_fault are already set
                 let _ = spool::write(&record.dir.join(spool::UNFIT), why.as_bytes());
                 keep(&record.dir, &report);
                 unfit = Some(why);
@@ -394,6 +401,7 @@ impl Daemon {
         self.tenants.gone(run);
         // Before the report, which frees the node for the next job.
         if !report.exit.success() || report.end != NodeEnd::Ended {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=check_health already logs, records fault, and reports to controller
             let _ = self.check_health(purr_core::soak::Trigger::Failure(run));
         }
         if let Some(why) = unfit {
@@ -412,6 +420,7 @@ impl Daemon {
             return;
         };
         // One that a stopping daemon leaves behind is reported and confirmed again.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort async dir cleanup; stopping daemon re-reports on restart
         let _ = self.bin.send(record.dir);
     }
 }

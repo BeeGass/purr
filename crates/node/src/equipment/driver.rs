@@ -126,7 +126,9 @@ pub(crate) fn program(
     if let Err(e) = wait() {
         // Only an unreaped child owns its process id.
         if matches!(child.try_wait(), Ok(None)) {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort kill of timed-out or failed driver process group
             let _ = purr_sys::process::kill(-(child.id() as i32), libc::SIGKILL);
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reap of killed driver child
             let _ = child.wait();
         }
         return Err(e);
@@ -231,6 +233,7 @@ impl Interface {
             let mut args = vec!["cas".to_owned()];
             args.extend(before.words());
             args.extend(after.words());
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=errors propagated via ?; cas stdout is unused and verified via inspect
             let _ = program(p, &self.lock, self.timeout, &args)?;
         } else {
             for (path, was, next) in [

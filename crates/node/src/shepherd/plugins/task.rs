@@ -83,8 +83,10 @@ impl Shepherd {
         let output = receive(&child, File::from(read), span(plugin.timeout));
         // A process left behind must not hold the pipe or the step open. Until the
         // direct child is reaped, its process group cannot be somebody else's.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort cleanup of plugin process group before reaping child
         let _ = process::kill(-(child.pid as i32), libc::SIGKILL);
         if output.is_err() {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort pidfd kill of failed plugin child
             let _ = rustix::process::pidfd_send_signal(&child.pidfd, rustix::process::Signal::KILL);
         }
         // After a timeout the shepherd will collect the child if it is still ending.

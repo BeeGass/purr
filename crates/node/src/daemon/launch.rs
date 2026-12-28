@@ -422,6 +422,7 @@ impl Daemon {
             // Its job was over before we came: it has reported and closed its socket.
             Err(_) if stored_report(&dir).is_some() => {}
             Err(e) => {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort kill of shepherd after failed initial connect
                 let _ = child.kill();
                 let status = child.wait();
                 // A final report may have won the race between the failed

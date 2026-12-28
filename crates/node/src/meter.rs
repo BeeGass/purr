@@ -132,8 +132,10 @@ pub(crate) struct SliceOf {
 
 /// The `meter` mode of the binary: without arguments it writes a sample every second until
 /// nobody reads them any more or its parent is gone.
+#[must_use]
 pub fn main(args: Vec<String>) -> i32 {
     // A driver can hold us up for good; the daemon's death ends us even then.
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort parent-death signal setup
     let _ = rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL));
     let parent = rustix::process::getppid();
     let describe = match args.as_slice() {
@@ -232,7 +234,9 @@ impl Source {
                     std::thread::sleep(GLANCE);
                     kernel.glance();
                 }
-                _ => return std::thread::sleep(left),
+                Self::Nvidia(_) | Self::Kernel(_) | Self::Both(..) => {
+                    return std::thread::sleep(left);
+                }
             }
         }
     }

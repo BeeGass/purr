@@ -59,12 +59,14 @@ fn invoke(mut command: Command, end: Instant) -> io::Result<String> {
         Err(err("management command timed out"))
     })();
     if answer.is_err() && !matches!(child.try_wait(), Ok(Some(_))) {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort kill of timed-out management command process group
         let _ = rustix::process::kill_process_group(
             rustix::process::Pid::from_child(&child),
             rustix::process::Signal::KILL,
         );
         // Do not hold lease cleanup behind an uninterruptible driver.
         std::thread::spawn(move || {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort wait in detached management command reaper thread
             let _ = child.wait();
         });
     }

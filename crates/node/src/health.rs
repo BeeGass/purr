@@ -140,6 +140,7 @@ impl Health {
                 Ok(()) => self.running = Some(run),
                 Err(e) => {
                     self.kill(run.pid);
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reap after poller registration failure
                     let _ = purr_sys::process::reap(run.pid);
                     self.say(format!("cannot watch {program}: {e}"));
                 }
@@ -197,6 +198,7 @@ impl Health {
 
     /// Ends it and what it started: its process group, and its cgroup.
     fn kill(&self, pid: u32) {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort process-group kill; process may already have exited
         let _ = purr_sys::process::kill(-(pid as i32), libc::SIGKILL);
         if let Some(tree) = &self.tree
             && let Ok(group) = tree.child(GROUP)
@@ -217,17 +219,20 @@ impl Health {
                 return;
             }
             Err(e) => {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller cleanup after reap error
                 let _ = poller.remove(&run.pidfd);
                 return self.say(format!("lost track of it: {e}"));
             }
         };
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller cleanup after process exit
         let _ = poller.remove(&run.pidfd);
         let mut notes = Vec::new();
         // What it could not do, it has said.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort read of child status notes
         let _ = spawn::notes(&run.status, false, &mut notes);
         let failed = notes.into_iter().find_map(|note| match note {
             Note::Failed(_, e) => Some(e),
-            _ => None,
+            Note::Stdout(_) | Note::Stderr(_) | Note::Readable(_) | Note::Opened => None,
         });
         let program = self.wanted.as_ref().map_or("it", |w| w.0.as_str());
         match (failed, exited.code, exited.signal) {
@@ -246,12 +251,14 @@ impl Health {
     pub(crate) fn stop(&mut self) {
         if let Some(run) = self.running.take() {
             self.kill(run.pid);
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reap on daemon stop
             let _ = purr_sys::process::reap(run.pid);
         }
         if let Some(tree) = &self.tree
             && let Ok(group) = tree.child(GROUP)
         {
             // Fails while something stuck is still in it.
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort cgroup removal on daemon stop
             let _ = group.remove();
         }
     }

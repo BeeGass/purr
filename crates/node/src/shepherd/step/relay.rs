@@ -32,6 +32,7 @@ impl Step {
         };
         client.end.queue(message);
         // A client that is gone is noticed when its end of the stream is read.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort client flush; disconnect is detected on read
         let _ = client.end.flush();
         client.watch(watcher);
         let high = if self.terminal.is_some() {
@@ -42,10 +43,12 @@ impl Step {
         if client.end.backlog() > high && !self.paused {
             self.paused = true;
             for output in self.tasks.iter().flat_map(|t| t.output.iter().flatten()) {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort pause of task output reading under backpressure
                 let _ = watcher.poller.remove(&output.pipe);
             }
             if let Some(t) = &self.terminal {
                 let (was, now) = ((true, t.watched), (false, t.watched));
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort pause of terminal reading under backpressure
                 let _ = watcher.poller.change(&t.master, t.token, was, now);
             }
         }
@@ -67,10 +70,12 @@ impl Step {
         }
         self.paused = false;
         for output in self.tasks.iter().flat_map(|t| t.output.iter().flatten()) {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort resume of task output reading after backpressure clears
             let _ = watcher.poller.add(&output.pipe, output.token, false);
         }
         if let Some(t) = &self.terminal {
             let (was, now) = ((false, t.watched), (true, t.watched));
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort resume of terminal reading after backpressure clears
             let _ = watcher.poller.change(&t.master, t.token, was, now);
         }
     }
@@ -113,6 +118,7 @@ impl Step {
             self.audience.show(watcher, stream == 1, rank, &chunk);
         }
         if label {
+            // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=chunk is already allocated in memory from output.partial and +16 fits the rank prefix
             let mut labelled = Vec::with_capacity(chunk.len() + 16);
             for line in chunk.split_inclusive(|&b| b == b'\n') {
                 if !output.mid_line {
@@ -408,6 +414,7 @@ impl Step {
     pub(in crate::shepherd) fn resize(&mut self, rows: u16, columns: u16) {
         if let Some(terminal) = &self.terminal {
             let size = winsize(rows, columns);
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort PTY resize
             let _ = rustix::termios::tcsetwinsize(&terminal.master, size);
         }
     }
@@ -416,6 +423,7 @@ impl Step {
     pub(super) fn tell(&mut self, watcher: &mut Watcher, rank: usize, text: &str) {
         if let Some(file) = &mut self.notice {
             // A full disk must not stop the job from being ended.
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort error notice write; full disk must not block ending job
             let _ = file.write_all(text.as_bytes());
             return;
         }

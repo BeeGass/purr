@@ -130,7 +130,7 @@ impl Register {
     fn pending(&self) -> Option<Run> {
         match self.stage {
             Stage::Offered(run) | Stage::Owned(run, _) => Some(run),
-            _ => None,
+            Stage::Idle | Stage::Restored(..) | Stage::Withdrawn(_) => None,
         }
     }
 }
@@ -251,7 +251,11 @@ pub(super) fn owns(dir: &Path, intent: &Saved) -> io::Result<bool> {
         Stage::Owned(run, owner) if run == intent.run && owner == intent.owner => Ok(true),
         Stage::Restored(run, owner) if run == intent.run && owner == intent.owner => Ok(false),
         Stage::Offered(run) if run == intent.run => Ok(false),
-        _ => Err(invalid()),
+        Stage::Idle
+        | Stage::Offered(_)
+        | Stage::Owned(..)
+        | Stage::Restored(..)
+        | Stage::Withdrawn(_) => Err(invalid()),
     }
 }
 

@@ -262,6 +262,7 @@ impl Tenants {
     pub(crate) fn stop(&mut self, poller: &Poller) {
         self.energy.clear();
         if let Some(meter) = self.meter.take() {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller deregister when stopping meter
             let _ = poller.remove(meter.as_fd());
         }
     }

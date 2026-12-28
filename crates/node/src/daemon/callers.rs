@@ -75,12 +75,14 @@ impl Daemon {
             && caller.end.buffered() > AHEAD
         {
             // The shepherd that takes the connection over reads the rest.
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller deregister before shepherd handover
             let _ = self.poller.remove(&caller.end);
         }
     }
 
     fn drop_caller(&mut self, token: u64) {
         if let Some(caller) = self.callers.remove(&token) {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller deregister when dropping caller
             let _ = self.poller.remove(&caller.end);
         }
     }
@@ -92,9 +94,11 @@ impl Daemon {
     /// Says the last thing to a caller and lets it go.
     pub(super) fn answer(&mut self, token: u64, message: &FromStep) {
         if let Some(mut caller) = self.callers.remove(&token) {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller deregister on final reply
             let _ = self.poller.remove(&caller.end);
             caller.end.queue(message);
             // A short message on a quiet socket; a client that does not take it loses it.
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort flush of final reply to disconnecting caller
             let _ = caller.end.flush();
         }
     }
@@ -178,6 +182,7 @@ impl Daemon {
                 return self.refuse(token, "cancellation relays require the cluster tunnel");
             }
             if let Some(mut caller) = self.callers.remove(&token) {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller deregister on relay message
                 let _ = self.poller.remove(&caller.end);
                 match caller.knock.take() {
                     Some(Knock::Material(run, bytes)) => self.accept_material(run, &bytes),
@@ -232,9 +237,11 @@ impl Daemon {
         });
         let used = used.collect();
         if let Some(mut caller) = self.callers.remove(&token) {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller deregister on usage reply
             let _ = self.poller.remove(&caller.end);
             caller.end.queue(&FromStep::Usage(used));
             // It is short, so it fits into the socket at once.
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort flush of short usage reply
             let _ = caller.end.flush();
         }
     }
@@ -252,6 +259,7 @@ impl Daemon {
             return;
         };
         // Before the descriptor goes elsewhere: the watch would outlive our copy.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller deregister before fd handoff to shepherd
         let _ = self.poller.remove(&caller.end);
         let Some(knock) = caller.knock.take() else {
             return;

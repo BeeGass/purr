@@ -20,7 +20,9 @@ impl Shepherd {
         } else {
             "cleanup".to_owned()
         };
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort GPU failure marker write; missing evidence also fences node
         let _ = spool::write(&self.dir.join(crate::gpu_scrub::FAILED), marker.as_bytes());
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort UNFIT marker write; missing evidence also fences node
         let _ = spool::write(&self.dir.join(spool::UNFIT), reason.as_bytes());
     }
 
@@ -113,6 +115,7 @@ impl Shepherd {
         (self.suspended, self.paused) = (false, false);
         self.stop_or_go();
         if let Some((pid, ..)) = &self.prolog {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort kill of running prolog during shutdown
             let _ = purr_sys::process::kill(*pid as i32, libc::SIGKILL);
         }
         let held = self.steps.iter().filter(|(_, s)| s.unstarted());
@@ -164,6 +167,7 @@ impl Shepherd {
             Some(group) => group.signal(signal),
             None => {
                 for pid in procfs::descendants(std::process::id()) {
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort signal to descendant; process may already have exited
                     let _ = purr_sys::process::kill(pid as i32, signal);
                 }
             }
@@ -229,6 +233,7 @@ impl Shepherd {
         {
             let why = format!("tenant cleanup failed: {e}");
             log(&why);
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort UNFIT marker write; CleanupFailed is already logged and recorded
             let _ = spool::write(&self.dir.join(spool::UNFIT), why.as_bytes());
             self.end = NodeEnd::CleanupFailed;
             self.exit.code = 1;
@@ -267,6 +272,7 @@ impl Shepherd {
         {
             let why = format!("hardware restoration failed: {e}");
             log(&why);
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort UNFIT marker write; CleanupFailed is already logged and recorded
             let _ = spool::write(&self.dir.join(spool::UNFIT), why.as_bytes());
             self.end = NodeEnd::CleanupFailed;
             self.exit.code = 1;

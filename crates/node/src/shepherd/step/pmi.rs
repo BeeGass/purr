@@ -78,6 +78,7 @@ impl Pmi {
         let until = Instant::now() + LAST;
         let mut said = Vec::new();
         loop {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort flush during last_words drain
             let _ = server.end.flush();
             let open = matches!(server.end.fill(), Ok(true));
             while let Ok(Some(message)) = server.end.take::<FromServer>() {
@@ -90,6 +91,7 @@ impl Pmi {
                 return said;
             }
             let mut fds = [PollFd::new(&server.end, PollFlags::IN)];
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poll during last_words drain; loop checks deadline
             let _ = poll(&mut fds, Timespec::try_from(left).ok().as_ref());
         }
     }
@@ -117,6 +119,7 @@ impl Drop for Pmi {
     fn drop(&mut self) {
         if let Some(server) = self.server.take() {
             let signal = rustix::process::Signal::KILL;
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort kill of PMI server in Drop
             let _ = rustix::process::pidfd_send_signal(&server.pidfd, signal);
             // It is gone before its files are, so that it makes none behind us.
             let mut fds = [PollFd::new(&server.pidfd, PollFlags::IN)];
@@ -124,6 +127,7 @@ impl Drop for Pmi {
                 tv_sec: 2,
                 tv_nsec: 0,
             };
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort wait for PMI server exit in Drop
             let _ = poll(&mut fds, Some(&patience));
         }
         if let Some(dir) = self.dir.take()
@@ -251,7 +255,7 @@ impl Shepherd {
         let mark = self.phases.mark();
         let ready = match kind {
             Mpi::Pmix(major) => self.serve_pmix(serial, &mut pmi, major),
-            _ => self.sockets(serial, &mut pmi, here).map_err(node_trouble),
+            Mpi::None | Mpi::Pmi2 => self.sockets(serial, &mut pmi, here).map_err(node_trouble),
         };
         let phase = if matches!(kind, Mpi::Pmix(_)) {
             purr_core::trace::Kind::Pmix
@@ -359,6 +363,7 @@ impl Shepherd {
             return;
         };
         if event.writable {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller update on writable PMI server socket
             let _ = server.watch(&mut self.watcher);
         }
         if !event.readable {
@@ -374,6 +379,7 @@ impl Shepherd {
             }
         };
         // What it is given to hold is bounded: it runs as the user.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=drop unexpected FDs from unprivileged PMI server
         let _ = server.end.take_fds();
         for message in said {
             match message {

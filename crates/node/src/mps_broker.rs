@@ -117,6 +117,7 @@ impl Drop for Marker {
             && fs::symlink_metadata(&self.path)
                 .is_ok_and(|m| (m.dev(), m.ino()) == (ours.dev(), ours.ino()))
         {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort lease marker cleanup in Drop
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -262,6 +263,7 @@ fn start(args: &[String]) -> io::Result<()> {
     result
 }
 
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves daemon CLI Result<_, String> contract
 /// Serve managed leases until explicitly stopped or enforcement fails.
 ///
 /// # Errors

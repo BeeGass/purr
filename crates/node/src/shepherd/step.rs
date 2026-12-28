@@ -242,6 +242,7 @@ struct Feed {
     watched: bool,
 }
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (waiting, recorded, holder, own_epilog, paused)
 /// A step on this node.
 pub(super) struct Step {
     pub(super) plan: Plan,
@@ -376,6 +377,7 @@ impl Step {
                 pids.sort_unstable();
                 pids.dedup();
                 for &pid in &pids {
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort signal to cgroup snapshot pid; process may already have exited
                     let _ = purr_sys::process::kill(pid as i32, signal);
                 }
                 for task in &self.tasks {
@@ -394,6 +396,7 @@ impl Step {
                     signal_session(task.pid, task.pidfd.as_ref().map(|(_, fd)| fd), signal);
                     if task.exit.is_none() {
                         for pid in procfs::descendants(task.pid) {
+                            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort signal to descendant pid; process may already have exited
                             let _ = purr_sys::process::kill(pid as i32, signal);
                         }
                     }
@@ -428,10 +431,12 @@ fn signal_session(pid: u32, fd: Option<&OwnedFd>, signal: i32) {
 fn signal_leader(pid: u32, fd: Option<&OwnedFd>, signal: i32) {
     if let Some(fd) = fd {
         if let Some(named) = rustix::process::Signal::from_named_raw(signal) {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort pidfd signal; process may already have exited
             let _ = rustix::process::pidfd_send_signal(fd, named);
         } else {
             // Real-time signals have no named variant. The shepherd
             // owns this child and removes the pidfd when it reaps it.
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort realtime signal to owned child
             let _ = purr_sys::process::kill(pid as i32, signal);
         }
     }

@@ -35,6 +35,7 @@ const KEEPER_NAME: &CStr = c"purr-keeper";
 /// How long processes that are killed may take to be gone.
 const END_WAIT: Duration = Duration::from_secs(5);
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (memory, cpu, cpuset, pids, io)
 /// Where job cgroups go, and which controllers work there.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Tree {
@@ -79,6 +80,7 @@ fn enable(group: &Path) {
         .filter(|c| have.split_whitespace().any(|h| h == **c))
     {
         // Refused where other processes share the group; what worked is read back.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort controller delegation; actual controllers are read back
         let _ = std::fs::write(group.join("cgroup.subtree_control"), format!("+{c}"));
     }
 }
@@ -168,7 +170,9 @@ fn start_scope(name: &str, note: &Path, user: bool, oom: bool) -> io::Result<(Pa
     match said {
         Ok(Some(line)) if Path::new(&line).starts_with(MOUNT) => Ok((line.into(), keeper)),
         _ => {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort cleanup of failed systemd-run keeper
             let _ = keeper.kill();
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reap of failed systemd-run keeper
             let _ = keeper.wait();
             Err(io::Error::other("systemd-run made no scope"))
         }
@@ -268,7 +272,9 @@ pub(crate) fn end_unknown(spool: &Path) {
 /// `note` is gone and the scope holds nothing else.
 pub(crate) fn keep(note: &Path) -> io::Result<()> {
     // Not to be ended with the terminal or session of whoever started the daemon.
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort setsid; keeper may already be session leader
     let _ = rustix::process::setsid();
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort process name decoration
     let _ = rustix::thread::set_name(KEEPER_NAME);
     let text = std::fs::read_to_string("/proc/self/cgroup")?;
     let own = group_of(Path::new(MOUNT), &text)
@@ -352,9 +358,11 @@ impl Delegation {
             // The scope goes with its last process.
             if idle {
                 for pid in Group(root.join(KEEPER)).pids() {
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort keeper kill; process may already have exited
                     let _ = purr_sys::process::kill(pid as i32, libc::SIGKILL);
                 }
                 if let Some(keeper) = &mut self.keeper {
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reap of stopped keeper child
                     let _ = keeper.wait();
                 }
             }
@@ -363,11 +371,15 @@ impl Delegation {
         if let Some(was) = &self.was {
             // Fails where controllers are in use; the empty group then stays until the unit
             // or session that holds it ends.
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort migration back to original cgroup on release
             let _ = std::fs::write(was.join("cgroup.procs"), "0");
         }
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort empty cgroup removal on release
         let _ = std::fs::remove_dir(root.join(DAEMON));
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort empty cgroup removal on release
         let _ = std::fs::remove_dir(root.join(SHEPHERDS));
         if root.starts_with(MOUNT) && root.ends_with("purr") {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort empty cgroup removal on release
             let _ = std::fs::remove_dir(root);
         }
     }
@@ -445,6 +457,7 @@ impl Group {
     /// Gives the groups below this one the controllers of the tree.
     pub(crate) fn share(&self, tree: &Tree) {
         for c in tree.controllers() {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort controller delegation to child cgroups
             let _ = std::fs::write(self.0.join("cgroup.subtree_control"), format!("+{c}"));
         }
     }
@@ -484,6 +497,7 @@ impl Group {
     /// Sends a signal to every process.
     pub(crate) fn signal(&self, signal: i32) {
         for pid in self.pids() {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort signal; process may already have exited
             let _ = purr_sys::process::kill(pid as i32, signal);
         }
     }
