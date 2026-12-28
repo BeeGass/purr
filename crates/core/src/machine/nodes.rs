@@ -548,8 +548,35 @@ impl Core {
             silent,
         });
         let status = NodeStatus { admin, reason };
-        self.emit(Event::NodeSet { node, status });
+        self.set_node_status(node, status);
         self.update_usable(node);
+    }
+
+    /// Updates a node's administrative status, closing any open out-of-service
+    /// history span when its category changes and notifying edge-triggered
+    /// node triggers.
+    pub(super) fn set_node_status(&mut self, node: NodeIdx, status: NodeStatus) {
+        let old_admin = self.st.nodes[node.idx()].status.admin;
+        let new_kind = crate::node_history::NodeSpanKind::from_admin(status.admin);
+        if let Some(span) = self.st.node_spans.get(&node).cloned()
+            && Some(span.kind) != new_kind
+        {
+            self.effect(Effect::NodeHistory(Box::new(
+                crate::node_history::HistoryEntry::Node(crate::node_history::NodeSpan {
+                    node: self.st.node_names[node.idx()].clone(),
+                    kind: span.kind,
+                    start: span.start,
+                    end: self.now,
+                    reason: span.reason,
+                }),
+            )));
+        }
+        self.emit(Event::NodeSet {
+            node,
+            status: status.clone(),
+            at: Some(self.now),
+        });
+        self.observe_node_transition(node, old_admin, status.admin);
     }
 
     /// Gives a node no new jobs, unless it gets none already.
@@ -675,8 +702,7 @@ impl Core {
         {
             self.enter_soak(node, 0);
         } else if status.admin == NodeAdmin::Down && returns {
-            let status = NodeStatus::default();
-            self.emit(Event::NodeSet { node, status });
+            self.set_node_status(node, NodeStatus::default());
         }
         self.reconcile(node, &hello.running, hello.finished, records_lost);
         self.update_usable(node);

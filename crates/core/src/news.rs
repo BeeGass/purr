@@ -248,9 +248,9 @@ impl What {
             }
             Event::Changed { job, .. } => (*job, Step::Changed, None),
             Event::Artifact(item) => (item.run.job, Step::Changed, None),
-            Event::Suspended { job, at } => (*job, Step::Suspended, Some(*at)),
+            Event::Suspended { job, at, .. } => (*job, Step::Suspended, Some(*at)),
             Event::Resumed { job, at } => (*job, Step::Resumed, Some(*at)),
-            Event::NodeSet { node, status } => {
+            Event::NodeSet { node, status, .. } => {
                 let what = Self::Node {
                     name: st.node_names.get(node.idx())?.clone(),
                     admin: status.admin,
@@ -294,7 +294,10 @@ impl What {
             | Event::GpuProfile { .. }
             | Event::PowerProfile { .. }
             | Event::Routed { .. }
-            | Event::Relicensed { .. } => return None,
+            | Event::Relicensed { .. }
+            | Event::Crontab(_)
+            | Event::Trigger(_)
+            | Event::SuspendUpdated { .. } => return None,
         };
         let known = st.jobs.get(job)?;
         let attempt = match event {

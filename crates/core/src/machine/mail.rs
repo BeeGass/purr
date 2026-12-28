@@ -154,7 +154,10 @@ impl Core {
             | Event::Eligible { .. }
             | Event::Mail(_)
             | Event::Reboot(..)
-            | Event::MemoryReleased(..) => return,
+            | Event::MemoryReleased(..)
+            | Event::Crontab(_)
+            | Event::Trigger(_)
+            | Event::SuspendUpdated { .. } => return,
         };
         if let Some(job) = self.job(id) {
             self.watch_mail(&job);

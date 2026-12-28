@@ -58,7 +58,9 @@ impl Scheduler {
             }
             self.stats.examined += 1;
             self.spend(PER_JOB);
-            if let Some(&group) = self.groups.get(&self.queue.get(slot).job) {
+            if !self.groups.is_empty()
+                && let Some(&group) = self.groups.get(&self.queue.get(slot).job)
+            {
                 let count = self.consider_group(group, slot, now, starts, waiting);
                 self.stats.started += count as u64;
                 started += count;
@@ -141,6 +143,9 @@ impl Scheduler {
     pub(super) fn consider(&mut self, slot: usize, now: Time) -> Result<Start, Reason> {
         // Licences are the whole cluster's, so a plan for the job under another of its
         // partitions is set aside while this one is looked at.
+        if !self.pool.has_plans() {
+            return self.consider_entry(slot, now);
+        }
         let job = self.queue.get(slot).job;
         let own = self.pool.set_aside(job);
         let result = self.consider_entry(slot, now);
@@ -168,14 +173,19 @@ impl Scheduler {
         }
 
         let may_plan = self.pass.plans < self.reserve_depth
-            && self.ledger.plans(entry.profile, entry.rank.priority());
+            && (entry.profile == 0 || self.ledger.plans(entry.profile, entry.rank.priority()));
         // Failure of a longer request says nothing about a shorter one.
-        let flexible = self.shapes[id].minimum.is_some();
+        let (flexible, has_memory) = match self.shapes[id].extras.as_deref() {
+            None => (false, false),
+            Some(extras) => (extras.minimum.is_some(), extras.memory.is_some()),
+        };
+        let has_licenses = !self.shapes[id].licenses.is_empty();
         let hopeless = !flexible && !self.plain && self.known_to_fail(id);
         if hopeless && !may_plan {
             self.stats.remembered += 1;
-            let lacking = self.licenses_now(&self.shapes[id], now, Span(0)).is_none();
-            return Err(self.waiting_reason(id, now, lacking));
+            let lacking = (has_memory || has_licenses)
+                && self.licenses_now(&self.shapes[id], now, Span(0)).is_none();
+            return Err(self.waiting_reason_with(id, now, lacking, has_memory));
         }
 
         // `self.shapes` is not touched while nodes are examined, but the borrow checker
@@ -321,9 +331,20 @@ impl Scheduler {
     /// The first blocked job of a partition waits for resources, the others for their turn,
     /// unless there is something else in the way. One that is `lacking` licences says so.
     fn waiting_reason(&mut self, shape: usize, now: Time, lacking: bool) -> Reason {
-        if self.shapes[shape]
-            .memory
-            .is_some_and(|m| !self.connected(m))
+        let has_memory = self.shapes[shape].extras.is_some();
+        self.waiting_reason_with(shape, now, lacking, has_memory)
+    }
+
+    fn waiting_reason_with(
+        &mut self,
+        shape: usize,
+        now: Time,
+        lacking: bool,
+        has_memory: bool,
+    ) -> Reason {
+        if has_memory
+            && let Some(m) = self.shapes[shape].memory()
+            && !self.connected(m)
         {
             return Reason::ReqNodeNotAvail;
         }
@@ -373,9 +394,10 @@ impl Scheduler {
         } else {
             &shape.candidates
         };
+        let holder = shape.holder();
         let open = |i: &NodeIdx| {
             let n = &self.nodes[i.idx()];
-            !n.is_away() && n.is_open(shape.holder, stay, now)
+            !n.is_away() && n.is_open(holder, stay, now)
         };
         // Nearly always those will do that did the last time, or when the request was made.
         let known = shape.example.0.map(|at| &self.examples[at as usize]);
@@ -395,7 +417,7 @@ impl Scheduler {
             None
         } else if table(Time(openings::NEVER.0 + 1)).is_none() {
             Some(Reason::ReqNodeNotAvail)
-        } else if shape.holder.is_none() {
+        } else if holder.is_none() {
             Some(Reason::NodesReserved)
         } else {
             // For the table the nodes of its own reservation are kept for others too.
@@ -418,7 +440,7 @@ impl Scheduler {
         mut open: impl Iterator<Item = NodeIdx>,
     ) -> Option<Vec<NodeIdx>> {
         let shape = &*shape.relaxed();
-        let joint = shape.together.is_some() || self.fabric.is_joint(shape);
+        let joint = shape.has_together() || self.fabric.is_joint(shape);
         if shape.is_single_node() {
             return open.next().map(|n| vec![n]);
         }
@@ -452,7 +474,7 @@ impl Scheduler {
     fn beyond_room(&self, shape: &Shape, now: Time) -> bool {
         let gone = |until| !self.all_there() && !self.openings.is_any_open(until);
         !self.tops.may_any(&shape.least(self.threads_most), now)
-            || shape.holder.is_none() && gone(shape.stay.until(now))
+            || shape.holder().is_none() && gone(shape.stay.until(now))
     }
 
     fn known_to_fail(&mut self, id: usize) -> bool {
@@ -498,10 +520,10 @@ impl Scheduler {
         let licenses = shape
             .charges(licensed, alloc.nodes.len())
             .ok_or(Reason::Licenses)?;
-        if shape.memory.is_some()
+        if shape.memory().is_some()
             && self
                 .pool
-                .lacks(&licenses, shape.holder, now, until)
+                .lacks(&licenses, shape.holder(), now, until)
                 .is_some()
         {
             return Err(Reason::Licenses);

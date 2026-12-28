@@ -28,6 +28,7 @@ mod requests;
 mod reserve;
 mod runs;
 mod scopes;
+mod scron;
 mod service;
 mod soak;
 mod submit;
@@ -35,6 +36,7 @@ mod sweep;
 #[cfg(test)]
 mod tests;
 pub mod top;
+mod trigger;
 mod undo;
 mod usage;
 mod work;
@@ -198,6 +200,10 @@ pub enum Effect {
     Epilog(Box<Job>),
     /// Tell the administrator.
     Log(String),
+    /// Execute a fired trigger program.
+    Trigger(Box<crate::trigger::FiredTrigger>),
+    /// Append a closed node or reservation availability span to history.
+    NodeHistory(Box<crate::node_history::HistoryEntry>),
 }
 
 /// What a batch of inputs led to.
@@ -261,6 +267,12 @@ enum Timer {
     GpuPressure(NodeIdx),
     /// The node has stopped renewing its placement readings.
     Placement(NodeIdx),
+    /// Evaluate due `scrontab` schedule slots.
+    Scron,
+    /// Fire an armed event trigger.
+    Trigger,
+    /// Rotate gang-scheduled jobs at the end of a time slice.
+    GangSlice,
 }
 
 /// The connection to a node and what it last said.
@@ -486,6 +498,8 @@ impl Core {
             }
         }
         core.schedule_purge();
+        core.arm_scron();
+        core.arm_triggers();
         core
     }
 
@@ -691,6 +705,7 @@ impl Core {
         self.advance_reboots();
         self.feed_soaks();
         self.sync_accrual();
+        self.advance_gang_and_resume();
         let mut waiting = Vec::new();
         self.sched.refill(LOOKED_AT);
         let scheduled = self.sched.is_stale();
@@ -814,7 +829,7 @@ impl Core {
             | Event::Requeued { run, .. }
             | Event::Undone { run, .. } => self.track_scope(run.job),
             Event::Changed { job, .. } => self.track_scope(*job),
-            Event::NodeSet { node, status } => {
+            Event::NodeSet { node, status, .. } => {
                 if status.admin == crate::cluster::NodeAdmin::Soak {
                     self.soaking.insert(*node);
                 } else {
@@ -915,6 +930,9 @@ impl Core {
             Timer::Usage => self.usage_due(),
             Timer::Switches | Timer::Preemption => self.sched.reconsider(),
             Timer::Soak | Timer::Reboot => {} // Examined before scheduling.
+            Timer::Scron => self.fire_scron(),
+            Timer::Trigger => self.fire_triggers(),
+            Timer::GangSlice => self.advance_gang_and_resume(),
             Timer::Health(node) => self.health_due(node),
             Timer::Stall(run) => self.check_stall(run),
             Timer::Purge => self.purge(),

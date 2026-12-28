@@ -1,11 +1,13 @@
 //! The database: who and what there is, and how a change is carried out.
+// GUARDRAIL-ALLOW(DESIGN-PARSE-DONT-VALIDATE): owner=API-DESIGN reason=collection emptiness checks on maps/sets in db state methods
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Account, Admin, Assoc, Change, Limits, NORMAL, NORMAL_QOS, Qos, ROOT, ROOT_ASSOC, User,
+    Account, Admin, Assoc, Change, Limits, NORMAL, NORMAL_QOS, Qos, ROOT, ROOT_ASSOC, Resource,
+    ResourceType, User,
 };
 
 /// Associations by account, then by user and partition, both empty if there is none.
@@ -21,6 +23,7 @@ pub struct Accounts {
     qos: BTreeMap<u32, Qos>,
     next_assoc: u32,
     next_qos: u32,
+    resources: BTreeMap<String, Resource>,
     // Kept from the above.
     index: Index,
     names: BTreeMap<String, u32>,
@@ -36,6 +39,11 @@ struct Stored {
     qos: BTreeMap<u32, Qos>,
     next_assoc: u32,
     next_qos: u32,
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    resources: BTreeMap<String, Resource>,
 }
 
 impl From<Stored> for Accounts {
@@ -47,6 +55,7 @@ impl From<Stored> for Accounts {
             qos: BTreeMap::new(),
             next_assoc: s.next_assoc,
             next_qos: s.next_qos,
+            resources: s.resources,
             index: Index::new(),
             names: BTreeMap::new(),
             children: BTreeMap::new(),
@@ -70,6 +79,7 @@ impl From<Accounts> for Stored {
             qos: a.qos,
             next_assoc: a.next_assoc,
             next_qos: a.next_qos,
+            resources: a.resources,
         }
     }
 }
@@ -84,6 +94,7 @@ impl Default for Accounts {
             qos: BTreeMap::new(),
             next_assoc: 3,
             next_qos: 2,
+            resources: BTreeMap::new(),
             index: Index::new(),
             names: BTreeMap::new(),
             children: BTreeMap::new(),
@@ -204,6 +215,14 @@ impl Accounts {
             Change::DropQos(id) => {
                 if self.drop_qos(*id).is_none() {
                     return Err(format!("QOS {id} does not exist"));
+                }
+            }
+            Change::PutResource(key, resource) => {
+                self.resources.insert(key.clone(), resource.clone());
+            }
+            Change::DropResource(key) => {
+                if self.resources.remove(key).is_none() {
+                    return Err(format!("resource {key} does not exist"));
                 }
             }
             Change::Used(_) | Change::Reset { .. } | Change::ResetAll(_) | Change::Moved { .. } => {
@@ -360,17 +379,44 @@ impl Accounts {
         all.filter(|a| self.coordinates(user, a)).collect()
     }
 
+    /// Every tracked cluster resource by canonical key.
+    #[must_use]
+    pub const fn resources(&self) -> &BTreeMap<String, Resource> {
+        &self.resources
+    }
+
+    /// True if any cluster resource is recorded.
+    #[must_use]
+    pub fn has_resources(&self) -> bool {
+        !self.resources.is_empty()
+    }
+
+    /// Effective license counts computed as `(count * allowed) / 100`,
+    /// clamped to `u32::MAX.min((1 << 31) - 1)`.
+    #[must_use]
+    pub fn effective_licenses(&self) -> Vec<(String, u32)> {
+        const CAP: u64 = (1_u64 << 31) - 1;
+        self.resources
+            .iter()
+            .filter(|(_, r)| r.kind == ResourceType::License)
+            .map(|(key, r)| {
+                let effective = (u64::from(r.count) * u64::from(r.allowed)) / 100;
+                (key.clone(), effective.min(CAP) as u32)
+            })
+            .collect()
+    }
+
     /// True if there is anything beyond what a new cluster has.
     #[must_use]
     pub fn in_use(&self) -> bool {
-        // A new cluster has two associations, one account, one user and one QOS.
+        // A new cluster has two associations, one account, one user, one QOS and no resources.
         let sizes = (
             self.records.len(),
             self.users.len(),
             self.assocs.len(),
             self.qos.len(),
         );
-        sizes != (1, 1, 2, 1) || *self != Self::default()
+        sizes != (1, 1, 2, 1) || !self.resources.is_empty() || *self != Self::default()
     }
 }
 

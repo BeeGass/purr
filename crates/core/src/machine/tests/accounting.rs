@@ -69,7 +69,7 @@ impl World {
         self.administer(Op::Modify {
             entity,
             filter: user(name),
-            settings,
+            settings: Box::new(settings),
         });
     }
 

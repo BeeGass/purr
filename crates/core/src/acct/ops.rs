@@ -11,10 +11,35 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use super::op::{ListOp, Op, Settings};
-use super::{Accounts, Amount, Assoc, Change, Count, Limits, ONE, PreemptMode, Qos};
+use super::op::{Filter, ListOp, Op, Settings};
+use super::{Accounts, Amount, Assoc, Change, Count, Limits, ONE, PreemptMode, Qos, license_key};
+use crate::budget::PREFIX as BUDGET_PREFIX;
 use crate::ids::JobId;
 use crate::time::Span;
+
+/// Maximum configured license seat count accepted in accounting resources.
+/// Matches `Pool`'s `ZERO - 1` signed-skyline ceiling in `sched::license`.
+pub(super) const MAX_LICENSE_COUNT: u32 = (1 << 31) - 1;
+
+/// Effective license count using the same formula and cap as
+/// [`Accounts::effective_licenses`].
+pub(super) fn effective_count(count: u32, allowed: u8) -> u32 {
+    let effective = (u64::from(count) * u64::from(allowed)) / 100;
+    effective.min(u64::from(MAX_LICENSE_COUNT)) as u32
+}
+
+/// True if a license name or server component is non-empty, ASCII graphic,
+/// and free of delimiters and glob metacharacters.
+pub(super) fn valid_license_part(part: &str) -> bool {
+    !part.is_empty()
+        && part.bytes().all(|b| {
+            b.is_ascii_graphic()
+                && !matches!(
+                    b,
+                    b',' | b';' | b'|' | b':' | b'@' | b'=' | b'*' | b'?' | b'[' | b']'
+                )
+        })
+}
 
 /// An association that was added, changed or removed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +85,18 @@ pub(crate) struct Context<'a> {
     /// Whether a resource of this name exists.
     pub(crate) tres: &'a dyn Fn(&str) -> bool,
     pub(crate) running: &'a Running<'a>,
+    /// License names configured statically in `slurm.conf` `Licenses=`.
+    pub(crate) static_licenses: &'a BTreeSet<String>,
+    /// Number of non-DB pools (`params.pools().len()`, including budgets and memory pools).
+    pub(crate) static_pools: usize,
+    /// Active jobs currently holding the named license key.
+    pub(crate) held_license: &'a dyn Fn(&str) -> Vec<JobId>,
+    /// Pending (unended, non-holding) jobs requesting the named license key.
+    pub(crate) pending_license: &'a dyn Fn(&str) -> Vec<JobId>,
+    /// Live reservations referencing the named license key with their reserved counts.
+    pub(crate) reserved_license: &'a dyn Fn(&str) -> Vec<(String, u32)>,
+    /// Peak overlapping demand from live reservations for the named license key.
+    pub(crate) peak_reserved_license: &'a dyn Fn(&str) -> u32,
 }
 
 /// Who asks.
@@ -127,6 +164,7 @@ impl Editor<'_> {
             } => self.modify(*entity, filter, settings),
             Op::Remove { entity, filter } => self.remove(*entity, filter),
             Op::Load { ops, clean } => self.load(ops, *clean),
+            Op::AddResources { names, settings } => self.add_resources(names, settings),
         }
     }
 
@@ -145,7 +183,9 @@ impl Editor<'_> {
             | Change::Used(_)
             | Change::Reset { .. }
             | Change::ResetAll(_)
-            | Change::Moved { .. } => None,
+            | Change::Moved { .. }
+            | Change::PutResource(..)
+            | Change::DropResource(_) => None,
         };
         self.db.apply(&change)?;
         self.changes.push(change);
@@ -164,6 +204,72 @@ impl Editor<'_> {
             Role::Root | Role::Operator => Ok(()),
             Role::User(_) => Err(PRIVILEGE.to_owned()),
         }
+    }
+
+    /// Rejects resource mutations that target any cluster other than this one.
+    fn single_cluster_resource(&self, filter: &Filter) -> Result<(), String> {
+        let own = self.cx.cluster;
+        if let Some(other) = filter.clusters.iter().find(|c| c.as_str() != own) {
+            return Err(format!(
+                "purr keeps the resources of its own cluster only, and this is {own} (not {other})"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates license name/server syntax, reserved prefix, and static collisions.
+    fn check_license_key(&self, name: &str, server: Option<&str>) -> Result<String, String> {
+        if !valid_license_part(name) {
+            return Err(format!("Invalid license resource name '{name}'"));
+        }
+        if name.starts_with(BUDGET_PREFIX) {
+            return Err(format!(
+                "names starting with {BUDGET_PREFIX} are reserved and cannot be added as resources"
+            ));
+        }
+        if let Some(server) = server
+            && !valid_license_part(server)
+        {
+            return Err(format!("Invalid license server name '{server}'"));
+        }
+        let key = license_key(name, server);
+        if key.starts_with(BUDGET_PREFIX) {
+            return Err(format!(
+                "names starting with {BUDGET_PREFIX} are reserved and cannot be added as resources"
+            ));
+        }
+        if self.cx.static_licenses.contains(&key) {
+            return Err(format!(
+                "Resource '{key}' collides with a static Licenses= entry in slurm.conf"
+            ));
+        }
+        Ok(key)
+    }
+
+    /// Validates resource count and cluster allowed percentage bounds.
+    fn check_resource_bounds(count: u32, allowed: u8) -> Result<(), String> {
+        if count > MAX_LICENSE_COUNT {
+            return Err(format!(
+                "Resource count {count} exceeds maximum {MAX_LICENSE_COUNT}"
+            ));
+        }
+        if allowed > 100 {
+            return Err(format!(
+                "PercentAllowed must be between 0 and 100, got {allowed}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates optional license server type syntax.
+    fn check_resource_server_type(server_type: Option<&str>) -> Result<(), String> {
+        if let Some(st) = server_type
+            && (st.bytes().any(|b| b == 0 || b.is_ascii_control())
+                || st.bytes().any(|b| b.is_ascii_whitespace()))
+        {
+            return Err(format!("Invalid license server type '{st}'"));
+        }
+        Ok(())
     }
 
     /// Checks that the caller may change what hangs below an account.

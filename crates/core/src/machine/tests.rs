@@ -169,6 +169,9 @@ impl World {
         assert_eq!(st.power_profiles, live.power_profiles);
         assert_eq!(st.federation, live.federation);
         assert_eq!(st.mail, live.mail);
+        assert_eq!(st.crontabs, live.crontabs);
+        assert_eq!(st.triggers, live.triggers);
+        assert_eq!(st.node_spans, live.node_spans);
     }
 
     fn wait(&mut self, secs: i64) {
@@ -321,7 +324,9 @@ impl World {
                 | Effect::History(_)
                 | Effect::Prolog(_)
                 | Effect::Epilog(_)
-                | Effect::Log(_) => None,
+                | Effect::Log(_)
+                | Effect::Trigger(_)
+                | Effect::NodeHistory(_) => None,
             })
             .collect()
     }
@@ -405,7 +410,8 @@ fn failed(reply: &Reply) -> Option<ErrorCode> {
         | Reply::Sweep(_)
         | Reply::Dispatch(_)
         | Reply::Federation(_)
-        | Reply::Artifact(..) => None,
+        | Reply::Artifact(..)
+        | Reply::TriggerSet(_) => None,
     }
 }
 

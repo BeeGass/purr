@@ -145,7 +145,7 @@ impl Scheduler {
     }
 
     pub(super) fn route_cost(&self, shape: &Shape, node: NodeIdx) -> u32 {
-        let dataset = shape.dataset.as_deref();
+        let dataset = shape.dataset();
         if dataset.is_none() && self.routes.is_none() {
             return 0;
         }

@@ -192,6 +192,7 @@ impl Core {
         }
         self.notify(job.id, &JobEvent::Started(info));
         self.wake_dependents(&job);
+        self.reschedule_job_triggers(job.id);
     }
 
     /// Starts `PrologSlurmctld`, for which launches wait, once for each run.
@@ -328,6 +329,7 @@ impl Core {
             at: self.now,
         });
         self.on_node[node.idx()].remove(&run.job);
+        self.observe_node_drained(node);
         if self.st.backing.get(&node).is_some_and(|h| h.returning) {
             self.sched.memory_barriers(&self.st);
             self.update_usable(node);
@@ -738,6 +740,7 @@ impl Core {
             launch_failures,
             at: self.now,
         });
+        self.reschedule_job_triggers(job.id);
         self.notify(job.id, &JobEvent::Requeued);
         let Some(job) = self.job(job.id) else {
             return;
@@ -808,6 +811,10 @@ impl Core {
         }
         self.wake_dependents(&job);
         self.after_job(&job);
+        self.observe_job_event(id, state);
+        if job.spec.res.reservation.is_some() {
+            self.turn_reservations();
+        }
     }
 
     pub(super) fn schedule_purge(&mut self) {

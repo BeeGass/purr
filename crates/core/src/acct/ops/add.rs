@@ -1,8 +1,8 @@
 //! `add`, which `load` uses too: there, what exists already is made like the new record.
 
-use super::{Editor, Role, apply_qos_settings};
+use super::{Editor, Role, apply_qos_settings, effective_count};
 use crate::acct::op::{Op, Settings};
-use crate::acct::{Account, Assoc, Change, Qos, ROOT, ROOT_ASSOC, User};
+use crate::acct::{Account, Assoc, Change, Qos, ROOT, ROOT_ASSOC, Resource, ResourceType, User};
 
 impl Editor<'_> {
     pub(super) fn add_accounts(
@@ -249,6 +249,88 @@ impl Editor<'_> {
             if account.coordinators.len() != before {
                 self.emit(Change::PutAccount(name.clone(), account))?;
                 self.outcome.names.push(name.clone());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn add_resources(
+        &mut self,
+        names: &[String],
+        settings: &Settings,
+    ) -> Result<(), String> {
+        self.admin()?;
+        if names.is_empty() {
+            return Err("Need name of resource to add.".to_owned());
+        }
+        if settings.new_name.is_some() {
+            return Err("NewName is not valid when adding resources".to_owned());
+        }
+        let server = settings.server.as_deref().filter(|s| !s.is_empty());
+        let server_type = settings.server_type.as_deref().filter(|s| !s.is_empty());
+        Self::check_resource_server_type(server_type)?;
+        let default_count = settings.count.flatten().unwrap_or(0);
+        let default_allowed = settings.allowed.flatten().unwrap_or(100);
+        Self::check_resource_bounds(default_count, default_allowed)?;
+        let cluster = self.cx.cluster;
+        for name in names {
+            let key = self.check_license_key(name, server)?;
+            let existing = self.db.resources().get(&key).cloned();
+            if existing.is_some() && !self.reconcile {
+                let note = format!("Already existing resource {key} on cluster {cluster}");
+                self.outcome.notes.push(note);
+                continue;
+            }
+            if existing.is_none() {
+                let total_pools = self
+                    .cx
+                    .static_pools
+                    .saturating_add(self.db.resources().len())
+                    .saturating_add(1);
+                if total_pools > usize::from(u16::MAX) {
+                    return Err(format!("Too many license pools: limit is {}", u16::MAX));
+                }
+            }
+            let mut resource = existing.clone().unwrap_or_else(|| Resource {
+                kind: ResourceType::License,
+                name: name.clone(),
+                server: server.map(str::to_owned),
+                server_type: server_type.map(str::to_owned),
+                description: name.clone(),
+                count: default_count,
+                allowed: default_allowed,
+            });
+            if let Some(kind) = settings.resource_type {
+                resource.kind = kind;
+            }
+            if existing.is_some() {
+                if let Some(st) = settings.server_type.as_deref() {
+                    resource.server_type = (!st.is_empty()).then(|| st.to_owned());
+                }
+                if let Some(c) = settings.count {
+                    resource.count = c.unwrap_or(0);
+                }
+                if let Some(a) = settings.allowed {
+                    resource.allowed = a.unwrap_or(100);
+                }
+            }
+            if let Some(description) = &settings.description {
+                resource.description.clone_from(description);
+            }
+            Self::check_resource_bounds(resource.count, resource.allowed)?;
+            if existing.is_some() {
+                let new_eff = effective_count(resource.count, resource.allowed);
+                let peak = (self.cx.peak_reserved_license)(&key);
+                if new_eff < peak {
+                    return Err(format!(
+                        "Cannot lower resource '{key}' effective count to {new_eff} below peak \
+                         overlapping reservation demand ({peak})"
+                    ));
+                }
+            }
+            if existing.as_ref() != Some(&resource) {
+                self.emit(Change::PutResource(key.clone(), resource))?;
+                self.outcome.names.push(key);
             }
         }
         Ok(())

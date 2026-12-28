@@ -124,10 +124,12 @@ pub enum Knock {
     Notify(Run, String),
     /// Peer data only. The receiving daemon supplies all authority and routing.
     CancelRelay(Run, crate::msg::CancelOpening),
-    /// Inspect the runtime of an exact live slot as its owner.
+    /// Inspect the runtime of an exact live slot as its owner (host tasks or
+    /// rootless OCI container init payloads).
     DebugPin(RankSlot),
     /// Exact debugging is a different request. An old supervisor cannot
-    /// silently replace it with an ordinary shell in a different runtime.
+    /// silently replace it with an ordinary shell in a different runtime, and
+    /// older shepherds fail closed on OCI targets.
     DebugRank(Box<StepRequest>, Box<Extras>, RankSlot, [u8; 32]),
     /// Start an exact debugger on the selected allocation node.
     JoinDebugRank(Box<StepPart>, Box<Extras>, RankSlot, [u8; 32]),

@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{Account, Assoc, Qos, User};
+use super::{Account, Assoc, Qos, Resource, User};
 use crate::time::{Span, Time};
 
 /// One change to the database or to what was used.
@@ -48,6 +48,10 @@ pub enum Change {
         /// `PriorityDecayHalfLife` then.
         half_life: Span,
     },
+    /// A new cluster resource, or updated attributes for one.
+    PutResource(String, Resource),
+    /// A cluster resource was removed.
+    DropResource(String),
 }
 
 /// What one attempt of a job held, and whom it is charged to.

@@ -17,9 +17,12 @@ struct Package {
 
 impl Node {
     fn socket_choice<'a>(&'a self, pool: &'a BitSet) -> Choice<'a> {
+        let (spots, slowed) = self.extras.as_deref().map_or((&[][..], &[][..]), |e| {
+            (e.spots.as_slice(), e.slowed.as_slice())
+        });
         Choice {
-            spots: &self.spots,
-            slowed: &self.slowed,
+            spots,
+            slowed,
             free_cores: pool,
             cores: 1,
         }
@@ -32,11 +35,15 @@ impl Node {
         let per = u32::from(self.configured.threads).checked_div(self.threads)?;
         let width = u32::from(self.configured.cores).checked_mul(per)?;
         let group = usize::from(s.gpu_sockets);
-        let full = low[CORES] == self.capacity[CORES];
+        let full = low[CORES] == self.capacity[CORES] && self.released_owners == 0;
+        let (specialization, socket_plan, cpus_per_gpu) = match shape.extras.as_deref() {
+            None => (None, false, 0),
+            Some(e) => (e.specialization, e.socket_plan, e.cpus_per_gpu),
+        };
         if width == 0
             || group > count
             || (group > 0 && locations.len() != self.devices.len())
-            || (shape.socket_plan || shape.exclusive) && !full
+            || (socket_plan || shape.exclusive) && !full
         {
             return None;
         }
@@ -48,7 +55,7 @@ impl Node {
         {
             return None;
         }
-        let special = shape.specialization.is_some();
+        let special = specialization.is_some();
         let threads = if shape.one_thread || special {
             1
         } else {
@@ -67,7 +74,7 @@ impl Node {
             cap: s.tasks,
         };
         let mut pools = vec![BitSet::new(); count];
-        if let Some(request) = shape.specialization {
+        if let Some(request) = specialization {
             let (mask, _) = self.specialization.as_ref()?.grant(request)?;
             let siblings = usize::from(self.configured.threads);
             for position in mask.iter() {
@@ -82,7 +89,7 @@ impl Node {
             }
         } else if full {
             let all;
-            let available = if let Some(mask) = &self.ordinary {
+            let available = if let Some(mask) = self.ordinary() {
                 mask
             } else {
                 all = BitSet::first(self.capacity[CORES] as usize);
@@ -123,7 +130,7 @@ impl Node {
                 }
                 minimum = u32::try_from(devices.len())
                     .ok()?
-                    .checked_mul(shape.cpus_per_gpu)?
+                    .checked_mul(cpus_per_gpu)?
                     .div_ceil(threads)
                     .max(1);
                 if minimum as usize > pool.len() {
@@ -170,8 +177,8 @@ impl Node {
             // the per-package application capacity is smaller or larger.
             return Some(Grant {
                 cores: self
-                    .ordinary
-                    .clone()
+                    .ordinary()
+                    .cloned()
                     .unwrap_or_else(|| BitSet::first(self.capacity[CORES] as usize)),
                 devices: packages.into_iter().flat_map(|p| p.devices).collect(),
             });
@@ -180,6 +187,10 @@ impl Node {
             cores: BitSet::new(),
             devices: Vec::new(),
         };
+        let spots = self
+            .extras
+            .as_deref()
+            .map_or(&[][..], |e| e.spots.as_slice());
         for (p, ranks) in packages.iter().zip(ranks) {
             let need = slots.need(ranks)?.max(p.minimum);
             if need == 0 {
@@ -188,7 +199,7 @@ impl Node {
             let mut local = BitSet::new();
             let mut joint = BitSet::new();
             for &index in &p.devices {
-                let spot = self.spots.get(index)?;
+                let spot = spots.get(index)?;
                 local.union_with(&spot.cores);
                 let mut both = spot.cores.clone();
                 both.keep(&spot.hca_cores);
@@ -247,12 +258,14 @@ mod tests {
             Time(0),
         );
         node.packages = Some(vec![Some(0), Some(0), Some(1), Some(1)]);
-        node.spots = (0..4)
-            .map(|i| Spot {
-                cores: [i].into_iter().collect(),
-                ..Spot::default()
-            })
-            .collect();
+        node.set_spots(
+            (0..4)
+                .map(|i| Spot {
+                    cores: [i].into_iter().collect(),
+                    ..Spot::default()
+                })
+                .collect(),
+        );
         let mut shape = Shape::vacant();
         shape.gres.push(ShapeGres {
             kind: GresIdx(0),
@@ -277,7 +290,7 @@ mod tests {
                         bind_cores: false,
                     });
                     for min in [0, 3, 7] {
-                        shape.min_cpus = min;
+                        shape.set_extras(|e| e.min_cpus = min);
                         for ranks in 1..=7 {
                             let possible = |mask: u32, n: u32| {
                                 cards & mask != 0

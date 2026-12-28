@@ -238,6 +238,8 @@ pub enum Disposition {
     Cancel,
     /// Return a repeatable batch job to the queue.
     Requeue,
+    /// Stop processes in place so higher-priority work can share the time slice.
+    Suspend,
 }
 
 impl Disposition {
@@ -248,6 +250,7 @@ impl Disposition {
             Self::Off => "OFF",
             Self::Cancel => "CANCEL",
             Self::Requeue => "REQUEUE",
+            Self::Suspend => "SUSPEND",
         }
     }
 }
@@ -255,7 +258,7 @@ impl Disposition {
 /// One partition.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 // EXHAUSTIVE-CLOSED-DOMAIN: workspace-internal config struct constructed via struct literals
-// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (default, exclusive, hidden, root_only, require_scope, require_reservation, lln, compact, gpu_pairing)
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (default, exclusive, hidden, root_only, require_scope, require_reservation, lln, compact, gpu_pairing, preempt_gang)
 pub struct PartitionConfig {
     /// `PartitionName`.
     pub name: String,
@@ -335,6 +338,24 @@ pub struct PartitionConfig {
     #[serde(deserialize_with = "crate::format::since_4")]
     #[serde(skip_serializing_if = "crate::format::before_4")]
     pub gpu_mode: crate::gpu_mode::Rule,
+    /// `DefCpuPerGPU`: default CPUs allocated per requested GPU in this partition.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub def_cpu_per_gpu: Option<u32>,
+    /// Partition-specific `OverTimeLimit` override.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub over_time: Option<Span>,
+    /// Enable gang time-slicing alongside preemption in this partition.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub preempt_gang: bool,
 }
 
 /// How the jobs of a partition share what is reserved but idle; see
@@ -405,6 +426,9 @@ impl PartitionConfig {
             compact: false,
             gpu_pairing: false,
             gpu_mode: crate::gpu_mode::Rule::Legacy,
+            def_cpu_per_gpu: None,
+            over_time: None,
+            preempt_gang: false,
         }
     }
 }
@@ -508,7 +532,7 @@ impl PriorityWeights {
 
 /// Cluster-wide settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (keep_events, requeue, select_memory, kill_invalid_dep, allow_zero_lic, lln, pack_nodes, one_task_per_core, enable_user_top, allow_spec_resources_usage, spec_cores_first)
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (keep_events, requeue, select_memory, kill_invalid_dep, allow_zero_lic, lln, pack_nodes, one_task_per_core, enable_user_top, allow_spec_resources_usage, spec_cores_first, scron_enabled, reclaim_licenses, preempt_gang)
 pub struct Params {
     /// `FirstJobId`.
     pub first_job: u32,
@@ -649,6 +673,36 @@ pub struct Params {
         skip_serializing_if = "crate::format::before_5"
     )]
     pub mail_domain: Option<String>,
+    /// Cluster-wide `DefCpuPerGPU`.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub def_cpu_per_gpu: Option<u32>,
+    /// Enable `scrontab` recurring job scheduling.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub scron_enabled: bool,
+    /// Reclaim unused dynamic license counts from accounting resources.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub reclaim_licenses: bool,
+    /// Enable gang time-slicing alongside preemption cluster-wide.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub preempt_gang: bool,
+    /// Duration of each gang-scheduler time slice (`SchedulerTimeSlice`).
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub scheduler_time_slice: Span,
 }
 
 impl Params {
@@ -724,6 +778,11 @@ impl Default for Params {
             spec_cores_first: false,
             mail_program: None,
             mail_domain: None,
+            def_cpu_per_gpu: None,
+            scron_enabled: false,
+            reclaim_licenses: false,
+            preempt_gang: false,
+            scheduler_time_slice: Span(0),
         }
     }
 }
@@ -888,6 +947,12 @@ pub struct NodeParams {
         skip_serializing_if = "crate::format::before_5"
     )]
     pub oci_runtime: Option<String>,
+    /// Per-partition `OverTimeLimit` overrides passed to nodes.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub part_over_time: std::collections::BTreeMap<String, Span>,
 }
 
 impl Default for NodeParams {
@@ -932,6 +997,7 @@ impl Default for NodeParams {
             resume_timeout: None,
             gpu_scrub: std::collections::BTreeMap::new(),
             oci_runtime: None,
+            part_over_time: std::collections::BTreeMap::new(),
         }
     }
 }

@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::node::{self, Node};
-use super::shape::{Candidates, Example, Layout, Shape, ShapeGres, ShapeMem, SwitchLimit};
+use super::shape::{
+    Candidates, Example, Layout, Shape, ShapeExtras, ShapeGres, ShapeMem, SwitchLimit,
+};
 use super::together::{MOST_COUNTS, Together};
 use super::{INSTANT, Impossible, SHORTEST, Scheduler};
 use crate::acct::Overrides;
@@ -70,7 +72,7 @@ impl Template {
         shape.stay.least = limit.min(LEAST) + grace;
         shape.stay.short = LEAST + grace;
         shape.stay.floor = limit.min(SHORTEST) + grace;
-        if let Some(minimum) = shape.minimum {
+        if let Some(minimum) = shape.minimum() {
             // Neither the ordinary reservation rule nor its short-reservation
             // exception may cut a flexible job below the requested minimum.
             shape.stay.floor = minimum + grace;
@@ -387,25 +389,45 @@ impl Scheduler {
             max_nodes < p.cfg.min_nodes,
         );
 
+        let (holder, within) = if let Some(name) = &res.reservation {
+            let Some(position) = self.holders.iter().position(|h| h.name == *name) else {
+                return Err(Impossible::Reservation(name.clone()));
+            };
+            (Some(position as u16), Some(self.holders[position].period))
+        } else {
+            (None, None)
+        };
+        let has_gpu = gres.iter().any(|g| g.is_gpu);
+        let effective_cpus_per_gpu = if res.cpus_per_gpu() > 0 {
+            res.cpus_per_gpu()
+        } else if has_gpu && res.cpus_per_task.is_none() {
+            p.cfg.def_cpu_per_gpu.unwrap_or(0)
+        } else {
+            0
+        };
+        let extras = ShapeExtras {
+            cpus_per_gpu: effective_cpus_per_gpu,
+            min_cpus: res.min_cpus(),
+            specialization,
+            memory,
+            holder,
+            minimum: res.time_min(),
+            dataset: res.dataset().map(Arc::from),
+            ..ShapeExtras::default()
+        };
         let mut shape = Shape {
             part,
             candidates: Candidates(Arc::from([])),
             example: Example::default(),
-            device_ranks: None,
             required,
             min_nodes,
             max_nodes: max_nodes.min(p.cfg.max_nodes.unwrap_or(u32::MAX).max(min_nodes)),
             tasks,
             node_tasks: per_node,
             cpus_per_task,
-            cpus_per_gpu: res.cpus_per_gpu(),
-            min_cpus: res.min_cpus(),
             socket,
-            specialization,
-            socket_plan: false,
             one_thread: res.one_thread_per_core,
             mem,
-            memory,
             // A limit that may be raised is no reason to refuse a job for ever.
             mem_most: if blocked == Some(Reason::MaxMemPerLimit) {
                 u32::MAX
@@ -415,24 +437,17 @@ impl Scheduler {
             gres,
             exclusive: training || res.exclusive || p.cfg.exclusive,
             lends: !training && p.cfg.lends(res),
-            holder: None,
-            stay: Stay::default(),
-            minimum: res.time_min(),
+            stay: Stay {
+                within,
+                ..Stay::default()
+            },
             blocked,
             licenses,
-            together: None,
             layout,
             preferred: None,
             pairing: None,
-            dataset: res.dataset().map(Arc::from),
+            extras: (!extras.is_empty()).then(|| Box::new(extras)),
         };
-        if let Some(name) = &res.reservation {
-            let Some(position) = self.holders.iter().position(|h| h.name == *name) else {
-                return Err(Impossible::Reservation(name.clone()));
-            };
-            shape.holder = Some(position as u16);
-            shape.stay.within = Some(self.holders[position].period);
-        }
         let node_minimum = res.node_minimum();
         let filtered = node_minimum != crate::spec::NodeMinimum::default();
         // For an unfiltered uniform partition the empty-node calculation is
@@ -450,7 +465,7 @@ impl Scheduler {
             && excluded.is_empty()
             && shape.required.is_empty()
             && shape.gres.is_empty()
-            && shape.holder.is_none()
+            && shape.holder().is_none()
             && self.fabric.flat_choice(&shape)
             && let Some(first) = p.nodes.first()
         {
@@ -482,7 +497,7 @@ impl Scheduler {
         let suits = |n: &Node| {
             let constraint = res.constraint.as_ref();
             let kept = |h| n.kept.iter().any(|k| k.0 == h);
-            let within = shape.holder.is_none_or(|h| anywhere(h) || kept(h));
+            let within = shape.holder().is_none_or(|h| anywhere(h) || kept(h));
             constraint.is_none_or(|c| c.matches(&n.features))
                 && within
                 && res
@@ -647,7 +662,7 @@ impl Scheduler {
                 .map(|(c, n)| (*n, matching(&shape.candidates, c)))
                 .collect(),
         };
-        shape.together = Some(Box::new(together));
+        shape.set_extras(|e| e.together = Some(Box::new(together)));
     }
 
     fn shape_gres(
@@ -728,7 +743,7 @@ impl Scheduler {
             nodes().any(|n| n.could_hold(&less))
         };
         if shape.candidates.is_empty() {
-            if shape.specialization.is_some() {
+            if shape.specialization().is_some() {
                 return Err(Impossible::Topology("specialization needs a verified node, cpuset enforcement and enough application CPUs after the reservation".into()));
             }
             if shape.socket.is_some() {
@@ -736,10 +751,10 @@ impl Scheduler {
             }
             let cpus = nodes().map(|n| n.capacity[node::CORES] * n.threads).max();
             let cpus = cpus.unwrap_or(0);
-            if shape.min_cpus > 0 && without(|s| s.min_cpus = 0) {
+            if shape.min_cpus() > 0 && without(|s| s.set_extras(|e| e.min_cpus = 0)) {
                 return Err(Impossible::Nodes(format!(
                     "no eligible node can supply {} CPUs per node with the requested resources",
-                    shape.min_cpus
+                    shape.min_cpus()
                 )));
             }
             if shape.cpus_per_task > cpus {
@@ -750,10 +765,10 @@ impl Scheduler {
             }
             // Removing GPUs would also remove their CPU requirement. Diagnose
             // the latter first if the devices fit by themselves.
-            if shape.cpus_per_gpu > 0 && without(|s| s.cpus_per_gpu = 0) {
+            if shape.cpus_per_gpu() > 0 && without(|s| s.set_extras(|e| e.cpus_per_gpu = 0)) {
                 return Err(Impossible::Nodes(format!(
                     "{} CPUs per GPU requested, no node has enough for the requested GPUs",
-                    shape.cpus_per_gpu
+                    shape.cpus_per_gpu()
                 )));
             }
             if without(|s| s.mem = ShapeMem::None) {

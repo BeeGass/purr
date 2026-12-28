@@ -120,10 +120,9 @@ impl Scheduler {
                 )));
             }
         }
-        shape
-            .together
-            .get_or_insert_with(Default::default)
-            .alternatives = lists.into();
+        shape.set_extras(|e| {
+            e.together.get_or_insert_with(Default::default).alternatives = lists.into();
+        });
         Ok(())
     }
 }

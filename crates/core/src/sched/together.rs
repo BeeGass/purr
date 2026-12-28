@@ -105,6 +105,7 @@ impl Scheduler {
         let lower = (shape.min_nodes as usize)
             .max(needed.iter().sum::<u32>() as usize)
             .max(shape.required.len());
+        let has_routes = self.routes.is_some() || shape.dataset().is_some();
         for by_room in [false, true] {
             let mut order: Vec<Offer> = room.iter().map(|&(i, t)| (i, t, mask(&i))).collect();
             order.sort_by_key(|(i, tasks, _)| {
@@ -113,7 +114,11 @@ impl Scheduler {
                 } else {
                     (
                         self.nodes[i.idx()].weight,
-                        self.route_cost(shape, *i),
+                        if has_routes {
+                            self.route_cost(shape, *i)
+                        } else {
+                            0
+                        },
                         self.busy(shape, *i),
                         rank(*i),
                     )

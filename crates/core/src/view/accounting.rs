@@ -192,4 +192,22 @@ pub struct ReportView {
     pub sizes: Vec<Sizes>,
     /// Reservations, as far as they are still configured.
     pub reservations: Vec<Reserved>,
+    /// Unplanned down resource seconds for each resource in `tres`.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub down: Vec<u64>,
+    /// Planned down (maintenance/drain) resource seconds for each resource in `tres`.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub plnd_down: Vec<u64>,
+    /// Planned (reserved) resource seconds for each resource in `tres`.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub planned: Vec<u64>,
 }

@@ -273,6 +273,14 @@ pub enum Request {
     Top(Vec<JobSel>),
     /// Request an administrative restart, or cancel one still pending.
     Reboot(Vec<String>, Option<crate::reboot::Order>),
+    /// Install or replace a user's crontab.
+    SetCrontab(Box<crate::scron::CrontabUpload>),
+    /// Remove a user's crontab (`None` means the caller).
+    RemoveCrontab(Option<u32>),
+    /// Register a new event trigger.
+    SetTrigger(Box<crate::trigger::TriggerInput>),
+    /// Clear one or more event triggers.
+    ClearTrigger(crate::trigger::TriggerClear),
 }
 
 /// What `scontrol create reservation` and `scontrol update ReservationName=...` say.
@@ -309,6 +317,48 @@ pub struct ReserveSpec {
     pub overlap: bool,
     /// `Licenses`: names, and how many of each.
     pub licenses: Option<Vec<(String, u32)>>,
+    /// `Comment`: outer `None` keeps existing value; inner `None` clears it.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub comment: Option<Option<String>>,
+    /// `Accounts`.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub accounts: Option<Vec<String>>,
+    /// `PartitionName` allow-list (distinct from `partition` node selection).
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub allowed_partitions: Option<Vec<String>>,
+    /// `QOS`: outer `None` keeps existing value; inner `None` clears it.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub qos: Option<Option<String>>,
+    /// `Features`.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub features: Option<Vec<String>>,
+    /// `NO_HOLD_JOBS_AFTER_END`.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub no_hold_jobs_after: Option<bool>,
+    /// `Purge_Comp`: outer `None` keeps existing value; inner `None` clears it.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub purge_comp: Option<Option<Span>>,
 }
 
 /// Machine-readable part of an error. The text is what Slurm prints for the same mistake.
@@ -708,6 +758,8 @@ pub enum Reply {
     Federation(Vec<crate::federation::Record>),
     /// Verified descriptor and, only on download, its bytes.
     Artifact(Box<crate::artifact::Artifact>, Option<Vec<u8>>),
+    /// Assigned identifier for a newly registered trigger.
+    TriggerSet(crate::trigger::TriggerId),
 }
 
 /// A job whose cancellation was taken back.

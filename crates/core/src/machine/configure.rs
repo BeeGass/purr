@@ -8,7 +8,7 @@ use crate::bits::BitSet;
 use crate::cluster::{ClusterConfig, NodeAdmin, NodeConfig};
 use crate::event::{Event, NameKind};
 use crate::ids::{JobId, NodeIdx};
-use crate::job::{Alloc, DeviceAlloc, EndCause, Job, JobState, NodeAlloc};
+use crate::job::{Alloc, DeviceAlloc, EndCause, Job, JobState, NodeAlloc, SuspendCause};
 use crate::msg::{NodeReason, NodeStatus};
 use crate::sched::{NodeInput, Scheduler};
 use crate::time::{Span, Time};
@@ -123,7 +123,7 @@ impl Core {
                     admin: n.initial,
                     reason,
                 };
-                self.emit(Event::NodeSet { node, status });
+                self.set_node_status(node, status);
             }
         }
 
@@ -159,6 +159,12 @@ impl Core {
         let params = &mut self.cfg.params;
         params.node.kill_wait = params.kill_wait;
         params.node.over_time = params.over_time;
+        params.node.part_over_time = self
+            .cfg
+            .partitions
+            .iter()
+            .filter_map(|p| p.over_time.map(|ot| (p.name.clone(), ot)))
+            .collect();
         if old.params.node != params.node
             || old.params.allow_spec_resources_usage != params.allow_spec_resources_usage
             || old.params.spec_cores_first != params.spec_cores_first
@@ -212,6 +218,7 @@ impl Core {
         }
         self.take_back();
         self.arm_priorities();
+        self.arm_scron();
     }
 
     /// Keep operator views, history and placement on the same named charges.
@@ -287,9 +294,19 @@ impl Core {
             self.now,
         );
         self.sched.set_grace(params.over_time);
+        let mut pools = params.pools();
+        for (name, count) in self.st.accounts.effective_licenses() {
+            if !pools.iter().any(|(existing, _)| *existing == name) {
+                pools.push((name, count));
+            }
+        }
         self.sched
-            .set_licenses(&params.pools(), params.allow_zero_lic, self.now);
-        if !params.budgets.is_empty() || !params.node.memory_pools.is_empty() {
+            .set_licenses(&pools, params.allow_zero_lic, self.now);
+        self.sched.set_reclaim_licenses(params.reclaim_licenses);
+        if !params.budgets.is_empty()
+            || !params.node.memory_pools.is_empty()
+            || self.st.accounts.has_resources()
+        {
             let active = jobs.iter().filter(|j| j.holds_resources());
             let held = active
                 .filter_map(|j| j.alloc.as_ref())
@@ -333,24 +350,34 @@ impl Core {
         self.start_accounting();
         self.dependents.clear();
         self.singletons.clear();
+        let mut deferred_released = Vec::new();
         for job in jobs.iter() {
             if let Some(alloc) = job.alloc.as_ref().filter(|_| job.holds_resources()) {
                 // Nothing is accounted on a node whose jobs do not fit its configuration, but
                 // they are not over there, which the array limit has to know.
-                let held_on = |a: &NodeAlloc| {
-                    if !self.unsettled.contains_key(&a.node) {
-                        return a.clone();
-                    }
-                    NodeAlloc {
-                        node: a.node,
-                        ..NodeAlloc::default()
-                    }
-                };
                 let active = job.active.iter().filter_map(|i| alloc.nodes.get(i));
                 let held = Alloc {
-                    nodes: active.map(held_on).collect(),
+                    nodes: active
+                        .map(|a| {
+                            if self.unsettled.contains_key(&a.node) {
+                                NodeAlloc {
+                                    node: a.node,
+                                    ..NodeAlloc::default()
+                                }
+                            } else {
+                                a.clone()
+                            }
+                        })
+                        .collect(),
                     ..Alloc::clone(alloc)
                 };
+                if matches!(
+                    job.effective_suspend_cause(),
+                    Some(SuspendCause::Preempt | SuspendCause::AdminWhileReleased)
+                ) {
+                    deferred_released.push((job, held));
+                    continue;
+                }
                 let until = self.expected_end(job);
                 let throttle = self.throttle(job);
                 self.sched.hold(job.id, &held, self.now, until, throttle);
@@ -361,6 +388,15 @@ impl Core {
             } else if job.state == JobState::Pending {
                 self.index_dependency(job);
             }
+        }
+        // Re-insert CPU-released suspended jobs after active owners so released cores
+        // stay available to the replacement owners that currently occupy them.
+        for (job, held) in deferred_released {
+            let until = self.expected_end(job);
+            let throttle = self.throttle(job);
+            self.sched
+                .hold_cpu_released(job.id, &held, self.now, until, throttle);
+            self.book(job);
         }
         for job in jobs.iter().filter(|j| j.state == JobState::Pending) {
             self.refresh(job.id);

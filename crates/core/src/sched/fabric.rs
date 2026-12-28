@@ -189,6 +189,11 @@ impl Fabric {
         }
     }
 
+    /// True if single-node placement groups candidates by leaf switch or base block.
+    pub(super) fn has_leaves(&self, shape: &Shape) -> bool {
+        self.of(shape) != Plugin::Flat && !self.units.is_empty() && !shape.layout.lln
+    }
+
     /// The leaf switch or base block of a node, if single jobs are placed by them.
     pub(super) fn leaf_for(&self, shape: &Shape, node: NodeIdx) -> Option<usize> {
         match self.of(shape) {
@@ -306,7 +311,7 @@ impl Scheduler {
                     .then(|| (self.fabric.levels[u], inside.len(), tasks, u, inside))
             })
             .collect();
-        if self.routes.is_some() || shape.dataset.is_some() {
+        if self.routes.is_some() || shape.dataset().is_some() {
             switches.sort_by_cached_key(|(level, count, tasks, u, inside)| {
                 let total: u64 = inside
                     .iter()
@@ -497,6 +502,7 @@ impl Scheduler {
     ) -> Option<Vec<(NodeIdx, u32)>> {
         let mut taken = BitSet::new();
         let mut chosen: Vec<(NodeIdx, u32)> = Vec::new();
+        let has_routes = self.routes.is_some() || shape.dataset().is_some();
         for &piece in pieces {
             let level = self.level_of(piece)?;
             let mut blocks = self.blocks_with(level, room, &taken, piece);
@@ -508,7 +514,11 @@ impl Scheduler {
                     } else {
                         (
                             self.nodes[i.idx()].weight,
-                            self.route_cost(shape, *i),
+                            if has_routes {
+                                self.route_cost(shape, *i)
+                            } else {
+                                0
+                            },
                             *rank,
                         )
                     };

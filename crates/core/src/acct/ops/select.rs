@@ -94,4 +94,26 @@ impl Editor<'_> {
         });
         all.map(|(id, q)| (id, q.name.clone())).collect()
     }
+
+    /// The cluster resource keys that the conditions name.
+    pub(super) fn resources_where(&self, filter: &Filter) -> Vec<String> {
+        if self.elsewhere(filter) {
+            return Vec::new();
+        }
+        self.db
+            .resources()
+            .iter()
+            .filter(|(key, r)| {
+                (filter.names.is_empty() || filter.names.iter().any(|w| w == *key || w == &r.name))
+                    && among(&filter.servers, r.server.as_deref().unwrap_or_default())
+                    && among(
+                        &filter.server_types,
+                        r.server_type.as_deref().unwrap_or_default(),
+                    )
+                    && among(&filter.descriptions, &r.description)
+                    && filter.resource_type.is_none_or(|t| t == r.kind)
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
 }

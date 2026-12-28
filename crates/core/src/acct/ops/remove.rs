@@ -19,6 +19,7 @@ impl Editor<'_> {
             Entity::Qos => self.remove_qos(filter),
             Entity::Cluster => self.remove_cluster(filter),
             Entity::Coordinator => self.remove_coordinators(filter),
+            Entity::Resource => self.remove_resources(filter),
         }
     }
 
@@ -227,6 +228,8 @@ impl Editor<'_> {
     }
 
     /// Takes away every account and user but root's, and what was set on the root.
+    /// Cluster resources (dynamic database licenses) are intentionally preserved and
+    /// must be deleted explicitly with `delete resource`.
     pub(super) fn remove_everything(&mut self) -> Result<(), String> {
         if self.role != Role::Root && self.role != Role::Operator {
             return Err(PRIVILEGE.to_owned());
@@ -290,6 +293,47 @@ impl Editor<'_> {
                     ..Line::default()
                 });
             }
+        }
+        Ok(())
+    }
+
+    fn remove_resources(&mut self, filter: &Filter) -> Result<(), String> {
+        self.admin()?;
+        self.single_cluster_resource(filter)?;
+        let chosen = self.resources_where(filter);
+        for key in &chosen {
+            let held = (self.cx.held_license)(key);
+            if !held.is_empty() {
+                let mut out = "Job(s) active, cancel job(s) before remove".to_owned();
+                for job in held.iter().take(10) {
+                    let _ = write!(out, "\n  JobID = {job:<10} Resource = {key}");
+                }
+                return Err(out);
+            }
+            let reserved = (self.cx.reserved_license)(key);
+            if !reserved.is_empty() {
+                let names: Vec<String> = reserved
+                    .iter()
+                    .take(10)
+                    .map(|(name, count)| format!("{name}:{count}"))
+                    .collect();
+                return Err(format!(
+                    "Resource '{key}' is referenced by reservation(s): {}",
+                    names.join(", ")
+                ));
+            }
+            let pending = (self.cx.pending_license)(key);
+            if !pending.is_empty() {
+                let ids: Vec<String> = pending.iter().take(10).map(ToString::to_string).collect();
+                return Err(format!(
+                    "Resource '{key}' is requested by pending job(s): {}",
+                    ids.join(", ")
+                ));
+            }
+        }
+        for key in chosen {
+            self.emit(Change::DropResource(key.clone()))?;
+            self.outcome.names.push(key);
         }
         Ok(())
     }

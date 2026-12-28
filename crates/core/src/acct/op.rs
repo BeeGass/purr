@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{Admin, Amount, Count, PreemptMode, Shares};
+use super::{Admin, Amount, Count, PreemptMode, ResourceType, Shares};
 
 /// What an operation is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +17,8 @@ pub enum Entity {
     Cluster,
     /// Coordinators.
     Coordinator,
+    /// Cluster resources (such as licenses).
+    Resource,
 }
 
 /// How a list is changed: `qos=a`, `qos+=a` or `qos-=a`.
@@ -78,6 +80,16 @@ pub struct Settings {
     pub preempt_exempt_secs: Option<Option<u32>>,
     /// `RawUsage=0`.
     pub reset_usage: bool,
+    /// Resource type (for `resource`).
+    pub resource_type: Option<ResourceType>,
+    /// License server name.
+    pub server: Option<String>,
+    /// License server type.
+    pub server_type: Option<String>,
+    /// Total count of a resource.
+    pub count: Option<Option<u32>>,
+    /// Percentage of a resource allowed on this cluster.
+    pub allowed: Option<Option<u8>>,
 }
 
 /// What `where` says. Empty lists do not restrict anything.
@@ -103,6 +115,12 @@ pub struct Filter {
     pub default_accounts: Vec<String>,
     /// Admin level of users.
     pub admin: Option<Admin>,
+    /// Resource server names.
+    pub servers: Vec<String>,
+    /// Resource server types.
+    pub server_types: Vec<String>,
+    /// Resource type filter.
+    pub resource_type: Option<ResourceType>,
 }
 
 impl Filter {
@@ -157,7 +175,7 @@ pub enum Op {
         /// Which of them.
         filter: Filter,
         /// How.
-        settings: Settings,
+        settings: Box<Settings>,
     },
     /// `delete`.
     Remove {
@@ -173,5 +191,12 @@ pub enum Op {
         ops: Vec<Op>,
         /// `load file=... clean`.
         clean: bool,
+    },
+    /// `add resource`.
+    AddResources {
+        /// Resource names.
+        names: Vec<String>,
+        /// Attributes to assign.
+        settings: Settings,
     },
 }

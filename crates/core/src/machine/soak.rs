@@ -5,7 +5,6 @@ use std::collections::BTreeSet;
 
 use super::{Core, Effect, Timer};
 use crate::cluster::NodeAdmin;
-use crate::event::Event;
 use crate::ids::{ConnId, NodeIdx};
 use crate::msg::{CtlMsg, NodeStatus};
 use crate::soak::{
@@ -228,10 +227,7 @@ impl Core {
             }
             Stage::Thermal => {
                 for (node, _) in cohort.members {
-                    self.emit(Event::NodeSet {
-                        node,
-                        status: NodeStatus::default(),
-                    });
+                    self.set_node_status(node, NodeStatus::default());
                     self.update_usable(node);
                 }
                 return;

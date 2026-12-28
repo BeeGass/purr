@@ -53,6 +53,10 @@ pub enum Query {
     Bundle(JobId),
     /// Snapshot of the active site configuration for the local daemon owner.
     ExportConfig,
+    /// Raw crontab text for a user (`None` means the caller).
+    Crontab(Option<u32>),
+    /// List registered event triggers matching the filter.
+    Triggers(crate::trigger::TriggerFilter),
 }
 
 /// In a question: whoever asks, who may have another number where they are than in the cluster
@@ -153,6 +157,10 @@ pub enum Answer {
     Bundle(Box<Bundle>),
     /// Source path, whether the file is unified TOML, and the serialized settings.
     ConfigFile(String, bool, String),
+    /// Raw crontab text for the queried user, if installed.
+    Crontab(Option<Vec<u8>>),
+    /// Matching registered event triggers.
+    Triggers(Vec<crate::trigger::TriggerView>),
 }
 
 /// What a batch job was made of besides what its record holds.

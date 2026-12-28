@@ -124,3 +124,51 @@ pub struct Assoc {
     /// and take from those of the parent. Empty takes over those of the parent.
     pub qos: Vec<String>,
 }
+
+/// Kind of tracked cluster resource in accounting.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum ResourceType {
+    /// Floating or pooled license seats.
+    #[default]
+    License,
+}
+
+impl ResourceType {
+    /// Canonical lowercase name used by `sacctmgr`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::License => "license",
+        }
+    }
+}
+
+/// A cluster resource managed in accounting (for example, a license pool).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resource {
+    /// Resource kind.
+    pub kind: ResourceType,
+    /// Resource name.
+    pub name: String,
+    /// Optional server name (for `name@server` keys).
+    pub server: Option<String>,
+    /// Optional server type (for example, `flexlm`).
+    pub server_type: Option<String>,
+    /// Human-readable description.
+    pub description: String,
+    /// Total configured seat/unit count.
+    pub count: u32,
+    /// Percentage (`0..=100`) of `count` allowed on this cluster.
+    pub allowed: u8,
+}
+
+/// Canonical lookup key for a license resource (`name` or `name@server`).
+#[must_use]
+pub fn license_key(name: &str, server: Option<&str>) -> String {
+    match server.filter(|s| !s.is_empty()) {
+        Some(server) => format!("{name}@{server}"),
+        None => name.to_owned(),
+    }
+}

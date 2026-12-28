@@ -265,10 +265,7 @@ impl Core {
                         if self.cfg.params.node.soak.is_some() {
                             self.enter_soak(n, record.uid);
                         } else {
-                            self.emit(Event::NodeSet {
-                                node: n,
-                                status: NodeStatus::default(),
-                            });
+                            self.set_node_status(n, NodeStatus::default());
                         }
                     }
                     self.clear_restart(n);

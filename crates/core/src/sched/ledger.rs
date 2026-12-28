@@ -463,14 +463,18 @@ impl Ledger {
                 asked.push((format!("gres/{kind}:{model}"), amount));
             }
         }
-        let gpu_cpus = gpus.saturating_mul(u64::from(shape.cpus_per_gpu));
+        let (spec, cpus_per_gpu, min_cpus) = match shape.extras.as_deref() {
+            None => (None, 0, 0),
+            Some(e) => (e.specialization, e.cpus_per_gpu, e.min_cpus),
+        };
+        let gpu_cpus = gpus.saturating_mul(u64::from(cpus_per_gpu));
         let cpus = (tasks * per_task)
             .max(gpu_cpus)
-            .max(nodes * u64::from(shape.min_cpus))
+            .max(nodes * u64::from(min_cpus))
             .div_ceil(each)
             .saturating_mul(each)
             .max(nodes * each);
-        let billed_cpus = if let Some(request) = shape.specialization {
+        let billed_cpus = if let Some(request) = spec {
             let least = shape
                 .candidates
                 .iter()

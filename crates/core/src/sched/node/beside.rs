@@ -108,6 +108,11 @@ impl Node {
         !self.company.guests.cores.is_empty()
     }
 
+    /// True if any guest currently occupies one of `cores`.
+    pub(super) fn guests_on(&self, cores: &BitSet) -> bool {
+        cores.intersects(&self.company.guests.cores)
+    }
+
     /// What these guests leave to an owner in each dimension if `claimed` is what other owners
     /// have got and still have to move into. Less than nothing if guests have more than nobody
     /// holds, because it is lent.

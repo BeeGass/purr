@@ -22,6 +22,7 @@ fn policy() -> ClusterConfig {
         count: 8,
         seconds: 900,
         fabric: None,
+        withdrawal: None,
     });
     cfg
 }
@@ -247,5 +248,137 @@ fn a_policy_cannot_grant_an_incompatible_request() {
             ..protected()
         }),
         ErrorCode::TimeLimit
+    );
+}
+
+#[test]
+fn pkey_value_validates_ib_range_and_membership_rules() {
+    use crate::tenant::{PKeyError, PKeyMembership, PKeyValue};
+
+    assert_eq!(PKeyValue::new(0), None);
+    assert_eq!(PKeyValue::new(0x8000), None);
+    assert_eq!(PKeyValue::new(0xffff), None);
+    let min = PKeyValue::parse("0x0001").unwrap();
+    let max = PKeyValue::parse("0x7fff").unwrap();
+    assert_eq!(min.get(), 1);
+    assert_eq!(max.get(), 0x7fff);
+    assert_eq!(PKeyValue::parse("42").unwrap().to_string(), "0x002a");
+    assert_eq!(PKeyValue::parse(""), Err(PKeyError::Empty));
+    assert_eq!(PKeyValue::parse("0x"), Err(PKeyError::InvalidSyntax));
+    assert_eq!(PKeyValue::parse("0x10000"), Err(PKeyError::InvalidSyntax));
+    assert_eq!(PKeyValue::parse("0"), Err(PKeyError::OutOfRange(0)));
+    assert_eq!(
+        PKeyValue::parse("0x8000"),
+        Err(PKeyError::OutOfRange(0x8000))
+    );
+    assert_eq!(PKeyValue::parse("32768"), Err(PKeyError::OutOfRange(32768)));
+
+    assert_eq!(min.with_membership(PKeyMembership::Full), 0x8001);
+    assert_eq!(min.with_membership(PKeyMembership::Limited), 0x0001);
+    assert_eq!(
+        PKeyValue::from_member_entry(0x8123),
+        Some((PKeyValue::new(0x0123).unwrap(), PKeyMembership::Full))
+    );
+    assert_eq!(
+        PKeyValue::from_member_entry(0x0123),
+        Some((PKeyValue::new(0x0123).unwrap(), PKeyMembership::Limited))
+    );
+    assert_eq!(PKeyValue::from_member_entry(0x8000), None);
+
+    assert!(PKeyMembership::Full.can_communicate_with(PKeyMembership::Full));
+    assert!(PKeyMembership::Full.can_communicate_with(PKeyMembership::Limited));
+    assert!(PKeyMembership::Limited.can_communicate_with(PKeyMembership::Full));
+    assert!(!PKeyMembership::Limited.can_communicate_with(PKeyMembership::Limited));
+
+    let wire = postcard::to_stdvec(&max).unwrap();
+    assert_eq!(postcard::from_bytes::<PKeyValue>(&wire).unwrap(), max);
+    let bad_wire = postcard::to_stdvec(&0x8001_u16).unwrap();
+    assert!(postcard::from_bytes::<PKeyValue>(&bad_wire).is_err());
+}
+
+#[test]
+fn fabric_kind_withdrawal_and_request_redact_sensitive_paths() {
+    use crate::tenant::{CredentialWithdrawal, FabricKind, FabricOp, FabricReply, FabricRequest};
+
+    let mut custom = FabricKind::Custom {
+        provider: "/opt/secret/fabric-hook".into(),
+    };
+    let dbg = format!("{custom:?}");
+    assert!(!dbg.contains("/opt/secret/fabric-hook"), "{dbg}");
+    assert!(dbg.contains("<redacted>"), "{dbg}");
+    assert!(custom.valid());
+    custom.redact();
+    assert_eq!(
+        custom,
+        FabricKind::Custom {
+            provider: String::new()
+        }
+    );
+
+    let mut withdrawal = CredentialWithdrawal {
+        program: "/etc/purr/secret-revoker".into(),
+        timeout_seconds: 5,
+        fail_closed: true,
+    };
+    assert!(withdrawal.valid());
+    let wdbg = format!("{withdrawal:?}");
+    assert!(!wdbg.contains("/etc/purr/secret-revoker"), "{wdbg}");
+    assert!(wdbg.contains("<redacted>"), "{wdbg}");
+    withdrawal.redact();
+    assert_eq!(withdrawal.program, "");
+    assert!(!withdrawal.valid());
+
+    let req = FabricRequest {
+        op: FabricOp::Activate,
+        generation: 0xbeef,
+        uri: "spiffe://lab.example/purr/research/job/1/attempt/0/node/0/0000000000000000000000000000beef".into(),
+        uid: 210_000,
+        end: 1000,
+        fabric: Some("alpha".into()),
+        kind: Some(FabricKind::LocalGateway {
+            gateway: "alpha".into(),
+        }),
+        namespace: Some("/proc/42/fd/9".into()),
+        cert_path: "/run/purr/lease-beef/svid.pem".into(),
+    };
+    assert!(req.valid());
+    let rdbg = format!("{req:?}");
+    assert!(!rdbg.contains("/proc/42/fd/9"), "{rdbg}");
+    assert!(!rdbg.contains("/run/purr/lease-beef/svid.pem"), "{rdbg}");
+
+    assert!(FabricReply::Applied { generation: 7 }.is_ok_for(FabricOp::Activate, 7));
+    assert!(!FabricReply::Applied { generation: 8 }.is_ok_for(FabricOp::Activate, 7));
+    assert!(FabricReply::Revoked { generation: 7 }.is_ok_for(FabricOp::Revoke, 7));
+    assert!(FabricReply::AlreadyRevoked { generation: 7 }.is_ok_for(FabricOp::Revoke, 7));
+    assert!(
+        FabricReply::StaleIgnored {
+            generation: 7,
+            current: Some(9),
+        }
+        .is_ok_for(FabricOp::Revoke, 7)
+    );
+    assert!(
+        !FabricReply::Busy {
+            detail: "occupied".into()
+        }
+        .is_ok_for(FabricOp::Activate, 7)
+    );
+    assert!(
+        !FabricReply::TransportError {
+            detail: "timeout".into()
+        }
+        .is_ok_for(FabricOp::Revoke, 7)
+    );
+    assert!(
+        !FabricReply::PartialActivation {
+            detail: "half".into()
+        }
+        .is_ok_for(FabricOp::Activate, 7)
+    );
+    assert!(
+        !FabricReply::UnsupportedPolicy {
+            detail: "bad".into()
+        }
+        .is_ok_for(FabricOp::Activate, 7)
     );
 }

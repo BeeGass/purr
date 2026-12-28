@@ -10,8 +10,10 @@ use serde::{Deserialize, Deserializer};
 
 /// Version 2 added accounting. Version 3 added placement and the event journal.
 /// Version 4 added coordinated jobs and resource policies. Version 5
-/// adds machine reservations and shared memory pool bindings.
-pub const VERSION: u32 = 5;
+/// adds machine reservations and shared memory pool bindings. Version 6 adds
+/// scron crontabs, triggers, node/reservation history spans, suspend causes,
+/// extended reservations, accounting resources, and gang/license/over-time fields.
+pub const VERSION: u32 = 6;
 
 thread_local! {
     static READING: Cell<u32> = const { Cell::new(VERSION) };
@@ -55,6 +57,9 @@ pub(crate) fn before_4<T>(_: &T) -> bool {
 }
 pub(crate) fn before_5<T>(_: &T) -> bool {
     STEP_GRANT.get() || REPLY.get() < 5
+}
+pub(crate) fn before_6<T>(_: &T) -> bool {
+    STEP_GRANT.get() || REPLY.get() < 6
 }
 
 /// Omit fields added since version 1 only in the direct reply to a step request.
@@ -139,6 +144,19 @@ where
     D: Deserializer<'de>,
 {
     if READING.get() < 5 {
+        Ok(T::default())
+    } else {
+        T::deserialize(d)
+    }
+}
+
+/// Fields introduced after the format 5 snapshot.
+pub(crate) fn since_6<'de, T, D>(d: D) -> Result<T, D::Error>
+where
+    T: Deserialize<'de> + Default,
+    D: Deserializer<'de>,
+{
+    if READING.get() < 6 {
         Ok(T::default())
     } else {
         T::deserialize(d)

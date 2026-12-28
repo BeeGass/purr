@@ -302,6 +302,11 @@ impl Pool {
         self.plans.insert(job, (list.to_vec(), from, until));
     }
 
+    /// True if any job currently holds a licence plan in this pass.
+    pub(crate) fn has_plans(&self) -> bool {
+        !self.plans.is_empty()
+    }
+
     /// Takes the plan of a job out, while it is looked at again.
     pub(super) fn set_aside(&mut self, job: JobId) -> Option<Planned> {
         if self.plans.is_empty() {
@@ -538,22 +543,36 @@ impl Scheduler {
     /// or a while later at the latest. `None` if its licences are not there. One that needs
     /// none takes the first of no alternatives.
     pub(super) fn licenses_now(&self, shape: &Shape, now: Time, wait: Span) -> Option<usize> {
-        if shape.memory.is_some_and(|m| !self.connected(m)) {
+        if shape.extras.is_none() && shape.licenses.is_empty() {
+            return Some(0);
+        }
+        if let Some(m) = shape.memory()
+            && !self.connected(m)
+        {
             return None;
         }
         if shape.licenses.is_empty() {
             return Some(0);
         }
         let until = shape.stay.until_late(now, wait);
-        self.pool.choose(&shape.licenses, shape.holder, now, until)
+        self.pool
+            .choose(&shape.licenses, shape.holder(), now, until)
     }
 
     /// The earliest start after `now`, where, and with which alternative of the licences: a
     /// time at which both the nodes and the licences are there for as long as it may run.
     pub(super) fn earliest_licensed(&mut self, shape: &Shape, now: Time) -> Option<Found> {
-        if shape.memory.is_some_and(|m| !self.connected(m)) {
-            return None;
-        }
+        let (has_memory, holder) = match shape.extras.as_deref() {
+            None => (false, None),
+            Some(e) => {
+                if let Some(m) = e.memory
+                    && !self.connected(m)
+                {
+                    return None;
+                }
+                (e.memory.is_some(), e.holder)
+            }
+        };
         if shape.licenses.is_empty() {
             let (at, places) = self.earliest(shape, now)?;
             return Some((at, places, 0));
@@ -561,10 +580,10 @@ impl Scheduler {
         let mut from = now;
         // Between reservations that come and go the two could miss each other for ever.
         for _ in 0..self.pool.changes() + TURNS {
-            let (needs, holder) = (&shape.licenses, shape.holder);
+            let needs = &shape.licenses;
             let (licensed, alternative) = self.pool.earliest(needs, holder, shape.stay, from)?;
             let (at, places) = self.earliest(shape, licensed)?;
-            if shape.memory.is_some() {
+            if has_memory {
                 let until = shape.stay.until(at);
                 // Node availability can move the start beyond a later
                 // reservation. Reprice both the time and the actual width.

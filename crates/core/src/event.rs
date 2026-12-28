@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cluster::PartitionState;
 use crate::ids::{JobId, NodeIdx, PartIdx, Run};
-use crate::job::{Alloc, EndCause, Exit, Hold, JobState, Reason};
+use crate::job::{Alloc, EndCause, Exit, Hold, JobState, Reason, SuspendCause};
 use crate::msg::{Hardware, JobChange, NodeStatus, Report};
 use crate::reserve::Reservation;
 use crate::scope::{Cost, End, Limits};
@@ -144,6 +144,12 @@ pub enum Event {
         job: JobId,
         /// When.
         at: Time,
+        /// Why it was suspended. Older logs omitted this field.
+        #[serde(
+            deserialize_with = "crate::format::since_6",
+            skip_serializing_if = "crate::format::before_6"
+        )]
+        cause: Option<SuspendCause>,
     },
     /// The processes of a job continue.
     Resumed {
@@ -160,6 +166,12 @@ pub enum Event {
         node: NodeIdx,
         /// The new state.
         status: NodeStatus,
+        /// When the transition occurred. Older logs omitted this field.
+        #[serde(
+            deserialize_with = "crate::format::since_6",
+            skip_serializing_if = "crate::format::before_6"
+        )]
+        at: Option<Time>,
     },
     /// A node registered.
     NodeSeen {
@@ -321,4 +333,17 @@ pub enum Event {
     Reboot(NodeIdx, Option<crate::reboot::Record>),
     /// Positive evidence from the original daemon spool.
     MemoryReleased(NodeIdx, Run),
+    /// A crontab was installed, removed, or fired.
+    Crontab(crate::scron::ScronChange),
+    /// A trigger was registered, armed, disarmed, fired, or cleared.
+    Trigger(crate::trigger::TriggerEvent),
+    /// The suspension cause of an already-suspended job changed.
+    SuspendUpdated {
+        /// Which job.
+        job: JobId,
+        /// New suspension cause.
+        cause: SuspendCause,
+        /// When the cause changed.
+        at: Time,
+    },
 }

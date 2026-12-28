@@ -15,7 +15,8 @@ use crate::cluster::PartitionState;
 use crate::event::{Event, NameKind};
 use crate::ids::{GresIdx, JobId, NodeIdx, PartIdx, Run};
 use crate::job::{
-    ArrayTask, EndCause, Ending, Exit, Hold, Job, JobState, Machine, NodeEnd, Reason, Usage,
+    ArrayTask, EndCause, Ending, Exit, Hold, Job, JobState, Machine, NodeEnd, Reason, SuspendCause,
+    Usage,
 };
 use crate::keys::Keys;
 use crate::msg::{Hardware, JobChange, NodeStatus, Report};
@@ -150,6 +151,24 @@ pub struct State {
         skip_serializing_if = "crate::format::before_5"
     )]
     pub backing: BTreeMap<NodeIdx, crate::equipment::Backing>,
+    /// Installed `scrontab` entries by owner user id.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub crontabs: BTreeMap<u32, crate::scron::Crontab>,
+    /// Registered event triggers (`strigger`).
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub triggers: crate::trigger::TriggerBook,
+    /// Open out-of-service node availability spans.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub node_spans: BTreeMap<NodeIdx, crate::node_history::OpenNodeSpan>,
 }
 
 pub use crate::table::JobTable;
@@ -247,7 +266,13 @@ impl State {
                 | Event::Requeued { run, .. }
                 | Event::Finished { run, .. } => Some(*run),
                 Event::NodeDone { report, .. } => Some(report.run),
-                Event::Suspended { job, .. } => self.jobs.get(*job).map(|j| j.run()),
+                Event::Suspended { job, cause, .. } => {
+                    if *cause == Some(SuspendCause::Preempt) {
+                        None
+                    } else {
+                        self.jobs.get(*job).map(|j| j.run())
+                    }
+                }
                 Event::Named(..)
                 | Event::Submitted { .. }
                 | Event::Started { .. }
@@ -282,7 +307,10 @@ impl State {
                 | Event::Eligible { .. }
                 | Event::Mail(_)
                 | Event::Reboot(..)
-                | Event::MemoryReleased(..) => None,
+                | Event::MemoryReleased(..)
+                | Event::Crontab(_)
+                | Event::Trigger(_)
+                | Event::SuspendUpdated { .. } => None,
             };
             if let Some(run) = withdrawing
                 && let Some(slot) = self.jobs.get(run.job).and_then(|j| j.array)
@@ -366,6 +394,8 @@ impl State {
                 job.node_end = NodeEnd::Ended;
                 job.suspended = None;
                 job.suspended_for = Span(0);
+                job.suspend_cause = None;
+                job.resumed_at = None;
                 if let Some((key, _)) = alloc
                     .licenses
                     .iter()
@@ -462,6 +492,8 @@ impl State {
                 if let Some(since) = job.suspended.take() {
                     job.suspended_for = job.suspended_for + (*at - since);
                 }
+                job.suspend_cause = None;
+                job.resumed_at = None;
                 job.start = job.start.or(Some(*at));
                 job.end = Some(*at);
                 job.cancelled_by = job.cancelled_by.or(*by);
@@ -683,16 +715,60 @@ impl State {
                 };
                 Arc::make_mut(alloc).licenses.clone_from(licenses);
             }
-            Event::Suspended { job, at } => {
+            Event::Suspended { job, at, cause } => {
                 let job = self.job(*job)?;
                 job.state = JobState::Suspended;
                 job.suspended = Some(*at);
+                job.suspend_cause = *cause;
             }
             Event::Resumed { job, at } => {
                 let job = self.job(*job)?;
                 job.state = JobState::Running;
                 if let Some(since) = job.suspended.take() {
                     job.suspended_for = job.suspended_for + (*at - since);
+                }
+                job.suspend_cause = None;
+                job.resumed_at = Some(*at);
+            }
+            Event::SuspendUpdated { job, cause, at: _ } => {
+                let job = self.job(*job)?;
+                if job.state != JobState::Suspended || job.suspended.is_none() {
+                    return wrong(format!("job {} is not suspended", job.id));
+                }
+                job.suspend_cause = Some(*cause);
+            }
+            Event::Crontab(change) => match change {
+                crate::scron::ScronChange::Installed { uid, crontab } => {
+                    if crontab.uid != *uid {
+                        return wrong(format!("crontab uid {} does not match {uid}", crontab.uid));
+                    }
+                    self.crontabs
+                        .insert(*uid, crate::scron::Crontab::clone(crontab));
+                }
+                crate::scron::ScronChange::Removed { uid } => {
+                    self.crontabs.remove(uid);
+                }
+                crate::scron::ScronChange::Fired {
+                    uid,
+                    entry,
+                    slot,
+                    job,
+                } => {
+                    let Some(tab) = self.crontabs.get_mut(uid) else {
+                        return wrong(format!("crontab for uid {uid} does not exist"));
+                    };
+                    let Some(item) = tab.entries.get_mut(*entry as usize) else {
+                        return wrong(format!(
+                            "crontab entry {entry} for uid {uid} does not exist"
+                        ));
+                    };
+                    item.last_slot = Some(*slot);
+                    item.last_job = Some(*job);
+                }
+            },
+            Event::Trigger(event) => {
+                if let Err(why) = self.triggers.apply(event) {
+                    return wrong(why.to_string());
                 }
             }
             Event::Purged(jobs) => {
@@ -717,10 +793,40 @@ impl State {
                     }
                 }
             }
-            Event::NodeSet { node, status } => match self.nodes.get_mut(node.idx()) {
-                Some(n) => n.status = status.clone(),
-                None => return wrong(format!("node {node} does not exist")),
-            },
+            Event::NodeSet { node, status, at } => {
+                match self.nodes.get_mut(node.idx()) {
+                    Some(n) => n.status = status.clone(),
+                    None => return wrong(format!("node {node} does not exist")),
+                }
+                if let Some(at) = at {
+                    match crate::node_history::NodeSpanKind::from_admin(status.admin) {
+                        Some(kind) => {
+                            let reason = status.reason.as_ref().map(|r| r.text.clone());
+                            match self.node_spans.entry(*node) {
+                                std::collections::btree_map::Entry::Vacant(slot) => {
+                                    slot.insert(crate::node_history::OpenNodeSpan {
+                                        kind,
+                                        start: *at,
+                                        reason,
+                                    });
+                                }
+                                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                                    if slot.get().kind != kind {
+                                        slot.insert(crate::node_history::OpenNodeSpan {
+                                            kind,
+                                            start: *at,
+                                            reason,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            self.node_spans.remove(node);
+                        }
+                    }
+                }
+            }
             Event::NodeSeen {
                 node,
                 hardware,
@@ -980,6 +1086,8 @@ impl State {
             work: None,
             trace: None,
             accrual: None,
+            suspend_cause: None,
+            resumed_at: None,
         };
         if tasks.is_empty() {
             self.jobs.insert(blank);
@@ -1189,6 +1297,8 @@ fn clear_run_data(job: &mut Job) {
     job.node_end = NodeEnd::Ended;
     job.suspended = None;
     job.suspended_for = Span(0);
+    job.suspend_cause = None;
+    job.resumed_at = None;
 }
 
 /// Puts a job that holds nothing back into the queue as its next attempt.

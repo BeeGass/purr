@@ -158,6 +158,7 @@ struct Held {
     until: Time,
     nodes: Vec<(NodeIdx, BitSet, Vec<u32>)>,
     throttle: Option<JobId>,
+    cores_released: bool,
 }
 
 /// State of the current pass, kept so that the next one can continue it.
@@ -197,7 +198,7 @@ pub struct Holder {
 }
 
 /// The scheduler. All of it can be rebuilt from the cluster state.
-// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (select_memory, socket_requests, plain)
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (select_memory, socket_requests, plain, reclaim_licenses)
 #[derive(Clone, Debug, Default)]
 pub struct Scheduler {
     nodes: Vec<Node>,
@@ -266,6 +267,8 @@ pub struct Scheduler {
     patience: Span,
     /// Look at every job afresh instead of remembering failures. Used by tests.
     plain: bool,
+    /// Whether `Reason::Licenses` may trigger preemption for the head-of-queue job.
+    reclaim_licenses: bool,
     /// How much may still be looked at before others get their turn; any amount if none.
     budget: Option<usize>,
     /// Limits of accounts and QOS, and what runs against them.
@@ -410,6 +413,12 @@ impl Scheduler {
     /// reservations.
     pub fn set_licenses(&mut self, configured: &[(String, u32)], allow_over: bool, now: Time) {
         self.pool = Pool::new(configured, allow_over, now);
+    }
+
+    /// Enables or disables preempting lower-priority jobs that hold licenses
+    /// needed by the head-of-queue job.
+    pub(crate) fn set_reclaim_licenses(&mut self, on: bool) {
+        self.reclaim_licenses = on;
     }
 
     /// Keeps nodes and licences for reservations. Set before anything is queued. When one of
@@ -734,7 +743,9 @@ impl Scheduler {
         if self.groups.contains_key(&entry.job) {
             return None;
         }
-        if !matches!(entry.reason, Reason::Resources | Reason::Licenses) {
+        let eligible = entry.reason == Reason::Resources
+            || (self.reclaim_licenses && entry.reason == Reason::Licenses);
+        if !eligible {
             return None;
         }
         let shape = &self.shapes[entry.shape as usize];
@@ -742,37 +753,23 @@ impl Scheduler {
     }
 
     /// Shared resources that could make an otherwise unrelated holder relevant.
+    /// Restricts license preemption to non-`purr.budget.` pools and non-`OR`
+    /// requests (`shape.licenses.len() == 1`).
     pub(crate) fn pools_for_first(&self) -> BTreeSet<String> {
         let Some(entry) = self.queue.iter().next() else {
             return BTreeSet::new();
         };
         let shape = &self.shapes[entry.shape as usize];
+        if shape.licenses.len() != 1 {
+            return BTreeSet::new();
+        }
         shape
             .licenses
             .iter()
             .flat_map(|list| self.pool.named(list))
             .map(|p| p.0)
+            .filter(|name| !name.starts_with(crate::budget::PREFIX))
             .collect()
-    }
-
-    /// Re-run normal placement after just these releases. The live scheduler and
-    /// every other reservation, licence, throttle and accounting limit stay intact.
-    pub(crate) fn would_start(
-        &self,
-        now: Time,
-        job: JobId,
-        part: PartIdx,
-        release: impl Iterator<Item = (JobId, NodeIdx)>,
-    ) -> bool {
-        let mut trial = self.clone();
-        for (victim, node) in release {
-            trial.free_node(victim, node, now);
-        }
-        trial.reconsider();
-        trial.refill(1);
-        let mut starts = Vec::new();
-        trial.run(now, 1, &mut starts, &mut Vec::new());
-        starts.iter().any(|s| s.job == job && s.part == part)
     }
 
     /// Why a queued job waits. If it could run in several partitions that is said of the one in
@@ -893,6 +890,7 @@ impl Scheduler {
                 until,
                 nodes,
                 throttle: throttle.map(|t| t.0),
+                cores_released: false,
             },
         );
     }
@@ -913,7 +911,13 @@ impl Scheduler {
         };
         if let Some(i) = held.nodes.iter().position(|(n, ..)| *n == node) {
             let (n, cores, amount) = held.nodes.swap_remove(i);
-            self.nodes[n.idx()].end(&cores, now, held.until, &amount);
+            self.nodes[n.idx()].free_node_with_released(
+                &cores,
+                now,
+                held.until,
+                &amount,
+                held.cores_released,
+            );
             self.pass.valid = false;
         }
         if held.nodes.is_empty() {
@@ -949,12 +953,9 @@ impl Scheduler {
             return;
         }
         for (n, _, amount) in &held.nodes {
-            let base = &mut self.nodes[n.idx()].base;
-            if until > old {
-                base.take(old.max(now), until, amount);
-            } else {
-                base.give(until.max(now), old, amount);
-            }
+            let node = &mut self.nodes[n.idx()];
+            node.adjust_end(now, old, until, amount, held.cores_released);
+            self.tops.lower(*n, node.top());
         }
         held.until = until;
         self.by_end.remove(&(old, job));

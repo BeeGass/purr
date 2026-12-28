@@ -35,6 +35,26 @@ fn refusal(why: Impossible) -> ApiError {
     ApiError::new(code, detail)
 }
 
+/// Applies the effective `DefCpuPerGPU` default when a GPU request specifies
+/// neither `--cpus-per-gpu` nor `--cpus-per-task`.
+fn effective_gpu_res(
+    res: &crate::spec::Resources,
+    def_cpu_per_gpu: Option<u32>,
+) -> std::borrow::Cow<'_, crate::spec::Resources> {
+    let Some(def) = def_cpu_per_gpu.filter(|&n| n > 0) else {
+        return std::borrow::Cow::Borrowed(res);
+    };
+    if res.cpus_per_gpu() > 0
+        || res.cpus_per_task.is_some()
+        || !res.gres.iter().any(|g| g.kind == "gpu" && g.count > 0)
+    {
+        return std::borrow::Cow::Borrowed(res);
+    }
+    let mut updated = res.clone();
+    updated.set_extras(|e| e.cpus_per_gpu = Some(def));
+    std::borrow::Cow::Owned(updated)
+}
+
 /// The time limit that a job has in a partition.
 fn limit_in(spec: &JobSpec, part: &PartitionConfig) -> Span {
     let limit = spec.limit.or(part.default_time).unwrap_or(part.max_time);
@@ -397,7 +417,20 @@ impl Core {
                 Ok(())
             });
             let allowed = allowed.and_then(|()| match &spec.res.reservation {
-                Some(name) => self.may_use_reservation(who, name),
+                Some(name) if self.acct.on => {
+                    if self.has_reservation(Some(name)) {
+                        Ok(())
+                    } else {
+                        Err(ApiError::new(ErrorCode::Reservation, name))
+                    }
+                }
+                Some(name) => self.may_use_reservation(
+                    who,
+                    name,
+                    &part.name,
+                    spec.account.as_deref(),
+                    spec.qos.as_deref(),
+                ),
                 None if part.require_reservation => {
                     let why = format!("partition {} needs a --reservation", part.name);
                     Err(ApiError::new(ErrorCode::AccessDenied, why))
@@ -434,6 +467,24 @@ impl Core {
                 {
                     limit = limit.min(most).max(SHORTEST);
                 }
+                if let Some(name) = &spec.res.reservation
+                    && let Some(part_name) = self.part_config(idx).map(|p| p.name.as_str())
+                {
+                    let (account, qos) = match &candidate {
+                        Some(g) => (
+                            g.account.as_deref().or(spec.account.as_deref()),
+                            g.qos
+                                .and_then(|id| self.st.accounts.qos(id))
+                                .map(|q| q.name.as_str())
+                                .or(spec.qos.as_deref()),
+                        ),
+                        None => (spec.account.as_deref(), spec.qos.as_deref()),
+                    };
+                    if let Err(e) = self.may_use_reservation(who, name, part_name, account, qos) {
+                        why_not = Some(e);
+                        continue;
+                    }
+                }
             }
             if spec
                 .res
@@ -456,9 +507,14 @@ impl Core {
                 continue;
             }
             checked_partition = Some((idx, limit));
+            let def_cpu_per_gpu = self
+                .part_config(idx)
+                .and_then(|p| p.def_cpu_per_gpu)
+                .or(self.cfg.params.def_cpu_per_gpu);
+            let res = effective_gpu_res(&spec.res, def_cpu_per_gpu);
             let checked = self.sched.check_as(
                 (idx, profile),
-                &spec.res,
+                &res,
                 limit,
                 spec.kind == JobKind::Run,
                 &|n| self.st.gres(n),
@@ -660,6 +716,18 @@ impl Core {
             limit,
             grant,
         } = self.admit(who, &spec)?;
+        let def_cpu_per_gpu = parts
+            .first()
+            .and_then(|&idx| self.part_config(idx))
+            .and_then(|p| p.def_cpu_per_gpu)
+            .or(self.cfg.params.def_cpu_per_gpu);
+        let updated = match effective_gpu_res(&spec.res, def_cpu_per_gpu) {
+            std::borrow::Cow::Owned(updated) => Some(updated),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        if let Some(updated) = updated {
+            spec.res = updated;
+        }
         spec.tenant = parts
             .first()
             .and_then(|&idx| self.part_config(idx))
@@ -770,6 +838,18 @@ impl Core {
             limit,
             grant,
         } = self.admit(who, &spec)?;
+        let def_cpu_per_gpu = parts
+            .first()
+            .and_then(|&idx| self.part_config(idx))
+            .and_then(|p| p.def_cpu_per_gpu)
+            .or(self.cfg.params.def_cpu_per_gpu);
+        let updated = match effective_gpu_res(&spec.res, def_cpu_per_gpu) {
+            std::borrow::Cow::Owned(updated) => Some(updated),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        if let Some(updated) = updated {
+            spec.res = updated;
+        }
         self.take_grant(&mut spec, grant);
         if spec.labels.iter().any(|l| l.0 == BUNDLE_LABEL) {
             self.resolve_bundle(&mut spec, &parts, limit)?;

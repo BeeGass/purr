@@ -171,7 +171,7 @@ impl Scheduler {
             for (job, at) in &s.pass.starts[plans..] {
                 let planned_shape = &s.shapes[entry.shape as usize];
                 let mut stay = planned_shape.stay;
-                if let Some(minimum) = planned_shape.minimum {
+                if let Some(minimum) = planned_shape.minimum() {
                     stay.limit = minimum + s.grace;
                 }
                 planned.push((*job, stay.until(*at)));
@@ -231,13 +231,13 @@ impl Scheduler {
             told.changes = self.changes(asked, res, limit, one_client, lookups, now);
             return told;
         }
-        if shape.memory.is_some_and(|m| !self.connected(m)) {
+        if shape.memory().is_some_and(|m| !self.connected(m)) {
             told.blocked = Some(Reason::ReqNodeNotAvail);
             return told;
         }
         let licensed = self.licenses_now(&shape, now, Span(0)).is_some();
         if !licensed {
-            let needed = self.pool.shortage(&shape.licenses, shape.holder, now);
+            let needed = self.pool.shortage(&shape.licenses, shape.holder(), now);
             let short = needed
                 .into_iter()
                 .filter(|(_, wanted, free, _)| free < wanted);

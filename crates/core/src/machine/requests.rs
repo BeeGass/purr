@@ -7,7 +7,7 @@ use crate::acct::Admin;
 use crate::cluster::{NodeAdmin, PartitionState};
 use crate::event::Event;
 use crate::ids::{ConnId, JobId, PartIdx};
-use crate::job::{EndCause, Hold, Job, JobState, Reason};
+use crate::job::{EndCause, Hold, Job, JobState, Reason, SuspendCause};
 use crate::msg::{
     ApiError, CtlMsg, ErrorCode, JobChange, JobEvent, JobSel, NodeStatus, NodeTarget, Reply,
     Request, SignalScope,
@@ -95,6 +95,10 @@ impl Core {
             Request::Release(jobs) => self.for_each(who, jobs, |core, job| core.release(who, job)),
             Request::Top(jobs) => done(self.top(who, &jobs)),
             Request::Reboot(nodes, order) => done(self.reboot(who, &nodes, order)),
+            Request::SetCrontab(upload) => self.set_crontab(who, *upload),
+            Request::RemoveCrontab(target) => self.remove_crontab(who, target),
+            Request::SetTrigger(input) => self.set_trigger(who, *input),
+            Request::ClearTrigger(clear) => self.clear_trigger(who, clear),
             Request::Requeue {
                 jobs,
                 hold,
@@ -476,8 +480,34 @@ impl Core {
         }
         let (id, at) = (job.id, self.now);
         let event = match (on, job.state) {
-            (true, JobState::Running) => Event::Suspended { job: id, at },
-            (false, JobState::Suspended) => Event::Resumed { job: id, at },
+            (true, JobState::Running) => Event::Suspended {
+                job: id,
+                at,
+                cause: Some(SuspendCause::Admin),
+            },
+            (true, JobState::Suspended) => {
+                if job.effective_suspend_cause() == Some(SuspendCause::Preempt) {
+                    self.emit(Event::SuspendUpdated {
+                        job: id,
+                        cause: SuspendCause::AdminWhileReleased,
+                        at,
+                    });
+                    return Ok(());
+                }
+                return Err(ErrorCode::JobState);
+            }
+            (false, JobState::Suspended) => {
+                if matches!(
+                    job.effective_suspend_cause(),
+                    Some(SuspendCause::Preempt | SuspendCause::AdminWhileReleased)
+                ) {
+                    let until = self.resumed_expected_end(job);
+                    if !self.sched.reclaim_cores_for_resume(id, at, until) {
+                        return Err(ErrorCode::JobState);
+                    }
+                }
+                Event::Resumed { job: id, at }
+            }
             _ => return Err(ErrorCode::JobState),
         };
         self.forget_progress(job);
@@ -489,6 +519,7 @@ impl Core {
             self.watch_progress(&resumed);
         }
         self.move_end(id);
+        self.reschedule_job_triggers(id);
         Ok(())
     }
 
@@ -763,6 +794,7 @@ impl Core {
             self.refresh(new.id);
         } else if new.limit != job.limit {
             self.move_end(new.id);
+            self.reschedule_job_triggers(new.id);
             let (run, limit) = (new.run(), new.limit);
             self.tell_nodes(new.id, &CtlMsg::Limit { run, limit });
         }
@@ -890,8 +922,7 @@ impl Core {
                 Some(NodeTarget::Soak) => return Err(ErrorCode::NodeTransition.into()),
                 Some(NodeTarget::Quarantine) => NodeAdmin::Quarantine,
                 Some(NodeTarget::Resume) => {
-                    let status = NodeStatus::default();
-                    self.emit(Event::NodeSet { node, status });
+                    self.set_node_status(node, NodeStatus::default());
                     self.update_usable(node);
                     continue;
                 }

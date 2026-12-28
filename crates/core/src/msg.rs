@@ -21,7 +21,7 @@ pub use client::{
 
 /// Current protocol. Older local clients have a limited set of operations.
 /// Node, peer and direct-step compatibility are separate. See `Role` in `purr-net`.
-pub const PROTOCOL: u32 = 5;
+pub const PROTOCOL: u32 = 6;
 
 /// Build metadata in the daemon greeting advertises the optional extension.
 /// A controller that does not know the marker still sees a normal version.

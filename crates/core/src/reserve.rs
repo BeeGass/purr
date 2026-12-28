@@ -152,6 +152,48 @@ pub struct Reservation {
     #[serde(deserialize_with = "crate::format::since_3")]
     #[serde(skip_serializing_if = "crate::format::before_3")]
     pub licenses: Vec<(String, u32)>,
+    /// Optional free-text comment (`Comment=`).
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub comment: Option<String>,
+    /// Accounts permitted to use this reservation (`Accounts=`).
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub accounts: Vec<String>,
+    /// Partitions permitted to use this reservation (`PartitionName=` allow-list).
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub allowed_partitions: Vec<String>,
+    /// QOS associated with this reservation (`QOS=`).
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub qos: Option<String>,
+    /// Required node features (`Features=`).
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub features: Vec<String>,
+    /// `NO_HOLD_JOBS_AFTER_END` flag: do not hold jobs queued against an expired reservation.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub no_hold_jobs_after: bool,
+    /// `Purge_Comp=` duration after which an empty reservation is purged early.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub purge_comp: Option<Span>,
 }
 
 #[cfg(test)]

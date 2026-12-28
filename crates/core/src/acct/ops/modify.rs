@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{Editor, Line, PRIVILEGE, Role, apply_qos_settings};
+use super::{Editor, Line, PRIVILEGE, Role, apply_qos_settings, effective_count};
 use crate::acct::op::{Entity, Filter, Settings};
 use crate::acct::{Account, Assoc, Change, ROOT_ASSOC, User};
 
@@ -45,6 +45,7 @@ impl Editor<'_> {
             Entity::Coordinator => {
                 Err("Coordinators are added and deleted, not modified".to_owned())
             }
+            Entity::Resource => self.modify_resources(filter, settings),
         }
     }
 
@@ -294,6 +295,78 @@ impl Editor<'_> {
         if settings.reset_usage {
             let all = self.db.assocs().map(|(id, _)| id).collect();
             self.reset(all, BTreeSet::new())?;
+        }
+        Ok(())
+    }
+
+    fn modify_resources(&mut self, filter: &Filter, settings: &Settings) -> Result<(), String> {
+        self.admin()?;
+        self.single_cluster_resource(filter)?;
+        if settings.new_name.is_some() {
+            return Err("Resources cannot be renamed; delete and re-add instead".to_owned());
+        }
+        let server_type = settings.server_type.as_deref().filter(|s| !s.is_empty());
+        Self::check_resource_server_type(server_type)?;
+        Self::check_resource_bounds(
+            settings.count.flatten().unwrap_or(0),
+            settings.allowed.flatten().unwrap_or(100),
+        )?;
+        let requested_server = settings
+            .server
+            .as_deref()
+            .map(|s| (!s.is_empty()).then_some(s));
+        for key in self.resources_where(filter) {
+            let Some(before) = self.db.resources().get(&key).cloned() else {
+                continue;
+            };
+            if self.cx.static_licenses.contains(&key) {
+                return Err(format!(
+                    "Resource '{key}' collides with a static Licenses= entry in slurm.conf"
+                ));
+            }
+            if let Some(wanted_server) = requested_server
+                && wanted_server != before.server.as_deref()
+            {
+                return Err(
+                    "Cannot change server of an existing resource; delete and re-add instead"
+                        .to_owned(),
+                );
+            }
+            let mut resource = before.clone();
+            if let Some(kind) = settings.resource_type {
+                resource.kind = kind;
+            }
+            if let Some(st) = settings.server_type.as_deref() {
+                resource.server_type = (!st.is_empty()).then(|| st.to_owned());
+            }
+            if let Some(description) = &settings.description {
+                resource.description.clone_from(description);
+            }
+            if let Some(count) = settings.count {
+                resource.count = count.unwrap_or(0);
+            }
+            if let Some(allowed) = settings.allowed {
+                resource.allowed = allowed.unwrap_or(100);
+            }
+            Self::check_resource_bounds(resource.count, resource.allowed)?;
+            let old_eff = effective_count(before.count, before.allowed);
+            let new_eff = effective_count(resource.count, resource.allowed);
+            if new_eff < old_eff {
+                let peak = (self.cx.peak_reserved_license)(&key);
+                if new_eff < peak {
+                    return Err(format!(
+                        "Cannot lower resource '{key}' effective count to {new_eff} below peak \
+                         overlapping reservation demand ({peak})"
+                    ));
+                }
+            }
+            let changed = resource != before;
+            if changed {
+                self.emit(Change::PutResource(key.clone(), resource))?;
+            }
+            if changed || !self.reconcile {
+                self.outcome.names.push(key);
+            }
         }
         Ok(())
     }

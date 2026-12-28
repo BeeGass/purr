@@ -15,6 +15,14 @@ use super::{NodeIdx, Scheduler, Time};
 type Score = (u32, bool, u32, u32, u32, u32, u32, Option<Quality>);
 type Earliest = (Time, u32, u32, Option<Quality>);
 
+#[derive(Clone, Copy)]
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=three orthogonal per-call scheduler feature flags (fabric, routes, pairing)
+struct PlaceFlags {
+    fabric: bool,
+    routes: bool,
+    pairing: bool,
+}
+
 impl Scheduler {
     pub(crate) fn set_pressure(
         &mut self,
@@ -22,10 +30,13 @@ impl Scheduler {
         readings: Vec<Option<crate::pairing::Load>>,
     ) {
         if let Some(n) = self.nodes.get_mut(node.idx()) {
-            n.pressure = readings
+            let pressure = readings
                 .iter()
                 .any(Option::is_some)
                 .then(|| readings.into_boxed_slice());
+            if pressure.is_some() || n.extras.is_some() {
+                n.set_extras(|e| e.pressure = pressure);
+            }
         }
     }
 
@@ -54,9 +65,17 @@ impl Scheduler {
         };
         let nodes = self.worth_a_look(shape, view, all);
         self.spend(nodes.len() + Tops::effort(all));
+        let has_fabric = single && self.fabric.has_leaves(shape);
+        let has_routes = self.routes.is_some() || shape.dataset().is_some();
+        let has_pairing = shape.pairing.is_some();
+        let flags = PlaceFlags {
+            fabric: has_fabric,
+            routes: has_routes,
+            pairing: has_pairing,
+        };
         let mut low = std::mem::take(&mut self.low);
         let result = if single {
-            self.best_node(shape, view, &nodes, &mut low)
+            self.best_node(shape, view, &nodes, &mut low, flags)
                 .map(|p| vec![p])
         } else {
             self.best_set(shape, view, &nodes, &mut low)
@@ -95,6 +114,7 @@ impl Scheduler {
         view: View,
         nodes: &[NodeIdx],
         low: &mut Vec<u32>,
+        flags: PlaceFlags,
     ) -> Option<(NodeIdx, Demand)> {
         let mut best: Option<(Score, NodeIdx)> = None;
         let compare = self.compare_devices(shape, nodes);
@@ -106,7 +126,11 @@ impl Scheduler {
         // With a network, the switch or block with the fewest nodes to offer is filled first,
         // which has to be counted before anything is compared.
         let mut offers = Vec::new();
-        let mut crowd = vec![0_u32; self.fabric.units()];
+        let mut crowd = if flags.fabric {
+            vec![0_u32; self.fabric.units()]
+        } else {
+            Vec::new()
+        };
         for idx in nodes {
             let n = &self.nodes[idx.idx()];
             let Some(own) = n.room(shape, view, low) else {
@@ -116,13 +140,23 @@ impl Scheduler {
                 let hot = n.is_hot(shape, shape.tasks, low);
                 let borrowed = n.borrowed(shape, shape.tasks, own);
                 let quality = compare.then(|| n.device_quality(shape, shape.tasks, low, own));
+                let route_cost = if flags.routes {
+                    self.route_cost(shape, *idx)
+                } else {
+                    0
+                };
+                let interference = if flags.pairing {
+                    n.interference(shape, low)
+                } else {
+                    0
+                };
                 let mut score = (
                     n.weight,
                     hot,
                     borrowed,
-                    self.route_cost(shape, *idx),
+                    route_cost,
                     0,
-                    n.interference(shape, low),
+                    interference,
                     low[node::CORES],
                     quality,
                 );
@@ -134,18 +168,21 @@ impl Scheduler {
                     score.0 = u32::MAX - score.0;
                     score.6 = u32::MAX - score.6;
                 }
-                match self.fabric.leaf_for(shape, *idx) {
-                    Some(leaf) if !shape.layout.lln => {
-                        crowd[leaf] += 1;
-                        offers.push((score, *idx, leaf));
-                    }
-                    _ => better(score, *idx),
+                if flags.fabric
+                    && let Some(leaf) = self.fabric.leaf_for(shape, *idx)
+                {
+                    crowd[leaf] += 1;
+                    offers.push((score, *idx, leaf));
+                } else {
+                    better(score, *idx);
                 }
             }
         }
-        for (mut score, idx, leaf) in offers {
-            score.4 = crowd[leaf];
-            better(score, idx);
+        if flags.fabric {
+            for (mut score, idx, leaf) in offers {
+                score.4 = crowd[leaf];
+                better(score, idx);
+            }
         }
         let (_, idx) = best?;
         let n = &self.nodes[idx.idx()];
@@ -188,7 +225,7 @@ impl Scheduler {
                 .into_iter()
                 .enumerate()
                 .map(|(rank, (_, node))| (node, rank as u32));
-            offer.device_ranks = Some(std::sync::Arc::new(order.collect()));
+            offer.set_extras(|e| e.device_ranks = Some(std::sync::Arc::new(order.collect())));
             self.choose(&offer, &room)?
         };
         // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=bounded by chosen.len()
@@ -237,6 +274,7 @@ impl Scheduler {
         if room.iter().filter(|(i, _)| is_required(i)).count() < shape.required.len() {
             return None;
         }
+        let has_routes = self.routes.is_some() || shape.dataset().is_some();
         let pick = |by_room: bool| -> Option<Vec<(NodeIdx, u32)>> {
             let mut order = room.to_vec();
             // If the preferences cannot make it, nodes are taken by their room alone.
@@ -246,7 +284,11 @@ impl Scheduler {
                 } else {
                     (
                         self.nodes[i.idx()].weight,
-                        self.route_cost(shape, *i),
+                        if has_routes {
+                            self.route_cost(shape, *i)
+                        } else {
+                            0
+                        },
                         self.busy(shape, *i),
                         rank(*i),
                     )
@@ -341,7 +383,7 @@ impl Scheduler {
         let mut planned;
         let shape = if shape.socket.is_some() {
             planned = shape.clone();
-            planned.socket_plan = true;
+            planned.set_extras(|e| e.socket_plan = true);
             &planned
         } else {
             shape

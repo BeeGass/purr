@@ -132,7 +132,7 @@ impl Scheduler {
         at: Time,
         until: Time,
     ) -> Option<Cow<'a, Shape>> {
-        let Some(charge) = shape.memory else {
+        let Some(charge) = shape.memory() else {
             return Some(Cow::Borrowed(shape));
         };
         if !self.connected(charge) {
@@ -165,10 +165,6 @@ impl Shape {
         }
     }
 
-    pub(super) fn attached(&self) -> u32 {
-        self.memory.map_or(0, |m| m.each)
-    }
-
     /// Substitute the exact attachment for the template's minimum. All
     /// alternatives carry the pool claim, even for a software licence OR.
     pub(super) fn charges(
@@ -177,7 +173,7 @@ impl Shape {
         nodes: usize,
     ) -> Option<Cow<'_, [(u16, u32)]>> {
         let list = self.license_list(alternative);
-        let Some(charge) = self.memory else {
+        let Some(charge) = self.memory() else {
             return Some(Cow::Borrowed(list));
         };
         let width = u32::try_from(nodes).ok()?;

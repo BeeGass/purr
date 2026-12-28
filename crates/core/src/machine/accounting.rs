@@ -15,6 +15,7 @@ use crate::event::Event;
 use crate::ids::{JobId, PartIdx};
 use crate::job::{Job, Reason};
 use crate::msg::{ApiError, ErrorCode, JobChange, Reply};
+use crate::reserve::{Period, Reservation};
 use crate::spec::JobSpec;
 use crate::time::{Span, Time};
 use crate::view::accounting::AccountsView;
@@ -430,11 +431,70 @@ impl Core {
                 None => matches!(name, "cpu" | "mem" | "node" | "billing"),
             }
         };
+        let static_names: BTreeSet<String> = self
+            .cfg
+            .params
+            .licenses
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        let static_pools = self.cfg.params.pools().len();
+        let held_lic = |key: &str| {
+            jobs.iter()
+                .filter(|j| j.holds_resources())
+                .filter(|j| {
+                    j.alloc
+                        .as_ref()
+                        .is_some_and(|a| a.licenses.iter().any(|(n, c)| n == key && *c > 0))
+                })
+                .map(|j| j.id)
+                .collect()
+        };
+        let pending_lic = |key: &str| {
+            jobs.iter()
+                .filter(|j| j.end.is_none() && !j.holds_resources())
+                .filter(|j| {
+                    j.spec
+                        .res
+                        .licenses()
+                        .and_then(crate::license::parse)
+                        .is_some_and(|parsed| parsed.items.iter().any(|(n, _)| *n == key))
+                })
+                .map(|j| j.id)
+                .collect()
+        };
+        let reservations = &self.st.reservations;
+        let now = self.now;
+        let reserved_lic = |key: &str| {
+            reservations
+                .values()
+                .filter(|r| r.period.next(now).is_some())
+                .filter_map(|r| {
+                    let mentioned = r.licenses.iter().any(|(n, _)| n == key);
+                    if !mentioned {
+                        return None;
+                    }
+                    let count = r
+                        .licenses
+                        .iter()
+                        .filter(|(n, _)| n == key)
+                        .fold(0_u32, |acc, (_, c)| acc.saturating_add(*c));
+                    Some((r.name.clone(), count))
+                })
+                .collect()
+        };
+        let peak_reserved = |key: &str| peak_reserved_demand(reservations.values(), key, now);
         let cx = Context {
             cluster: &self.cfg.name,
             half_life: self.cfg.params.accounting.half_life,
             tres: &known,
             running: &running,
+            static_licenses: &static_names,
+            static_pools,
+            held_license: &held_lic,
+            pending_license: &pending_lic,
+            reserved_license: &reserved_lic,
+            peak_reserved_license: &peak_reserved,
         };
         let role = self.role(who);
         match db.evaluate(op, role, cx) {
@@ -463,7 +523,9 @@ impl Core {
                 | Change::Used(_)
                 | Change::Reset { .. }
                 | Change::ResetAll(_)
-                | Change::Moved { .. } => None,
+                | Change::Moved { .. }
+                | Change::PutResource(..)
+                | Change::DropResource(_) => None,
             })
             .collect();
         let waiting: Vec<JobId> = (self.st.jobs.iter())
@@ -485,6 +547,50 @@ impl Core {
         self.reprioritize();
         self.arm_priorities();
     }
+}
+
+/// Peak overlapping demand for license `key` across all live reservations from `now` onward.
+fn peak_reserved_demand<'a>(
+    reservations: impl Iterator<Item = &'a Reservation>,
+    key: &str,
+    now: Time,
+) -> u32 {
+    let relevant: Vec<(Period, u32)> = reservations
+        .filter(|r| r.period.next(now).is_some())
+        .filter_map(|r| {
+            let demand = r
+                .licenses
+                .iter()
+                .filter(|(n, _)| n == key)
+                .fold(0_u32, |acc, (_, c)| acc.saturating_add(*c));
+            (demand > 0).then_some((r.period, demand))
+        })
+        .collect();
+    if relevant.is_empty() {
+        return 0;
+    }
+    let steps = relevant.len().saturating_mul(200).clamp(200, 10_000);
+    let mut at = now;
+    let mut peak = 0_u32;
+    for _ in 0..steps {
+        let active = relevant
+            .iter()
+            .filter(|(period, _)| period.is_on(at))
+            .fold(0_u32, |acc, (_, count)| acc.saturating_add(*count));
+        peak = peak.max(active);
+        let Some(next) = relevant
+            .iter()
+            .filter_map(|(period, _)| period.turn(at))
+            .min()
+        else {
+            break;
+        };
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+    peak
 }
 
 /// Writes a grant into a specification; without accounting a job has no QOS of its own.

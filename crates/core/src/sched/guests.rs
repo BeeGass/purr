@@ -282,7 +282,7 @@ impl Scheduler {
             number,
             start,
             latest,
-            holder: shape.holder,
+            holder: shape.holder(),
             stay: shape.stay,
             until,
             lends: shape.lends,

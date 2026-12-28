@@ -50,14 +50,14 @@ impl Shape {
 
     /// For an earliest-start query, all that has to fit is the minimum.
     pub(super) fn use_minimum(&mut self, grace: Span) {
-        if let Some(minimum) = self.minimum {
+        if let Some(minimum) = self.minimum() {
             self.duration(minimum, grace);
         }
     }
 
     /// What the allocation will get, excluding the site's grace period.
     pub(super) fn grant(&self, grace: Span) -> Option<Span> {
-        self.minimum.map(|_| Span(self.stay.limit.0 - grace.0))
+        self.minimum().map(|_| Span(self.stay.limit.0 - grace.0))
     }
 
     /// Try the full duration first. If that does not fit and the minimum
@@ -71,7 +71,7 @@ impl Shape {
         grace: Span,
         mut probe: impl FnMut(&Self) -> Option<T>,
     ) -> Option<T> {
-        let Some(minimum) = self.minimum else {
+        let Some(minimum) = self.minimum() else {
             return probe(self);
         };
         let maximum = Span(self.stay.limit.0 - grace.0);

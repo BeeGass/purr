@@ -655,6 +655,17 @@ impl NodeEnd {
     }
 }
 
+/// Why a running job's processes are currently stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SuspendCause {
+    /// Explicitly suspended by an administrator.
+    Admin,
+    /// Suspended by gang or preemption policy.
+    Preempt,
+    /// Administratively suspended while also preempted/released for another slice.
+    AdminWhileReleased,
+}
+
 /// A job.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Job {
@@ -736,6 +747,18 @@ pub struct Job {
         skip_serializing_if = "crate::format::before_4"
     )]
     pub accrual: Option<Box<crate::accrual::Clock>>,
+    /// Reason the job is currently suspended, when recorded.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub suspend_cause: Option<SuspendCause>,
+    /// Timestamp when the job was most recently resumed from suspension.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub resumed_at: Option<Time>,
 }
 
 impl Job {
@@ -779,6 +802,17 @@ impl Job {
         let until = self.end.or(self.suspended).unwrap_or(now);
         Span(((until - start).0 - self.suspended_for.0).max(0))
     }
+
+    /// Effective suspension cause; older records with `suspended = Some(_)`
+    /// and no explicit cause default to [`SuspendCause::Admin`].
+    #[must_use]
+    pub const fn effective_suspend_cause(&self) -> Option<SuspendCause> {
+        match (self.suspended, self.suspend_cause) {
+            (None, _) => None,
+            (Some(_), Some(cause)) => Some(cause),
+            (Some(_), None) => Some(SuspendCause::Admin),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -792,5 +826,21 @@ mod tests {
         assert_eq!(code.worst(sig), sig);
         assert_eq!(sig.worst(code), sig);
         assert_eq!(Exit::default().worst(code), code);
+    }
+
+    #[test]
+    fn effective_suspend_cause_defaults_legacy_records_to_admin() {
+        let check = |suspended, suspend_cause| match (suspended, suspend_cause) {
+            (None, _) => None,
+            (Some(_), Some(c)) => Some(c),
+            (Some(_), None) => Some(SuspendCause::Admin),
+        };
+        assert_eq!(check(None, None), None);
+        assert_eq!(check(None, Some(SuspendCause::Preempt)), None);
+        assert_eq!(check(Some(Time(10)), None), Some(SuspendCause::Admin));
+        assert_eq!(
+            check(Some(Time(10)), Some(SuspendCause::Preempt)),
+            Some(SuspendCause::Preempt)
+        );
     }
 }

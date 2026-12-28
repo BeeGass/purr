@@ -398,3 +398,135 @@ fn a_limit_and_a_partition_can_be_changed_together() {
     assert_eq!(change(&mut w, vec![to.clone()]), Some(ErrorCode::TimeLimit));
     assert_eq!(change(&mut w, vec![to, JobChange::Limit(mins(5))]), None);
 }
+
+#[test]
+fn reservation_metadata_and_access_fields_are_enforced() {
+    let mut cfg = config(3);
+    cfg.nodes[1].features = vec!["nvme".into(), "ib".into()];
+    cfg.nodes[2].features = vec!["nvme".into()];
+    cfg.partitions.push(PartitionConfig {
+        default: false,
+        ..PartitionConfig::simple("other", vec!["n2".into()])
+    });
+    let mut w = World::with(cfg);
+
+    let bad_comment = ReserveSpec {
+        comment: Some(Some("bad\nline".into())),
+        ..keep(&["n0"], 0, 60)
+    };
+    assert_eq!(w.reserve(bad_comment), Err(ErrorCode::Reservation));
+
+    let bad_purge = ReserveSpec {
+        purge_comp: Some(Some(Span::UNLIMITED)),
+        ..keep(&["n0"], 0, 60)
+    };
+    assert_eq!(w.reserve(bad_purge), Err(ErrorCode::Reservation));
+
+    let bad_part = ReserveSpec {
+        allowed_partitions: Some(vec!["missing".into()]),
+        ..keep(&["n0"], 0, 60)
+    };
+    assert_eq!(w.reserve(bad_part), Err(ErrorCode::InvalidPartition));
+
+    let missing_feat = ReserveSpec {
+        features: Some(vec!["ib".into()]),
+        ..keep(&["n0"], 0, 60)
+    };
+    assert_eq!(w.reserve(missing_feat), Err(ErrorCode::Feature));
+
+    let feat_pick = ReserveSpec {
+        name: Some("feat".into()),
+        nodes: None,
+        count: Some(1),
+        features: Some(vec!["nvme".into(), "ib".into()]),
+        uids: None,
+        accounts: Some(vec!["Physics".into()]),
+        allowed_partitions: Some(vec!["main".into()]),
+        qos: Some(Some("High".into())),
+        comment: Some(Some("  run window  ".into())),
+        ..keep(&[], 0, 60)
+    };
+    w.reserve(feat_pick).unwrap();
+    let r = w.core.state().reservations["feat"].clone();
+    assert_eq!(r.nodes, ["n1"]);
+    assert_eq!(r.accounts, ["physics"]);
+    assert_eq!(r.allowed_partitions, ["main"]);
+    assert_eq!(r.qos.as_deref(), Some("high"));
+    assert_eq!(r.comment.as_deref(), Some("run window"));
+
+    let denied = |w: &mut World, part: &str, account: Option<&str>, qos: Option<&str>| {
+        let mut spec = whole(10);
+        spec.partitions = vec![part.into()];
+        spec.account = account.map(str::to_owned);
+        spec.qos = qos.map(str::to_owned);
+        spec.res.reservation = Some("feat".into());
+        failed(&w.ask(USER, Request::Submit(Box::new(spec))))
+    };
+    assert_eq!(
+        denied(&mut w, "other", Some("physics"), Some("high")),
+        Some(ErrorCode::ReservationAccess)
+    );
+    assert_eq!(
+        denied(&mut w, "main", Some("chem"), Some("high")),
+        Some(ErrorCode::ReservationAccess)
+    );
+    assert_eq!(
+        denied(&mut w, "main", Some("physics"), Some("low")),
+        Some(ErrorCode::ReservationAccess)
+    );
+    assert_eq!(denied(&mut w, "main", Some("PHYSICS"), Some("HIGH")), None);
+
+    let clear = ReserveSpec {
+        name: Some("feat".into()),
+        update: true,
+        comment: Some(None),
+        qos: Some(None),
+        ..ReserveSpec::default()
+    };
+    w.reserve(clear).unwrap();
+    let r = &w.core.state().reservations["feat"];
+    assert_eq!(r.comment, None);
+    assert_eq!(r.qos, None);
+}
+
+#[test]
+fn no_hold_jobs_after_releases_pending_jobs_on_expiry() {
+    let mut w = World::with(config(1));
+    let spec = ReserveSpec {
+        no_hold_jobs_after: Some(true),
+        ..keep(&["n0"], 60, 30)
+    };
+    w.reserve(spec).unwrap();
+    let blocker = w.submit(whole(60));
+    let queued = w.submit(JobSpec {
+        begin: Some(Time(w.now) + mins(120)),
+        ..inside(whole(10))
+    });
+    assert!(w.runs(blocker));
+    w.at(90);
+    assert!(w.core.state().reservations.is_empty());
+    let job = w.job(queued);
+    assert_eq!(job.spec.res.reservation, None);
+    assert_ne!(job.reason, Reason::ReservationDeleted);
+}
+
+#[test]
+fn purge_comp_removes_reservation_after_jobs_finish() {
+    let mut w = World::with(config(1));
+    let spec = ReserveSpec {
+        purge_comp: Some(Some(mins(5))),
+        ..keep(&["n0"], 0, 60)
+    };
+    w.reserve(spec).unwrap();
+    // Brand-new reservation with no completed jobs stays active.
+    w.at(10);
+    assert!(w.core.state().reservations.contains_key("r"));
+    let id = w.submit(inside(whole(10)));
+    assert!(w.runs(id));
+    w.done(id);
+    // Before purge grace elapses (still at minute 10), trigger reservation turn directly.
+    w.core.turn_reservations();
+    assert!(w.core.state().reservations.contains_key("r"));
+    w.at(15);
+    assert!(!w.core.state().reservations.contains_key("r"));
+}
