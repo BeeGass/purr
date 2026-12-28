@@ -10,7 +10,7 @@ use purr_core::view::{Answer, Query};
 use purr_net::{ClientMsg, ServerMsg};
 
 pub(crate) const fn supported(protocol: u32) -> bool {
-    matches!(protocol, 1..=4)
+    matches!(protocol, 1..=5)
 }
 
 fn spec_fits(version: u32, spec: &JobSpec) -> bool {
@@ -56,7 +56,9 @@ pub(crate) fn allowed(version: u32, message: &ClientMsg) -> bool {
                 | Query::Priorities
                 | Query::Report(_)
                 | Query::Bundle(_)
-                | Query::ExportConfig,
+                | Query::ExportConfig
+                | Query::Crontab(_)
+                | Query::Triggers(_),
             )
             | ClientMsg::Request(
                 Request::Submit(_)
@@ -82,7 +84,11 @@ pub(crate) fn allowed(version: u32, message: &ClientMsg) -> bool {
                 | Request::Sweep { .. }
                 | Request::Federation(_)
                 | Request::Top(_)
-                | Request::Reboot(..),
+                | Request::Reboot(..)
+                | Request::SetCrontab(_)
+                | Request::RemoveCrontab(_)
+                | Request::SetTrigger(_)
+                | Request::ClearTrigger(_),
             )
             | ClientMsg::Reconfigure
             | ClientMsg::Shutdown
@@ -153,13 +159,12 @@ fn job_fits(version: u32, job: &Job) -> bool {
 }
 
 fn error_fits(version: u32, error: &ApiError) -> bool {
-    if version >= 4 {
-        return true;
-    }
     let last = match version {
         1 => ErrorCode::ReservationBusy,
         2 => ErrorCode::AccountingPolicy,
-        _ => ErrorCode::InvalidDeadline, // exhaustive-ok: primitive u32 protocol version match (guarded to < 4)
+        3 => ErrorCode::InvalidDeadline,
+        // Versions 4 and 5 (and any unexpected value below PROTOCOL) cap at Credits.
+        _ => ErrorCode::Credits, // exhaustive-ok: primitive u32 protocol version match (guarded to < PROTOCOL)
     };
     // ErrorCode is an append-only enum of unit variants.
     (error.code as usize) <= last as usize
@@ -169,6 +174,7 @@ fn error_fits(version: u32, error: &ApiError) -> bool {
 fn representable(version: u32, msg: &ServerMsg) -> bool {
     let known =
         |state| version >= 4 || matches!(state, NodeAdmin::Up | NodeAdmin::Down | NodeAdmin::Drain);
+    let known_disposition = |d| version >= 6 || d != purr_core::cluster::Disposition::Suspend;
     match msg {
         ServerMsg::Answer(Answer::Config(config)) => {
             let older = |hook: &purr_core::plugin::Hook| {
@@ -178,6 +184,11 @@ fn representable(version: u32, msg: &ServerMsg) -> bool {
                 )
             };
             config.nodes.iter().all(|n| known(n.initial))
+                && known_disposition(config.params.preempt_mode)
+                && config
+                    .partitions
+                    .iter()
+                    .all(|p| known_disposition(p.preempt))
                 && (version != 3
                     || config
                         .params
@@ -186,10 +197,12 @@ fn representable(version: u32, msg: &ServerMsg) -> bool {
                         .chain(&config.params.node.plugins)
                         .all(|p| p.hooks.iter().all(older)))
         }
-        ServerMsg::Answer(Answer::Cluster(view)) => view
-            .nodes
-            .iter()
-            .all(|n| known(n.config.initial) && known(n.status.admin)),
+        ServerMsg::Answer(Answer::Cluster(view)) => {
+            view.nodes
+                .iter()
+                .all(|n| known(n.config.initial) && known(n.status.admin))
+                && view.partitions.iter().all(|p| known_disposition(p.preempt))
+        }
         ServerMsg::Answer(Answer::Accounting(_)) => version >= 2,
         ServerMsg::Answer(Answer::Jobs(view) | Answer::History(view)) => {
             view.jobs.iter().all(|j| job_fits(version, j))

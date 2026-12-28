@@ -214,6 +214,7 @@ fn required_tenants_filter_unscoped_reads_and_refuse_policy_downgrade_on_reload(
             count: 8,
             seconds: 900,
             fabric: None,
+            withdrawal: None,
         });
     });
     let mut admin = cluster.client();
@@ -281,6 +282,7 @@ fn tenant_tokens_restrict_submission_queries_and_mutations_and_redact_config() {
             first: 210_000,
             count: 4,
             seconds: 900,
+            withdrawal: None,
         });
     });
     let mut owner = cluster.client();
@@ -699,4 +701,83 @@ fn a_narrow_token_stays_worthless_when_the_name_of_its_scope_is_used_again() {
     assert_eq!(refusal(late.recv()), ErrorCode::Authentication);
     let reply = held.submit(batch("into the new one"));
     assert!(matches!(reply, Reply::Refused(_)), "{reply:?}");
+}
+
+#[test]
+fn tenant_pkey_validation_and_hook_redaction_protect_sensitive_paths() {
+    use purr_core::cluster::PartitionConfig;
+    use purr_core::scope::Limits;
+    use purr_core::tenant::{CredentialWithdrawal, FabricKind, PKeyValue, Policy};
+
+    assert!(PKeyValue::parse("0x0123").is_ok());
+    assert!(PKeyValue::parse("0x0000").is_err());
+    assert!(PKeyValue::parse("0x8000").is_err());
+
+    let mut withdrawal = CredentialWithdrawal {
+        program: "/opt/site/private-withdraw".into(),
+        timeout_seconds: 5,
+        fail_closed: true,
+    };
+    let rendered = format!("{withdrawal:?}");
+    assert!(
+        !rendered.contains("/opt/site/private-withdraw"),
+        "{rendered}"
+    );
+    withdrawal.redact();
+    assert_eq!(withdrawal.program, "");
+
+    let custom = FabricKind::Custom {
+        provider: "/opt/site/private-fabric".into(),
+    };
+    assert!(!format!("{custom:?}").contains("/opt/site/private-fabric"));
+
+    let (cluster, _dir, _) = cluster_with(|s| {
+        let mut p = PartitionConfig::simple("iblab", vec!["n1".into()]);
+        p.default = false;
+        p.exclusive = true;
+        s.cluster.partitions.push(p);
+        s.cluster.params.node.tenants.push(Policy {
+            name: "ib".into(),
+            partition: "iblab".into(),
+            domain: "test.invalid".into(),
+            root: "/image".into(),
+            runtime: "/private-runtime".into(),
+            ca_cert: "/issuer".into(),
+            ca_key: "/secret-key".into(),
+            openssl: "/openssl".into(),
+            program: "/secret-program".into(),
+            fabric: Some("0x0123".into()),
+            first: 210_000,
+            count: 4,
+            seconds: 900,
+            withdrawal: None,
+        });
+    });
+    let mut owner = cluster.client();
+    let limits = Limits {
+        partitions: vec!["iblab".into()],
+        ..Limits::default()
+    };
+    assert_eq!(
+        owner.request(Request::OpenScope {
+            path: "ibscope".into(),
+            limits: Box::new(limits)
+        }),
+        Reply::Failed(Vec::new())
+    );
+    let token = mint(&mut owner, None, None, Some("ibscope")).unwrap();
+    let mut tenant = with_token(&cluster, &token);
+    let Answer::Config(config) = tenant.query(Query::Config) else {
+        panic!("config")
+    };
+    let policy = &config.params.node.tenants[0];
+    assert_eq!(policy.fabric.as_deref(), Some("0x0123"));
+    assert!(
+        policy.root.is_empty()
+            && policy.runtime.is_empty()
+            && policy.ca_cert.is_empty()
+            && policy.ca_key.is_empty()
+            && policy.openssl.is_empty()
+            && policy.program.is_empty()
+    );
 }

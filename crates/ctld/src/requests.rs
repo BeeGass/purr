@@ -3,6 +3,7 @@
 mod artifact;
 mod identity;
 mod jwt;
+mod scron;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -47,8 +48,14 @@ const FOLLOWERS: usize = 64;
 /// What a question that waits for a reader is noted with, besides 16 times its own length.
 const QUESTION: usize = 64 << 10;
 
+/// Pre-encoded reply frame awaiting durability fencing before delivery.
+pub(crate) enum OutFrame {
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
 /// Answers the state machine does not give: each connection and its frame.
-pub(crate) type Answers = Vec<(u64, Vec<u8>)>;
+pub(crate) type Answers = Vec<(u64, OutFrame)>;
 
 /// Questions to answer once the batch is over, with the length each came with.
 pub(crate) type Asked = Vec<(u64, Query, Caller, usize)>;
@@ -86,6 +93,10 @@ fn kind_of(request: &Request) -> &'static str {
         Request::Service(..) => "service",
         Request::Sweep { .. } => "sweep",
         Request::Federation(_) => "federation",
+        Request::SetCrontab(_) => "set crontab",
+        Request::RemoveCrontab(_) => "remove crontab",
+        Request::SetTrigger(_) => "set trigger",
+        Request::ClearTrigger(_) => "clear trigger",
     }
 }
 
@@ -478,6 +489,12 @@ impl Server {
             }
             ClientMsg::Request(Request::Update { jobs, changes }) => {
                 self.consult_change(id, caller, jobs, changes, answers);
+            }
+            ClientMsg::Request(Request::SetCrontab(mut upload)) => {
+                match self.store_crontab_blobs(&caller, &mut upload) {
+                    Ok(()) => self.request(id, caller, Request::SetCrontab(upload)),
+                    Err(e) => self.owe(id, &ServerMsg::Reply(Reply::Refused(e)), answers),
+                }
             }
             ClientMsg::Request(mut request) => match self.admit(id, &caller, &mut request) {
                 Ok(()) => self.request(id, caller, request),
@@ -877,25 +894,29 @@ impl Server {
                 | Query::Report(_)
                 | Query::Accounting
                 | Query::Bundle(_)
-                | Query::ExportConfig => {}
+                | Query::ExportConfig
+                | Query::Crontab(_)
+                | Query::Triggers(_) => {}
             }
         }
         // Reuse only an already encoded, byte-identical local projection.
         // Keep copying on the controller bounded even when many peers ask
-        // at once. Cache hits still queue behind this turn's commit ticket.
+        // at once. `owe_shared_frame` queues the cached reply in `Batch {
+        // ticket: self.committed, answers, ... }`, fenced by `flow::ready`.
+        // `ReadBatch::lookup` currently returns `&[u8]`, so `Arc::from` still
+        // makes one copy until `ReadBatch` exposes a shared `Arc<[u8]>` getter.
         if let Query::Jobs(filter) = &query
             && filter.brief
             && !viewer.guest
-            && self.committed <= self.store.durable()
             && length <= 4096
             && answers.len() < 16
             && let Some(frame) = self
                 .read_batch
                 .as_ref()
-                .and_then(|b| b.lookup(&viewer, filter))
+                .and_then(|b| b.lookup_shared(&viewer, filter, now))
             && frame.len() <= 64 << 10
         {
-            self.owe_frame(id, frame.to_vec(), answers);
+            self.owe_shared_frame(id, frame, answers);
             self.counters
                 .request("query jobs cached", started.elapsed());
             return;
@@ -935,7 +956,12 @@ impl Server {
             }
             Query::Report(filter) => {
                 let snapshot = Box::new(self.report_snapshot(now));
-                let question = Question::Report(filter, self.store.history(), snapshot);
+                let question = Question::Report(
+                    filter,
+                    self.store.history(),
+                    self.store.node_history(),
+                    snapshot,
+                );
                 return self.ask_reader(id, question, viewer, now, length);
             }
             Query::Cluster => {
@@ -1032,6 +1058,11 @@ impl Server {
                 let why = Answer::Explained(self.explain(job, &viewer, now));
                 (ServerMsg::Answer(why), "query explain")
             }
+            Query::Crontab(target) => (self.read_crontab(caller, target), "query crontab"),
+            Query::Triggers(filter) => (
+                ServerMsg::Answer(Answer::Triggers(self.core.filter_triggers(caller, &filter))),
+                "query triggers",
+            ),
             Query::Ping => {
                 let pong = Answer::Pong {
                     cluster: self.core.config().name.clone(),
@@ -1126,6 +1157,7 @@ impl Server {
             conn: id,
             user,
             ticket: self.committed,
+            now,
             snapshot,
             question,
             viewer,
@@ -1157,6 +1189,7 @@ impl Server {
             names: self.layout.names.clone(),
             nodes,
             reservations: self.core.state().reservations.values().cloned().collect(),
+            node_spans: self.core.state().node_spans.clone(),
         }
     }
 

@@ -61,6 +61,54 @@ fn latency(label: &str, times: &mut [u128]) {
     );
 }
 
+#[derive(Clone, Copy, Default)]
+struct RoundStats {
+    batches: u64,
+    bytes: u64,
+    sync_us: u64,
+    cache_hits: u64,
+    cache_misses: u64,
+}
+
+impl RoundStats {
+    fn of(client: &mut Client) -> Self {
+        let Answer::Stats(stats) = client.query(Query::Stats) else {
+            panic!("missing stats")
+        };
+        let count = |name: &str| {
+            stats
+                .requests
+                .iter()
+                .find(|(kind, ..)| kind == name)
+                .map_or(0, |(_, n, _)| *n)
+        };
+        Self {
+            batches: stats.log[0],
+            bytes: stats.log[1],
+            sync_us: stats.log[2],
+            cache_hits: count("query jobs cached"),
+            cache_misses: count("query jobs"),
+        }
+    }
+
+    fn delta(self, before: Self) -> Self {
+        Self {
+            batches: self.batches.saturating_sub(before.batches),
+            bytes: self.bytes.saturating_sub(before.bytes),
+            sync_us: self.sync_us.saturating_sub(before.sync_us),
+            cache_hits: self.cache_hits.saturating_sub(before.cache_hits),
+            cache_misses: self.cache_misses.saturating_sub(before.cache_misses),
+        }
+    }
+
+    fn print(self, label: &str) {
+        println!(
+            "{label} store_batches={} store_bytes={} store_sync_us={} cache_hits={} cache_misses={}",
+            self.batches, self.bytes, self.sync_us, self.cache_hits, self.cache_misses
+        );
+    }
+}
+
 #[test]
 #[ignore = "50,000 array queries concurrent with launches on a local test controller"]
 fn array_read_storm() {
@@ -111,9 +159,12 @@ fn measure(trace: bool, background_arrays: u32) {
         brief: true,
         ..JobFilter::default()
     });
+    let before_idle = RoundStats::of(&mut writer);
     let idle = (0..64)
         .map(|_| probe(&mut writer, &mut node))
         .collect::<Vec<_>>();
+    let after_idle = RoundStats::of(&mut writer);
+    let idle_delta = after_idle.delta(before_idle);
     let clients: Vec<_> = (0..CLIENTS).map(|_| site.client()).collect();
     let barrier = Arc::new(Barrier::new(CLIENTS + 1));
     let completed = Arc::new(AtomicUsize::new(0));
@@ -150,19 +201,19 @@ fn measure(trace: bool, background_arrays: u32) {
         start.elapsed()
     });
     assert_eq!(completed.load(Ordering::Acquire), QUERIES);
-    let Answer::Stats(stats) = writer.query(Query::Stats) else {
-        panic!("missing stats")
-    };
-    let reused = stats
-        .requests
-        .iter()
-        .find(|(kind, ..)| kind == "query jobs cached")
-        .map_or(0, |(_, n, _)| *n);
+    let concurrent_delta = RoundStats::of(&mut writer).delta(after_idle);
     println!(
-        "trace={trace}, {CLIENTS} readers, {QUERIES} successful array queries, {TASKS} tasks per reply, {} unrelated tasks, {} ms, {reused} direct cache hits",
+        "trace={trace}, {CLIENTS} readers, {QUERIES} successful array queries, {TASKS} tasks per reply, {} unrelated tasks, {} ms, {} direct cache hits, {} cache misses, store_batches={} store_bytes={} store_sync_us={}",
         1000 * background_arrays,
-        elapsed.as_millis()
+        elapsed.as_millis(),
+        concurrent_delta.cache_hits,
+        concurrent_delta.cache_misses,
+        concurrent_delta.batches,
+        concurrent_delta.bytes,
+        concurrent_delta.sync_us
     );
+    idle_delta.print("idle stats");
+    concurrent_delta.print("concurrent stats");
     samples(&mut writer, "idle", &idle, trace);
     samples(&mut writer, "concurrent", &loaded, trace);
 }

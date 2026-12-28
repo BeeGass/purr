@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -19,6 +20,7 @@ use purr_core::machine::Core;
 use purr_core::msg::{CtlMsg, RunInfo};
 use purr_core::spec::JobKind;
 use purr_core::time::{Span, Time};
+use purr_core::trigger::TriggerId;
 use purr_net::paths::RUN_DIR_VAR;
 use purr_net::poll::Poller;
 use rustix::process::{Pid, PidfdFlags, Signal};
@@ -39,6 +41,7 @@ const SIGNALS: usize = 64;
 pub(crate) enum Kind {
     Prolog,
     Epilog,
+    Trigger,
 }
 
 impl Kind {
@@ -46,16 +49,39 @@ impl Kind {
         match self {
             Self::Prolog => "PrologSlurmctld",
             Self::Epilog => "EpilogSlurmctld",
+            Self::Trigger => "strigger",
         }
     }
 }
 
-/// The hooks of one kind for one run, to be run one after another.
+/// Which identity a hook executes as.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RunAs {
+    /// Configured `SlurmUser` when the controller runs as root.
+    SlurmUser,
+    /// Trigger owner identity with explicit supplementary groups.
+    Owner {
+        uid: u32,
+        gid: u32,
+        groups: Vec<u32>,
+    },
+}
+
+/// What a hook belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HookTarget {
+    Job(Run),
+    Trigger(TriggerId),
+}
+
+/// The hooks of one kind for one target, to be run one after another.
 pub(crate) struct Hook {
     pub(crate) measured: Option<(Time, Instant)>,
     pub(crate) kind: Kind,
-    pub(crate) run: Run,
+    pub(crate) target: HookTarget,
+    pub(crate) run_as: RunAs,
     pub(crate) scripts: VecDeque<String>,
+    pub(crate) args: Vec<String>,
     pub(crate) env: Vec<(String, String)>,
 }
 
@@ -63,7 +89,7 @@ pub(crate) struct Hook {
 pub(crate) struct Finished {
     pub(crate) measured: Option<(Time, Instant)>,
     pub(crate) kind: Kind,
-    pub(crate) run: Run,
+    pub(crate) target: HookTarget,
     pub(crate) failure: Option<String>,
 }
 
@@ -103,8 +129,10 @@ pub(crate) struct Hooks {
 
 impl Hooks {
     pub(crate) fn push(&mut self, hook: Hook) {
-        if hook.kind == Kind::Prolog {
-            self.gates.insert(hook.run, Gate::default());
+        if hook.kind == Kind::Prolog
+            && let HookTarget::Job(run) = hook.target
+        {
+            self.gates.insert(run, Gate::default());
         }
         self.waiting.push_back(hook);
     }
@@ -202,10 +230,28 @@ impl Hooks {
     }
 
     fn spawn(&mut self, hook: Hook, poller: &Poller) -> Option<Finished> {
-        let token = TOKENS + self.started;
-        self.started += 1;
-        let mut command = Command::new(hook.scripts.front().map_or("", String::as_str));
+        let script = hook.scripts.front().map_or("", String::as_str);
+        if hook.kind == Kind::Trigger {
+            if let Err(why) = validate_trigger_program(script) {
+                return Some(Finished {
+                    measured: hook.measured,
+                    kind: hook.kind,
+                    target: hook.target,
+                    failure: Some(why),
+                });
+            }
+            if hook.args.iter().any(|a| a.as_bytes().contains(&0)) {
+                return Some(Finished {
+                    measured: hook.measured,
+                    kind: hook.kind,
+                    target: hook.target,
+                    failure: Some("trigger argument contains NUL byte".into()),
+                });
+            }
+        }
+        let mut command = Command::new(script);
         command
+            .args(&hook.args)
             .env_clear()
             .envs(hook.env.iter().map(|(k, v)| (k, v)))
             .current_dir("/")
@@ -213,9 +259,16 @@ impl Hooks {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .process_group(0);
-        if let Some((uid, gid)) = self.user {
-            command.uid(uid).gid(gid);
+        if let Err(why) = apply_run_as(&mut command, &hook.run_as, self.user) {
+            return Some(Finished {
+                measured: hook.measured,
+                kind: hook.kind,
+                target: hook.target,
+                failure: Some(why),
+            });
         }
+        let token = TOKENS + self.started;
+        self.started += 1;
         let watched = command.spawn().and_then(|child| {
             let pid = Pid::from_child(&child);
             let pidfd = rustix::process::pidfd_open(pid, PidfdFlags::empty())?;
@@ -237,7 +290,7 @@ impl Hooks {
             Err(e) => Some(Finished {
                 measured: hook.measured,
                 kind: hook.kind,
-                run: hook.run,
+                target: hook.target,
                 failure: Some(format!("cannot be run: {e}")),
             }),
         }
@@ -268,7 +321,7 @@ impl Hooks {
         Some(Finished {
             measured: running.hook.measured,
             kind: running.hook.kind,
-            run: running.hook.run,
+            target: running.hook.target,
             failure,
         })
     }
@@ -361,6 +414,7 @@ pub(crate) fn environment(
     let context = match kind {
         Kind::Prolog => "prolog_slurmctld",
         Kind::Epilog => "epilog_slurmctld",
+        Kind::Trigger => "trigger",
     };
 
     let mut env: Vec<(String, String)> = Vec::new();
@@ -434,14 +488,159 @@ pub(crate) fn environment(
     env
 }
 
+fn validate_trigger_program(program: &str) -> Result<(), String> {
+    if program.is_empty() {
+        return Err("trigger program path is empty".into());
+    }
+    if program.as_bytes().contains(&0) {
+        return Err("trigger program path contains NUL byte".into());
+    }
+    let path = Path::new(program);
+    if !path.is_absolute() {
+        return Err(format!(
+            "trigger program must be an absolute path: {program}"
+        ));
+    }
+    let meta = std::fs::metadata(path).map_err(|e| format!("cannot stat trigger program: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("trigger program must be a regular file".into());
+    }
+    let mode = meta.mode();
+    if mode & 0o6000 != 0 {
+        return Err("trigger program must not have setuid or setgid bits".into());
+    }
+    if mode & 0o111 == 0 {
+        return Err("trigger program must be executable".into());
+    }
+    Ok(())
+}
+
+fn apply_run_as(
+    command: &mut Command,
+    run_as: &RunAs,
+    slurm_user: Option<(u32, u32)>,
+) -> Result<(), String> {
+    apply_run_as_for(
+        command,
+        run_as,
+        slurm_user,
+        rustix::process::geteuid().as_raw(),
+    )
+}
+
+fn apply_run_as_for(
+    command: &mut Command,
+    run_as: &RunAs,
+    slurm_user: Option<(u32, u32)>,
+    effective_uid: u32,
+) -> Result<(), String> {
+    match run_as {
+        RunAs::SlurmUser => {
+            if let Some((uid, gid)) = slurm_user {
+                command.uid(uid).gid(gid);
+            }
+            Ok(())
+        }
+        RunAs::Owner { uid, gid, groups } => {
+            if effective_uid == 0 {
+                purr_sys::user::apply_owner_drop(command, *uid, *gid, groups.clone());
+                Ok(())
+            } else if effective_uid == *uid {
+                Ok(())
+            } else {
+                Err(format!(
+                    "non-root controller (uid {effective_uid}) cannot run trigger owned by uid {uid}"
+                ))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn cpus_per_node_are_run_length_encoded() {
         assert_eq!(per_node([2, 2, 2, 4].into_iter()), "2(x3),4");
         assert_eq!(per_node([8].into_iter()), "8");
         assert_eq!(per_node([1, 2, 1].into_iter()), "1,2,1");
+    }
+
+    #[test]
+    fn validate_trigger_program_rejects_bad_paths_and_setid() {
+        assert!(validate_trigger_program("").is_err());
+        assert!(validate_trigger_program("relative/bin").is_err());
+        assert!(validate_trigger_program("/bin/true\0bad").is_err());
+        let dir = tempfile::tempdir().ok();
+        assert!(dir.is_some());
+        if let Some(dir) = dir {
+            let dir_path = dir.path();
+            assert!(validate_trigger_program(&dir_path.display().to_string()).is_err());
+
+            let plain = dir_path.join("hook");
+            assert!(std::fs::write(&plain, b"#!/bin/sh\n").is_ok());
+            assert!(
+                std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).is_ok()
+            );
+            assert!(validate_trigger_program(&plain.display().to_string()).is_err());
+
+            assert!(
+                std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755)).is_ok()
+            );
+            assert!(validate_trigger_program(&plain.display().to_string()).is_ok());
+
+            assert!(
+                std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o4755)).is_ok()
+            );
+            assert!(validate_trigger_program(&plain.display().to_string()).is_err());
+
+            assert!(
+                std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o2755)).is_ok()
+            );
+            assert!(validate_trigger_program(&plain.display().to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn trigger_hook_does_not_gate_launches() {
+        let mut hooks = Hooks::default();
+        let run = Run {
+            job: purr_core::ids::JobId(7),
+            attempt: 0,
+        };
+        hooks.push(Hook {
+            measured: None,
+            kind: Kind::Trigger,
+            target: HookTarget::Trigger(TriggerId(1)),
+            run_as: RunAs::Owner {
+                uid: 1000,
+                gid: 1000,
+                groups: vec![1000],
+            },
+            scripts: VecDeque::from(["/bin/true".to_owned()]),
+            args: vec!["7".to_owned()],
+            env: Vec::new(),
+        });
+        assert!(!hooks.gated(run));
+        assert!(hooks.gates.is_empty());
+    }
+
+    #[test]
+    fn non_root_refuses_foreign_uid_trigger() {
+        let mut cmd = Command::new("/bin/true");
+        let foreign = RunAs::Owner {
+            uid: 1001,
+            gid: 1001,
+            groups: vec![1001],
+        };
+        assert!(apply_run_as_for(&mut cmd, &foreign, None, 1000).is_err());
+        let same = RunAs::Owner {
+            uid: 1000,
+            gid: 1000,
+            groups: vec![1000],
+        };
+        assert!(apply_run_as_for(&mut cmd, &same, None, 1000).is_ok());
     }
 }

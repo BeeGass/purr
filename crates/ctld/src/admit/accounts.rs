@@ -13,6 +13,10 @@ fn settings(s: &Settings) -> Check {
     for one in [&s.organization, &s.parent, &s.default_account, &s.new_name] {
         one.iter().try_for_each(|n| text(n, NAME, "name"))?;
     }
+    s.server.iter().try_for_each(|n| text(n, NAME, "server"))?;
+    s.server_type
+        .iter()
+        .try_for_each(|n| text(n, NAME, "server type"))?;
     let description = s.description.iter();
     description
         .into_iter()
@@ -45,6 +49,8 @@ fn filter(f: &Filter) -> Check {
         &f.organizations,
         &f.descriptions,
         &f.default_accounts,
+        &f.servers,
+        &f.server_types,
     ]
     .into_iter()
     .try_for_each(|list| names(list))
@@ -58,6 +64,10 @@ pub(super) fn operation(op: &Op) -> Check {
             settings: s,
         }
         | Op::AddQos {
+            names: n,
+            settings: s,
+        }
+        | Op::AddResources {
             names: n,
             settings: s,
         } => {

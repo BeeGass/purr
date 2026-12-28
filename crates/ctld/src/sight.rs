@@ -150,7 +150,9 @@ pub(crate) fn restrict(query: &mut Query, caller: &Caller, operator: bool) {
         | Query::Report(_)
         | Query::Accounting
         | Query::Bundle(_)
-        | Query::ExportConfig => &mut [],
+        | Query::ExportConfig
+        | Query::Crontab(_)
+        | Query::Triggers(_) => &mut [],
     };
     for asked in uids.iter_mut().filter(|asked| **asked == ME) {
         *asked = uid;
@@ -200,7 +202,9 @@ pub(crate) fn restrict(query: &mut Query, caller: &Caller, operator: bool) {
         // Administrative export has a separate local-connection check at dispatch.
         | Query::ExportConfig
         | Query::Stats
-        | Query::Ping => {}
+        | Query::Ping
+        | Query::Crontab(_)
+        | Query::Triggers(_) => {}
     }
 }
 

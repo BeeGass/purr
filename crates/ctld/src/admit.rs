@@ -397,7 +397,11 @@ pub(crate) fn request(request: &mut Request, st: &State) -> Result<usize, String
         | Request::TestSubmit(_)
         | Request::Watch(_)
         | Request::Reattach(_)
-        | Request::Relinquish { .. } => Ok(0),
+        | Request::Relinquish { .. }
+        | Request::SetCrontab(_)
+        | Request::RemoveCrontab(_)
+        | Request::SetTrigger(_)
+        | Request::ClearTrigger(_) => Ok(0),
     }
 }
 
@@ -440,7 +444,9 @@ pub(crate) fn query(query: &Query, st: &State) -> Check {
         | Query::Accounts
         | Query::Priorities
         | Query::Accounting
-        | Query::Explain(_) => Ok(()),
+        | Query::Explain(_)
+        | Query::Crontab(_)
+        | Query::Triggers(_) => Ok(()),
         Query::Scopes(f) => optional_scope(f.within.as_deref()),
         Query::Report(f) => at_most(f.sizes.len(), MEMBERS, "job sizes"),
     }

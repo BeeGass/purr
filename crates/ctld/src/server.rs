@@ -40,7 +40,7 @@ use crate::plugins::{Plugins, TOKENS as PLUGIN_TOKENS, Users};
 use crate::query::Layout;
 use crate::quota::Quota;
 use crate::reader::{Answered, Readers};
-use crate::requests::{Answers, Asked, operators};
+use crate::requests::{Answers, Asked, OutFrame, operators};
 use crate::shares::Shares;
 use crate::sight;
 use crate::sites;
@@ -61,6 +61,81 @@ const FIRST_CONNECTION: u64 = sites::END;
 /// How long a stopping controller waits for hooks and for output to be taken.
 const GRACE: Duration = Duration::from_secs(5);
 
+/// Maximum client query messages decoded per turn while nodes are ready or
+/// the scheduler is stale, preventing reader floods from starving probes.
+pub(super) const QUERY_BUDGET_UNDER_PRESSURE: usize = 16;
+
+/// Default soft SLO for race-cancellation decision-to-send latency.
+pub(crate) const DEFAULT_CANCEL_SLO: Duration = Duration::from_millis(50);
+
+/// Timing captured when a race is decided and committed.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RaceTiming {
+    pub(super) decision_us: u64,
+    pub(super) committed_at: Instant,
+}
+
+/// Internal latency and delivery telemetry for race cancellations.
+/// Kept inside [`Counters`] so the frozen `StatsView` wire layout is unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CancelTelemetry {
+    pub(crate) race_decisions: u64,
+    pub(crate) decision_max_us: u64,
+    pub(crate) durability_max_us: u64,
+    pub(crate) send_max_us: u64,
+    pub(crate) blocked_peers: u64,
+    pub(crate) disconnected_peers: u64,
+    pub(crate) slo_breaches: u64,
+    pub(crate) soft_slo: Duration,
+}
+
+impl Default for CancelTelemetry {
+    fn default() -> Self {
+        Self {
+            race_decisions: 0,
+            decision_max_us: 0,
+            durability_max_us: 0,
+            send_max_us: 0,
+            blocked_peers: 0,
+            disconnected_peers: 0,
+            slo_breaches: 0,
+            soft_slo: DEFAULT_CANCEL_SLO,
+        }
+    }
+}
+
+impl CancelTelemetry {
+    pub(crate) fn record_decision(&mut self, decision_us: u64) {
+        self.race_decisions = self.race_decisions.saturating_add(1);
+        self.decision_max_us = self.decision_max_us.max(decision_us);
+    }
+
+    #[must_use]
+    pub(crate) fn record_release(
+        &mut self,
+        decision_us: u64,
+        durability_us: u64,
+        send_us: u64,
+        blocked: u64,
+        disconnected: u64,
+    ) -> bool {
+        self.durability_max_us = self.durability_max_us.max(durability_us);
+        self.send_max_us = self.send_max_us.max(send_us);
+        self.blocked_peers = self.blocked_peers.saturating_add(blocked);
+        self.disconnected_peers = self.disconnected_peers.saturating_add(disconnected);
+        let total_us = decision_us
+            .saturating_add(durability_us)
+            .saturating_add(send_us);
+        let slo_us = u64::try_from(self.soft_slo.as_micros()).unwrap_or(u64::MAX);
+        if total_us > slo_us {
+            self.slo_breaches = self.slo_breaches.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub(crate) fn now() -> Time {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     Time(since.unwrap_or_default().as_millis() as i64)
@@ -76,6 +151,8 @@ struct Batch {
     answers: Answers,
     /// The scopes that ended with it: user and path.
     ended: Vec<(u32, String)>,
+    /// Race-decision timing when this batch contains an `End::Won` scope close.
+    race: Option<RaceTiming>,
 }
 
 /// Counters for `sdiag`.
@@ -86,6 +163,7 @@ pub(crate) struct Counters {
     pub(crate) finished: u64,
     /// Last, longest and total time in the scheduler, in microseconds.
     pub(crate) sched_us: [u64; 3],
+    pub(crate) cancel: CancelTelemetry,
     requests: BTreeMap<&'static str, (u64, u64)>,
     /// When they were last reset, and what the scheduler and the log had counted by then:
     /// those count on, and only what they counted since is told.
@@ -118,10 +196,15 @@ impl Counters {
 
     /// Starts counting anew, as `sdiag --reset` asks.
     pub(crate) fn reset(&mut self, now: Time, sched: sched::Stats, log: [u64; 3]) {
+        let soft_slo = self.cancel.soft_slo;
         *self = Self {
             since: Some(now),
             sched_base: sched,
             log_base: log,
+            cancel: CancelTelemetry {
+                soft_slo,
+                ..CancelTelemetry::default()
+            },
             ..Self::default()
         };
     }
@@ -190,6 +273,10 @@ pub(crate) struct Server {
     pub(crate) reset_at: Option<Time>,
     /// Connections that may have messages left to decode.
     resume: Vec<u64>,
+    /// Remaining client query messages permitted in the current turn under pressure.
+    query_budget: Option<usize>,
+    /// Pending race-decision timing waiting for the next `commit()`.
+    pending_race: Option<RaceTiming>,
     /// Connections with output to send.
     dirty: BTreeSet<u64>,
     hooks: Hooks,
@@ -319,6 +406,7 @@ impl Server {
             ));
         }
         store.history().keep_for(settings.keep_history);
+        store.node_history().keep_for(settings.keep_history);
         let slurm_user = settings.slurm_user.map(|(uid, _)| uid);
         mail::configure(&mut settings, uid);
         let tokens = settings
@@ -389,6 +477,8 @@ impl Server {
             inbox: Vec::new(),
             reset_at: None,
             resume: Vec::new(),
+            query_budget: None,
+            pending_race: None,
             dirty: BTreeSet::new(),
             hooks,
             plugins: Plugins::default(),
@@ -454,17 +544,45 @@ impl Server {
         Ok(())
     }
 
+    #[must_use]
+    fn is_node_token(&self, token: u64) -> bool {
+        (FIRST_CONNECTION..PLUGIN_TOKENS).contains(&token)
+            && self
+                .peers
+                .get(&token)
+                .is_some_and(|peer| matches!(peer.role, Is::Node(_)))
+    }
+
     /// Takes in what has happened, lets the state machine decide, stores the decisions and
     /// carries out what has become durable.
     fn turn(&mut self, ready: &[Ready]) {
         let (mut asked, mut answers) = (Vec::new(), Vec::new());
         self.shares.new_turn();
+        let mut resumed = std::mem::take(&mut self.resume);
+        let nodes_ready = ready.iter().any(|r| self.is_node_token(r.token));
+        self.query_budget = (nodes_ready || self.core.scheduler().is_stale())
+            .then_some(QUERY_BUDGET_UNDER_PRESSURE);
         // A completed sync must not wait behind another turn's unrelated
         // socket processing, plugin work, or placement calculations.
         if !self.batches.is_empty() {
             self.release_batches(self.store.durable());
         }
+        // Process ready node sockets ahead of client RPCs and queries.
+        if nodes_ready {
+            for r in ready {
+                if self.is_node_token(r.token) {
+                    self.ready(r.token, *r, &mut asked, &mut answers);
+                }
+            }
+            if self.core.decided_race() {
+                // `commit()` routes `End::Won` batches through `store.commit_urgent()`.
+                self.commit(Vec::new(), Vec::new());
+            }
+        }
         for r in ready {
+            if nodes_ready && self.is_node_token(r.token) {
+                continue;
+            }
             match r.token {
                 LISTENER => self.accept(),
                 WAKE => {
@@ -493,9 +611,12 @@ impl Server {
                 id => self.ready(id, *r, &mut asked, &mut answers),
             }
         }
-        // Each once, in the order in which they were noted.
+        // Each once, in the order in which they were noted, with node sockets first.
+        if resumed.len() > 1 {
+            resumed.sort_by_key(|&id| u8::from(!self.is_node_token(id)));
+        }
         let mut seen = HashSet::new();
-        for id in std::mem::take(&mut self.resume) {
+        for id in resumed {
             if seen.insert(id) {
                 self.advance(id, &mut asked, &mut answers);
             }
@@ -510,6 +631,7 @@ impl Server {
             // All losers were selected by one complete transition. Let the
             // writer sync that transition in parallel with the next pass.
             // The release path still checks its ticket just like any other.
+            // `commit()` routes `End::Won` batches through `store.commit_urgent()`.
             self.commit(Vec::new(), Vec::new());
         }
         self.advance_mail();
@@ -537,6 +659,7 @@ impl Server {
         for id in std::mem::take(&mut self.dirty) {
             self.flush(id);
         }
+        self.query_budget = None;
     }
 
     fn timeout(&self) -> Option<Duration> {
@@ -598,13 +721,29 @@ impl Server {
             std::process::abort();
         }
         let mut ended = Vec::new();
+        let mut has_won_scope = false;
         for event in &out.events {
             self.counters.event(event);
             self.store.append(event);
-            if let Event::ScopeEnded { uid, path, .. } = event {
+            if let Event::ScopeEnded { uid, path, why, .. } = event {
                 ended.push((*uid, path.clone()));
+                if matches!(why, purr_core::scope::End::Won(_)) {
+                    has_won_scope = true;
+                }
             }
         }
+        let race = if has_won_scope {
+            let committed_at = Instant::now();
+            let decision_us = self.pending_race.take().map_or(0, |r| r.decision_us);
+            self.counters.cancel.record_decision(decision_us);
+            Some(RaceTiming {
+                decision_us,
+                committed_at,
+            })
+        } else {
+            self.pending_race = None;
+            None
+        };
         let news = out.news;
         self.store
             .append_news(&out.events, self.core.state(), &news);
@@ -612,13 +751,32 @@ impl Server {
         // memory for as long as nothing else happens.
         let mut wrote = std::mem::take(&mut self.stored) || !out.events.is_empty();
         for effect in &out.effects {
-            if let Effect::History(job) = effect {
-                self.store.append_history(job);
-                wrote = true;
+            match effect {
+                Effect::History(job) => {
+                    self.store.append_history(job);
+                    wrote = true;
+                }
+                Effect::NodeHistory(entry) => {
+                    self.store.append_node_history(entry);
+                    wrote = true;
+                }
+                Effect::Reply(..)
+                | Effect::Accept(..)
+                | Effect::Refuse(..)
+                | Effect::ToNode(..)
+                | Effect::Launch { .. }
+                | Effect::Prolog(_)
+                | Effect::Epilog(_)
+                | Effect::Trigger(_)
+                | Effect::Log(_) => {}
             }
         }
         if wrote {
-            self.committed = self.store.commit();
+            self.committed = if has_won_scope {
+                self.store.commit_urgent()
+            } else {
+                self.store.commit()
+            };
             self.store.maybe_snapshot(self.core.state());
         }
         // Questions are answered from the state with everything of this batch in it, and the
@@ -643,6 +801,7 @@ impl Server {
                 effects: out.effects,
                 answers,
                 ended,
+                race,
             });
         }
     }
@@ -659,41 +818,118 @@ impl Server {
             .batches
             .pop_front_if(|b| flow::ready(b.ticket, durable))
         {
+            let send_started = Instant::now();
+            let has_urgent_end = batch.effects.iter().any(|effect| {
+                matches!(
+                    effect,
+                    Effect::ToNode(
+                        _,
+                        CtlMsg::End {
+                            cause: purr_core::job::EndCause::ScopeEnded,
+                            ..
+                        },
+                    )
+                )
+            });
+            let defer_replies = has_urgent_end || !batch.ended.is_empty();
             let mut urgent = BTreeSet::new();
-            let mut replies = Vec::new();
+            let mut blocked_ids = HashSet::new();
+            let mut deferred = Vec::new();
+            let mut disconnected: u64 = 0;
             for effect in batch.effects {
-                if !batch.ended.is_empty() && matches!(effect, Effect::Reply(..)) {
-                    // Fan out withdrawals before serializing potentially
-                    // large watcher replies. Keep each client's FIFO order.
-                    replies.push(effect);
+                let defer = match &effect {
+                    Effect::Reply(..) => defer_replies,
+                    Effect::Launch { .. }
+                    | Effect::History(_)
+                    | Effect::Prolog(_)
+                    | Effect::Epilog(_)
+                    | Effect::Log(_)
+                    | Effect::Trigger(_)
+                    | Effect::NodeHistory(_) => has_urgent_end,
+                    Effect::Accept(..) | Effect::Refuse(..) | Effect::ToNode(..) => false,
+                };
+                if defer {
+                    deferred.push(effect);
                     continue;
                 }
                 if let Effect::ToNode(
                     node,
                     CtlMsg::End {
+                        run,
                         cause: purr_core::job::EndCause::ScopeEnded,
-                        ..
                     },
-                ) = &effect
-                    && let Some(&id) = self.nodes.get(node)
+                ) = effect
                 {
-                    urgent.insert(id);
+                    let peer_id = self.nodes.get(&node).copied();
+                    if let Some(id) = peer_id {
+                        urgent.insert(id);
+                    } else {
+                        disconnected = disconnected.saturating_add(1);
+                    }
+                    if !self.send_urgent_end(node, run, purr_core::job::EndCause::ScopeEnded)
+                        && let Some(id) = peer_id
+                    {
+                        blocked_ids.insert(id);
+                    }
+                    continue;
                 }
                 self.perform(effect);
             }
             self.cancels.end_batch();
-            // Preserve socket FIFO, including earlier launches, but flush a
-            // race fan-out ahead of large query replies and subscriber work.
+            // Preserve socket FIFO, including earlier node messages, and flush
+            // urgent ScopeEnded orders ahead of Launch disk reads, History,
+            // Prolog/Epilog hooks, Reply serialization, answers, and feed/mail work.
             for id in urgent {
                 if self.dirty.remove(&id) {
                     self.flush(id);
                 }
+                match self.peers.get(&id) {
+                    None => disconnected = disconnected.saturating_add(1),
+                    Some(peer) if peer.blocked.is_some() => {
+                        blocked_ids.insert(id);
+                    }
+                    Some(_) => {}
+                }
             }
-            for effect in replies {
+            let blocked = u64::try_from(blocked_ids.len()).unwrap_or(u64::MAX);
+            if let Some(race) = batch.race {
+                let send_us = u64::try_from(send_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                let durability_us =
+                    u64::try_from(send_started.duration_since(race.committed_at).as_micros())
+                        .unwrap_or(u64::MAX);
+                let breached = self.counters.cancel.record_release(
+                    race.decision_us,
+                    durability_us,
+                    send_us,
+                    blocked,
+                    disconnected,
+                );
+                if breached {
+                    let total_us = race
+                        .decision_us
+                        .saturating_add(durability_us)
+                        .saturating_add(send_us);
+                    let slo_ms = self.counters.cancel.soft_slo.as_millis();
+                    let writer = self.store.writer_telemetry();
+                    self.log.line(format_args!(
+                        "race_cancel_slo_breach ticket={} total_us={total_us} slo_ms={slo_ms} decision_us={} durability_us={durability_us} send_us={send_us} blocked_peers={blocked} disconnected_peers={disconnected} sync_max_us={} fill_us={} pending_commits={} oldest_pending_age_us={}",
+                        batch.ticket,
+                        race.decision_us,
+                        writer.sync_max_us,
+                        writer.fill_us,
+                        writer.pending_commits,
+                        writer.oldest_pending_age_us,
+                    ));
+                }
+            }
+            for effect in deferred {
                 self.perform(effect);
             }
             for (id, frame) in batch.answers {
-                self.deliver(id, frame);
+                match frame {
+                    OutFrame::Owned(bytes) => self.deliver(id, bytes),
+                    OutFrame::Shared(bytes) => self.deliver_shared(id, bytes),
+                }
             }
             for (uid, path) in batch.ended {
                 self.dismiss(uid, &path);
@@ -782,6 +1018,8 @@ impl Server {
             Effect::Prolog(job) => self.hook(Kind::Prolog, &job),
             Effect::Epilog(job) => self.hook(Kind::Epilog, &job),
             Effect::Log(text) => self.log.line(text),
+            Effect::Trigger(fired) => self.trigger_hook(*fired),
+            Effect::NodeHistory(_) => {}
         }
     }
 
@@ -917,6 +1155,7 @@ impl Server {
         self.config_source = settings.source;
         self.store.keep_events(settings.cluster.params.keep_events);
         self.store.history().keep_for(settings.keep_history);
+        self.store.node_history().keep_for(settings.keep_history);
         self.log.set_path(settings.log_file);
         for notice in &settings.notices {
             self.log.line(notice);
@@ -954,5 +1193,409 @@ impl Server {
                 && self.peers.values().all(|p| p.end.backlog() == 0);
             idle || deadline <= Instant::now()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read as _;
+    use std::os::unix::net::UnixStream;
+
+    use purr_core::cluster::{NodeConfig, PartitionConfig};
+    use purr_core::ids::{ConnId, NodeIdx};
+    use purr_core::job::{EndCause, JobState};
+    use purr_core::msg::{Hardware, NodeHello, PROTOCOL, Request};
+    use purr_core::scope::{Limits, Race};
+    use purr_core::spec::{JobSpec, MemReq, Resources};
+    use purr_net::{ClientMsg, Conn, Hello, Role};
+
+    use super::*;
+
+    fn test_connect(server: &mut Server, role: Role) -> (u64, Conn) {
+        let (local, remote) = UnixStream::pair().unwrap();
+        let token = server.next_peer;
+        server.take_in(Endpoint::new(local).unwrap());
+        let mut client = Conn::new(remote);
+        client
+            .stream()
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client.queue(&Hello {
+            protocol: PROTOCOL,
+            role,
+        });
+        (token, client)
+    }
+
+    fn test_send(server: &mut Server, token: u64) {
+        server.turn(&[Ready {
+            token,
+            readable: true,
+            writable: false,
+        }]);
+    }
+
+    fn test_sync(server: &mut Server) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while server.store.durable() < server.committed {
+            assert!(Instant::now() < end, "writer stalled");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        server.turn(&[]);
+    }
+
+    #[test]
+    fn cancel_telemetry_tracks_maxima_counts_and_slo_breaches() {
+        let mut telemetry = CancelTelemetry {
+            soft_slo: Duration::from_millis(50),
+            ..CancelTelemetry::default()
+        };
+        telemetry.record_decision(120);
+        assert!(!telemetry.record_release(120, 10_000, 300, 1, 0));
+        assert_eq!(telemetry.race_decisions, 1);
+        assert_eq!(telemetry.decision_max_us, 120);
+        assert_eq!(telemetry.durability_max_us, 10_000);
+        assert_eq!(telemetry.send_max_us, 300);
+        assert_eq!(telemetry.blocked_peers, 1);
+        assert_eq!(telemetry.disconnected_peers, 0);
+        assert_eq!(telemetry.slo_breaches, 0);
+
+        telemetry.record_decision(80);
+        assert!(telemetry.record_release(80, 49_500, 600, 2, 3));
+        assert_eq!(telemetry.race_decisions, 2);
+        assert_eq!(telemetry.decision_max_us, 120);
+        assert_eq!(telemetry.durability_max_us, 49_500);
+        assert_eq!(telemetry.send_max_us, 600);
+        assert_eq!(telemetry.blocked_peers, 3);
+        assert_eq!(telemetry.disconnected_peers, 3);
+        assert_eq!(telemetry.slo_breaches, 1);
+
+        let mut counters = Counters {
+            cancel: telemetry,
+            ..Counters::default()
+        };
+        counters.reset(Time(1), sched::Stats::default(), [0; 3]);
+        assert_eq!(counters.cancel.race_decisions, 0);
+        assert_eq!(counters.cancel.slo_breaches, 0);
+        assert_eq!(counters.cancel.soft_slo, Duration::from_millis(50));
+    }
+
+    #[test]
+    fn release_batches_flushes_urgent_scope_ended_ahead_of_launch_history_and_replies() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = Options {
+            run_dir: dir.path().join("run"),
+            commands: dir.path().join("commands"),
+            state_dir: dir.path().join("store"),
+            node: None,
+            tunnel: None,
+            port: None,
+        };
+        let mut settings = Settings::default();
+        settings.cluster.name = "test".into();
+        settings.cluster.nodes = vec![NodeConfig::simple("n", 4, 1, 4000)];
+        settings.cluster.partitions = vec![PartitionConfig::simple("main", vec!["n".into()])];
+        let mut server = Server::with_notification(
+            Box::new(move || Ok(settings.clone())),
+            options,
+            Waker::new().unwrap(),
+            None,
+            || {},
+        )
+        .unwrap();
+
+        let (node_id, mut node) = test_connect(&mut server, Role::Node);
+        node.send(&NodeHello {
+            name: "n".into(),
+            version: "test".into(),
+            epoch: [7; 16],
+            hardware: Hardware {
+                sockets: 1,
+                cores_per_socket: 4,
+                threads_per_core: 1,
+                mem_mb: 4000,
+                ..Hardware::default()
+            },
+            running: vec![],
+            finished: vec![],
+        })
+        .unwrap();
+        test_send(&mut server, node_id);
+        test_sync(&mut server);
+        assert!(matches!(node.recv(), Ok(Some(CtlMsg::Welcome { .. }))));
+
+        let (owner_id, mut owner) = test_connect(&mut server, Role::Client);
+        owner
+            .send(&ClientMsg::Request(Request::OpenScope {
+                path: "race".into(),
+                limits: Box::new(Limits {
+                    race: Race::FirstSuccess,
+                    ..Limits::default()
+                }),
+            }))
+            .unwrap();
+        test_send(&mut server, owner_id);
+        test_sync(&mut server);
+        assert!(
+            matches!(owner.recv(), Ok(Some(ServerMsg::Reply(Reply::Failed(ref e)))) if e.is_empty())
+        );
+
+        let spec = JobSpec {
+            cwd: "/tmp".into(),
+            name: "candidate".into(),
+            scope: Some("race".into()),
+            res: Resources {
+                mem: Some(MemReq::PerNode(10)),
+                ..Resources::default()
+            },
+            ..JobSpec::default()
+        };
+        owner
+            .send(&ClientMsg::Submit {
+                spec: Box::new(spec),
+                script: Some(b"#!/bin/sh\ntrue\n".to_vec()),
+                env: Vec::new(),
+                test: false,
+                strict: true,
+            })
+            .unwrap();
+        test_send(&mut server, owner_id);
+        test_sync(&mut server);
+        let Some(ServerMsg::Reply(Reply::Submitted { job, .. })) = owner.recv().unwrap() else {
+            panic!("submission")
+        };
+        assert_eq!(
+            server.core.state().jobs.get(job).unwrap().state,
+            JobState::Running
+        );
+        let Some(CtlMsg::Launch(launch)) = node.recv().unwrap() else {
+            panic!("launch")
+        };
+        let run = launch.info.run;
+        let job_snapshot = Arc::clone(server.core.state().jobs.get(job).unwrap());
+
+        let mut answer_frame = Vec::new();
+        purr_net::encode(
+            &ServerMsg::Reply(Reply::Refused(purr_core::msg::ErrorCode::Invalid.into())),
+            &mut answer_frame,
+        );
+        let committed_at = Instant::now()
+            .checked_sub(Duration::from_millis(60))
+            .unwrap_or_else(Instant::now);
+        server.counters.cancel.record_decision(150);
+        server.batches.push_back(Batch {
+            ticket: server.committed,
+            news: Vec::new(),
+            position: server.core.state().applied,
+            effects: vec![
+                Effect::Reply(
+                    ConnId(owner_id),
+                    Reply::Refused(purr_core::msg::ErrorCode::Invalid.into()),
+                ),
+                Effect::History(Box::new((*job_snapshot).clone())),
+                Effect::Launch {
+                    node: NodeIdx(0),
+                    rank: 0,
+                    info: Arc::clone(&launch.info),
+                },
+                Effect::ToNode(
+                    NodeIdx(0),
+                    CtlMsg::End {
+                        run,
+                        cause: EndCause::ScopeEnded,
+                    },
+                ),
+            ],
+            answers: vec![(owner_id, OutFrame::Owned(answer_frame))],
+            ended: vec![(0, "race".into())],
+            race: Some(RaceTiming {
+                decision_us: 150,
+                committed_at,
+            }),
+        });
+
+        server.release_batches(server.committed);
+        assert!(
+            matches!(node.recv(), Ok(Some(CtlMsg::End { run: got, cause: EndCause::ScopeEnded })) if got == run)
+        );
+        // Launch ran only after the urgent End was flushed, so it remains queued in dirty.
+        assert!(server.dirty.contains(&node_id));
+        node.stream().set_nonblocking(true).unwrap();
+        assert_eq!(
+            node.stream().read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        // Client reply and answers were deferred and remain unflushed.
+        assert!(server.dirty.contains(&owner_id));
+        owner.stream().set_nonblocking(true).unwrap();
+        assert_eq!(
+            owner.stream().read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(server.counters.cancel.race_decisions, 1);
+        assert_eq!(server.counters.cancel.decision_max_us, 150);
+        assert_eq!(server.counters.cancel.slo_breaches, 1);
+    }
+
+    #[test]
+    fn scope_ended_uses_urgent_lane_for_other_runs_and_preserves_same_run_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = Options {
+            run_dir: dir.path().join("run"),
+            commands: dir.path().join("commands"),
+            state_dir: dir.path().join("store"),
+            node: None,
+            tunnel: None,
+            port: None,
+        };
+        let mut settings = Settings::default();
+        settings.cluster.name = "test".into();
+        settings.cluster.nodes = vec![NodeConfig::simple("n", 4, 1, 4000)];
+        settings.cluster.partitions = vec![PartitionConfig::simple("main", vec!["n".into()])];
+        let mut server = Server::with_notification(
+            Box::new(move || Ok(settings.clone())),
+            options,
+            Waker::new().unwrap(),
+            None,
+            || {},
+        )
+        .unwrap();
+
+        let (node_id, mut node) = test_connect(&mut server, Role::Node);
+        node.send(&NodeHello {
+            name: "n".into(),
+            version: "test".into(),
+            epoch: [9; 16],
+            hardware: Hardware {
+                sockets: 1,
+                cores_per_socket: 4,
+                threads_per_core: 1,
+                mem_mb: 4000,
+                ..Hardware::default()
+            },
+            running: vec![],
+            finished: vec![],
+        })
+        .unwrap();
+        test_send(&mut server, node_id);
+        test_sync(&mut server);
+        assert!(matches!(node.recv(), Ok(Some(CtlMsg::Welcome { .. }))));
+
+        let (owner_id, mut owner) = test_connect(&mut server, Role::Client);
+        owner
+            .send(&ClientMsg::Request(Request::OpenScope {
+                path: "race".into(),
+                limits: Box::new(Limits {
+                    race: Race::FirstSuccess,
+                    ..Limits::default()
+                }),
+            }))
+            .unwrap();
+        test_send(&mut server, owner_id);
+        test_sync(&mut server);
+        assert!(
+            matches!(owner.recv(), Ok(Some(ServerMsg::Reply(Reply::Failed(ref e)))) if e.is_empty())
+        );
+
+        let mut launches = Vec::new();
+        for name in ["first", "second"] {
+            let spec = JobSpec {
+                cwd: "/tmp".into(),
+                name: name.into(),
+                scope: Some("race".into()),
+                res: Resources {
+                    mem: Some(MemReq::PerNode(10)),
+                    ..Resources::default()
+                },
+                ..JobSpec::default()
+            };
+            owner
+                .send(&ClientMsg::Submit {
+                    spec: Box::new(spec),
+                    script: Some(b"#!/bin/sh\ntrue\n".to_vec()),
+                    env: Vec::new(),
+                    test: false,
+                    strict: true,
+                })
+                .unwrap();
+            test_send(&mut server, owner_id);
+            test_sync(&mut server);
+            let Some(ServerMsg::Reply(Reply::Submitted { job, .. })) = owner.recv().unwrap() else {
+                panic!("submission")
+            };
+            assert_eq!(
+                server.core.state().jobs.get(job).unwrap().state,
+                JobState::Running
+            );
+            let Some(CtlMsg::Launch(launch)) = node.recv().unwrap() else {
+                panic!("launch")
+            };
+            launches.push(launch);
+        }
+        let launch_b = launches.pop().unwrap();
+        let launch_a = launches.pop().unwrap();
+        let run_a = launch_a.info.run;
+        let run_b = launch_b.info.run;
+
+        // Queue Launch(run_a) on the normal lane without flushing.
+        server.send_node(NodeIdx(0), &CtlMsg::Launch(Box::new((*launch_a).clone())));
+        let peer = server.peers.get(&node_id).unwrap();
+        assert!(peer.unsent_runs.contains(&run_a));
+        assert_eq!(peer.end.urgent_backlog(), 0);
+        assert!(peer.end.backlog() > 0);
+
+        // ScopeEnded for another run (run_b) takes the urgent lane ahead of Launch(run_a).
+        assert!(server.send_urgent_end(NodeIdx(0), run_b, EndCause::ScopeEnded));
+        let urgent_after_other = server.peers.get(&node_id).unwrap().end.urgent_backlog();
+        assert!(urgent_after_other > 0);
+
+        // ScopeEnded for the same run (run_a) stays on the normal lane behind Launch(run_a).
+        assert!(server.send_urgent_end(NodeIdx(0), run_a, EndCause::ScopeEnded));
+        assert_eq!(
+            server.peers.get(&node_id).unwrap().end.urgent_backlog(),
+            urgent_after_other
+        );
+
+        server.flush(node_id);
+        assert!(server.peers.get(&node_id).unwrap().unsent_runs.is_empty());
+        assert!(
+            matches!(node.recv(), Ok(Some(CtlMsg::End { run, cause: EndCause::ScopeEnded })) if run == run_b)
+        );
+        assert!(matches!(node.recv(), Ok(Some(CtlMsg::Launch(got))) if got.info.run == run_a));
+        assert!(
+            matches!(node.recv(), Ok(Some(CtlMsg::End { run, cause: EndCause::ScopeEnded })) if run == run_a)
+        );
+
+        // Also verify release_batches routes ScopeEnded(run_a) urgently ahead of an unsent Launch(run_b).
+        server.send_node(NodeIdx(0), &CtlMsg::Launch(launch_b));
+        assert!(
+            server
+                .peers
+                .get(&node_id)
+                .unwrap()
+                .unsent_runs
+                .contains(&run_b)
+        );
+        server.batches.push_back(Batch {
+            ticket: server.committed,
+            news: Vec::new(),
+            position: server.core.state().applied,
+            effects: vec![Effect::ToNode(
+                NodeIdx(0),
+                CtlMsg::End {
+                    run: run_a,
+                    cause: EndCause::ScopeEnded,
+                },
+            )],
+            answers: Vec::new(),
+            ended: Vec::new(),
+            race: None,
+        });
+        server.release_batches(server.committed);
+        assert!(server.peers.get(&node_id).unwrap().unsent_runs.is_empty());
+        assert!(
+            matches!(node.recv(), Ok(Some(CtlMsg::End { run, cause: EndCause::ScopeEnded })) if run == run_a)
+        );
+        assert!(matches!(node.recv(), Ok(Some(CtlMsg::Launch(got))) if got.info.run == run_b));
     }
 }

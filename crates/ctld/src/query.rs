@@ -293,7 +293,12 @@ pub(crate) fn history(
 /// How many of each licence there are, are held and are reserved.
 fn licenses(core: &Core, now: Time) -> Vec<LicenseView> {
     let st = core.state();
-    let configured = core.config().params.pools();
+    let mut configured = core.config().params.pools();
+    for (name, total) in st.accounts.effective_licenses() {
+        if !configured.iter().any(|(existing, _)| *existing == name) {
+            configured.push((name, total));
+        }
+    }
     if configured.is_empty() {
         return Vec::new();
     }
