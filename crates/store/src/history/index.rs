@@ -265,6 +265,7 @@ pub(super) fn read_index(dir: &Path, number: u64, size: u64, version: u32) -> Op
     let Ok(Next::Frame(_)) = frames.next() else {
         return None;
     };
+    // The index can be newer than the records. Their version is in the history header.
     let (len, blocks, later) = match decode::<Saved>(&frames.body) {
         Some((len, mut blocks, later, scopes)) if scopes.len() == blocks.len() => {
             for (block, scopes) in blocks.iter_mut().zip(scopes) {

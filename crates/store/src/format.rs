@@ -41,6 +41,7 @@ pub(crate) const EVENT: u8 = 1;
 pub(crate) const HISTORY: u8 = 2;
 pub(crate) const BLOB: u8 = 3;
 pub(crate) const STATE: u8 = 4;
+pub(crate) const NEWS: u8 = 5;
 
 /// The numbered files of a store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

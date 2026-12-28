@@ -58,6 +58,9 @@ fn job(id: u32, scope: Option<&str>, end: i64) -> Job {
         node_end: NodeEnd::Ended,
         suspended: None,
         suspended_for: Span(0),
+        work: None,
+        trace: None,
+        accrual: None,
     }
 }
 

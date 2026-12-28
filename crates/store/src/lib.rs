@@ -13,10 +13,14 @@
 //! lease can lose its lock to another.
 
 mod blobs;
+mod bundles;
 mod format;
 mod history;
+mod journal;
+pub use journal::{Journal, RETAINED};
 mod recover;
 mod snapshot;
+pub mod timeline;
 mod writer;
 
 use std::fmt;
@@ -31,8 +35,10 @@ use std::thread::{self, JoinHandle};
 use purr_core::event::Event;
 use purr_core::ids::BlobId;
 use purr_core::job::Job;
+use purr_core::spec::BUNDLE_LABEL;
 use purr_core::state::State;
 
+pub use bundles::Bundles;
 pub use history::History;
 
 use blobs::{Blobs, Place, Source, locked};
@@ -63,6 +69,7 @@ impl Default for Options {
 }
 
 /// Why the store cannot be used.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum StoreError {
     /// A file operation failed.
@@ -81,6 +88,8 @@ pub enum StoreError {
         what: String,
     },
 }
+
+const _: () = assert!(std::mem::size_of::<StoreError>() <= 64);
 
 impl StoreError {
     fn io(path: &Path) -> impl Fn(io::Error) -> Self + '_ {
@@ -122,8 +131,17 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+/// The blobs of a job that are kept with its record.
+fn bundled(job: &Job) -> impl Iterator<Item = BlobId> {
+    let wanted = job.spec.labels.iter().any(|l| l.0 == BUNDLE_LABEL);
+    let blobs = [Some(job.spec.env), job.spec.script];
+    blobs.into_iter().flatten().filter(move |_| wanted)
+}
+
 /// The controller's side of the store.
 pub struct Store {
+    journal: Journal,
+    keep_events: bool,
     options: Options,
     /// Secret behind blob names.
     key: [u64; 2],
@@ -138,6 +156,7 @@ pub struct Store {
     unsnapshotted: u64,
     progress: Arc<Progress>,
     history: History,
+    bundles: Bundles,
     queue: Option<SyncSender<Message>>,
     writer: Option<JoinHandle<()>>,
     /// Held until the writer is done.
@@ -153,9 +172,22 @@ impl Store {
         options: Options,
         notify: impl Fn() + Send + 'static,
     ) -> Result<(Self, State), StoreError> {
+        Self::open_with_events(dir, options, false, notify)
+    }
+
+    /// Open with optional private retention of the events in retiring logs.
+    ///
+    /// # Errors
+    /// As for [`Self::open`], including any failure to preserve archived events.
+    pub fn open_with_events(
+        dir: &Path,
+        options: Options,
+        keep_events: bool,
+        notify: impl Fn() + Send + 'static,
+    ) -> Result<(Self, State), StoreError> {
         // Small snapshots go with small history segments, mostly for the sake of tests.
         let history_limit = options.snapshot_after.clamp(4 << 10, 32 << 20);
-        let recovered = recover::recover(dir, options.sync, history_limit)?;
+        let recovered = recover::recover(dir, options.sync, history_limit, keep_events)?;
         let progress = Arc::new(Progress::default());
         progress.durable.store(recovered.last, Ordering::Release);
         let snapshot_len = recovered.snapshot_len;
@@ -172,6 +204,7 @@ impl Store {
             blobs: Arc::clone(&blobs),
             progress: Arc::clone(&progress),
             notify: Box::new(notify),
+            bundles: Bundles::new(dir),
         };
         let (queue, messages) = mpsc::sync_channel(QUEUE);
         let writer = thread::Builder::new()
@@ -179,6 +212,8 @@ impl Store {
             .spawn(move || writer.run(&messages))
             .map_err(StoreError::io(dir))?;
         let store = Self {
+            keep_events,
+            journal: recovered.journal,
             options,
             key: recovered.key,
             blobs,
@@ -188,11 +223,28 @@ impl Store {
             unsnapshotted: recovered.log_bytes,
             progress,
             history,
+            bundles: Bundles::new(dir),
             queue: Some(queue),
             writer: Some(writer),
             _lock: recovered.lock,
         };
         Ok((store, recovered.state))
+    }
+
+    /// Resolve an input without pinning or storing it. This lets a dry run
+    /// consult the same workload history as the corresponding submission.
+    pub fn preview_blob(&self, bytes: &[u8]) -> BlobId {
+        let mut attempt = 0;
+        loop {
+            let id = blobs::name(self.key, bytes, attempt);
+            let place = locked(&self.blobs).get(&id).cloned();
+            if place
+                .is_none_or(|p| p.len as usize == bytes.len() && p.read().is_ok_and(|b| b == bytes))
+            {
+                return id;
+            }
+            attempt += 1;
+        }
     }
 
     /// Remembers bytes under their content hash. They are durable once a later commit is.
@@ -244,9 +296,15 @@ impl Store {
         record(&mut self.pending.buf, EVENT, |out| encode(event, out));
     }
 
+    /// The scripts and environments kept with records.
+    pub fn bundles(&self) -> Bundles {
+        self.bundles.clone()
+    }
+
     /// Adds the record of an attempt that is over to the next commit. It belongs in the same
     /// commit as the events that ended the attempt: a crash between two commits loses it.
     pub fn append_history(&mut self, job: &Job) {
+        self.pending.bundles.extend(bundled(job));
         let at = self.pending.buf.len() + RECORD;
         record(&mut self.pending.buf, HISTORY, |out| encode(job, out));
         let range = at..self.pending.buf.len();
@@ -273,6 +331,11 @@ impl Store {
         }
     }
 
+    /// Set retention for future snapshots. Existing archives are never pruned here.
+    pub const fn keep_events(&mut self, enabled: bool) {
+        self.keep_events = enabled;
+    }
+
     /// All commits up to this ticket are on disk.
     pub fn durable(&self) -> u64 {
         self.progress.durable.load(Ordering::Acquire)
@@ -297,7 +360,14 @@ impl Store {
         self.progress.snapshotting.store(true, Ordering::Release);
         // The work is left to the other threads: this is a cheap copy of the state.
         let state = state.clone();
-        self.send(Message::Snapshot(Box::new(Cut { state, epoch })));
+        let mut journal = self.journal.clone();
+        journal.align(state.applied);
+        self.send(Message::Snapshot(Box::new(Cut {
+            keep_events: self.keep_events,
+            state,
+            journal,
+            epoch,
+        })));
     }
 
     /// A handle for queries from another thread.

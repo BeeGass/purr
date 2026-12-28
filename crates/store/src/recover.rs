@@ -14,8 +14,8 @@ use purr_core::ids::BlobId;
 use purr_core::job::Job;
 use purr_core::state::State;
 
-use crate::StoreError;
 use crate::blobs::{Place, Source};
+use crate::bundles::Bundles;
 use crate::format::{
     BLOB, EVENT, Frames, HEAD, HEADER, HISTORY, Kind, Next, OpenFile, VERSION, create, decode_as,
     encode, frame, le64, note, random, split_record, sync_dir, sync_parent,
@@ -23,10 +23,12 @@ use crate::format::{
 use crate::history::{Appender, Keys};
 use crate::snapshot::{self, Loaded};
 use crate::writer::Segment;
+use crate::{Journal, StoreError};
 
 /// Everything a [`crate::Store`] starts from.
 pub(crate) struct Recovered {
     pub state: State,
+    pub journal: Journal,
     pub key: [u64; 2],
     pub blobs: HashMap<BlobId, Place>,
     pub log: Segment,
@@ -45,7 +47,12 @@ struct Files {
     history: BTreeSet<u64>,
 }
 
-pub(crate) fn recover(dir: &Path, sync: bool, history_limit: u64) -> Result<Recovered, StoreError> {
+pub(crate) fn recover(
+    dir: &Path,
+    sync: bool,
+    history_limit: u64,
+    keep_events: bool,
+) -> Result<Recovered, StoreError> {
     let io = StoreError::io(dir);
     prepare(dir, sync).map_err(&io)?;
     check_locks(dir)?;
@@ -69,9 +76,11 @@ pub(crate) fn recover(dir: &Path, sync: bool, history_limit: u64) -> Result<Reco
     let (start, snapshot) = loaded.unwrap_or((0, Loaded::default()));
     let mut replay = Replay {
         state: snapshot.state,
+        journal: snapshot.journal,
         blobs: snapshot.blobs,
         last: start,
         finished: Vec::new(),
+        bundles: Vec::new(),
         log_bytes: 0,
     };
     let logs: Vec<u64> = files
@@ -105,6 +114,10 @@ pub(crate) fn recover(dir: &Path, sync: bool, history_limit: u64) -> Result<Reco
     let finished = replay.finished.iter();
     let finished = finished.map(|(job, keys)| (job.as_slice(), *keys));
     history.append(finished, replay.last);
+    let bundles = Bundles::new(dir);
+    for id in &replay.bundles {
+        bundles.keep_place(*id, replay.blobs.get(id), sync);
+    }
 
     let log = match newest {
         Some(log) => log,
@@ -117,9 +130,11 @@ pub(crate) fn recover(dir: &Path, sync: bool, history_limit: u64) -> Result<Reco
         file.file.sync_data().map_err(StoreError::io(&file.path))?;
         sync_dir(dir).map_err(&io)?;
     }
-    snapshot::remove_replaced(dir, start, sync).map_err(&io)?;
+    snapshot::remove_replaced(dir, start, sync, keep_events).map_err(&io)?;
+    replay.journal.align(replay.state.applied);
     Ok(Recovered {
         state: replay.state,
+        journal: replay.journal,
         key,
         blobs: replay.blobs,
         log,
@@ -134,10 +149,13 @@ pub(crate) fn recover(dir: &Path, sync: bool, history_limit: u64) -> Result<Reco
 /// The state while the log is applied to it.
 struct Replay {
     state: State,
+    journal: Journal,
     blobs: HashMap<BlobId, Place>,
     last: u64,
     /// Records of finished jobs found in the log.
     finished: Vec<(Vec<u8>, Keys)>,
+    /// The blobs to keep with them.
+    bundles: Vec<BlobId>,
     log_bytes: u64,
 }
 
@@ -218,6 +236,12 @@ impl Replay {
                         decode_as(version, payload).ok_or("an event cannot be decoded")?;
                     self.state.apply(&event).map_err(|e| e.to_string())?;
                 }
+                crate::format::NEWS if version >= 3 => {
+                    let (before, news): (u64, Vec<Arc<purr_core::news::News>>) =
+                        decode_as(version, payload)
+                            .ok_or("an event projection cannot be decoded")?;
+                    self.journal.replay(before, self.state.applied, &news)?;
+                }
                 HISTORY => {
                     let job: Job =
                         decode_as(version, payload).ok_or("a job record cannot be decoded")?;
@@ -228,6 +252,7 @@ impl Replay {
                         encode(&job, &mut record);
                     }
                     self.finished.push((record, Keys::of(&job)));
+                    self.bundles.extend(crate::bundled(&job));
                 }
                 BLOB => {
                     let (id, content) = payload.split_first_chunk().ok_or("a blob is cut short")?;

@@ -14,8 +14,9 @@ use purr_core::bits::BitSet;
 use purr_core::event::{Event, NameKind};
 use purr_core::ids::{JobId, NodeIdx, PartIdx, Run};
 use purr_core::job::{Alloc, EndCause, Exit, JobState, NodeAlloc, Reason};
-use purr_core::msg::JobChange;
-use purr_core::spec::{JobKind, JobSpec};
+use purr_core::msg::{JobChange, Report};
+use purr_core::reserve::{Period, Reservation};
+use purr_core::spec::{Constraint, JobKind, JobSpec};
 use purr_core::state::State;
 use purr_core::time::{Span, Time};
 use purr_store::Store;
@@ -86,6 +87,7 @@ fn qos() -> Qos {
 fn alloc() -> Arc<Alloc> {
     Arc::new(Alloc {
         nodes: vec![NodeAlloc {
+            application: None,
             node: NodeIdx(0),
             cores: BitSet::first(2),
             cpus: 4,
@@ -98,6 +100,7 @@ fn alloc() -> Arc<Alloc> {
         grace: Span(0),
         billing: 9,
         assoc: 4,
+        licenses: Vec::new(),
     })
 }
 
@@ -161,6 +164,8 @@ fn events() -> (Vec<Event>, Vec<Event>) {
         submitted(1),
         submitted(2),
         Event::Started {
+            attachments: Vec::new(),
+            inventory: Vec::new(),
             run: run(1),
             part: PartIdx(0),
             alloc: alloc(),
@@ -230,6 +235,59 @@ fn expected() -> State {
 }
 
 #[test]
+fn a_v3_snapshot_wal_and_history_survive_the_first_v4_write_and_restart() {
+    let fixture = fixture().with_file_name("fixture-v3");
+    let dir = tempdir().unwrap();
+    copy(&fixture, dir.path());
+    let (mut store, state) = open(dir.path(), options(u64::MAX));
+    let job = state.jobs.get(JobId(1)).unwrap();
+    assert_eq!(job.spec.group, None);
+    assert!(job.spec.save_and_yield);
+    assert_eq!(job.spec.deadline, Some(Time(9_000_000)));
+    assert_eq!(job.spec.res.time_min(), Some(Span::from_secs(300)));
+    assert_eq!(
+        state.jobs.get(JobId(2)).unwrap().spec.account.as_deref(),
+        Some("root")
+    );
+    assert_eq!(stored_records(&store).unwrap().len(), 1);
+    store.append(&submitted(3));
+    let ticket = store.commit();
+    wait(&store, ticket);
+    drop(store);
+    let (store, again) = open(dir.path(), options(u64::MAX));
+    assert_eq!(again.jobs.get(JobId(3)).unwrap().spec.name, "model");
+    assert_eq!(again.applied, state.applied + 1);
+    assert_eq!(stored_records(&store).unwrap().len(), 1);
+}
+
+#[test]
+fn a_v4_live_grant_and_sparse_extensions_survive_a_new_write_and_restart() {
+    let dir = tempdir().unwrap();
+    copy(&fixture().with_file_name("fixture-v4"), dir.path());
+    let (mut store, state) = open(dir.path(), options(u64::MAX));
+    let check = |s: &State| {
+        let running = s.jobs.get(JobId(1)).unwrap();
+        assert_eq!(running.spec.res.hardware_profile(), Some("fixture"));
+        assert_eq!(running.spec.res.min_cpus(), 3);
+        assert!(running.spec.res.socket_placement().unwrap().bind_cores);
+        assert_eq!(running.alloc.as_deref(), Some(alloc().as_ref()));
+        let ended = s.jobs.get(JobId(2)).unwrap();
+        assert_eq!(ended.eligible, Time(135_000));
+        assert_eq!(ended.state, JobState::Cancelled);
+    };
+    check(&state);
+    assert_eq!(stored_records(&store).unwrap().len(), 1);
+    store.append(&submitted(3));
+    let ticket = store.commit();
+    wait(&store, ticket);
+    drop(store);
+    let (store, again) = open(dir.path(), options(u64::MAX));
+    check(&again);
+    assert_eq!(again.applied, state.applied + 1);
+    assert_eq!(stored_records(&store).unwrap().len(), 1);
+}
+
+#[test]
 fn the_committed_fixture_of_accounts_still_decodes() {
     let dir = tempdir().expect("a directory");
     copy(&fixture(), dir.path());
@@ -281,6 +339,121 @@ fn a_store_of_the_older_version_goes_on() {
     assert_eq!(again.jobs.iter().count(), jobs);
     assert_eq!(again.applied, state.applied);
     assert!(stored_records(&store).expect("history").len() >= records);
+}
+
+/// Starting at the version 2 snapshot and replaying its log has to give exactly the same
+/// jobs, accounts and history as writing everything in the current version.
+#[test]
+fn a_placement_after_an_upgrade_matches_an_ordinary_store() {
+    let upgraded = tempdir().unwrap();
+    copy(&fixture(), upgraded.path());
+    let fresh = tempdir().unwrap();
+    let (mut store, mut state) = open(fresh.path(), options(u64::MAX));
+    let (before, after) = events();
+    for event in before.iter().chain(&after) {
+        state.apply(event).unwrap();
+        store.append(event);
+    }
+    store.append_history(state.jobs.get(JobId(2)).unwrap());
+    let ticket = store.commit();
+    wait(&store, ticket);
+    drop(store);
+
+    let mut submission = submitted(3);
+    let Event::Submitted { spec, .. } = &mut submission else {
+        unreachable!()
+    };
+    Arc::make_mut(spec).deadline = Some(Time(4_000_000));
+    let res = &mut Arc::make_mut(spec).res;
+    res.constraint = Some(Constraint::Count(
+        Box::new(Constraint::Has("gpu".into())),
+        1,
+    ));
+    res.set_extras(|e| {
+        e.licenses = Some("solver".into());
+        e.time_min = Some(Span::from_mins(15));
+    });
+    let mut assignment = alloc();
+    Arc::make_mut(&mut assignment).licenses = vec![("solver".into(), 1)];
+    let placed = [
+        Event::Reserved(Box::new(Reservation {
+            name: "class".into(),
+            period: Period {
+                from: Time(500_000),
+                until: Time(600_000),
+                every: None,
+            },
+            licenses: vec![("solver".into(), 1)],
+            ..Reservation::default()
+        })),
+        submission,
+        Event::Changed {
+            job: JobId(3),
+            change: JobChange::Deadline(Some(Time(2_020_000))),
+            parts: None,
+        },
+        Event::Changed {
+            job: JobId(3),
+            change: JobChange::Switches(Some((1, None))),
+            parts: None,
+        },
+        Event::Started {
+            attachments: Vec::new(),
+            inventory: Vec::new(),
+            run: run(3),
+            part: PartIdx(0),
+            alloc: assignment,
+            eligible: Time(210_000),
+            at: Time(220_000),
+            cut: Some(Span::from_mins(30)),
+        },
+        Event::Changed {
+            job: JobId(3),
+            change: JobChange::Licenses(Some("solver:2".into())),
+            parts: None,
+        },
+        Event::Relicensed {
+            job: JobId(3),
+            licenses: vec![("solver".into(), 2)],
+        },
+        Event::NodeDone {
+            rank: 0,
+            report: Box::new(Report {
+                run: run(3),
+                ..Report::default()
+            }),
+            at: Time(240_000),
+        },
+        Event::Finished {
+            run: run(3),
+            state: JobState::Completed,
+            exit: Exit::default(),
+            reason: Reason::None,
+            by: None,
+            at: Time(240_000),
+        },
+    ];
+    for event in &placed {
+        state.apply(event).unwrap();
+    }
+    let expected = [2, 3].map(|id| state.jobs.get(JobId(id)).unwrap().as_ref().clone());
+    for dir in [upgraded.path(), fresh.path()] {
+        let (mut store, mut restored) = open(dir, options(u64::MAX));
+        for event in &placed {
+            restored.apply(event).unwrap();
+            store.append(event);
+        }
+        store.append_history(restored.jobs.get(JobId(3)).unwrap());
+        let ticket = store.commit();
+        wait(&store, ticket);
+        drop(store);
+        let (store, restored) = open(dir, options(u64::MAX));
+        assert_same(&restored, &state);
+        assert_eq!(restored.accounts, state.accounts);
+        assert_eq!(restored.usage, state.usage);
+        assert_eq!(restored.reservations, state.reservations);
+        assert_eq!(stored_records(&store).unwrap(), expected);
+    }
 }
 
 /// Writes the fixture. It refuses to touch one that is there: a new format gets a new one.

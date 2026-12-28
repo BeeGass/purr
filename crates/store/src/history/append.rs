@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::StoreError;
 use crate::blobs::locked;
+use crate::bundles::Bundles;
 use crate::format::{
     Frames, HEAD, HEADER, Kind, Next, OpenFile, STATE, VERSION, create, header, must, note,
     patiently, random, seal,
@@ -145,9 +146,9 @@ impl Appender {
             let index = locked(&self.history.shared.index);
             index.segments.last().map(|s| {
                 // A segment is also full when its first records are half as old as records
-                // are kept, or it could not be removed while records are added to it.
+                // are kept, or it could not be removed while records are added to it. One of
+                // an older version is not added to.
                 let aged = keep > 0 && s.oldest < now().saturating_sub(keep / 2);
-                // One of an earlier version is not appended to either.
                 let full = s.len >= self.limit || aged || s.version != VERSION;
                 (s.number, s.salt, s.len, full)
             })
@@ -191,6 +192,7 @@ impl Appender {
         }
         self.looked = Some(Instant::now());
         let dir = &self.history.shared.dir;
+        Bundles::new(dir).forget(self.history.cutoff());
         // Recovery goes back to where a snapshot says the history ended, so the segment it
         // names and those after it have to stay.
         let Some(needed) = oldest_named(dir) else {

@@ -15,6 +15,7 @@ use std::time::Instant;
 use purr_core::ids::BlobId;
 
 use crate::blobs::{Blobs, Source, locked};
+use crate::bundles::Bundles;
 use crate::format::{
     HEAD, HEADER, Kind, OpenFile, create, header, must, note, patiently, random, seal,
 };
@@ -41,6 +42,8 @@ pub(crate) struct Batch {
     pub blobs: Vec<(BlobId, usize)>,
     /// Jobs that ended: position of the record in `buf` and what the index needs.
     pub history: Vec<(Range<usize>, Keys)>,
+    /// Blobs to keep with those records.
+    pub bundles: Vec<BlobId>,
 }
 
 impl Default for Batch {
@@ -49,6 +52,7 @@ impl Default for Batch {
             buf: vec![0; PREFIX],
             blobs: Vec::new(),
             history: Vec::new(),
+            bundles: Vec::new(),
         }
     }
 }
@@ -66,6 +70,7 @@ impl Batch {
         let history = next.history.into_iter();
         self.history
             .extend(history.map(|(r, keys)| (r.start + shift..r.end + shift, keys)));
+        self.bundles.extend(next.bundles);
     }
 }
 
@@ -155,6 +160,7 @@ pub(crate) struct Writer {
     pub blobs: Arc<Blobs>,
     pub progress: Arc<Progress>,
     pub notify: Box<dyn Fn() + Send>,
+    pub bundles: Bundles,
 }
 
 impl Writer {
@@ -210,6 +216,11 @@ impl Writer {
         }
         self.log.len += batch.buf.len() as u64;
         self.last = last;
+        // Before a snapshot can drop them from the log.
+        for &id in &batch.bundles {
+            let place = locked(&self.blobs).get(&id).cloned();
+            self.bundles.keep_place(id, place.as_ref(), self.sync);
+        }
         let records = batch.history.iter();
         let records = records.map(|(range, keys)| (&batch.buf[range.clone()], *keys));
         self.history.append(records, last);
