@@ -17,7 +17,7 @@ pub fn duration(s: &str) -> Result<Span, Bad> {
     if t == "-1" || t.eq_ignore_ascii_case("unlimited") || t.eq_ignore_ascii_case("infinite") {
         return Ok(Span::UNLIMITED);
     }
-    match minutes(t).or_else(|| Some(with_units(t)?.div_ceil(60))) {
+    match minute_count(t) {
         Some(0) => Ok(Span::UNLIMITED),
         Some(m) if m <= MAX_MINUTES => Ok(Span::from_mins(m as i64)),
         _ => bad(format!("Invalid time specification: {s}")),
@@ -27,34 +27,54 @@ pub fn duration(s: &str) -> Result<Span, Bad> {
 /// A duration in a setting of our own: with units it is exact, otherwise as [`duration`] has it.
 pub fn exact(s: &str) -> Result<Span, Bad> {
     match with_units(s.trim()) {
-        Some(secs) if secs / 60 <= MAX_MINUTES => Ok(Span::from_secs(secs as i64)),
+        Some(secs) if secs <= MAX_MINUTES * 60 => Ok(Span::from_secs(secs as i64)),
         _ => duration(s),
     }
 }
 
-/// Seconds in amounts with units, each smaller than the one before: `1d12h`, `90s`, `1.5h`.
+/// A seconds-valued flag retains its original unit for bare numbers.
+/// Explicit units are rounded up to seconds and overflow is refused.
+pub fn seconds(value: &str) -> Option<u64> {
+    let value = value.trim();
+    number(value).or_else(|| with_units(value))
+}
+
+/// A finite number of minutes. Keep a zero delay or increment distinct
+/// from the unlimited sentinel used for an absolute job time limit.
+pub fn minute_count(value: &str) -> Option<u64> {
+    let value = value.trim();
+    minutes(value).or_else(|| Some(with_units(value)?.div_ceil(60)))
+}
+
+/// Sum in millionths before rounding once. Rounding the individual
+/// terms of `0.001h56.4s` would incorrectly make it two minutes.
 fn with_units(t: &str) -> Option<u64> {
+    const SCALE: u128 = 1_000_000;
     let mut rest = t;
-    let mut seconds = 0_u64;
-    let mut above = u64::MAX;
+    let mut micros = 0_u128;
+    let mut above = u128::MAX;
     while !rest.is_empty() {
         let end = rest.find(|c: char| c.is_ascii_alphabetic())?;
-        let unit = match rest.as_bytes()[end].to_ascii_lowercase() {
-            b'd' => 86_400,
-            b'h' => 3600,
-            b'm' => 60,
-            b's' => 1,
+        let (amount, tail) = rest.split_at(end);
+        let letters = tail.bytes().take_while(u8::is_ascii_alphabetic).count();
+        let unit = match tail[..letters].to_ascii_lowercase().as_str() {
+            "w" | "week" | "weeks" => 604_800,
+            "d" | "day" | "days" => 86_400,
+            "h" | "hour" | "hours" => 3600,
+            "m" | "minute" | "minutes" => 60,
+            "s" | "second" | "seconds" => 1,
             _ => return None,
         };
-        let (n, scale) = decimal(&rest[..end])?;
+        let (n, scale) = decimal(amount)?;
         if unit >= above {
             return None;
         }
         above = unit;
-        seconds = seconds.checked_add(n.checked_mul(unit)?.div_ceil(scale))?;
-        rest = &rest[end + 1..];
+        micros = micros.checked_add(n.checked_mul(unit * (SCALE / scale))?)?;
+        rest = &tail[letters..];
     }
-    (above < u64::MAX).then_some(seconds)
+    (!t.is_empty()).then_some(())?;
+    u64::try_from(micros.div_ceil(SCALE)).ok()
 }
 
 fn minutes(t: &str) -> Option<u64> {

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::ConfError;
 
 /// Files are read whole; nothing sensible is larger, and `/dev/zero` must not be swallowed.
-const MAX_FILE: u64 = 16 << 20;
+pub(crate) const MAX_FILE: u64 = 16 << 20;
 
 /// Includes of includes; a file that includes itself ends here.
 const MAX_DEPTH: usize = 8;

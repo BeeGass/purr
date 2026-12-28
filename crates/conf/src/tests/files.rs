@@ -23,6 +23,29 @@ fn syntax() {
 }
 
 #[test]
+fn requeue_exit_codes_are_bounded_sets_and_ranges() {
+    let l = minimal("NodeName=n RealMemory=64\nRequeueExit=255,2,3-5,4,0\nrequeueexithold=1,4-6");
+    let params = &l.cluster.params;
+    assert_eq!(params.requeue_exit, [0, 2, 3, 4, 5, 255]);
+    assert_eq!(params.requeue_exit_hold, [1, 4, 5, 6]);
+    assert_eq!(severe(&l), BTreeSet::new());
+    let listed = describe(&l.cluster, None);
+    assert!(listed.contains(&("RequeueExit".into(), "0,2-5,255".into())));
+    assert!(listed.contains(&("RequeueExitHold".into(), "1,4-6".into())));
+    assert_eq!(exit_codes(&[]), "(null)");
+    let all = minimal("NodeName=n\nRequeueExit=0-255");
+    assert_eq!(exit_codes(&all.cluster.params.requeue_exit), "0-255");
+    for bad in [
+        "-1", "+1", "1,", "0,,1", "255-256", "256", "4-3", "1-2-3", "SIGTERM", "2-",
+    ] {
+        let config = format!("NodeName=n\nRequeueExitHold={bad}");
+        let err = from(&[("slurm.conf", &config)]).unwrap_err();
+        assert_eq!(err.line, 2, "{bad}");
+        assert!(err.to_string().contains("RequeueExitHold"), "{bad}");
+    }
+}
+
+#[test]
 fn mistakes_name_the_file_and_line() {
     let cases = [
         (
@@ -81,6 +104,46 @@ fn mistakes_name_the_file_and_line() {
 }
 
 #[test]
+fn step_failure_defaults_are_validated_and_preserve_include_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slurm.conf");
+    std::fs::write(&path, "KillOnBadExit=1\n").unwrap();
+    assert!(step_settings(&path).kill_on_bad_exit);
+    std::fs::write(&path, "KillOnBadExit=0\nInclude site.conf\n").unwrap();
+    std::fs::write(dir.path().join("site.conf"), "killonbadexit=YES\n").unwrap();
+    assert!(step_settings(&path).kill_on_bad_exit);
+    std::fs::write(&path, "Include site.conf\nKillOnBadExit=false\n").unwrap();
+    assert!(!step_settings(&path).kill_on_bad_exit);
+    assert!(from(&[("slurm.conf", "NodeName=n\nKillOnBadExit=maybe\n")]).is_err());
+}
+
+#[test]
+fn mpi_settings_are_read_without_the_rest() {
+    let read = |files: &[(&str, &str)]| {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in files {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        mpi_settings(&dir.path().join("slurm.conf"))
+    };
+    let both = |a: &str, b: &str| (Some(a.to_owned()), Some(b.to_owned()));
+    let text = "ClusterName=c\nmpidefault=pmi2 MpiParams=ports=1-2\n";
+    assert_eq!(read(&[("slurm.conf", text)]), both("pmi2", "ports=1-2"));
+    let included = [
+        ("slurm.conf", "Include site.conf\n"),
+        ("site.conf", "MpiDefault=pmix\n"),
+    ];
+    assert_eq!(read(&included), (Some("pmix".to_owned()), None));
+    let commented = [("slurm.conf", "#MpiDefault=pmix\nNodeName=n\n")];
+    assert_eq!(read(&commented), (None, None));
+    assert_eq!(
+        read(&[("slurm.conf", "MpiDefault=pmix \"\n")]),
+        (None, None)
+    );
+    assert_eq!(mpi_settings(Path::new("/no/such/file")), (None, None));
+}
+
+#[test]
 fn what_is_not_used_is_said() {
     let notice = |line: &str| {
         let l = minimal(&format!("NodeName=n RealMemory=1\n{line}"));
@@ -91,7 +154,10 @@ fn what_is_not_used_is_said() {
         found.collect::<Vec<_>>()
     };
     assert_eq!(notice("MpiDefault=none"), []);
-    assert_eq!(notice("MpiDefault=pmix"), [(true, false)]);
+    assert_eq!(notice("MpiDefault=PMIx"), []);
+    assert_eq!(notice("MpiDefault=cray_shasta"), [(true, false)]);
+    assert_eq!(notice("MpiParams=disable_slurm_hydra_bootstrap"), []);
+    assert_eq!(notice("MpiParams=ports=12000-12999"), [(false, false)]);
     assert_eq!(notice("TaskPlugin=task/affinity,task/cgroup"), []);
     assert_eq!(notice("TreeWidth=16"), [(false, false)]);
     assert_eq!(notice("treewidth=16"), [(false, false)]);
@@ -156,6 +222,20 @@ const KEYS: &[&str] = &[
     "SpareBelow",
     "SpareMargin",
     "KeepHistory",
+    "UndoWindow",
+    "JobSubmitPlugins",
+    "CliFilterPlugins",
+    "CliFilterParameters",
+    "PlugStackConfig",
+    "LuaPlugin",
+    "Plugin",
+    "Program",
+    "Hooks",
+    "Timeout",
+    "OnFailure",
+    "Option",
+    "Value",
+    "Help",
 ];
 
 fn junk_line() -> impl Strategy<Value = String> {

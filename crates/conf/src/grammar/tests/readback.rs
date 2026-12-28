@@ -59,6 +59,18 @@ proptest! {
     }
 
     #[test]
+    fn round_the_combined_duration_once(h in 0_u64..1_000_000, m in 0_u64..1_000_000,
+        s in 0_u64..1_000_000, bytes_part in 0_u64..1_000_000) {
+        let text = format!("0.{h:06}h0.{m:06}m0.{s:06}s");
+        let micros = h * 3600 + m * 60 + s;
+        prop_assert_eq!(seconds(&text), Some(micros.div_ceil(1_000_000)));
+        prop_assert_eq!(minute_count(&text), Some(micros.div_ceil(60_000_000)));
+        let size = format!("0.{bytes_part:06}TiB");
+        prop_assert_eq!(bytes(&size), Some((bytes_part << 40).div_ceil(1_000_000)));
+        prop_assert_eq!(memory_mb(&size), Ok((bytes_part << 20).div_ceil(1_000_000)));
+    }
+
+    #[test]
     fn durations_read_back(m in 1_u64..10_000_000, secs in 0_u64..60) {
         let (d, h, min) = (m / 1440, m / 60 % 24, m % 60);
         let want = Span::from_mins(m as i64);
@@ -169,6 +181,23 @@ proptest! {
         let got = dependency(&written.join(sep)).unwrap().unwrap();
         prop_assert_eq!(got.terms, want);
         prop_assert_eq!(got.all, sep == ",");
+    }
+
+    #[test]
+    fn dependency_ranges_match_an_explicit_list(
+        first in 0_u32..80, width in 0_u32..35, step in 1_u32..15, extra in 0_u32..120, any: bool,
+    ) {
+        let last = first + width;
+        let separator = if any { "?" } else { "," };
+        let compact = format!("afterok:3_[{first}-{last}:{step},{extra}]{separator}afterany:9");
+        let tasks = (0..=120).filter(|&n| {
+            n == extra || (first..=last).contains(&n) && (n - first).is_multiple_of(step)
+        });
+        let expanded = tasks.map(|n| format!("afterok:3_{n}"))
+            .chain(["afterany:9".to_owned()])
+            .collect::<Vec<_>>()
+            .join(separator);
+        prop_assert_eq!(dependency(&compact).unwrap(), dependency(&expanded).unwrap());
     }
 
     #[test]

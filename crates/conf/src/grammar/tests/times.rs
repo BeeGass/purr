@@ -16,6 +16,15 @@ fn durations() {
     assert_eq!(mins("2h30m"), 150);
     assert_eq!(mins("1d12h"), 36 * 60);
     assert_eq!(mins("1.5h"), 90);
+    assert_eq!(mins(".5h"), 30);
+    assert_eq!(mins("1week2days3h"), 9 * 1440 + 180);
+    assert_eq!(mins("0.001h56.4s"), 1);
+    assert_eq!(mins("0.001h56.400001s"), 2);
+    assert_eq!(seconds("0.000001d0.000001h0.000001m.9s"), Some(1));
+    assert_eq!(seconds("18446744073709551615.0s"), Some(u64::MAX));
+    assert_eq!(seconds("18446744073709551615.1s"), None);
+    assert_eq!(minute_count("0s"), Some(0));
+    assert_eq!(minute_count("unlimited"), None);
     assert_eq!(mins("90s"), 2);
     assert_eq!(mins("1D"), 1440);
     for unlimited in ["0", "00:00:00", "-1", "UNLIMITED", "infinite"] {
@@ -37,7 +46,7 @@ fn durations() {
         "1h30",
         "30m1h",
         "1h1h",
-        "1w",
+        "1w2weeks",
         "1h-5m",
         "+5",
         "99999999999999999999",
@@ -69,6 +78,7 @@ fn instants_in_the_past() {
         ("now+1m", now() + Span::from_mins(1)),
         ("now+2h30m", now() + Span::from_mins(150)),
         ("now + 1.5h", now() + Span::from_mins(90)),
+        ("now+1.5hour", now() + Span::from_mins(90)),
         ("now-7d", now() - Span::from_mins(7 * 1440)),
         ("now-0", now()),
         ("today", day(12, 25)),
@@ -147,7 +157,7 @@ fn rejected_instants() {
         "now+1sec",
         "now+",
         "now-",
-        "now+1.5hour",
+        "now+1.5hour2h",
         "now+1hour30",
         "now+hour",
         "today+1hour",

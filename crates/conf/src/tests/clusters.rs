@@ -6,6 +6,43 @@ use purr_core::time::Span;
 use super::*;
 
 #[test]
+fn selectors_only_refer_to_the_configured_inventory() {
+    let conf = "ClusterName=c\nSlurmctldHost=n\nGresTypes=gpu\n\
+        NodeName=r[1-2]n[01,02] Gres=gpu:1 RealMemory=1GiB\n\
+        NodeSet=selected Nodes=r1n*,r2n01\n\
+        PartitionName=main1 Nodes=selected,r?n01\nPartitionName=main2 Nodes=r2*\n\
+        TopologyPlugin=topology/tree";
+    let topology = "SwitchName=leaf1 Nodes=r1n??\nSwitchName=leaf2 Nodes=r2n*\n\
+        SwitchName=root Switches=leaf?";
+    let load = |conf: &str, topology: &str, budget: &str| {
+        from(&[
+            ("slurm.conf", conf),
+            ("topology.conf", topology),
+            ("purr.conf", budget),
+            ("gres.conf", "NodeName=r1* Name=gpu File=/dev/nvidia7"),
+        ])
+    };
+    let budget = "Budget=local Partitions=main[1,2] Watts=400\nPartition=ma?n* RequireScope=yes";
+    let c = load(conf, topology, budget).unwrap().cluster;
+    assert_eq!(c.partitions[0].nodes, ["r1n01", "r1n02", "r2n01"]);
+    assert_eq!(c.topology.units[2].nodes.len(), 4);
+    assert_eq!(c.nodes[1].devices[0].file.as_deref(), Some("/dev/nvidia7"));
+    assert_eq!(c.params.budgets[0].partitions, ["main1", "main2"]);
+    assert!(c.partitions.iter().all(|p| p.require_scope));
+    assert!(load(conf, topology, "Budget=x Partitions=m*,main1 Watts=1").is_err());
+    assert!(load(conf, &topology.replace("r2n*", "missing*"), budget).is_err());
+    assert!(load(&conf.replace("r1n*", "missing*"), topology, budget).is_err());
+    assert!(
+        load(
+            &format!("{conf}\nDownNodes=r* State=DOWN"),
+            topology,
+            budget
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn a_workstation_with_shards() {
     let l = fixture("workstation");
     let c = &l.cluster;
@@ -210,13 +247,7 @@ fn an_old_configuration_loads_with_warnings() {
     assert_eq!(c.partitions[1].state, PartitionState::Drain);
     assert_eq!(l.daemon.controller_host, "head");
     assert_eq!(l.daemon.controller_addr.as_deref(), Some("192.0.2.10"));
-    let expected = [
-        "BackupController",
-        "PreemptMode",
-        "PreemptType",
-        "SelectType",
-        "Shared",
-    ];
+    let expected = ["BackupController", "SelectType", "Shared"];
     assert_eq!(severe(&l), BTreeSet::from(expected), "{:#?}", l.notices);
     // Settings that once existed are not typos.
     let typos: Vec<_> = l
@@ -243,6 +274,79 @@ fn a_machine_without_a_configuration() {
     assert_eq!(
         single_node("box", 0, 0, 0, 0).cluster.gres_types,
         Vec::<String>::new()
+    );
+}
+
+#[test]
+fn private_tmp_is_opt_in_and_unsupported_namespace_options_are_errors() {
+    let load_tmp = |plugin: &str, own: &str, tmp: &str| {
+        let main = format!(
+            "ClusterName=c\nSlurmctldHost=h\nNodeName=n CPUs=2\nPartitionName=p Nodes=n\n{plugin}\n"
+        );
+        from(&[
+            ("slurm.conf", &main),
+            ("purr.conf", own),
+            ("job_container.conf", tmp),
+        ])
+    };
+    assert!(
+        load_tmp("", "", "Dirs=/home")
+            .unwrap()
+            .cluster
+            .params
+            .node
+            .private_tmp
+            .is_none()
+    );
+    let native = load_tmp("", "PrivateTmp=yes", "").unwrap();
+    assert_eq!(
+        native.cluster.params.node.private_tmp,
+        Some(purr_core::cluster::PrivateTmp::default())
+    );
+    let plugin = "NamespaceType=namespace/tmpfs\nPrologFlags=Contain";
+    let config = "BasePath=/var/lib/purr/scratch AutoBasePath=true Dirs=/tmp,/var/tmp";
+    let l = load_tmp(plugin, "", config).unwrap();
+    let policy = l.cluster.params.node.private_tmp.as_ref().unwrap();
+    assert!(policy.auto_base && policy.var_tmp && !policy.shm);
+    assert_eq!(policy.base.as_deref(), Some("/var/lib/purr/scratch"));
+    assert!(
+        describe(&l.cluster, None)
+            .contains(&("NamespaceType".to_owned(), "namespace/tmpfs".to_owned()))
+    );
+    for bad in [
+        "BasePath=/tmp",
+        "BasePath=/tmp/inside",
+        "BasePath=/dev",
+        "BasePath=relative",
+        "Dirs=/tmp,/etc",
+        "Dirs=/var/tmp",
+        "Shared=yes",
+        "InitScript=/bin/false",
+        "NodeName=n",
+        "Dirs=",
+    ] {
+        assert!(load_tmp(plugin, "", bad).is_err(), "{bad}");
+    }
+    assert!(load_tmp("NamespaceType=mystery", "", "").is_err());
+    assert!(load_tmp("NamespaceType=", "", "").is_err());
+    assert!(load_tmp("", "PrivateTmp=", "").is_err());
+    assert!(
+        load_tmp(
+            "NamespaceType=namespace/tmpfs\nJobContainerType=none",
+            "",
+            ""
+        )
+        .is_err()
+    );
+    assert!(load_tmp(plugin, "PrivateTmp=no", "").is_err());
+    assert!(
+        load_tmp("JobContainerType=job_container/tmpfs", "", "")
+            .unwrap()
+            .cluster
+            .params
+            .node
+            .private_tmp
+            .is_some()
     );
 }
 

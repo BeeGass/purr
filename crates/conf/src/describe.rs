@@ -4,9 +4,32 @@ use purr_core::acct::ResetPeriod;
 use purr_core::cluster::{ClusterConfig, EnforceLimits, SelectBy};
 use purr_core::spec::MemReq;
 use purr_core::time::Span;
+use purr_core::topology::Plugin;
 use purr_sys::user;
 
 use crate::DaemonConfig;
+
+/// Scheduler settings reported by the controller and the configuration checker.
+pub fn scheduler_parameters(p: &purr_core::cluster::Params) -> String {
+    let mut values = format!(
+        "bf_max_job_test={},max_switch_wait={}",
+        p.reserve_depth,
+        p.max_switch_wait.secs()
+    );
+    if p.kill_invalid_dep {
+        values.push_str(",kill_invalid_depend");
+    }
+    if p.allow_zero_lic {
+        values.push_str(",allow_zero_lic");
+    }
+    if p.spec_cores_first {
+        values.push_str(",spec_cores_first");
+    }
+    if p.enable_user_top {
+        values.push_str(",enable_user_top");
+    }
+    values
+}
 
 fn seconds(span: Span) -> String {
     if span.is_unlimited() {
@@ -29,6 +52,24 @@ fn yes(flag: bool) -> String {
 /// `(null)` is what Slurm writes for a setting without a value.
 fn or_null(text: Option<String>) -> String {
     text.filter(|t| !t.is_empty()).unwrap_or("(null)".into())
+}
+
+/// A sorted set of exit codes in the same syntax as `RequeueExit`.
+pub fn exit_codes(codes: &[u8]) -> String {
+    let mut ranges = Vec::new();
+    let mut codes = codes.iter().copied().peekable();
+    while let Some(first) = codes.next() {
+        let mut last = first;
+        while let Some(next) = codes.next_if(|n| last.checked_add(1) == Some(*n)) {
+            last = next;
+        }
+        ranges.push(if first == last {
+            first.to_string()
+        } else {
+            format!("{first}-{last}")
+        });
+    }
+    or_null(Some(ranges.join(",")))
 }
 
 fn memory(limit: &str, value: Option<MemReq>) -> (String, String) {
@@ -124,9 +165,30 @@ pub fn describe(cluster: &ClusterConfig, daemon: Option<&DaemonConfig>) -> Vec<(
         "accounting_storage/slurmdbd".into(),
     );
     let tres = cluster.gres_types.iter().map(|g| format!(",gres/{g}"));
-    let tres = format!("cpu,mem,node,billing{}", tres.collect::<String>());
+    let licenses = p.licenses.iter().map(|l| format!(",license/{}", l.0));
+    let tres = format!(
+        "cpu,mem,node,billing{}",
+        tres.chain(licenses).collect::<String>()
+    );
     set("AccountingStorageTRES", tres);
+    for domain in &p.budgets {
+        set("Budget", domain.describe());
+    }
+    for pool in &p.node.memory_pools {
+        set("CxlPool", pool.describe());
+    }
+    if let Some(market) = p.market {
+        set("Credits", market.describe());
+    }
     set("ClusterName", cluster.name.clone());
+    // Those of slurm.conf, as Slurm names them; `Plugin=` lines of purr.conf are not its.
+    for (name, kind) in [
+        ("CliFilterPlugins", "cli_filter/"),
+        ("JobSubmitPlugins", "job_submit/"),
+    ] {
+        let named = p.plugins.iter().filter_map(|x| x.name.strip_prefix(kind));
+        set(name, or_null(Some(named.collect::<Vec<_>>().join(","))));
+    }
     let kill = p.kill_invalid_dep.then(|| "kill_invalid_depend".into());
     set("DependencyParameters", or_null(kill));
     let enforce = match p.enforce {
@@ -150,10 +212,33 @@ pub fn describe(cluster: &ClusterConfig, daemon: Option<&DaemonConfig>) -> Vec<(
     set("HealthCheckInterval", seconds(n.health_every));
     set("HealthCheckNodeState", "ANY".into());
     set("HealthCheckProgram", or_null(n.health_check.clone()));
+    set(
+        "RequireTenant",
+        if n.require_tenant { "yes" } else { "no" }.into(),
+    );
+    set("RebootProgram", or_null(n.reboot_program.clone()));
+    set("ResumeTimeout", n.resume_timeout.unwrap_or(60).to_string());
+    if let Some(policy) = &n.soak {
+        set("Soak", crate::soak_settings(policy));
+    }
     set("JobAcctGatherFrequency", n.sample_every.secs().to_string());
+    if let Some(path) = &n.oci_runtime {
+        set("OciRuntime", path.clone());
+    }
     set("JobAcctGatherType", "jobacct_gather/linux".into());
     set("JobRequeue", u8::from(p.requeue).to_string());
+    if let Some(path) = &p.mail_program {
+        set("MailProg", path.clone());
+    }
+    if let Some(domain) = &p.mail_domain {
+        set("MailDomain", domain.clone());
+    }
     set("KillWait", seconds(p.kill_wait));
+    let licenses = p.licenses.iter().map(|(name, n)| format!("{name}:{n}"));
+    set(
+        "Licenses",
+        or_null(Some(licenses.collect::<Vec<_>>().join(","))),
+    );
     set("MaxArraySize", p.max_array.to_string());
     set("MaxBatchRequeue", p.max_requeue.to_string());
     set("MaxJobCount", p.max_jobs.to_string());
@@ -165,7 +250,9 @@ pub fn describe(cluster: &ClusterConfig, daemon: Option<&DaemonConfig>) -> Vec<(
         format!("{} min", p.over_time.secs() / 60)
     };
     set("OverTimeLimit", over);
-    set("PreemptMode", "OFF".into());
+    set("PreemptMode", p.preempt_mode.name().into());
+    set("PreemptType", p.preempt_type.name().into());
+    set("PreemptExemptTime", days(p.preempt_exempt));
     set("PriorityFavorSmall", yes(w.favor_small));
     set("PriorityMaxAge", days(w.max_age));
     for (name, value) in accounting_settings(cluster) {
@@ -176,14 +263,11 @@ pub fn describe(cluster: &ClusterConfig, daemon: Option<&DaemonConfig>) -> Vec<(
     set("PriorityWeightJobSize", w.job_size.to_string());
     set("PriorityWeightPartition", w.partition.to_string());
     set("ProctrackType", "proctrack/cgroup".into());
+    set("RequeueExit", exit_codes(&p.requeue_exit));
+    set("RequeueExitHold", exit_codes(&p.requeue_exit_hold));
     set("ReturnToService", p.return_to_service.to_string());
-    let kill = if p.kill_invalid_dep {
-        ",kill_invalid_depend"
-    } else {
-        ""
-    };
-    let scheduler = format!("bf_max_job_test={}{kill}", p.reserve_depth);
-    set("SchedulerParameters", scheduler);
+    set("SchedulerParameters", scheduler_parameters(p));
+    set("AllowSpecResourcesUsage", yes(p.allow_spec_resources_usage));
     set("SchedulerType", "sched/backfill".into());
     set("SelectType", "select/cons_tres".into());
     let unit = match p.select {
@@ -191,11 +275,37 @@ pub fn describe(cluster: &ClusterConfig, daemon: Option<&DaemonConfig>) -> Vec<(
         SelectBy::Cpu => "CR_CPU",
     };
     let with_memory = if p.select_memory { "_MEMORY" } else { "" };
-    set("SelectTypeParameters", format!("{unit}{with_memory}"));
+    let also = [
+        (p.lln, ",CR_LLN"),
+        (p.pack_nodes, ",CR_PACK_NODES"),
+        (p.one_task_per_core, ",CR_ONE_TASK_PER_CORE"),
+    ];
+    let also: String = also.iter().filter(|a| a.0).map(|a| a.1).collect();
+    set("SelectTypeParameters", format!("{unit}{with_memory}{also}"));
+    let optional = cluster.topology.optional.then(|| "TopoOptional".into());
+    set("TopologyParam", or_null(optional));
+    let plugin = match cluster.topology.plugin {
+        Plugin::Flat => "topology/flat",
+        Plugin::Tree => "topology/tree",
+        Plugin::Block => "topology/block",
+    };
+    set("TopologyPlugin", plugin.into());
     set("SlurmdTimeout", or_never(p.node_timeout));
+    let namespace = if n.private_tmp.is_some() {
+        "namespace/tmpfs"
+    } else {
+        "namespace/none"
+    };
+    set("NamespaceType", namespace.to_owned());
     set("TaskEpilog", or_null(n.task_epilog.clone()));
     set("TaskPlugin", "task/cgroup,task/affinity".into());
     set("TaskProlog", or_null(n.task_prolog.clone()));
+    if n.trace_phases {
+        set("TracePhases", yes(n.trace_phases));
+    }
+    if let Some(window) = p.undo_window {
+        set("UndoWindow", seconds(window));
+    }
     set("UnkillableStepTimeout", seconds(n.unkillable_after));
     for (name, value) in [memory("Def", p.def_mem), memory("Max", p.max_mem)] {
         set(&name, value);

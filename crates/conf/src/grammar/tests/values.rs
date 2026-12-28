@@ -3,6 +3,29 @@
 use super::*;
 
 #[test]
+fn named_units_keep_the_bare_unit_of_each_flag() {
+    assert_eq!(seconds("2h30m"), Some(9000));
+    assert_eq!(seconds("2"), Some(2));
+    assert_eq!(seconds("1.1s"), Some(2));
+    assert_eq!(seconds("1m1h"), None);
+    assert_eq!(seconds("18446744073709551615h"), None);
+    assert_eq!(
+        warn_signal("USR1@2m30s").unwrap().before,
+        purr_core::time::Span::from_secs(150)
+    );
+    assert!(warn_signal("USR1@19h").is_err());
+    assert_eq!(bytes("1.5TiB"), Some(3 << 39));
+    assert_eq!(bytes("1.5KiB"), Some(1536));
+    assert_eq!(bytes("512"), Some(512));
+    assert_eq!(bytes("18446744073709551615.0B"), Some(u64::MAX));
+    assert_eq!(bytes("18446744073709551615.000001B"), None);
+    assert_eq!(bytes("18446744073709551615KiB"), None);
+    assert_eq!(memory_mb("1B"), Ok(1));
+    assert_eq!(memory_mb("1.5TiB"), Ok(3 << 19));
+    assert_eq!(memory_mb("512"), Ok(512));
+}
+
+#[test]
 fn memory_sizes() {
     let good = [
         ("16G", 16_384),
@@ -15,6 +38,7 @@ fn memory_sizes() {
         ("1T", 1 << 20),
         ("1.5T", 3 << 19),
         ("1.5G", 1536),
+        (".5G", 512),
         ("16GiB", 16_384),
         ("0.0001G", 1),
         ("0", 0),
@@ -27,7 +51,7 @@ fn memory_sizes() {
         "G",
         "-1",
         "1.G",
-        ".5G",
+        ".G",
         "1.5.5G",
         "16X",
         "16 G",
@@ -101,6 +125,19 @@ fn arrays() {
 }
 
 #[test]
+fn brackets_keep_one_array_selection_together() {
+    assert_eq!(
+        job_items("1_[0-6:2,9%2].batch, 2,3_[7,15].4").unwrap(),
+        ["1_[0-6:2,9%2].batch", "2", "3_[7,15].4"]
+    );
+    for bad in [
+        "", "1,", "1,,2", ",1", "1_[2,3", "1_2],3", "1_[[2]]", "1, ,2",
+    ] {
+        assert!(job_items(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn job_selections() {
     let show = |s: &str| job_sel(s).unwrap().to_string();
     assert_eq!(show("123"), "123");
@@ -136,7 +173,7 @@ fn job_selections() {
 
 #[test]
 fn dependencies() {
-    use DepTerm::{After, AfterAny, AfterCorr, AfterNotOk, AfterOk, Singleton};
+    use DepTerm::{After, AfterAny, AfterCorr, AfterIf, AfterNotOk, AfterOk, Singleton};
     let id = |n| DepJob::from(JobId(n));
     let dep = |all, terms: &[DepTerm]| {
         Ok(Some(Dependency {
@@ -173,6 +210,20 @@ fn dependencies() {
         task: Some(4),
     };
     assert_eq!(dependency("afterok:100_4"), dep(true, &[AfterOk(fourth)]));
+    let condition = |text| Condition::parse(text).expect("a condition");
+    assert_eq!(
+        dependency("afterif:100_4:val.loss.lt.0.5:stage.eq.done,afterok:2"),
+        dep(
+            true,
+            &[
+                AfterIf(
+                    fourth,
+                    vec![condition("val.loss.lt.0.5"), condition("stage.eq.done")]
+                ),
+                AfterOk(id(2))
+            ]
+        )
+    );
     assert_eq!(dependency(""), Ok(None));
     assert_eq!(dependency("0"), Ok(None));
     let wrong = [
@@ -190,10 +241,85 @@ fn dependencies() {
         "afterok:0",
         "after:1+",
         "afterok:1,",
+        "afterif:1",
+        "afterif:1:loss",
+        "afterif:1:2",
+        "afterif:x:loss.lt.1",
     ];
     for s in wrong {
         assert!(dependency(s).is_err(), "{s}");
     }
+}
+
+#[test]
+fn dependency_ranges_are_individual_tasks() {
+    for (compact, expanded) in [
+        ("afterok:12_[1-3]", "afterok:12_1:12_2:12_3"),
+        ("12_[0,3-7:2,5],14", "afterany:12_0:12_3:12_5:12_7:14"),
+        ("after:7_[1,4]+5:9", "after:7_1+5:7_4+5:9"),
+        ("after:7_[1,4]+.5h20s:9+0s", "after:7_1+31:7_4+31:9"),
+        (
+            "afterany:8_[0,2]?afternotok:9_[3-4]",
+            "afterany:8_0:8_2?afternotok:9_3:9_4",
+        ),
+        ("aftercorr:1_[1,2],singleton", "aftercorr:1_1:1_2,singleton"),
+        (
+            "afterif:2_[0-2:2]:loss.lt.2:run.eq.ok",
+            "afterif:2_0:loss.lt.2:run.eq.ok,afterif:2_2:loss.lt.2:run.eq.ok",
+        ),
+        (
+            "afterok:3_[4294967294-4294967295]",
+            "afterok:3_4294967294:3_4294967295",
+        ),
+    ] {
+        let expected = dependency(expanded).unwrap();
+        assert_eq!(dependency(compact), Ok(expected), "{compact}");
+    }
+}
+
+#[test]
+fn dependency_ranges_are_checked_before_expansion() {
+    let literal = dependency("afterif:12_1:stage.eq.tag_[,afterok:13")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        literal.terms.len(),
+        2,
+        "an outcome cannot hide a following dependency"
+    );
+    for text in [
+        "afterok:12_[]",
+        "afterok:12_[3-1]",
+        "afterok:12_[1-4:0]",
+        "afterok:12_[1-4",
+        "afterok:12_[1,,3]",
+        "afterok:12_[[1]]",
+        "afterok:12_[1-2]x",
+        "afterok:12_[1-2]+1",
+        "afterok:12_[1,2],3?4",
+        "afterok:12_[4294967296]",
+        "afterok:0_[1]",
+        "afterif:12_[1,3]",
+    ] {
+        assert!(dependency(text).is_err(), "{text}");
+    }
+    for text in [
+        "afterok:1_[0-4294967295]",
+        "afterok:1_[1,0-4294967295]",
+        "afterok:1_[0-5000]:2_[0-4999]",
+        "afterok:1_[0-5000],afterany:2_[0-4999]",
+        "after:1_[0-9999],singleton",
+    ] {
+        let why = dependency(text).unwrap_err().to_string();
+        assert!(why.contains("10000"), "{text}: {why}");
+    }
+    let exact = dependency("after:1_[0-9999]").unwrap().unwrap();
+    assert_eq!(exact.terms.len(), Dependency::MAX_TERMS);
+    let text = format!("afterif:1_[0-9999]:stage.eq.{}", "x".repeat(256));
+    let why = dependency(&text).unwrap_err().to_string();
+    assert!(why.contains("SLURM_JOB_DEPENDENCY"), "{why}");
+    let text = format!("afterif:1_[1-2]{}", ":a.eq.b".repeat(33));
+    assert!(dependency(&text).unwrap_err().to_string().contains("32"));
 }
 
 fn shown(list: &[GresReq]) -> String {
@@ -269,12 +395,74 @@ fn constraints() {
     let deep = format!("{}a{}", "(".repeat(40), ")".repeat(40));
     let long = "a&".repeat(600) + "a";
     for s in [
-        "", "a&", "&a", "a b", "(a", "a)", "a*4", "[a|b]", "!a", "a||b", &deep, &long,
+        "", "a&", "&a", "a b", "(a", "a)", "!a", "a||b", &deep, &long,
     ] {
         assert!(constraint(s).is_err(), "{s}");
     }
-    assert!(constraint("a*4").unwrap_err().0.contains("not supported"));
-    assert!(constraint("[a|b]").unwrap_err().0.contains("not supported"));
+}
+
+#[test]
+fn counts_and_matching_or_in_constraints() {
+    // What Slurm 25.11 takes, and how it is written here.
+    let good = [
+        ("a*2", "a*2"),
+        ("(a)*2", "a*2"),
+        ("[a*2]", "a*2"),
+        ("[a*2&b*4]", "[a*2&b*4]"),
+        ("[a*2,b*4]", "[a*2&b*4]"),
+        ("[(a|b)*2]", "[(a|b)*2]"),
+        ("[(a&b)*1&b*1]", "[(a&b)*1&b*1]"),
+        ("[a|b|c]", "[a|b|c]"),
+        ("a&[b|c]", "a&[b|c]"),
+        ("[a|b]&c", "[a|b]&c"),
+        ("(a|b)&[c|d]", "(a|b)&[c|d]"),
+        ("[a*1]&b", "[a*1]&b"),
+        ("c&[a*1&b*1]", "c&[a*1&b*1]"),
+        ("[a*1&b*1]&c", "[a*1&b*1]&c"),
+    ];
+    for (s, want) in good {
+        let read = constraint(s).unwrap_or_else(|e| panic!("{s}: {}", e.0));
+        assert_eq!(read.to_string(), want, "{s}");
+        assert_eq!(constraint(&read.to_string()), Ok(read), "{s}");
+    }
+    for s in [
+        "a*1&b",
+        "a*1&b*1",
+        "(a|b)*2",
+        "(a&b)*2",
+        "a*0",
+        "a*x",
+        "a*1|b*1",
+        "[a*1|b*1]",
+        "[a&b]",
+        "[a*0&b*1]",
+        "[a|b][a|b]",
+        "[a|b]&[c|d]",
+        "[[a|b]*2]",
+        "([a|b])",
+        "[a|b&c]",
+        "a|[b|c]",
+        "[b|c]|a",
+        "[a|b",
+        "a]",
+        "[]",
+        "[a|]",
+        "a*1*2",
+    ] {
+        assert!(constraint(s).is_err(), "{s}: {:?}", constraint(s));
+    }
+    let has = |features: &[&str], s: &str| {
+        let features: Vec<String> = features.iter().map(|f| (*f).to_owned()).collect();
+        constraint(s).unwrap().matches(&features)
+    };
+    // One count leaves other nodes free, several do not.
+    assert!(has(&["c"], "a*2"));
+    assert!(!has(&["c"], "[a*1&b*1]"));
+    assert!(has(&["b"], "[a*1&b*1]"));
+    assert!(has(&["a", "c"], "c&[a*1&b*1]"));
+    assert!(!has(&["a"], "c&[a*1&b*1]"));
+    assert!(has(&["b"], "[a|b]"));
+    assert!(!has(&["c"], "[a|b]"));
 }
 
 #[test]

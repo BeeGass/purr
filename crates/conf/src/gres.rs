@@ -57,6 +57,9 @@ fn entry(b: &mut Builder, line: &Line) -> Result<Entry, ConfError> {
             "multiplefiles" => e.files = expand()?.pop().into_iter().collect(),
             "count" => {
                 let n = grammar::scaled(text).ok_or_else(|| f.wrong())?;
+                if b.strict && (n == 0 || u32::try_from(n).is_err()) {
+                    return Err(f.wrong());
+                }
                 e.count = Some(u32::try_from(n).unwrap_or(u32::MAX));
             }
             "autodetect" => {
@@ -84,6 +87,9 @@ fn entry(b: &mut Builder, line: &Line) -> Result<Entry, ConfError> {
         }
     }
     if count_only {
+        if b.strict && (!e.files.is_empty() || e.name == "gpu") {
+            return Err(e.place.error("CountOnly conflicts with GPU or File"));
+        }
         e.files.clear();
     }
     Ok(e)
@@ -215,18 +221,119 @@ fn share(b: &mut Builder, node: &mut Node, entries: &[&Entry]) {
     }
 }
 
+/// Every binding in a unified document must apply to the node and resource
+/// it names. Do this before implicit NVIDIA numbers can mask a bad binding.
+fn bindings(node: &Node, entries: &[&Entry]) -> Result<(), ConfError> {
+    let gres = &node.gres;
+    for (i, g) in gres.iter().enumerate() {
+        if g.count == 0
+            || (g.kind == "gpu" && g.count > MAX_DEVICES)
+            || gres[..i].iter().any(|prev| {
+                prev.kind == g.kind
+                    && (g.model.is_none() || prev.model.is_none() || prev.model == g.model)
+            })
+        {
+            return Err(node
+                .place
+                .error(format!("invalid or ambiguous Gres={}", g.kind)));
+        }
+    }
+    let mut owned = HashSet::new();
+    let mut shared = HashSet::new();
+    let mut counted = HashSet::new();
+    for e in entries.iter().filter(|e| !e.name.is_empty()) {
+        let mut matches = gres.iter().filter(|g| {
+            g.kind == e.name && (e.model.is_none() || g.model.is_none() || e.model == g.model)
+        });
+        let Some(resource) = matches.next() else {
+            return Err(e.place.error(format!(
+                "{} has no matching Gres={}",
+                node.config.name, e.name
+            )));
+        };
+        if matches.next().is_some() {
+            return Err(e.place.error("specify Type to select a single Gres model"));
+        }
+        let sharing = SHARING.contains(&e.name.as_str());
+        let files = if sharing { &mut shared } else { &mut owned };
+        for file in &e.files {
+            let path = std::path::Path::new(file);
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+                || !files.insert(path)
+            {
+                return Err(e
+                    .place
+                    .error(format!("invalid or duplicate device path {file}")));
+            }
+        }
+        if e.files.is_empty() {
+            if !counted.insert((&resource.kind, &resource.model)) || e.count != Some(resource.count)
+            {
+                return Err(e
+                    .place
+                    .error("a count-only Gres entry must match the node's Count"));
+            }
+        } else if !sharing && e.count.is_some_and(|n| n as usize != e.files.len()) {
+            return Err(e
+                .place
+                .error("Count does not match the number of device files"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn apply(b: &mut Builder, nodes: &mut [Node], lines: &[Line]) -> Result<(), ConfError> {
-    let entries: Vec<Entry> = lines
+    let mut entries: Vec<Entry> = lines
         .iter()
         .map(|line| entry(b, line))
         .collect::<Result<_, _>>()?;
+    for entry in &mut entries {
+        if let Some(selected) = &mut entry.nodes
+            && selected.iter().any(|n| hostlist::magic(n))
+        {
+            let inventory: Vec<_> = nodes.iter().map(|n| n.config.name.as_str()).collect();
+            let patterns: Vec<_> = selected.iter().cloned().collect();
+            let resolved = hostlist::resolve("node", &patterns, &inventory)
+                .map_err(|why| entry.place.error(why))?;
+            *selected = resolved.into_iter().collect();
+        }
+    }
+    if b.strict {
+        let names: HashSet<_> = nodes.iter().map(|n| &n.config.name).collect();
+        for e in &entries {
+            if let Some(set) = &e.nodes
+                && set.iter().any(|name| !names.contains(name))
+            {
+                return Err(e.place.error("Gres binding names an unknown node"));
+            }
+        }
+    }
     for node in nodes.iter_mut() {
         let name = &node.config.name;
         let here: Vec<&Entry> = entries
             .iter()
             .filter(|e| e.nodes.as_ref().is_none_or(|n| n.contains(name)))
             .collect();
+        if b.strict {
+            bindings(node, &here)?;
+        }
         hand_out(b, node, &here);
+        if b.strict {
+            let files: HashSet<_> = node
+                .config
+                .devices
+                .iter()
+                .filter_map(|d| d.file.as_deref())
+                .collect();
+            if files.len() != node.config.devices.len() {
+                return Err(node
+                    .place
+                    .error("duplicate device path after assigning GPU numbers"));
+            }
+        }
         share(b, node, &here);
         for g in &node.gres {
             if !b.cluster.gres_types.contains(&g.kind) {
