@@ -25,6 +25,7 @@ pub enum Side {
 }
 
 /// One thing that happened.
+// GUARDRAIL-ALLOW(DA-SECRET-DEBUG): owner=API-AUDIT reason=token is a u64 kqueue registration id, not a secret
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Happened {
     /// The number that the descriptor was watched with.

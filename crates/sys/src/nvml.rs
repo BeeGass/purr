@@ -137,6 +137,8 @@ pub struct Computed {
     pub time_us: u64,
     /// Percentage of the driver's sampling period in which its kernels ran.
     pub busy: u32,
+    /// Device-memory activity from the same process sample.
+    pub memory: u32,
 }
 
 /// The other end of an active `NVLink`.
@@ -157,12 +159,14 @@ pub struct Nvml {
     shutdown: Call,
     graphics: Option<Processes>,
     utilization: Option<Answer<Utilization>>,
+    energy_mj: Option<Answer<u64>>,
     samples: Option<Samples>,
     temperature: Option<TemperatureOf>,
     clock: Option<TemperatureOf>,
     reasons: Option<Answer<u64>>,
     name: Option<NameOf>,
     pci: Option<Answer<Pci>>,
+    index: Option<Answer<u32>>,
     mig: Option<ModeOf>,
     slicing: Option<Mig>,
     link_state: Option<LinkState>,
@@ -299,6 +303,7 @@ impl Nvml {
                 c"nvmlDeviceGetUtilizationRates"
             ),
             samples: optional!(library, Samples, c"nvmlDeviceGetProcessUtilization"),
+            energy_mj: optional!(library, Answer<u64>, c"nvmlDeviceGetTotalEnergyConsumption"),
             temperature: optional!(library, TemperatureOf, c"nvmlDeviceGetTemperature"),
             clock: optional!(library, TemperatureOf, c"nvmlDeviceGetClockInfo"),
             reasons: optional!(
@@ -309,6 +314,7 @@ impl Nvml {
             ),
             name: optional!(library, NameOf, c"nvmlDeviceGetName"),
             pci: optional!(library, Answer<Pci>, c"nvmlDeviceGetPciInfo_v3"),
+            index: optional!(library, Answer<u32>, c"nvmlDeviceGetIndex"),
             mig: optional!(library, ModeOf, c"nvmlDeviceGetMigMode"),
             slicing: Self::slicing(library),
             link_state: optional!(library, LinkState, c"nvmlDeviceGetNvLinkState"),
@@ -381,6 +387,11 @@ impl Nvml {
         self.ask(gpu, self.utilization).map(|u| u.gpu)
     }
 
+    /// Cumulative whole-card energy in millijoules, when supported by the driver.
+    pub fn energy_mj(&self, gpu: Gpu) -> Option<u64> {
+        self.ask(gpu, self.energy_mj)
+    }
+
     /// Why the clocks are held down: see [`POWER_CAP`] and [`SLOWDOWN`].
     pub fn clock_reasons(&self, gpu: Gpu) -> Option<u64> {
         self.ask(gpu, self.reasons)
@@ -442,16 +453,81 @@ impl Nvml {
         }
         // The places of slices that do not exist answer that there is nothing.
         let places = 0..most.min(MOST_SLICES);
-        places.filter_map(|i| self.slice(mig, device, i)).collect()
+        places
+            .filter_map(|i| self.slice(mig, device, i).ok().flatten())
+            .collect()
     }
 
-    fn slice(&self, mig: Mig, parent: Device, place: u32) -> Option<Slice> {
+    /// Exact inventory for a privileged layout change. Unlike best-effort
+    /// monitoring, never interpret a failed query as an empty device.
+    /// Return the physical card, current management index and MIG devices.
+    /// A management index need not match the kernel device minor.
+    pub fn idle_mig(&self, uuid: &str) -> io::Result<(Gpu, u32, Vec<Slice>)> {
+        let missing = || io::Error::other("MIG inventory is unavailable or ambiguous");
+        let mig = self.slicing.ok_or_else(missing)?;
+        let mut cards = self
+            .devices
+            .iter()
+            .filter(|(d, _)| text(mig.uuid, *d).as_deref() == Some(uuid));
+        let &(parent, gpu) = cards.next().ok_or_else(missing)?;
+        if cards.next().is_some()
+            || self
+                .devices
+                .iter()
+                .filter(|(_, g)| g.minor == gpu.minor)
+                .count()
+                != 1
+        {
+            return Err(missing());
+        }
+        let ordinal = self.ask(gpu, self.index).ok_or_else(missing)?;
+        let mode = self.mig.ok_or_else(missing)?;
+        let (mut current, mut pending) = (0, 0);
+        // SAFETY: the device and function are from load and the two
+        // distinct output pointers hold initialized mode values.
+        check(unsafe { mode(parent, &raw mut current, &raw mut pending) })?;
+        if (current, pending) != (1, 1) {
+            return Err(io::Error::other(
+                "MIG must already be enabled without a pending change",
+            ));
+        }
+        for query in [self.processes, self.graphics.ok_or_else(missing)?] {
+            if !list(query, parent).ok_or_else(missing)?.is_empty() {
+                return Err(io::Error::other("the MIG board has active processes"));
+            }
+        }
+        let mut count = 0;
+        // SAFETY: the handle is from load and the output is a valid u32.
+        check(unsafe { (mig.most)(parent, &raw mut count) })?;
+        if !(1..=MOST_SLICES).contains(&count) {
+            return Err(missing());
+        }
+        let mut slices = Vec::new();
+        for index in 0..count {
+            if let Some(slice) = self.slice(mig, parent, index)? {
+                slices.push(slice);
+            }
+        }
+        Ok((gpu, ordinal, slices))
+    }
+
+    fn slice(&self, mig: Mig, parent: Device, place: u32) -> io::Result<Option<Slice>> {
         let mut device: Device = std::ptr::null_mut();
         // SAFETY: a handle from `load` and a valid place for the handle of the slice.
         let found = unsafe { (mig.by_index)(parent, place, &raw mut device) };
-        if found != SUCCESS {
-            return None;
+        if found == NOT_FOUND {
+            return Ok(None);
         }
+        check(found)?;
+        if device.is_null() {
+            return Err(io::Error::other("missing MIG device handle"));
+        }
+        self.describe_slice(mig, device)
+            .map(Some)
+            .ok_or_else(|| io::Error::other("incomplete MIG device descriptor"))
+    }
+
+    fn describe_slice(&self, mig: Mig, device: Device) -> Option<Slice> {
         let number = |function: Answer<u32>| {
             let mut n = 0;
             // SAFETY: the handle just obtained and a valid place for the number.
@@ -523,6 +599,7 @@ impl Nvml {
                 pid: s.pid,
                 time_us: s.time_us,
                 busy: s.sm,
+                memory: s.memory,
             });
             return Some(computed.collect());
         }

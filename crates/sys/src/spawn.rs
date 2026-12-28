@@ -9,6 +9,7 @@
 //! when the program starts, so end of file without a failure means that it runs.
 
 mod child;
+pub mod debug;
 
 use std::ffi::{CStr, CString};
 use std::io::{self, IoSliceMut};
@@ -60,6 +61,42 @@ pub struct Identity {
     pub groups: Vec<u32>,
 }
 
+/// Linux NUMA policy for future page faults of the child and its descendants.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MemoryPolicy {
+    /// Use memory local to the CPU that faults in each page.
+    Local,
+    /// Restrict page allocations to these physical NUMA nodes.
+    Bind(Vec<usize>),
+    /// Use one node first, with fallback to other permitted nodes.
+    Prefer(usize),
+}
+
+impl MemoryPolicy {
+    /// Prepare native unsigned long masks before forking. Leave a spare bit
+    /// after the last node for kernels that treat maxnode as one past the size.
+    fn prepare(&self) -> io::Result<(i32, Vec<usize>)> {
+        const BITS: usize = usize::BITS as usize;
+        // Linux set_mempolicy(2) mode numbers.
+        let (mode, nodes): (i32, &[usize]) = match self {
+            Self::Local => return Ok((4, Vec::new())),
+            Self::Prefer(node) => (1, std::slice::from_ref(node)),
+            Self::Bind(nodes) => (2, nodes),
+        };
+        let Some(&top) = nodes.iter().max().filter(|&&n| n < 1 << 16) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid NUMA node mask",
+            ));
+        };
+        let mut mask = vec![0_usize; (top + 2).div_ceil(BITS)];
+        for &node in nodes {
+            mask[node / BITS] |= 1 << (node % BITS);
+        }
+        Ok((mode, mask))
+    }
+}
+
 /// A process to start.
 #[derive(Debug)]
 pub struct Command<'a> {
@@ -81,6 +118,8 @@ pub struct Command<'a> {
     pub limits: Vec<(u32, u64)>,
     /// CPUs it may run on; empty to inherit.
     pub cpus: Vec<usize>,
+    /// An explicit NUMA memory policy, or none to inherit.
+    pub memory: Option<MemoryPolicy>,
     /// Niceness to take; `None` to inherit.
     pub niceness: Option<i32>,
     /// Directory of the cgroup it is born in.
@@ -106,9 +145,14 @@ pub struct Command<'a> {
     /// A program to run before this one, whose output changes its environment: lines
     /// `export NAME=value`, `unset NAME`, and `print text`, which goes to standard output.
     pub prolog: Option<&'a CStr>,
+    /// Another such program, run after it. The task starts only if it succeeds.
+    pub user_prolog: Option<&'a CStr>,
     /// Written to standard error before the program starts: the first part, the pid of the
     /// process, the second.
     pub announce: Option<[Vec<u8>; 2]>,
+    /// A descriptor that the program keeps open, under the number it has here. It must not be one
+    /// of the standard streams.
+    pub keep: Option<BorrowedFd<'a>>,
 }
 
 /// A process that was started.
@@ -137,6 +181,10 @@ pub enum Stage {
     Stderr,
     /// Starting the program.
     Exec,
+    /// Setting the task CPU affinity.
+    CpuBind,
+    /// Applying the task NUMA memory policy.
+    MemBind,
 }
 
 /// A report from a child.
@@ -160,13 +208,15 @@ const OPENED: u8 = 3;
 const FAILED: u8 = 4;
 const READABLE: u8 = 5;
 /// Every stage, to read one back from its number.
-const STAGES: [Stage; 6] = [
+const STAGES: [Stage; 8] = [
     Stage::Setup,
     Stage::Cgroup,
     Stage::Stdin,
     Stage::Stdout,
     Stage::Stderr,
     Stage::Exec,
+    Stage::CpuBind,
+    Stage::MemBind,
 ];
 /// Bytes of one report: kind, stage, two unused, error number.
 const RECORD: usize = 8;
@@ -196,10 +246,12 @@ struct Prepared {
     env: Vec<*const libc::c_char>,
     groups: Vec<Gid>,
     cpus: Vec<u64>,
+    memory: Option<(i32, Vec<usize>)>,
     /// Copies of descriptors that would be overwritten while the streams are moved into place.
     moved: [Option<OwnedFd>; 3],
     /// Where a prolog says what it wants of the environment.
     said: Option<prolog::Room>,
+    user_said: Option<prolog::Room>,
 }
 
 fn pointers(list: &[CString]) -> Vec<*const libc::c_char> {
@@ -232,16 +284,17 @@ fn prepare(cmd: &Command<'_>) -> io::Result<Prepared> {
         args: pointers(&cmd.args),
         env: {
             let mut env = pointers(&cmd.env);
-            if cmd.prolog.is_some() {
-                env.reserve_exact(prolog::ADDED);
-            }
+            let hooks = usize::from(cmd.prolog.is_some()) + usize::from(cmd.user_prolog.is_some());
+            env.reserve_exact(hooks * prolog::ADDED);
             env
         },
         said: cmd.prolog.map(|_| prolog::Room::new()),
+        user_said: cmd.user_prolog.map(|_| prolog::Room::new()),
         groups: user.map_or_else(Vec::new, |u| {
             u.groups.iter().map(|&g| Gid::from_raw(g)).collect()
         }),
         cpus: mask,
+        memory: cmd.memory.as_ref().map(MemoryPolicy::prepare).transpose()?,
         moved,
     })
 }

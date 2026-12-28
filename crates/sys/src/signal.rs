@@ -19,6 +19,7 @@ static ARRIVED: AtomicU64 = AtomicU64::new(0);
 static WAKE: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn note(signal: libc::c_int) {
+    let mut firewall = crate::AbortOnPanic::armed();
     ARRIVED.fetch_or(1 << (signal & 63), Ordering::SeqCst);
     let fd = WAKE.load(Ordering::SeqCst);
     let one = 1_u64;
@@ -31,6 +32,7 @@ extern "C" fn note(signal: libc::c_int) {
     unsafe { libc::write(fd, (&raw const one).cast(), size_of::<u64>()) };
     // SAFETY: the interrupted code must find its errno as it left it.
     unsafe { *errno = saved };
+    firewall.disarm();
 }
 
 /// From now on `signals` do not have their default effect: each one is recorded for [`take`],
@@ -44,6 +46,22 @@ pub fn watch(signals: &[i32], wake: BorrowedFd<'_>) -> io::Result<()> {
         action.sa_sigaction = note as extern "C" fn(libc::c_int) as usize;
         action.sa_flags = libc::SA_RESTART;
         // SAFETY: `action` is initialised and its handler is async-signal-safe.
+        let rc = unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// From now on `signals` have no effect on this process, and programs that it starts
+/// inherit that.
+pub fn ignore(signals: &[i32]) -> io::Result<()> {
+    for &signal in signals {
+        // SAFETY: an all-zero `sigaction` is valid: no flags and an empty mask.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = libc::SIG_IGN;
+        // SAFETY: `action` is initialised, and ignoring a signal runs no code of ours.
         let rc = unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
