@@ -12,6 +12,7 @@ use purr_core::scope::is_within;
 use purr_core::view::{ME, Query};
 
 // GUARDRAIL-ALLOW(DA-SECRET-DEBUG): owner=API-AUDIT reason=scoped_token is a bool flag, no secret bytes held
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (guest, operator, scoped_token, tenant_only)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Viewer {
     /// Cached frames are specific to the requester's protocol.
@@ -138,7 +139,18 @@ pub(crate) fn restrict(query: &mut Query, caller: &Caller, operator: bool) {
         Query::History(f) => &mut f.uids[..],
         Query::News(f) => &mut f.uids[..],
         Query::Scopes(f) => f.uid.as_mut_slice(),
-        _ => &mut [],
+        Query::Cluster
+        | Query::Config
+        | Query::Stats
+        | Query::Script(_)
+        | Query::Ping
+        | Query::Explain(_)
+        | Query::Accounts
+        | Query::Priorities
+        | Query::Report(_)
+        | Query::Accounting
+        | Query::Bundle(_)
+        | Query::ExportConfig => &mut [],
     };
     for asked in uids.iter_mut().filter(|asked| **asked == ME) {
         *asked = uid;

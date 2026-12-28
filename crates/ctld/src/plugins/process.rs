@@ -108,7 +108,9 @@ impl Process {
                 complaint: Vec::new(),
             }),
             Err(e) => {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort kill on watch failure cleanup
                 let _ = child.kill();
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reap after kill on watch failure cleanup
                 let _ = child.wait();
                 Err(e)
             }
@@ -233,6 +235,7 @@ impl Process {
         if let Some(stdin) = self.stdin.take()
             && self.waiting
         {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort stdin deregistration before drop closes it
             let _ = poller.remove(&stdin);
         }
         self.waiting = false;
@@ -240,6 +243,7 @@ impl Process {
 
     /// Stops watching its output, which it has closed.
     pub(super) fn forget_output(&self, poller: &Poller) {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort stdout deregistration after peer closed output
         let _ = poller.remove(&self.stdout);
     }
 
@@ -248,12 +252,16 @@ impl Process {
         if let Some(stdin) = self.stdin.take()
             && self.waiting
         {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort stdin deregistration during unwatch teardown
             let _ = poller.remove(&stdin);
         }
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort stdout deregistration during unwatch teardown
         let _ = poller.remove(&self.stdout);
         if let Some(stderr) = &self.stderr {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort stderr deregistration during unwatch teardown
             let _ = poller.remove(stderr);
         }
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort pidfd deregistration during unwatch teardown
         let _ = poller.remove(&self.pidfd);
     }
 
@@ -261,6 +269,7 @@ impl Process {
     pub(super) fn kill(&self) {
         // Fails only if the whole group is gone, which is what is wanted.
         let pid = Pid::from_child(&self.child);
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=SIGKILL process group fails only if group already exited
         let _ = rustix::process::kill_process_group(pid, Signal::KILL);
     }
 

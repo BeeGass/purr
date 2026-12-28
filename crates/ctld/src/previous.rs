@@ -47,7 +47,55 @@ pub(crate) fn allowed(version: u32, message: &ClientMsg) -> bool {
                 Request::Cancel { .. } | Request::Hold { .. } | Request::Release(_),
             ) => true,
             ClientMsg::Query(Query::Accounting) => version >= 2,
-            _ => false,
+            ClientMsg::Query(
+                Query::Stats
+                | Query::Explain(_)
+                | Query::News(_)
+                | Query::Scopes(_)
+                | Query::Accounts
+                | Query::Priorities
+                | Query::Report(_)
+                | Query::Bundle(_)
+                | Query::ExportConfig,
+            )
+            | ClientMsg::Request(
+                Request::Submit(_)
+                | Request::TestSubmit(_)
+                | Request::Requeue { .. }
+                | Request::Suspend { .. }
+                | Request::Update { .. }
+                | Request::UpdateNode { .. }
+                | Request::UpdatePartition { .. }
+                | Request::Watch(_)
+                | Request::Reattach(_)
+                | Request::Relinquish { .. }
+                | Request::OpenScope { .. }
+                | Request::EndScope(_)
+                | Request::ResumeScope(_)
+                | Request::Reserve(_)
+                | Request::Unreserve(_)
+                | Request::Account { .. }
+                | Request::Undo(_)
+                | Request::Work { .. }
+                | Request::Group(_)
+                | Request::Service(..)
+                | Request::Sweep { .. }
+                | Request::Federation(_)
+                | Request::Top(_)
+                | Request::Reboot(..),
+            )
+            | ClientMsg::Reconfigure
+            | ClientMsg::Shutdown
+            | ClientMsg::Enter { .. }
+            | ClientMsg::ResetStats
+            | ClientMsg::Token { .. }
+            | ClientMsg::MintToken { .. }
+            | ClientMsg::Group(_)
+            | ClientMsg::DetailedSubmit { .. }
+            | ClientMsg::Publish(..)
+            | ClientMsg::Fetch(..)
+            | ClientMsg::DetailedControl(_)
+            | ClientMsg::SiteDirectory { .. } => false,
         }
 }
 
@@ -60,7 +108,35 @@ fn reason_fits(version: u32, reason: Reason) -> bool {
         | Reason::QosUsageThreshold
         | Reason::InvalidAccount
         | Reason::InvalidQos => version >= 2,
-        _ => true,
+        Reason::None
+        | Reason::Priority
+        | Reason::Resources
+        | Reason::Dependency
+        | Reason::DependencyNeverSatisfied
+        | Reason::BeginTime
+        | Reason::JobHeldUser
+        | Reason::JobHeldAdmin
+        | Reason::PartitionDown
+        | Reason::PartitionInactive
+        | Reason::PartitionTimeLimit
+        | Reason::PartitionNodeLimit
+        | Reason::ReqNodeNotAvail
+        | Reason::JobArrayTaskLimit
+        | Reason::JobLaunchFailure
+        | Reason::JobRequeuedHeld
+        | Reason::NonZeroExitCode
+        | Reason::RaisedSignal
+        | Reason::TimeLimit
+        | Reason::OutOfMemory
+        | Reason::NodeDown
+        | Reason::ClientGone
+        | Reason::MaxMemPerLimit
+        | Reason::InactiveLimit
+        | Reason::ScopeStopped
+        | Reason::ScopeEnded
+        | Reason::Reservation
+        | Reason::ReservationDeleted
+        | Reason::NodesReserved => true,
     }
 }
 
@@ -83,7 +159,7 @@ fn error_fits(version: u32, error: &ApiError) -> bool {
     let last = match version {
         1 => ErrorCode::ReservationBusy,
         2 => ErrorCode::AccountingPolicy,
-        _ => ErrorCode::InvalidDeadline,
+        _ => ErrorCode::InvalidDeadline, // exhaustive-ok: primitive u32 protocol version match (guarded to < 4)
     };
     // ErrorCode is an append-only enum of unit variants.
     (error.code as usize) <= last as usize

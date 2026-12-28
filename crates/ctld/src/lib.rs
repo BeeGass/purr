@@ -79,6 +79,7 @@ impl std::fmt::Debug for Settings {
 }
 
 /// Where the controller lives and what it reaches other hosts with.
+// EXHAUSTIVE-CLOSED-DOMAIN: workspace-internal config struct constructed via struct literals
 #[derive(Debug)]
 pub struct Options {
     /// Directory of the controller's socket.
@@ -106,6 +107,7 @@ pub struct Options {
 /// # Errors
 /// If the controller cannot start: the configuration cannot be read, the store cannot be
 /// opened, or the socket cannot be created.
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves daemon entrypoint Result<_, String> contract
 pub fn run(
     load: impl FnMut() -> Result<Settings, String> + 'static,
     options: Options,

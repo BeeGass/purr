@@ -75,7 +75,9 @@ fn a_blocked_writer_fences_the_winner_and_all_readers_without_delaying_recovery(
         None,
         move || {
             if gate.swap(false, Ordering::AcqRel) {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort test barrier signal; peer may have dropped
                 let _ = blocked.send(());
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort test barrier wait; test assertions verify outcome
                 let _ = unblocked.recv_timeout(Duration::from_secs(5));
             }
         },

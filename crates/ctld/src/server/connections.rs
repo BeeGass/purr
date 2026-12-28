@@ -72,6 +72,7 @@ impl Is {
     }
 }
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (held, closing, trusted, more, ended, confined, visiting, spoke)
 pub(crate) struct Peer {
     pub(crate) protocol: u32,
     pub(crate) end: Endpoint,
@@ -120,7 +121,11 @@ fn seat_of(end: &Endpoint, own: u32) -> (u32, bool) {
 fn cost(message: &Incoming, length: usize) -> usize {
     let extra = match message {
         Incoming::Client(m) if matches!(**m, ClientMsg::Query(Query::News(_))) => FOLLOWING,
-        _ => 0,
+        Incoming::Hello(_)
+        | Incoming::Client(_)
+        | Incoming::Node(_)
+        | Incoming::Report(_)
+        | Incoming::Name(_) => 0,
     };
     extra + 1 + (length >> 16)
 }
@@ -145,6 +150,7 @@ impl Server {
                     // away until something is closed or a while has passed.
                     self.log
                         .line(format_args!("cannot accept a connection: {e}"));
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort listener pause on accept error (re-added after 1s)
                     let _ = self.poller.remove(&self.listener);
                     self.paused = Some(Instant::now() + Duration::from_secs(1));
                     return;
@@ -320,7 +326,7 @@ impl Server {
                             Ok(Some(protocol)) if protocol != PROTOCOL => {
                                 return self.wrong_version(id);
                             }
-                            _ => Err(e),
+                            _ => Err(e), // exhaustive-ok: Result<Option<u32>, _> guard fallback
                         },
                     },
                     Is::Client(..) if peer.protocol != PROTOCOL => {
@@ -506,6 +512,7 @@ impl Server {
             Ok(true) if peer.closing => self.drop_peer(id, None),
             Ok(true) => {
                 if peer.blocked.take().is_some() {
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort epoll write-interest clear after flush drained
                     let _ = self.poller.set_write(&peer.end, id, false);
                     self.blocked.remove(&id);
                     // There may be more to tell it.
@@ -514,6 +521,7 @@ impl Server {
             }
             Ok(false) => {
                 if peer.blocked.is_none() {
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort epoll write-interest set; stalled timer bounds recovery
                     let _ = self.poller.set_write(&peer.end, id, true);
                     self.blocked.insert(id);
                 }
@@ -531,6 +539,7 @@ impl Server {
     /// Takes a connection out of the loop.
     pub(super) fn forget_peer(&mut self, id: u64) -> Option<Peer> {
         let peer = self.peers.remove(&id)?;
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort fd deregistration before Peer drop closes it
         let _ = self.poller.remove(&peer.end);
         if peer.held {
             self.readers.disconnected(id);
@@ -564,7 +573,7 @@ impl Server {
             Is::Client(..) | Is::Refused(..) | Is::Holder(_) => {
                 self.inbox.push(Input::Closed(ConnId(id)));
             }
-            _ => {}
+            Is::New | Is::Foreign | Is::Arriving | Is::Step(_) | Is::Outdated | Is::TurnedAway => {}
         }
         if let Some(why) = why {
             self.log
@@ -582,6 +591,7 @@ impl Server {
         self.plugins.expire(&self.poller);
         if self.paused.is_some_and(|until| until <= Instant::now()) {
             self.paused = None;
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort listener re-registration after pause window
             let _ = self.poller.add(&self.listener, LISTENER, false);
         }
         while let Some(&(since, id)) = self.fresh.front() {

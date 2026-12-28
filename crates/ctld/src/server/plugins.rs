@@ -392,6 +392,7 @@ impl Server {
             if !self.peers.contains_key(&conn) {
                 return;
             }
+            // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=group.checked bounded by Group::MAX (32) checked on admission
             let mut specs = Vec::with_capacity(group.checked.len());
             for checked in group.checked {
                 match self.keep_submission(&caller, checked, false, true) {

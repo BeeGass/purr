@@ -67,13 +67,13 @@ fn describe(
             JobChange::Reservation(_) | JobChange::Licenses(_) | JobChange::Switches(_) => 16,
             JobChange::Begin(_) | JobChange::Deadline(_) | JobChange::Dependency(_) => 32,
             JobChange::Requeue(_) | JobChange::Throttle(_) => 64,
-            _ => 128,
+            JobChange::Name(_) | JobChange::Comment(_) | JobChange::Outcome(_) => 128,
         };
     }
     let part = match partition.as_slice() {
         [] => 0,
         [name] => core.state().part(name).map_or(-1, |p| i64::from(p.0) + 1),
-        _ => -2,
+        _ => -2, // exhaustive-ok: slice length match (2+ partitions)
     };
     let alloc = job.and_then(|j| j.alloc.as_ref());
     let used = job

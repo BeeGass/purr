@@ -116,6 +116,7 @@ impl Server {
         let (tx, rx) = mpsc::sync_channel(1);
         self.mailer = Worker::Running(claim, rx);
         let Some(program) = self.core.config().params.mail_program.clone() else {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort send; receiver may already be dropped on shutdown
             let _ = tx.send(Outcome::Failed);
             self.wake.wake();
             return;
@@ -132,6 +133,7 @@ impl Server {
                 } else {
                     Outcome::Failed
                 };
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort outcome send; receiver may already be dropped on shutdown
                 let _ = tx.send(result);
                 wake.wake();
             });
@@ -214,7 +216,9 @@ fn invoke(
             }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             _ => {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=SIGKILL process group fails only if group already exited on timeout
                 let _ = rustix::process::kill_process_group(Pid::from_child(&child), Signal::KILL);
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reap after SIGKILL on mail timeout
                 let _ = child.wait();
                 return Ok(Outcome::Unknown);
             }

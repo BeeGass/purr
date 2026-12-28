@@ -53,7 +53,15 @@ impl Server {
         let peer = self.forget_peer(id)?;
         match peer.role {
             Is::Step(cred) => Some((cred, peer.end)),
-            _ => None,
+            Is::New
+            | Is::Client(_)
+            | Is::Foreign
+            | Is::Arriving
+            | Is::Node(_)
+            | Is::Holder(_)
+            | Is::Outdated
+            | Is::TurnedAway
+            | Is::Refused(_) => None,
         }
     }
 
@@ -92,7 +100,22 @@ impl Server {
                 return self.hooks.relimit(run, limit);
             }
             CtlMsg::End { run, cause } if self.defer_cancel(node, run, cause) => return,
-            _ => {}
+            CtlMsg::Welcome { .. }
+            | CtlMsg::Refused(_)
+            | CtlMsg::Launch(_)
+            | CtlMsg::End { .. }
+            | CtlMsg::Signal { .. }
+            | CtlMsg::Limit { .. }
+            | CtlMsg::Freeze { .. }
+            | CtlMsg::Confirm(_)
+            | CtlMsg::Probe(_)
+            | CtlMsg::AbortProbe(_)
+            | CtlMsg::Seed(..)
+            | CtlMsg::Invite { .. }
+            | CtlMsg::ArmCancel(..)
+            | CtlMsg::SpreadCancel(..)
+            | CtlMsg::Reboot(_)
+            | CtlMsg::CheckMemory(_) => {}
         }
         self.send_node(node, &message);
     }
@@ -197,7 +220,7 @@ impl Server {
     fn job_files(&self, info: &RunInfo, rank: u32) -> io::Result<(Option<Vec<u8>>, Vec<u8>)> {
         let script = match info.spec.script {
             Some(id) if rank == 0 && info.spec.kind == JobKind::Batch => Some(self.store.blob(id)?),
-            _ => None,
+            _ => None, // exhaustive-ok: Option<BlobId> match with guard
         };
         Ok((script, self.store.blob(info.spec.env)?))
     }

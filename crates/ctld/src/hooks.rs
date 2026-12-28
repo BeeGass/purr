@@ -248,6 +248,7 @@ impl Hooks {
     pub(crate) fn exited(&mut self, token: u64, poller: &Poller) -> Option<Finished> {
         let status = self.running.get_mut(&token)?.child.try_wait().transpose()?;
         let mut running = self.running.remove(&token)?;
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort pidfd deregistration before drop closes it
         let _ = poller.remove(&running.pidfd);
         let failure = match status {
             Ok(status) if status.success() => {
@@ -298,6 +299,7 @@ impl Drop for Hooks {
     fn drop(&mut self) {
         for (_, mut running) in self.running.drain() {
             kill_group(&running.child);
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort child reap during Hooks drop after SIGKILL
             let _ = running.child.wait();
         }
     }
@@ -305,6 +307,7 @@ impl Drop for Hooks {
 
 fn kill_group(child: &Child) {
     // Fails only if the whole group is gone, which is what is wanted.
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=SIGKILL process group fails only if group already exited
     let _ = rustix::process::kill_process_group(Pid::from_child(child), Signal::KILL);
 }
 

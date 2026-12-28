@@ -92,6 +92,7 @@ pub(super) fn resolve(
         ("LOGNAME", &target.name),
         ("SHELL", &target.shell),
     ];
+    // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=env.len() checked <= super::MAX_FILE (4 MiB) above
     let mut rebuilt = Vec::with_capacity(env.len());
     for pair in env.split_inclusive(|&c| c == 0) {
         let key = pair.split(|&c| c == b'=').next().unwrap_or_default();

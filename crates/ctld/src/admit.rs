@@ -136,7 +136,12 @@ fn dependency(dependency: &mut Dependency, tasks: usize) -> Check {
         };
         let conditions = match term {
             DepTerm::AfterIf(_, conditions) => outcome::written(conditions),
-            _ => String::new(),
+            DepTerm::After(_, _)
+            | DepTerm::AfterAny(_)
+            | DepTerm::AfterOk(_)
+            | DepTerm::AfterNotOk(_)
+            | DepTerm::AfterCorr(_)
+            | DepTerm::Singleton => String::new(),
         };
         (kind, job, task, delay, conditions)
     });
@@ -311,7 +316,20 @@ pub(crate) fn request(request: &mut Request, st: &State) -> Result<usize, String
                 JobChange::Reservation(name) => reservation_name(name.as_deref()),
                 JobChange::Dependency(Some(d)) => dependency(d, tasks),
                 JobChange::Outcome(entries) => outcomes(entries),
-                _ => Ok(()),
+                JobChange::Limit(_)
+                | JobChange::Priority(_)
+                | JobChange::Nice(_)
+                | JobChange::Comment(None)
+                | JobChange::Begin(_)
+                | JobChange::Dependency(None)
+                | JobChange::Requeue(_)
+                | JobChange::Throttle(_)
+                | JobChange::Account { .. }
+                | JobChange::Qos(_)
+                | JobChange::Licenses(_)
+                | JobChange::Switches(_)
+                | JobChange::Deadline(_)
+                | JobChange::Specialization(_) => Ok(()),
             })?;
             Ok(cost)
         }

@@ -307,7 +307,14 @@ impl Server {
                 let why = (**why).clone();
                 return self.turn_away(id, &message, why, answers);
             }
-            _ => {
+            Is::New
+            | Is::Foreign
+            | Is::Arriving
+            | Is::Node(_)
+            | Is::Step(_)
+            | Is::Holder(_)
+            | Is::Outdated
+            | Is::TurnedAway => {
                 let why = "this controller serves only its own user";
                 let why = ApiError::new(ErrorCode::WrongUser, why);
                 return self.turn_away(id, &message, why, answers);
@@ -529,7 +536,18 @@ impl Server {
             ClientMsg::Reconfigure | ClientMsg::Shutdown | ClientMsg::ResetStats => {
                 ServerMsg::Done(Err(why.to_string()))
             }
-            _ => ServerMsg::Reply(Reply::Refused(why)),
+            ClientMsg::Submit { .. }
+            | ClientMsg::Request(_)
+            | ClientMsg::Query(_)
+            | ClientMsg::Enter { .. }
+            | ClientMsg::Token { .. }
+            | ClientMsg::MintToken { .. }
+            | ClientMsg::Group(_)
+            | ClientMsg::DetailedSubmit { .. }
+            | ClientMsg::Publish(..)
+            | ClientMsg::Fetch(..)
+            | ClientMsg::DetailedControl(_)
+            | ClientMsg::SiteDirectory { .. } => ServerMsg::Reply(Reply::Refused(why)),
         };
         self.owe(id, &answer, answers);
     }
@@ -846,7 +864,20 @@ impl Server {
             match &mut query {
                 Query::News(f) => sight::only(&mut f.uids, viewer.uid),
                 Query::History(f) => sight::only(&mut f.uids, viewer.uid),
-                _ => {}
+                Query::Jobs(_)
+                | Query::Cluster
+                | Query::Config
+                | Query::Stats
+                | Query::Script(_)
+                | Query::Ping
+                | Query::Explain(_)
+                | Query::Scopes(_)
+                | Query::Accounts
+                | Query::Priorities
+                | Query::Report(_)
+                | Query::Accounting
+                | Query::Bundle(_)
+                | Query::ExportConfig => {}
             }
         }
         // Reuse only an already encoded, byte-identical local projection.

@@ -291,6 +291,7 @@ impl Drop for Readers {
         self.done.take();
         drop(outstanding);
         for thread in self.threads.drain(..) {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reader thread join during Readers drop
             let _ = thread.join();
         }
     }
@@ -412,6 +413,7 @@ fn answer(work: Work) -> Answered {
         && frame.len() <= 1 << 20
         && snapshot.listed.get().is_none()
     {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=OnceLock::set race is benign; first reader thread wins cached frame
         let _ = snapshot.listed.set((viewer, filter, frame.clone()));
     }
     Answered {
