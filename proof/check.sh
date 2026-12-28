@@ -20,5 +20,12 @@ lake env lean AuditRunner.lean
 
 echo "== compare with the Rust scheduler"
 cd ..
-PURR_CONFORM="$PWD/proof/.lake/build/bin/conform" \
-    cargo test -p purr-core --test lean_conformance --test scheduler_counterexamples
+export PURR_CONFORM="$PWD/proof/.lake/build/bin/conform"
+test -x "$PURR_CONFORM"
+cargo test --locked -p purr-core --test lean_conformance --test scheduler_counterexamples
+echo "== compare structured command results"
+cargo test --locked -p purr-cli --lib agent::structured
+echo "== compare controller reader and durability barriers"
+cargo test --locked -p purr-ctld --lib server::flow
+echo "== compare Linux cgroup connection programs"
+cargo test --locked -p purr-sys --lib bpf::tests

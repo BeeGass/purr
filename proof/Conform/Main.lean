@@ -1,4 +1,51 @@
 import PurrProofs.Sched
+import PurrProofs.Lending
+import PurrProofs.Checkpoint
+import PurrProofs.Preemption
+import PurrProofs.Journal
+import PurrProofs.ReadBarrier
+import PurrProofs.Timeline
+import PurrProofs.Budget
+import PurrProofs.Credits
+import PurrProofs.Pairing
+import PurrProofs.UnifiedConfig
+import PurrProofs.StructuredResult
+import PurrProofs.Federation
+import PurrProofs.SiteSummary
+import PurrProofs.Provenance
+import PurrProofs.UsageAccounting
+import PurrProofs.Sizing
+import PurrProofs.RankShell
+import PurrProofs.BatchNodes
+import PurrProofs.Accrual
+import PurrProofs.DeviceAffinity
+import PurrProofs.Selectors
+import PurrProofs.Reorder
+import PurrProofs.Flexible
+import PurrProofs.Undo
+import PurrProofs.Soak
+import PurrProofs.Equipment
+import PurrProofs.Reboot
+import PurrProofs.Tenant
+import PurrProofs.Phases
+import PurrProofs.Policy
+import PurrProofs.GpuMode
+import PurrProofs.Sockets
+import PurrProofs.Specialization
+import PurrProofs.Uniform
+import PurrProofs.Heterogeneous
+import PurrProofs.Membership
+import PurrProofs.Relocation
+import PurrProofs.Fanout
+import PurrProofs.CancelRelay
+import PurrProofs.Pressure
+import PurrProofs.Receipts
+import PurrProofs.Domains
+import PurrProofs.Balance
+import PurrProofs.Stragglers
+import PurrProofs.SweepLease
+import PurrProofs.WarmPool
+import PurrProofs.GpuScrub
 
 /-!
 # The model as a program
@@ -28,6 +75,15 @@ def nat : Parse Nat := do
   | none => throw s!"not a number: {t}"
 
 def flag : Parse Bool := do pure ((← nat) != 0)
+
+def signedMs : Parse Int := do
+  let text ← tok
+  match text.toInt? with
+  | some value => pure value
+  | none => throw "invalid millisecond interval"
+
+def rankSlot : Parse RankShell.Slot := do
+  pure ⟨← nat, ← nat, ← nat, ← nat, ← nat, ← nat, ← nat, ← nat⟩
 
 def opt {α : Type} (p : Parse α) : Parse (Option α) := do
   match ← get with
@@ -207,6 +263,295 @@ def rebuild (ses : Session) (usable : List Bool) (now : Nat) : Sched :=
 
 def command (ses : Session) : Parse (Session × String) := do
   match ← tok with
+  | "read-window" =>
+    let action := ReadBarrier.next (← nat) (← nat) (← nat) (← nat)
+    pure (ses, match action with
+      | .wait => "wait"
+      | .wake => "wake"
+      | .take => "take")
+  | "read-ready" =>
+    let ok := ReadBarrier.ready (← nat) (← nat)
+    pure (ses, if ok then "1" else "0")
+  | "site-age" =>
+    let age := SiteSummary.age (← nat) (← nat) (← nat)
+    pure (ses, age.elim "-" toString)
+  | "result" =>
+    let ok ← flag
+    let direct ← opt nat
+    let ended ← opt nat
+    let rpc ← opt nat
+    let code := StructuredResult.selected ok direct ended rpc
+    let linked := StructuredResult.linked ok direct ended rpc
+    pure (ses, code.elim "-" toString ++ if linked then " 1" else " 0")
+  | "group" =>
+    let ok := Heterogeneous.complete (← nat) (← nat) (← many nat)
+    pure (ses, if ok then "yes" else "no")
+  | "member" =>
+    let ok := Membership.permits (← flag) (← nat) (← nat) (← nat) (← nat)
+      (← many nat) (← many nat)
+    pure (ses, if ok then "yes" else "no")
+  | "relocate" =>
+    let ok := Relocation.eligible (← nat) (← nat) (← nat) (← nat)
+    pure (ses, if ok then "yes" else "no")
+  | "cancel-relay" =>
+    let issued : CancelRelay.Run := ⟨← nat, ← nat⟩
+    let rank ← nat
+    let slot := if ← flag then some (issued, rank) else none
+    let offered : CancelRelay.Run := ⟨← nat, ← nat⟩
+    let ok := CancelRelay.accept slot offered (← flag) (← flag) (← flag)
+    pure (ses, if ok then "yes" else "no")
+  | "reorder-slot" =>
+    let id ← nat
+    let prior ← nat
+    let score ← nat
+    let previous ← opt (do pure (← nat, ← nat))
+    pure (ses, (Reorder.ceiling id prior score previous).elim "-" toString)
+  | "reorder-nice" =>
+    let result := Reorder.adjust (← signedMs) (← signedMs) (← signedMs) (← signedMs)
+    pure (ses, result.elim "-" fun p => s!"{p.1} {p.2}")
+  | "relay" =>
+    let parent := Fanout.parent (← nat) (← nat)
+    let ok := Fanout.verified (← nat) (← many flag)
+    pure (ses, parent.elim "-" toString ++ (if ok then " yes" else " no"))
+  | "pressure" =>
+    let load := Pressure.load (← nat) (← nat) (← nat)
+    let result := Pressure.score (← flag) load (← nat) (← nat) (← nat) (← nat)
+    pure (ses, s!"{load} {result}")
+  | "rows" =>
+    pure (ses, toString (Receipts.rows (← many flag)))
+  | "domains" =>
+    pure (ses, toString (Domains.width (← nat) (← nat)))
+  | "idle" =>
+    let observation := Stragglers.idle (← signedMs) (← signedMs) (← nat) (← flag)
+    pure (ses, observation.elim "-" toString)
+  | "slow" =>
+    let warn := Stragglers.slow (← flag) (← nat) (← nat)
+    let (atMs,count) := Stragglers.tick (← nat) (← nat) (← nat)
+    pure (ses, s!"{warn} {atMs} {count}")
+  | "balance" =>
+    let n ← nat
+    let t ← nat
+    let rates ← vec
+    let cs := Balance.caps rates t
+    let prev := Balance.caps rates (t - 1)
+    if (∀ c ∈ cs, 0 < c) ∧ cs.length ≤ n ∧ n ≤ cs.sum ∧
+        ¬ ((∀ c ∈ prev, 0 < c) ∧ prev.length ≤ n ∧ n ≤ prev.sum) then
+      pure (ses, String.intercalate " " ((Balance.allocate cs n).map toString))
+    else pure (ses, "invalid")
+  | "frame" =>
+    let next := Receipts.next (← nat) (← nat) (← nat)
+    pure (ses, next.elim "-" toString)
+  | "credits" =>
+    let rate ← nat
+    let hold ← nat
+    let ms ← nat
+    let due := Credits.debit rate hold ms
+    let free := Credits.available (← nat) (← nat) hold
+    pure (ses, s!"{due} {free}")
+  | "sweep" =>
+    let ticket : Parse SweepLease.Ticket := do pure ⟨← nat, ← nat, ← nat, ← nat⟩
+    let ok := SweepLease.fresh (← ticket) (← ticket) (← nat) (← nat)
+    pure (ses, if ok then "yes" else "no")
+  | "soak-quorum" =>
+    let result := Soak.unanimous (← nat) (← many nat)
+    pure (ses, if result then "yes" else "no")
+  | "gpu_scrub" =>
+    let ok := GpuScrub.cleared (← nat) (← nat) (← nat) (← nat) (← nat)
+    pure (ses, if ok then "yes" else "no")
+  | "warm" =>
+    let stamp : Parse WarmPool.Fence := do
+      let who : WarmPool.Owner := ⟨← nat, ← tok, ← tok⟩
+      pure ⟨who, ← nat, ← nat, ← nat, ← nat⟩
+    let ok := WarmPool.permits (← stamp) (← stamp) (← flag)
+    pure (ses, if ok then "yes" else "no")
+  | "pairing" =>
+    let demand ← many nat
+    let live ← many nat
+    pure (ses, toString (Pairing.score demand live))
+  | "phases" =>
+    let cap ← nat
+    let before ← nat
+    let offered ← nat
+    let top ← nat
+    let ms ← nat
+    let us ← nat
+    pure (ses, s!"{Phases.kept cap before offered} {Phases.dropped cap before offered} " ++
+      s!"{Phases.startNs top ms} {Phases.endNs top ms us}")
+  | "policy-node" =>
+    let node ← nat
+    let profile ← nat
+    let mask ← opt (many (do pure (← nat, ← nat)))
+    pure (ses, toString (Policy.eligible mask node profile))
+  | "timeline-release" =>
+    let (atTime, timedOut) := Timeline.release (← nat) (← nat) (← opt nat) (← nat)
+    pure (ses, s!"{atTime} {timedOut}")
+  | "spec-order" =>
+    let result := Specialization.coreAt (← nat) (← nat) (← flag) (← nat)
+    pure (ses, (result.map toString).getD "-")
+  | "spec-counts" =>
+    let result := Specialization.counts (← nat) (← nat) (← nat) (← nat) (← flag)
+    pure (ses, match result with
+      | some (available, charge) => s!"{available} {charge}"
+      | none => "-")
+  | "socket-capacity" =>
+    let free ← nat
+    let threads ← nat
+    let width ← nat
+    let maximum ← nat
+    let tasks ← nat
+    let need := (Sockets.needed tasks threads width maximum).map toString
+    pure (ses, s!"{Sockets.capacity free threads width maximum} {need.getD "-"}")
+  | "gpu-consent" =>
+    let result := GpuMode.permits (← nat) (← nat) (← nat) (← nat) (← nat)
+    pure (ses, toString result)
+  | "gpu-pressure" =>
+    let result := GpuMode.admits (← nat) (← nat) (← nat) (← nat) (← nat) (← nat) (← nat)
+    pure (ses, toString result)
+  | "policy" =>
+    let fits := Policy.fits (← nat) (← nat) (← nat) (← nat) (← nat)
+    let sign ← nat
+    let raw := Int.ofNat (← nat)
+    let word := if sign = 1 then -raw else raw
+    let reply := match Policy.decision word with
+      | some true => "accept"
+      | some false => "refuse"
+      | none => "invalid"
+    pure (ses, s!"{fits} {reply}")
+  | "uniform" =>
+    let result := Uniform.needed (← nat) (← nat) (← nat)
+    pure (ses, toString result)
+  | "undo-window" =>
+    let result := Undo.inWindow (← nat) (← nat) (← opt nat) (← nat)
+    pure (ses, if result then "yes" else "no")
+  | "memory-attachment" =>
+    let result := (Equipment.attach (← nat) (← nat) (← nat)).map toString
+    pure (ses, result.getD "-")
+  | "equipment-window" =>
+    let result := Equipment.active (← nat) (← nat) (← nat)
+    pure (ses, if result then "yes" else "no")
+  | "equipment-cap" =>
+    let result := Equipment.cap (← nat) (← nat) (← nat)
+    pure (ses, toString result)
+  | "reboot-changed" =>
+    let result := Reboot.changed (← nat) (← nat) (← signedMs) (← signedMs)
+    pure (ses, if result then "yes" else "no")
+  | "reboot-ticket" =>
+    let result := Reboot.advance (← nat) (← nat)
+    pure (ses, if result.2 then "yes" else "no")
+  | "reboot-blocks" =>
+    let result := Reboot.blocks (← flag) (← flag) (← flag)
+    pure (ses, if result then "yes" else "no")
+  | "tenant-connect" =>
+    let result := Tenant.connects (← nat) [← nat, ← nat] (← nat) (← nat) (← nat) (← nat) (← nat)
+    pure (ses, if result then "1" else "0")
+  | "tenant-slot" =>
+    let result := (Tenant.networkSlot (← nat) (← nat) (← nat)).map toString
+    pure (ses, result.getD "-")
+  | "tenant-ttl" =>
+    let result := (Tenant.ttl (← nat) (← nat)).map toString
+    pure (ses, result.getD "-")
+  | "tenant-live" =>
+    let result := Tenant.live (← nat) (← nat) (← nat) (← nat) (← flag)
+    pure (ses, if result then "yes" else "no")
+  | "tenant-view" =>
+    let result := Tenant.visible (← flag) (← flag) (← nat) (← nat)
+    pure (ses, if result then "yes" else "no")
+  | "eligible-since" =>
+    pure (ses, toString (Accrual.eligibleSince (← signedMs) (← signedMs) (← signedMs)))
+  | "grant" =>
+    let result := Flexible.grant (← nat) (← nat) (← nat)
+    pure (ses, result.elim "-" toString)
+  | "budget" =>
+    let result := Budget.charge (← nat) (← nat) (← nat)
+    pure (ses, result.elim "-" toString)
+  | "capacity" =>
+    let result := UnifiedConfig.capacity (← nat) (← nat) (← nat) (← opt nat) (← nat) (← nat)
+    pure (ses, result.elim "-" toString)
+  | "federation" =>
+    let result := Federation.deliver (← nat) (← nat) (← nat) (← nat) (← flag) (← opt nat)
+    match result with
+    | .refuse => pure (ses, "refuse")
+    | .admit => pure (ses, "admit")
+    | .known id => pure (ses, s!"known {id}")
+  | "bundle-fits" =>
+    let result := Provenance.fits (← nat) (← nat) (← nat)
+    pure (ses, if result then "yes" else "no")
+  | "bundle-decode" =>
+    let result := Provenance.mayDecode (← flag) (← flag) (← opt flag)
+    pure (ses, if result then "yes" else "no")
+  | "energy" =>
+    let result := UsageAccounting.interval (← nat) (← nat) (← nat)
+    pure (ses, result.elim "-" toString)
+  | "rank_shell" =>
+    let ok := RankShell.accepts (← rankSlot) (← rankSlot) (← flag) (← flag)
+    pure (ses, if ok then "yes" else "no")
+  | "rank_debug" =>
+    let ok := RankShell.debugPolicy (← flag) (← nat) (← flag) (← flag) (← flag)
+    pure (ses, if ok then "yes" else "no")
+  | "pci_path" =>
+    let result := DeviceAffinity.distance (← nat) (← nat) (← nat) (← flag)
+    pure (ses, result.elim "-" toString)
+  | "hca_choice" =>
+    let result := DeviceAffinity.choose (← nat) (← nat) (← flag) (← flag)
+    pure (ses, result.elim "-" toString)
+  | "sample_peak" =>
+    let (anon, file) := UsageAccounting.peak (← nat) (← nat) (← nat) (← nat)
+    pure (ses, s!"{anon} {file}")
+  | "sizing" =>
+    let result := Sizing.reduction (← nat) (← nat) (← nat) (← nat) (← flag)
+    pure (ses, result.elim "-" toString)
+  | "processor-floor" =>
+    let tasks ← nat
+    let devices ← nat
+    let minimum ← nat
+    let threads ← nat
+    pure (ses, if threads = 0 then "-" else toString (BatchNodes.coresFor tasks devices minimum threads))
+  | "node-minimum" =>
+    let req : BatchNodes.Limits := ⟨← nat, ← nat, ← nat, ← nat⟩
+    let cap : BatchNodes.Limits := ⟨← nat, ← nat, ← nat, ← nat⟩
+    pure (ses, if BatchNodes.fits req cap then "yes" else "no")
+  | "selectors" =>
+    let names ← many tok
+    let patterns ← many tok
+    let answer := Selectors.resolve names patterns
+    pure (ses, answer.elim "-" (String.intercalate " "))
+  | "age-clock" =>
+    let old : Accrual.Clock := ⟨← nat, ← opt nat, ← opt nat⟩
+    let now ← nat
+    let eligible ← flag
+    let groups ← many (do pure (← nat, ← opt nat))
+    let room := Accrual.room groups
+    let new := Accrual.update old now eligible room
+    let since := new.since.elim "-" toString
+    let waiting := new.waiting.elim "-" toString
+    let yes := if room then "yes" else "no"
+    pure (ses, s!"{yes} {new.banked} {since} {waiting} {Accrual.earned new (now+1000)}")
+  | "cursor" =>
+    let oldest ← nat
+    let latest ← nat
+    let seen ← nat
+    pure (ses, toString (Journal.resume oldest latest seen))
+  | "preempt" =>
+    let width ← nat
+    if width > 7 then throw "exhaustive search supports at most seven jobs"
+    let table ← many flag
+    if table.length != 2 ^ width then throw "incomplete feasibility table"
+    let result := Preemption.plan width fun m => table[m]?.getD false
+    pure (ses, toString (result.getD 0))
+  | "yield" =>
+    let decision := Checkpoint.decideYield (← nat) (← opt nat) (← flag) (← flag)
+    let answer := match decision with
+      | .stop => "stop"
+      | .hold => "hold"
+      | .resume => "resume"
+    pure (ses, answer)
+  | "gpu-offer" =>
+    let total ← nat
+    let parts ← nat
+    let free ← nat
+    let count ← nat
+    let allowed := Lending.cost total parts count
+    pure (ses, s!"{Lending.offer total parts free} {allowed}")
   | "new" =>
     let selectCore ← flag
     let selectMemory ← flag
