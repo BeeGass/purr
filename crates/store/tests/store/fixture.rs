@@ -279,6 +279,7 @@ fn reservation(name: &str) -> Reservation {
         gids: vec![100],
         maintenance: true,
         licenses: Vec::new(),
+        ..Reservation::default()
     }
 }
 
@@ -438,6 +439,8 @@ fn full_record() -> Job {
         work: None,
         trace: None,
         accrual: None,
+        suspend_cause: None,
+        resumed_at: None,
         spec: Arc::new(everything(BlobId([9; 16]))),
         uncut: Some(Span(18)),
         tail: Some(Arc::new(tail())),
@@ -544,6 +547,7 @@ fn write_the_fixture() {
     w.event(Event::NodeSet {
         node: NodeIdx(1),
         status: drained(),
+        at: None,
     });
     w.event(Event::PartitionSet {
         part: PartIdx(0),
@@ -583,6 +587,7 @@ fn write_the_fixture() {
     w.event(Event::Suspended {
         job: JobId(4),
         at: Time(13_000),
+        cause: None,
     });
     w.event(Event::Resumed {
         job: JobId(4),

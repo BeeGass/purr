@@ -14,8 +14,8 @@ use purr_core::state::State;
 use purr_core::time::Time;
 
 use crate::format::{
-    BLOB, EVENT, Frames, HEAD, HEADER, HISTORY, Kind, NEWS, Next, STATE, create, decode_as, encode,
-    header, le64, random, record, seal, split_record, sync_dir,
+    BLOB, EVENT, Frames, HEAD, HEADER, HISTORY, Kind, NEWS, NODE_HISTORY, Next, STATE, create,
+    decode_as, encode, header, le64, random, record, seal, split_record, sync_dir,
 };
 use crate::{Journal, StoreError, snapshot};
 
@@ -59,7 +59,7 @@ fn retire(file: &Path, first: u64, dest: &Path, sync: bool) -> io::Result<()> {
                     split_record(rest).ok_or_else(|| io::Error::other("truncated event"))?;
                 match tag {
                     EVENT | NEWS => record(&mut filtered, tag, |out| out.extend_from_slice(bytes)),
-                    BLOB | HISTORY => {}
+                    BLOB | HISTORY | NODE_HISTORY => {}
                     _ => return Err(io::Error::other("unrecognized log record")), // exhaustive-ok: wire record tag byte (u8)
                 }
                 rest = more;
@@ -101,7 +101,16 @@ pub(crate) fn preserve(dir: &Path, through: u64, sync: bool) -> io::Result<()> {
             out.write_all(&header(Kind::Snapshot, last, salt))?;
             let mut frame = vec![0; HEAD];
             frame.push(STATE);
-            encode(&(base.history, 0u64, base.state, base.journal), &mut frame);
+            encode(
+                &(
+                    base.history,
+                    base.node_history,
+                    0u64,
+                    base.state,
+                    base.journal,
+                ),
+                &mut frame,
+            );
             seal(&mut frame, salt);
             out.write_all(&frame)
         })?;
@@ -220,7 +229,7 @@ impl Timeline {
                                 .map_err(|e| bad(&e))?;
                             times.extend(news.iter().map(|n| (n.position, n.at)));
                         }
-                        BLOB | HISTORY => {}
+                        BLOB | HISTORY | NODE_HISTORY => {}
                         _ => return Err(bad("invalid tag")),
                     }
                     data = next;

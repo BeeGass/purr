@@ -42,6 +42,7 @@ pub(crate) const HISTORY: u8 = 2;
 pub(crate) const BLOB: u8 = 3;
 pub(crate) const STATE: u8 = 4;
 pub(crate) const NEWS: u8 = 5;
+pub(crate) const NODE_HISTORY: u8 = 6;
 
 /// The numbered files of a store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +51,7 @@ pub(crate) enum Kind {
     Snapshot,
     History,
     Index,
+    NodeHistory,
 }
 
 impl Kind {
@@ -59,6 +61,7 @@ impl Kind {
             Self::Snapshot => (b"PURS", "snap-", ".bin"),
             Self::History => (b"PURH", "history-", ".log"),
             Self::Index => (b"PURI", "history-", ".idx"),
+            Self::NodeHistory => (b"PURN", "nodes-", ".log"),
         }
     }
 
@@ -68,7 +71,13 @@ impl Kind {
     }
 
     pub(crate) fn parse(name: &str) -> Option<(Self, u64)> {
-        let kinds = [Self::Log, Self::Snapshot, Self::History, Self::Index];
+        let kinds = [
+            Self::Log,
+            Self::Snapshot,
+            Self::History,
+            Self::Index,
+            Self::NodeHistory,
+        ];
         kinds.into_iter().find_map(|kind| {
             let (_, prefix, suffix) = kind.parts();
             let number = name.strip_prefix(prefix)?.strip_suffix(suffix)?;

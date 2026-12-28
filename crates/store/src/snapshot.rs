@@ -38,6 +38,8 @@ pub(crate) struct Task {
     pub last: u64,
     /// Where the history ended then.
     pub history: Position,
+    /// Where the node/reservation history ended then.
+    pub node_history: Position,
     pub cut: Cut,
     pub blobs: Arc<Blobs>,
     pub progress: Arc<Progress>,
@@ -91,6 +93,7 @@ impl Task {
             frame.push(STATE);
             let head = (
                 self.history,
+                self.node_history,
                 places.len() as u64,
                 &self.cut.state,
                 &self.cut.journal,
@@ -158,6 +161,7 @@ pub(crate) struct Loaded {
     pub state: State,
     pub journal: Journal,
     pub history: Position,
+    pub node_history: Position,
     pub blobs: HashMap<BlobId, Place>,
     pub len: u64,
 }
@@ -176,12 +180,16 @@ pub(crate) fn load(dir: &Path, last: u64) -> Result<Loaded, StoreError> {
     let decoded = if version < 3 {
         decode_as::<(Position, u64, State)>(version, payload).map(|(history, count, state)| {
             let journal = Journal::after(state.applied);
-            (history, count, state, journal)
+            (history, (0, 0), count, state, journal)
         })
-    } else {
+    } else if version < 6 {
         decode_as::<(Position, u64, State, Journal)>(version, payload)
+            .map(|(history, count, state, journal)| (history, (0, 0), count, state, journal))
+    } else {
+        decode_as::<(Position, Position, u64, State, Journal)>(version, payload)
     };
-    let Some((history, count, state, journal)) = decoded.filter(|(_, _, s, j)| j.valid(s.applied))
+    let Some((history, node_history, count, state, journal)) =
+        decoded.filter(|(_, _, _, s, j)| j.valid(s.applied))
     else {
         return Err(StoreError::damaged(
             &path,
@@ -206,6 +214,7 @@ pub(crate) fn load(dir: &Path, last: u64) -> Result<Loaded, StoreError> {
         state,
         journal,
         history,
+        node_history,
         blobs,
         len: frames.size,
     })

@@ -12,15 +12,17 @@ use std::time::{Duration, Instant};
 use purr_core::event::Event;
 use purr_core::ids::BlobId;
 use purr_core::job::Job;
+use purr_core::node_history::HistoryEntry;
 use purr_core::state::State;
 
 use crate::blobs::{Place, Source};
 use crate::bundles::Bundles;
 use crate::format::{
-    BLOB, EVENT, Frames, HEAD, HEADER, HISTORY, Kind, Next, OpenFile, VERSION, create, decode_as,
-    encode, frame, le64, note, random, split_record, sync_dir, sync_parent,
+    BLOB, EVENT, Frames, HEAD, HEADER, HISTORY, Kind, NODE_HISTORY, Next, OpenFile, VERSION,
+    create, decode_as, encode, frame, le64, note, random, split_record, sync_dir, sync_parent,
 };
 use crate::history::{Appender, Keys};
+use crate::node_history::{NodeAppender, NodeKeys};
 use crate::snapshot::{self, Loaded};
 use crate::writer::Segment;
 use crate::{Journal, StoreError};
@@ -34,6 +36,7 @@ pub(crate) struct Recovered {
     pub log: Segment,
     pub last: u64,
     pub history: Appender,
+    pub node_history: NodeAppender,
     /// Bytes of log that the snapshot does not cover.
     pub log_bytes: u64,
     pub snapshot_len: u64,
@@ -45,6 +48,7 @@ struct Files {
     logs: BTreeSet<u64>,
     snapshots: BTreeSet<u64>,
     history: BTreeSet<u64>,
+    node_history: BTreeSet<u64>,
 }
 
 pub(crate) fn recover(
@@ -80,6 +84,7 @@ pub(crate) fn recover(
         blobs: snapshot.blobs,
         last: start,
         finished: Vec::new(),
+        node_spans: Vec::new(),
         bundles: Vec::new(),
         log_bytes: 0,
     };
@@ -90,7 +95,11 @@ pub(crate) fn recover(
         .collect();
     // A snapshot is only written once the segment after it exists, and history only once
     // the first segment does.
-    let missing = logs.is_empty() && (start > 0 || broken.is_some() || !files.history.is_empty());
+    let missing = logs.is_empty()
+        && (start > 0
+            || broken.is_some()
+            || !files.history.is_empty()
+            || !files.node_history.is_empty());
     let newest = if missing {
         let path = Kind::Log.path(dir, start + 1);
         Err(StoreError::damaged(&path, 0, "the log is missing"))
@@ -114,6 +123,16 @@ pub(crate) fn recover(
     let finished = replay.finished.iter();
     let finished = finished.map(|(job, keys)| (job.as_slice(), *keys));
     history.append(finished, replay.last);
+    let mut node_history = NodeAppender::open(
+        dir,
+        sync,
+        history_limit,
+        snapshot.node_history,
+        &files.node_history,
+    )?;
+    let node_spans = replay.node_spans.iter();
+    let node_spans = node_spans.map(|(entry, keys)| (entry.as_slice(), *keys));
+    node_history.append(node_spans, replay.last);
     let bundles = Bundles::new(dir);
     for id in &replay.bundles {
         bundles.keep_place(*id, replay.blobs.get(id), sync);
@@ -140,6 +159,7 @@ pub(crate) fn recover(
         log,
         last: replay.last,
         history,
+        node_history,
         log_bytes: replay.log_bytes,
         snapshot_len: snapshot.len,
         lock,
@@ -154,6 +174,8 @@ struct Replay {
     last: u64,
     /// Records of finished jobs found in the log.
     finished: Vec<(Vec<u8>, Keys)>,
+    /// Closed node/reservation history spans found in the log.
+    node_spans: Vec<(Vec<u8>, NodeKeys)>,
     /// The blobs to keep with them.
     bundles: Vec<BlobId>,
     log_bytes: u64,
@@ -253,6 +275,16 @@ impl Replay {
                     }
                     self.finished.push((record, Keys::of(&job)));
                     self.bundles.extend(crate::bundled(&job));
+                }
+                NODE_HISTORY if version >= 6 => {
+                    let entry: HistoryEntry = decode_as(version, payload)
+                        .ok_or("a node history record cannot be decoded")?;
+                    let mut record = payload.to_vec();
+                    if version != VERSION {
+                        record.clear();
+                        encode(&entry, &mut record);
+                    }
+                    self.node_spans.push((record, NodeKeys::of(&entry)));
                 }
                 BLOB => {
                     let (id, content) = payload.split_first_chunk().ok_or("a blob is cut short")?;
@@ -381,6 +413,7 @@ fn list(dir: &Path) -> io::Result<Files> {
             Some((Kind::Log, number)) => files.logs.insert(number),
             Some((Kind::Snapshot, number)) => files.snapshots.insert(number),
             Some((Kind::History, number)) => files.history.insert(number),
+            Some((Kind::NodeHistory, number)) => files.node_history.insert(number),
             Some((Kind::Index, _)) | None => false,
         };
     }

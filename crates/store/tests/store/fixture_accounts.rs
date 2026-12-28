@@ -498,3 +498,57 @@ fn write_the_fixture_of_accounts() {
 fn a_fixture_is_not_written_twice() {
     assert!(fs::metadata(fixture()).is_ok(), "run the ignored test once");
 }
+
+#[test]
+#[ignore = "writes the format-5 fixture before bumping VERSION to 6"]
+fn write_the_fixture_v5() {
+    let dir = fixture().with_file_name("fixture-v5");
+    assert!(
+        !dir.exists(),
+        "{} exists and must not change",
+        dir.display()
+    );
+    let open = purr_store::Options {
+        sync: false,
+        snapshot_after: 1,
+    };
+    let (mut store, mut state) = Store::open(&dir, open, || ()).expect("opens");
+    let (before, after) = events();
+    let write = |store: &mut Store, state: &mut State, events: &[Event]| {
+        for event in events {
+            state.apply(event).expect("applies");
+            store.append(event);
+        }
+        let ticket = store.commit();
+        wait(store, ticket);
+    };
+    write(&mut store, &mut state, &before);
+    store.maybe_snapshot(&state);
+    write(&mut store, &mut state, &after);
+    let record = state.jobs.get(JobId(2)).expect("job 2").clone();
+    store.append_history(&record);
+    let ticket = store.commit();
+    wait(&store, ticket);
+    drop(store);
+    let log = newest(&dir, "wal-", ".log");
+    cut(&log, used(&log));
+    fs::remove_file(dir.join("lock")).expect("removes");
+}
+
+#[test]
+fn a_v5_snapshot_wal_and_history_survive_upgrade_and_restart() {
+    let dir = tempdir().unwrap();
+    copy(&fixture().with_file_name("fixture-v5"), dir.path());
+    let (mut store, state) = open(dir.path(), options(u64::MAX));
+    let job1 = state.jobs.get(JobId(1)).unwrap();
+    assert_eq!(job1.spec.account.as_deref(), Some("physics"));
+    assert_eq!(stored_records(&store).unwrap().len(), 1);
+    store.append(&submitted(3));
+    let ticket = store.commit();
+    wait(&store, ticket);
+    drop(store);
+    let (store, again) = open(dir.path(), options(u64::MAX));
+    assert_eq!(again.jobs.get(JobId(3)).unwrap().spec.name, "model");
+    assert_eq!(again.applied, state.applied + 1);
+    assert_eq!(stored_records(&store).unwrap().len(), 1);
+}
