@@ -189,6 +189,87 @@ pub fn peer_groups(socket: BorrowedFd<'_>) -> io::Result<Vec<u32>> {
     }
 }
 
+/// Permanently drops supplementary groups, group ids, and user ids to the target
+/// owner and enables `PR_SET_NO_NEW_PRIVS`.
+///
+/// Intended to run inside `CommandExt::pre_exec` (async-signal-safe: allocates nothing).
+///
+/// # Errors
+/// Returns an OS error if `setgroups`, `setresgid`, `setresuid`, or `prctl` fails.
+#[cfg(target_os = "linux")]
+pub fn drop_to_owner(uid: u32, gid: u32, groups: &[u32]) -> io::Result<()> {
+    const {
+        assert!(size_of::<u32>() == size_of::<libc::gid_t>());
+    }
+    let ptr = if groups.is_empty() {
+        std::ptr::null()
+    } else {
+        groups.as_ptr().cast::<libc::gid_t>()
+    };
+    // SAFETY: `ptr` is null when `groups` is empty, or points to `groups.len()` valid `gid_t` values.
+    if unsafe { libc::setgroups(groups.len(), ptr) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `setresgid` takes plain integer gid values and has no pointer preconditions.
+    if unsafe { libc::setresgid(gid, gid, gid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `setresuid` takes plain integer uid values and has no pointer preconditions.
+    if unsafe { libc::setresuid(uid, uid, uid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `PR_SET_NO_NEW_PRIVS` with `(1, 0, 0, 0)` has no pointer preconditions.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Non-Linux stub: privilege dropping for owner-executed hooks is only supported on Linux.
+///
+/// # Errors
+/// Always returns [`io::ErrorKind::Unsupported`] on non-Linux platforms.
+#[cfg(not(target_os = "linux"))]
+pub fn drop_to_owner(_uid: u32, _gid: u32, _groups: &[u32]) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "drop_to_owner is only supported on Linux",
+    ))
+}
+
+/// Configures `command` to invoke [`drop_to_owner`] in the forked child before `execve`.
+///
+/// The group vector is moved into the closure before `fork`, so the child performs zero
+/// allocations and only async-signal-safe system calls.
+#[cfg(target_os = "linux")]
+pub fn apply_owner_drop(command: &mut std::process::Command, uid: u32, gid: u32, groups: Vec<u32>) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `drop_to_owner` allocates nothing and invokes only async-signal-safe syscalls.
+    unsafe {
+        command.pre_exec(move || drop_to_owner(uid, gid, &groups));
+    }
+}
+
+/// Non-Linux stub for [`apply_owner_drop`]; callers must refuse foreign-uid execution elsewhere.
+#[cfg(not(target_os = "linux"))]
+pub fn apply_owner_drop(
+    command: &mut std::process::Command,
+    _uid: u32,
+    _gid: u32,
+    _groups: Vec<u32>,
+) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: always returns an immediate `Unsupported` error with no side effects or allocations.
+    unsafe {
+        command.pre_exec(|| {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "drop_to_owner is only supported on Linux",
+            ))
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
