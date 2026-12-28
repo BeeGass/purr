@@ -275,6 +275,8 @@ impl Archive {
                 | Event::Mail(_)
                 | Event::Reboot(..)
                 | Event::MemoryReleased(..)
+                | Event::Crontab(_)
+                | Event::Trigger(_)
                 | Event::Layouts(_)
                 | Event::ScopeSpent { .. } => false,
                 Event::Accounts(_)
@@ -296,10 +298,13 @@ impl Archive {
                 | Event::Undone { .. }
                 | Event::Service(_)
                 | Event::Sweep { .. }
-                | Event::Routed { .. } => {
+                | Event::Routed { .. }
+                | Event::SuspendUpdated { .. } => {
                     let unsupported = match event {
                         Event::Requeued { .. } => "requeue",
-                        Event::Suspended { .. } | Event::Resumed { .. } => "suspension",
+                        Event::Suspended { .. }
+                        | Event::Resumed { .. }
+                        | Event::SuspendUpdated { .. } => "suspension",
                         Event::Relicensed { .. } => "licence change",
                         Event::Undone { .. } => "undo",
                         Event::Service(_) => "service",

@@ -210,7 +210,7 @@ impl World<'_> {
         Op::Modify {
             entity,
             filter,
-            settings,
+            settings: Box::new(settings),
         }
     }
 
@@ -231,11 +231,11 @@ impl World<'_> {
             3 => Op::Modify {
                 entity: Entity::Account,
                 filter: named(account),
-                settings: Settings {
+                settings: Box::new(Settings {
                     shares: Some(Some(Shares::Count(self.rng.below(100) as u32))),
                     reset_usage: self.rng.percent(30),
                     ..Settings::default()
-                },
+                }),
             },
             4 => Op::Remove {
                 entity: Entity::Qos,
@@ -245,18 +245,18 @@ impl World<'_> {
             6 => Op::Modify {
                 entity: Entity::Account,
                 filter: named("c"),
-                settings: Settings {
+                settings: Box::new(Settings {
                     parent: self.rng.pick(&["a", "b"]).map(|p| (*p).to_owned()),
                     ..Settings::default()
-                },
+                }),
             },
             _ => Op::Modify {
                 entity: Entity::User,
                 filter: named(&login_name(uid)),
-                settings: Settings {
+                settings: Box::new(Settings {
                     default_account: Some(account.to_owned()),
                     ..Settings::default()
-                },
+                }),
             },
         };
         self.add_client(0, Role::Once(Box::new(request(op))));
@@ -332,7 +332,7 @@ impl World<'_> {
             ops.extend(names.iter().map(|name| Op::Modify {
                 entity,
                 filter: named(name),
-                settings: none.clone(),
+                settings: Box::new(none.clone()),
             }));
         }
         for op in ops {
@@ -343,5 +343,36 @@ impl World<'_> {
             });
         }
         self.settle();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn world_handles_dynamic_license_resources() {
+        let mut world = World::new(13_752, None);
+        world.boot();
+        let op = Op::AddResources {
+            names: vec!["simlic".to_owned()],
+            settings: Settings {
+                count: Some(Some(8)),
+                allowed: Some(Some(50)),
+                ..Settings::default()
+            },
+        };
+        world.input(Input::Request {
+            conn: ConnId(0),
+            caller: client::cred(0).into(),
+            request: request(op),
+        });
+        world.settle();
+        assert_eq!(world.failure, None);
+        let core = &world.ctl.as_ref().unwrap().core;
+        assert_eq!(
+            core.state().accounts.effective_licenses(),
+            vec![("simlic".to_owned(), 4)]
+        );
     }
 }

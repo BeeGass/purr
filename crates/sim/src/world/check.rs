@@ -151,7 +151,10 @@ impl Facts {
             | Event::Eligible { .. }
             | Event::Mail(_)
             | Event::Reboot(_, _)
-            | Event::MemoryReleased(_, _) => {}
+            | Event::MemoryReleased(_, _)
+            | Event::Crontab(_)
+            | Event::Trigger(_)
+            | Event::SuspendUpdated { .. } => {}
         }
     }
 
@@ -304,7 +307,7 @@ impl World<'_> {
 
     /// A node whose daemon keeps knocking, if only to be turned away, is not given up.
     pub(super) fn check_silenced(&mut self, event: &Event) {
-        let Event::NodeSet { node, status } = event else {
+        let Event::NodeSet { node, status, .. } = event else {
             return;
         };
         if status.admin != NodeAdmin::Down || !status.reason.as_ref().is_some_and(|r| r.silent) {

@@ -397,6 +397,7 @@ fn unresolved_demand_is_visible_and_pending_until_horizon_is_distinct_from_runni
         Event::Suspended {
             job: JobId(1),
             at: Time::from_secs(13),
+            cause: None,
         },
     ));
     assert!(
@@ -449,6 +450,7 @@ fn a_down_during_an_alternative_grant_finishes_it_once_and_invalidates_its_repor
                     admin,
                     reason: None,
                 },
+                at: None,
             },
         )
     };

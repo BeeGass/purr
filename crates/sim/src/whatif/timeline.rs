@@ -134,7 +134,10 @@ fn stamp(event: &Event) -> Option<Time> {
         | Event::Accrual(_)
         | Event::Mail(_)
         | Event::Reboot(_, _)
-        | Event::MemoryReleased(_, _) => None,
+        | Event::MemoryReleased(_, _)
+        | Event::Crontab(_)
+        | Event::Trigger(_)
+        | Event::SuspendUpdated { .. } => None,
     }
 }
 
@@ -280,7 +283,10 @@ fn compare(trace: Timeline, configs: &[(String, ClusterConfig)]) -> Result<Strin
                     | Event::Eligible { .. }
                     | Event::Mail(_)
                     | Event::Reboot(_, _)
-                    | Event::MemoryReleased(_, _) => {}
+                    | Event::MemoryReleased(_, _)
+                    | Event::Crontab(_)
+                    | Event::Trigger(_)
+                    | Event::SuspendUpdated { .. } => {}
                 }
                 state.apply(event).map_err(|e| e.to_string())?;
                 i += 1;

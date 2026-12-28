@@ -238,7 +238,8 @@ impl World<'_> {
                 | Reply::Artifact(..)
                 | Reply::Undone { .. }
                 | Reply::Federation(_)
-                | Reply::Dispatch(_),
+                | Reply::Dispatch(_)
+                | Reply::TriggerSet(_),
             )
             | (Role::Agent(_), _) => false,
         };

@@ -235,6 +235,7 @@ impl World<'_> {
             every,
             ignore_jobs: self.rng.percent(25),
             overlap: self.rng.percent(20),
+            ..ReserveSpec::default()
         }
     }
 

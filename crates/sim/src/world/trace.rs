@@ -71,7 +71,7 @@ pub(super) fn event(event: &Event) -> String {
             format!("Requeued {run} hold {hold:?} {reason:?}")
         }
         Event::NodeSeen { node, .. } => format!("NodeSeen {node}"),
-        Event::NodeSet { node, status } => format!(
+        Event::NodeSet { node, status, .. } => format!(
             "NodeSet {node} {:?} {:?}",
             status.admin,
             status.reason.as_ref().map(|r| &r.text)

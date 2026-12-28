@@ -582,6 +582,7 @@ impl Fuzz {
             }),
             ignore_jobs: some(self),
             overlap: some(self),
+            ..ReserveSpec::default()
         }
     }
 

@@ -167,7 +167,9 @@ impl World<'_> {
             | Effect::History(_)
             | Effect::Prolog(_)
             | Effect::Epilog(_)
-            | Effect::Log(_) => None,
+            | Effect::Log(_)
+            | Effect::Trigger(_)
+            | Effect::NodeHistory(_) => None,
         });
         let Some(reply) = reply.cloned() else {
             return;
@@ -207,7 +209,11 @@ impl World<'_> {
             | Request::Sweep { .. }
             | Request::Federation(_)
             | Request::Top(_)
-            | Request::Reboot(_, _) => None,
+            | Request::Reboot(_, _)
+            | Request::SetCrontab(_)
+            | Request::RemoveCrontab(_)
+            | Request::SetTrigger(_)
+            | Request::ClearTrigger(_) => None,
         };
         match &reply {
             Reply::Submitted { known: true, .. } => {
@@ -228,7 +234,8 @@ impl World<'_> {
             | Reply::Sweep(_)
             | Reply::Dispatch(_)
             | Reply::Federation(_)
-            | Reply::Artifact(_, _) => {}
+            | Reply::Artifact(_, _)
+            | Reply::TriggerSet(_) => {}
         }
         if let Err(e) = self
             .books
@@ -371,7 +378,10 @@ impl World<'_> {
                 | Event::Eligible { .. }
                 | Event::Mail(_)
                 | Event::Reboot(_, _)
-                | Event::MemoryReleased(_, _) => None,
+                | Event::MemoryReleased(_, _)
+                | Event::Crontab(_)
+                | Event::Trigger(_)
+                | Event::SuspendUpdated { .. } => None,
             };
             let prior = match event {
                 Event::Relicensed { job, .. } if reload => {
@@ -416,7 +426,10 @@ impl World<'_> {
                 | Event::Eligible { .. }
                 | Event::Mail(_)
                 | Event::Reboot(_, _)
-                | Event::MemoryReleased(_, _) => None,
+                | Event::MemoryReleased(_, _)
+                | Event::Crontab(_)
+                | Event::Trigger(_)
+                | Event::SuspendUpdated { .. } => None,
             };
             if let Err(e) = ctl.replay.apply(event) {
                 return self.fail(e.to_string());
@@ -495,7 +508,10 @@ impl World<'_> {
                 | Event::Eligible { .. }
                 | Event::Mail(_)
                 | Event::Reboot(_, _)
-                | Event::MemoryReleased(_, _) => Ok(()),
+                | Event::MemoryReleased(_, _)
+                | Event::Crontab(_)
+                | Event::Trigger(_)
+                | Event::SuspendUpdated { .. } => Ok(()),
             };
             let checked = placed
                 .and_then(|()| {
@@ -623,7 +639,10 @@ impl World<'_> {
             | Event::Eligible { .. }
             | Event::Mail(_)
             | Event::Reboot(_, _)
-            | Event::MemoryReleased(_, _) => return,
+            | Event::MemoryReleased(_, _)
+            | Event::Crontab(_)
+            | Event::Trigger(_)
+            | Event::SuspendUpdated { .. } => return,
         };
         self.count(what);
     }
@@ -862,7 +881,11 @@ impl World<'_> {
                 }
             }
             Effect::Log(text) => self.note(|| format!("ctl log: {text}")),
-            Effect::History(_) | Effect::Prolog(_) | Effect::Epilog(_) => {}
+            Effect::History(_)
+            | Effect::Prolog(_)
+            | Effect::Epilog(_)
+            | Effect::Trigger(_)
+            | Effect::NodeHistory(_) => {}
         }
     }
 

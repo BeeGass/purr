@@ -350,7 +350,10 @@ pub(in crate::world) fn decision(core: &Core, state: &State, event: &Event) -> R
         | Event::Eligible { .. }
         | Event::Mail(_)
         | Event::Reboot(_, _)
-        | Event::MemoryReleased(_, _) => Ok(()),
+        | Event::MemoryReleased(_, _)
+        | Event::Crontab(_)
+        | Event::Trigger(_)
+        | Event::SuspendUpdated { .. } => Ok(()),
     }
 }
 

@@ -87,7 +87,10 @@ impl World<'_> {
             | Event::Eligible { .. }
             | Event::Mail(_)
             | Event::Reboot(_, _)
-            | Event::MemoryReleased(_, _) => return,
+            | Event::MemoryReleased(_, _)
+            | Event::Crontab(_)
+            | Event::Trigger(_)
+            | Event::SuspendUpdated { .. } => return,
         };
         let reported = self.facts.reported.get(&run.job);
         let stands = !self.facts.undone.contains(run);

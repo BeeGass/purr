@@ -285,7 +285,8 @@ impl World<'_> {
                         | Reply::Sweep(_)
                         | Reply::Dispatch(_)
                         | Reply::Federation(_)
-                        | Reply::Artifact(_, _) => {}
+                        | Reply::Artifact(_, _)
+                        | Reply::TriggerSet(_) => {}
                     }
                 }
                 Effect::Launch { node, info, .. } => self.launch(at, node, info.run),
@@ -298,7 +299,9 @@ impl World<'_> {
                 | Effect::History(_)
                 | Effect::Prolog(_)
                 | Effect::Epilog(_)
-                | Effect::Log(_) => {}
+                | Effect::Log(_)
+                | Effect::Trigger(_)
+                | Effect::NodeHistory(_) => {}
             }
         }
         Ok(())

@@ -56,8 +56,15 @@ fn kept<'a>(
 }
 
 fn total(core: &Core, name: &str) -> Option<u64> {
-    let mut all = core.config().params.licenses.iter();
-    all.find(|l| l.0 == name).map(|l| u64::from(l.1))
+    if let Some((_, count)) = core.config().params.licenses.iter().find(|l| l.0 == name) {
+        return Some(u64::from(*count));
+    }
+    core.state()
+        .accounts
+        .effective_licenses()
+        .into_iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, count)| u64::from(count))
 }
 
 /// True if a job asks for more licences than there are, which it may wait for under
@@ -126,7 +133,10 @@ pub(in crate::world) fn handed_out(
         | Event::Eligible { .. }
         | Event::Mail(_)
         | Event::Reboot(_, _)
-        | Event::MemoryReleased(_, _) => return Ok(()),
+        | Event::MemoryReleased(_, _)
+        | Event::Crontab(_)
+        | Event::Trigger(_)
+        | Event::SuspendUpdated { .. } => return Ok(()),
     };
     let Some(job) = replay.jobs.get(id) else {
         return Err(format!("job {id} holds licences but does not exist"));

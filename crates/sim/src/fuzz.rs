@@ -253,7 +253,9 @@ impl Fuzz {
                 | Effect::History(_)
                 | Effect::Prolog(_)
                 | Effect::Epilog(_)
-                | Effect::Log(_) => {}
+                | Effect::Log(_)
+                | Effect::Trigger(_)
+                | Effect::NodeHistory(_) => {}
             }
         }
         Ok(())
