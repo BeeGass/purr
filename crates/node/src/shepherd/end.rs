@@ -307,21 +307,72 @@ impl Shepherd {
         let report = proto::encode_report(&report);
         // A run without a report counts as lost, and a job that counts as lost may be run
         // again, over what it has done. So room on the disk is waited for.
-        let mut said = false;
-        while let Err(e) = spool::write(&path, &report) {
-            if !std::mem::replace(&mut said, true) {
-                log(format!("cannot write the report: {e}"));
-            }
-            let full = [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded];
-            if !full.contains(&e.kind()) {
-                break;
-            }
-            std::thread::sleep(Duration::from_secs(1));
-        }
+        write_report_with(
+            || spool::write(&path, &report),
+            || std::thread::sleep(Duration::from_secs(1)),
+            |e| log(format!("cannot write the report: {e}")),
+        );
         // Closing the connection tells the daemon to read the report.
         if let Some((token, end)) = self.daemon.take() {
             self.watcher.remove(token, &end);
         }
         self.flush_clients();
+    }
+}
+
+fn write_report_with(
+    mut write: impl FnMut() -> io::Result<()>,
+    mut wait: impl FnMut(),
+    mut on_first_error: impl FnMut(&io::Error),
+) {
+    let mut said = false;
+    while let Err(e) = write() {
+        if !std::mem::replace(&mut said, true) {
+            on_first_error(&e);
+        }
+        let full = [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded];
+        if !full.contains(&e.kind()) {
+            break;
+        }
+        wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_report_with;
+    use std::io;
+
+    #[test]
+    fn write_report_retries_disk_full_and_stops_on_other_errors() {
+        let mut attempts = 0_usize;
+        let mut waits = 0_usize;
+        let mut logs = 0_usize;
+        write_report_with(
+            || {
+                attempts += 1;
+                match attempts {
+                    1 => Err(io::Error::from(io::ErrorKind::StorageFull)),
+                    2 => Err(io::Error::from(io::ErrorKind::QuotaExceeded)),
+                    _ => Ok(()),
+                }
+            },
+            || waits += 1,
+            |_| logs += 1,
+        );
+        assert_eq!((attempts, waits, logs), (3, 2, 1));
+
+        let mut attempts = 0_usize;
+        let mut waits = 0_usize;
+        let mut logs = 0_usize;
+        write_report_with(
+            || {
+                attempts += 1;
+                Err(io::Error::from_raw_os_error(libc::ELOOP))
+            },
+            || waits += 1,
+            |_| logs += 1,
+        );
+        assert_eq!((attempts, waits, logs), (1, 0, 1));
     }
 }

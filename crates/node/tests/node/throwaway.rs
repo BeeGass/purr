@@ -29,6 +29,7 @@ tests!(
     a_filesystem_below_the_directory_is_refused,
     nothing_of_a_view_is_left_when_its_shepherd_is_killed,
     a_view_forbids_what_must_not_come_from_the_filesystem_below,
+    opt_in_tmpfs_wipe_clears_scratch_without_following_symlinks,
 );
 
 fn private_node(ctl: &Ctl, policy: purr_core::cluster::PrivateTmp) -> Node {
@@ -471,4 +472,34 @@ fn nothing_of_a_view_is_left_when_its_shepherd_is_killed() {
     let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
     assert!(!mounts.contains(node.spool(run).to_str().unwrap()));
     assert!(!job.work().join("made").exists());
+}
+
+fn opt_in_tmpfs_wipe_clears_scratch_without_following_symlinks() {
+    let root = tempfile::tempdir().unwrap();
+    let scratch = root.path().join("scratch");
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(scratch.join("nested")).unwrap();
+    std::fs::write(&outside, b"outside-sentinel").unwrap();
+    std::fs::write(scratch.join("nested/secret"), vec![0x5a_u8; 8192]).unwrap();
+    let sparse = std::fs::File::create(scratch.join("sparse")).unwrap();
+    sparse.set_len(32 << 20).unwrap();
+    drop(sparse);
+    std::os::unix::fs::symlink(&outside, scratch.join("escape")).unwrap();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        scratch.join("fifo"),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+    let tmp = purr_sys::view::Temporary {
+        base: &scratch,
+        shm: true,
+        var_tmp: false,
+    };
+    let wiped = tmp.wipe_scratch().unwrap();
+    assert!((8192..(1 << 20)).contains(&wiped), "wiped {wiped}");
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    assert_eq!(read(&outside), "outside-sentinel");
 }

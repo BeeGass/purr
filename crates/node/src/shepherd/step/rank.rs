@@ -188,13 +188,23 @@ impl Shepherd {
             gid: self.info.spec.cred.gid,
             groups: self.groups.clone(),
         };
-        let runtime = Runtime::capture(
-            task.pid,
-            fd.as_fd(),
-            user,
-            self.view.as_ref(),
-            group.as_fd(),
-        )?;
+        let runtime = if step.plan.oci(&self.info.spec).is_some() {
+            Runtime::capture_oci(
+                task.pid,
+                fd.as_fd(),
+                user,
+                self.view.as_ref(),
+                group.as_fd(),
+            )?
+        } else {
+            Runtime::capture(
+                task.pid,
+                fd.as_fd(),
+                user,
+                self.view.as_ref(),
+                group.as_fd(),
+            )?
+        };
         let expected: BTreeSet<_> = task.binding.cpus.iter().copied().collect();
         let actual = runtime.cpus();
         if actual.is_empty()
@@ -235,13 +245,15 @@ impl Shepherd {
         }
     }
 
+    fn is_oci_slot(&self, slot: RankSlot) -> bool {
+        self.steps
+            .get(&slot.serial)
+            .is_some_and(|s| s.plan.oci(&self.info.spec).is_some())
+    }
+
     pub(in crate::shepherd) fn rank_slots(&self, rank: u32) -> Vec<RankSlot> {
         self.running_steps()
-            .filter(|(_, s)| {
-                s.plan.extras.rank_slot.is_none()
-                    && s.kill.is_none()
-                    && s.plan.oci(&self.info.spec).is_none()
-            })
+            .filter(|(_, s)| s.plan.extras.rank_slot.is_none() && s.kill.is_none())
             .filter_map(|(&serial, step)| {
                 let task = step.tasks.iter().find(|t| t.rank == rank && t.live())?;
                 Some(self.current_slot(serial, step, task))
@@ -259,7 +271,6 @@ impl Shepherd {
             return false;
         };
         let live = self.ending.is_none()
-            && step.plan.oci(&self.info.spec).is_none()
             && !step.recorded
             && !step.holder
             && !step.waiting
@@ -281,6 +292,15 @@ impl Shepherd {
     ) -> Result<(), &'static str> {
         if !owner {
             return Err("only the job owner may select a rank");
+        }
+        if extras.oci.is_some() {
+            return Err("rank shells and exact debugging cannot supply an OCI bundle");
+        }
+        if extras.debug_pin.is_none()
+            && (self.info.spec.oci.is_some()
+                || (self.rank == slot.node as usize && self.is_oci_slot(slot)))
+        {
+            return Err("OCI tasks require exact debugging (--exact)");
         }
         if extras.debug_pin.is_some() {
             self.debug_policy(owner)?;
@@ -363,6 +383,11 @@ impl Shepherd {
             return Err(ended());
         }
         let step = self.steps.get(&slot.serial).ok_or_else(ended)?;
+        if step.plan.oci(&self.info.spec).is_some() && shell.plan.extras.debug_pin.is_none() {
+            return Err(io::Error::other(
+                "OCI tasks require exact debugging (--exact)",
+            ));
+        }
         let task = step
             .tasks
             .iter()
@@ -397,7 +422,10 @@ impl Shepherd {
         for (&serial, step) in self.running_steps() {
             if let Some(slot) = step.plan.extras.rank_slot {
                 parents.insert(slot.serial);
-                if !step.all_exited() && !self.live_slot(slot, true) {
+                if !step.all_exited()
+                    && (!self.live_slot(slot, true)
+                        || (step.plan.extras.debug_pin.is_none() && self.is_oci_slot(slot)))
+                {
                     stale.push(serial);
                 } else if let Some(pin) = step.plan.extras.debug_pin
                     && step.debug_check.is_some_and(|at| at <= now)

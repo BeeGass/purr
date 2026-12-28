@@ -18,6 +18,11 @@ tests!(
     an_unacknowledged_withdrawal_blocks_the_next_tenant,
     absent_policy_is_never_an_unconfined_launch,
     a_suspended_task_still_loses_its_identity_at_expiry,
+    symlinked_or_damaged_intent_fences_the_node,
+    ib_pkey_sm_provider_enforces_membership_and_generation_fencing,
+    fabric_error_taxonomy_and_gateway_name_validation,
+    subprocess_revoker_rejects_untrusted_script_and_redacts_debug,
+    external_revoker_active_revoked_and_timeout_semantics,
 );
 
 fn in_vm() -> bool {
@@ -153,6 +158,7 @@ fn setup(ctl: &Ctl) -> Setup {
         first: 210_000,
         count: 3,
         seconds: 600,
+        withdrawal: None,
     };
     let mut setup = Setup::default();
     setup.params.tenants.push(policy);
@@ -388,4 +394,314 @@ fn a_suspended_task_still_loses_its_identity_at_expiry() {
     let report = node.report(run);
     assert_eq!(report.end, NodeEnd::TimeLimit, "{report:?}");
     clear(&ctl, &node);
+}
+
+fn symlinked_or_damaged_intent_fences_the_node() {
+    if !in_vm() {
+        return;
+    }
+    let ctl = Ctl::new();
+    let mut node = ctl.start("n", setup(&ctl));
+    node.stop_daemon(false);
+    let intent = node.dir.join("spool/tenant-intent-v1");
+    let target = ctl.path("fake-intent");
+    fs::write(&target, b"not-a-valid-intent").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&target, &intent).unwrap();
+    node.start_daemon();
+    let job = batch(&node, "#!/bin/sh\necho escaped\n");
+    let run = job.launch(&mut node);
+    assert_eq!(node.report(run).end, NodeEnd::BadNode);
+    node.stop_daemon(false);
+    fs::remove_file(&intent).unwrap();
+    fs::write(&intent, b"PRTI01\0\0short").unwrap();
+    fs::set_permissions(&intent, fs::Permissions::from_mode(0o600)).unwrap();
+    node.start_daemon();
+    let run = batch(&node, "#!/bin/sh\necho escaped\n").launch(&mut node);
+    assert_eq!(node.report(run).end, NodeEnd::BadNode);
+}
+
+fn ib_pkey_sm_provider_enforces_membership_and_generation_fencing() {
+    use purr_core::tenant::{
+        FabricKind, FabricOp, FabricReply, FabricRequest, PKeyMembership, PKeyValue,
+    };
+    use purr_node::tenant_fabric::{FabricError, FabricProvider, IbPKeySm};
+
+    let pkey = PKeyValue::parse("0x02a0").unwrap();
+    let sm = IbPKeySm::new([pkey]);
+    let req = |op, generation, uid, membership| FabricRequest {
+        op,
+        generation,
+        uri: format!("spiffe://lab.example/purr/ib/job/9/attempt/0/node/0/{generation:032x}"),
+        uid,
+        end: 9_999_999_999,
+        fabric: Some("0x02a0".into()),
+        kind: Some(FabricKind::InfiniBandPKey { pkey, membership }),
+        namespace: (op == FabricOp::Activate).then(|| "/proc/1/ns/net".into()),
+        cert_path: format!("/run/purr/lease-{generation:032x}/svid.pem"),
+    };
+
+    assert_eq!(
+        sm.activate(&req(FabricOp::Activate, 1, 210_000, PKeyMembership::Full))
+            .unwrap(),
+        FabricReply::Applied { generation: 1 }
+    );
+    assert_eq!(
+        sm.activate(&req(
+            FabricOp::Activate,
+            2,
+            210_001,
+            PKeyMembership::Limited
+        ))
+        .unwrap(),
+        FabricReply::Applied { generation: 2 }
+    );
+    assert_eq!(
+        sm.activate(&req(
+            FabricOp::Activate,
+            3,
+            210_002,
+            PKeyMembership::Limited
+        ))
+        .unwrap(),
+        FabricReply::Applied { generation: 3 }
+    );
+    assert!(sm.can_communicate(pkey, 210_000, 210_001).unwrap());
+    assert!(!sm.can_communicate(pkey, 210_001, 210_002).unwrap());
+    assert_eq!(sm.raw_member_entry(pkey, 210_000).unwrap(), Some(0x82a0));
+    assert_eq!(sm.raw_member_entry(pkey, 210_001).unwrap(), Some(0x02a0));
+
+    assert_eq!(
+        sm.revoke(&req(FabricOp::Revoke, 1, 210_000, PKeyMembership::Full))
+            .unwrap(),
+        FabricReply::Revoked { generation: 1 }
+    );
+    assert_eq!(
+        sm.revoke(&req(FabricOp::Revoke, 1, 210_000, PKeyMembership::Full))
+            .unwrap(),
+        FabricReply::AlreadyRevoked { generation: 1 }
+    );
+    assert!(matches!(
+        sm.activate(&req(FabricOp::Activate, 1, 210_000, PKeyMembership::Full)),
+        Err(FabricError::Busy(_))
+    ));
+    assert_eq!(
+        sm.activate(&req(FabricOp::Activate, 4, 210_000, PKeyMembership::Full))
+            .unwrap(),
+        FabricReply::Applied { generation: 4 }
+    );
+    assert_eq!(
+        sm.revoke(&req(FabricOp::Revoke, 1, 210_000, PKeyMembership::Full))
+            .unwrap(),
+        FabricReply::StaleIgnored {
+            generation: 1,
+            current: Some(4),
+        }
+    );
+    assert_eq!(sm.active_generation(210_000).unwrap(), Some(4));
+}
+
+fn fabric_error_taxonomy_and_gateway_name_validation() {
+    use purr_core::tenant::FabricReply;
+    use purr_node::tenant_fabric::{FabricError, run, run_reply};
+
+    assert!(matches!(
+        FabricError::Busy("taken".into()).to_reply(),
+        FabricReply::Busy { .. }
+    ));
+    assert!(matches!(
+        FabricError::PartialActivation("halfway".into()).to_reply(),
+        FabricReply::PartialActivation { .. }
+    ));
+    assert!(matches!(
+        FabricError::UnsupportedPolicy("unknown".into()).to_reply(),
+        FabricReply::UnsupportedPolicy { .. }
+    ));
+    assert!(matches!(
+        FabricError::Transport("timeout".into()).to_reply(),
+        FabricReply::TransportError { .. }
+    ));
+
+    let tok = "a".repeat(32);
+    for bad in ["gw_alpha", "gw.alpha", "-alpha", "alpha-", &"x".repeat(64)] {
+        let args: Vec<String> = [
+            "--runtime",
+            "/run/alpha",
+            "--gateway",
+            bad,
+            "--uids",
+            "210000:1",
+            "--network",
+            "10.179.0.0",
+            "--tcp",
+            "8443",
+            "--identity",
+            "lab.test/alpha",
+            "revoke",
+            &tok,
+            &format!("spiffe://lab.test/purr/alpha/job/1/attempt/0/node/0/{tok}"),
+            "210000",
+            "9999999999",
+            bad,
+            "-",
+            &format!("/run/alpha/lease-{tok}/svid.pem"),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert!(matches!(
+            run_reply(&args),
+            Err(FabricError::InvalidRequest(_))
+        ));
+        assert!(run(&args).is_err());
+    }
+}
+
+const REVOKER: &str = r#"#!/bin/sh
+set -eu
+dir="$(dirname "$0")"
+op="$1"
+token="$2"
+case "$op" in
+ poll)
+    if test -f "$dir/revoker-sleep"; then
+        sleep 5
+    fi
+    if test -f "$dir/revoker-revoke"; then
+        printf '{"message":"poll revoked %s"}\n' "$token"
+    else
+        printf '{"message":"poll active %s"}\n' "$token"
+    fi
+    ;;
+ withdraw)
+    echo "$token" >> "$dir/revoker-withdrawn"
+    printf '{"message":"withdraw %s"}\n' "$token"
+    ;;
+ *) exit 9 ;;
+esac
+"#;
+
+fn setup_with_revoker(ctl: &Ctl, fail_closed: bool) -> Setup {
+    use purr_core::tenant::CredentialWithdrawal;
+
+    let mut s = setup(ctl);
+    let revoker = ctl.path("revoker");
+    fs::write(&revoker, REVOKER).unwrap();
+    fs::set_permissions(&revoker, fs::Permissions::from_mode(0o700)).unwrap();
+    s.params.tenants[0].withdrawal = Some(CredentialWithdrawal {
+        program: revoker.display().to_string(),
+        timeout_seconds: 1,
+        fail_closed,
+    });
+    s
+}
+
+fn subprocess_revoker_rejects_untrusted_script_and_redacts_debug() {
+    use purr_core::tenant::CredentialWithdrawal;
+    use purr_node::tenant_fabric::{CredentialRevoker, FabricError, SubprocessCredentialRevoker};
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("private-revoker-hook");
+    fs::write(&script, REVOKER).unwrap();
+    // World-writable mode fails trust::check for both root and non-root callers.
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o777)).unwrap();
+    let cfg = CredentialWithdrawal {
+        program: script.display().to_string(),
+        timeout_seconds: 1,
+        fail_closed: true,
+    };
+    let revoker = SubprocessCredentialRevoker::from_config(&cfg);
+    let dbg = format!("{revoker:?}");
+    assert!(!dbg.contains("private-revoker-hook"), "{dbg}");
+    assert!(dbg.contains("<redacted>"), "{dbg}");
+
+    let uri =
+        "spiffe://lab.example/purr/lab/job/1/attempt/0/node/0/00000000000000000000000000000001";
+    assert!(matches!(
+        revoker.poll(1, uri, 210_000),
+        Err(FabricError::Untrusted(_))
+    ));
+    assert!(matches!(
+        revoker.withdraw(1, uri, 210_000),
+        Err(FabricError::Untrusted(_))
+    ));
+}
+
+fn external_revoker_active_revoked_and_timeout_semantics() {
+    if !in_vm() {
+        return;
+    }
+
+    // Active poll permits completion, mid-job revoke withdraws before exit,
+    // and poll timeout fails closed when fail_closed=true.
+    let ctl = Ctl::new();
+    let mut node = ctl.start("n", setup_with_revoker(&ctl, true));
+
+    let ok_job = batch(&node, "#!/bin/sh\necho active-ok\n");
+    let ok_run = ok_job.launch(&mut node);
+    let ok_report = node.report(ok_run);
+    assert!(ok_report.exit.success(), "{ok_report:?}");
+    let ok_tail = String::from_utf8(ok_report.tail.unwrap().text).unwrap();
+    assert!(ok_tail.contains("active-ok"), "{ok_tail}");
+    assert!(ctl.path("revoker-withdrawn").exists());
+    clear(&ctl, &node);
+
+    let (revoked_job, pid, token) = running(&ctl, &mut node);
+    fs::write(ctl.path("revoker-revoke"), "").unwrap();
+    wait_until("external revocation withdrawal", || {
+        !ctl.path("active").exists()
+    });
+    assert!(alive(pid), "workload exited before external withdrawal");
+    purr_sys::process::kill(pid as i32, libc::SIGKILL).unwrap();
+    let revoked_report = node.report(revoked_job.run());
+    assert_eq!(revoked_report.end, NodeEnd::TimeLimit, "{revoked_report:?}");
+    let withdrawn = fs::read_to_string(ctl.path("revoker-withdrawn")).unwrap();
+    assert!(withdrawn.lines().any(|l| l == token), "{withdrawn}");
+    clear(&ctl, &node);
+
+    fs::remove_file(ctl.path("revoker-revoke")).unwrap();
+    fs::write(ctl.path("revoker-sleep"), "").unwrap();
+    let fc_job = batch(&node, "#!/bin/sh\necho should-not-run\n");
+    let fc_run = fc_job.launch(&mut node);
+    let fc_report = node.report(fc_run);
+    assert_eq!(fc_report.end, NodeEnd::BadNode, "{fc_report:?}");
+    assert!(fc_report.tail.is_none());
+    clear(&ctl, &node);
+
+    // Timeout fails open when fail_closed=false, while an explicit revoke still fails closed.
+    let open_ctl = Ctl::new();
+    let mut open_node = open_ctl.start("n", setup_with_revoker(&open_ctl, false));
+    fs::write(open_ctl.path("revoker-sleep"), "").unwrap();
+    let open_job = batch(&open_node, "#!/bin/sh\necho fail-open-ok\n");
+    let open_run = open_job.launch(&mut open_node);
+    let open_report = open_node.report(open_run);
+    assert!(open_report.exit.success(), "{open_report:?}");
+    let open_tail = String::from_utf8(open_report.tail.unwrap().text).unwrap();
+    assert!(open_tail.contains("fail-open-ok"), "{open_tail}");
+    assert!(open_ctl.path("revoker-withdrawn").exists());
+    clear(&open_ctl, &open_node);
+
+    fs::remove_file(open_ctl.path("revoker-sleep")).unwrap();
+    let (open_revoked_job, open_pid, open_token) = running(&open_ctl, &mut open_node);
+    fs::write(open_ctl.path("revoker-revoke"), "").unwrap();
+    wait_until("fail-open explicit revocation withdrawal", || {
+        !open_ctl.path("active").exists()
+    });
+    assert!(
+        alive(open_pid),
+        "workload exited before explicit withdrawal"
+    );
+    purr_sys::process::kill(open_pid as i32, libc::SIGKILL).unwrap();
+    let open_revoked_report = open_node.report(open_revoked_job.run());
+    assert_eq!(
+        open_revoked_report.end,
+        NodeEnd::TimeLimit,
+        "{open_revoked_report:?}"
+    );
+    let open_withdrawn = fs::read_to_string(open_ctl.path("revoker-withdrawn")).unwrap();
+    assert!(
+        open_withdrawn.lines().any(|l| l == open_token),
+        "{open_withdrawn}"
+    );
+    clear(&open_ctl, &open_node);
 }

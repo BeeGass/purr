@@ -28,24 +28,31 @@ tests!(
     what_a_script_leaves_behind_is_killed,
     the_end_of_the_output_goes_into_the_report_if_asked_for,
     what_is_written_while_the_job_is_ended_is_in_the_tail,
-    the_report_waits_for_room_on_the_disk,
+    the_report_refuses_a_symlinked_temp_file,
 );
 
-fn the_report_waits_for_room_on_the_disk() {
+fn the_report_refuses_a_symlinked_temp_file() {
     let ctl = Ctl::new();
     let mut node = ctl.node("n1");
     let script = "#!/bin/sh\necho > ready\nwhile [ ! -e go ]; do sleep 0.01; done\n";
     let job = Job::batch(&node, script);
     let run = job.launch(&mut node);
     line_of(&job.work().join("ready"));
-    // Whatever writes the report now is told that there is no space left.
+    // `spool::create` enforces `O_NOFOLLOW`, so a planted symlink at
+    // `report.tmp` must be refused instead of following `/dev/full`.
+    // Disk-full retries are covered deterministically by
+    // `shepherd::end::tests::write_report_retries_disk_full_and_stops_on_other_errors`.
     let partial = node.spool(run).join("report.tmp");
     std::os::unix::fs::symlink("/dev/full", &partial).unwrap();
     std::fs::write(job.work().join("go"), "").unwrap();
-    assert!(node.quiet(Duration::from_millis(1500)), "taken for lost");
-    std::fs::remove_file(&partial).unwrap();
     let report = node.report(run);
-    assert_eq!((report.end, report.exit), (NodeEnd::Ended, Exit::default()));
+    assert_eq!(report.end, NodeEnd::Lost);
+    assert!(!node.spool(run).join("report").exists());
+    assert_eq!(
+        std::fs::read_link(&partial).unwrap(),
+        Path::new("/dev/full")
+    );
+    std::fs::remove_file(&partial).unwrap();
 }
 
 fn the_end_of_the_output_goes_into_the_report_if_asked_for() {

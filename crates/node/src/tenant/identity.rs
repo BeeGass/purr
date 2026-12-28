@@ -1,9 +1,9 @@
 //! The node's issuer uses OpenSSL. The authority key stays on the node.
 //! Only leaf credentials and the public issuer certificate enter the view.
 
-use std::fs;
-use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -23,9 +23,15 @@ pub(super) fn trusted(policy: &Policy) -> io::Result<()> {
     ] {
         trust::check(Path::new(path), &[], &[]).map_err(io::Error::other)?;
     }
-    let key = fs::metadata(&policy.ca_key)?;
-    if key.uid() != 0 || key.mode() & 0o077 != 0 {
-        return Err(io::Error::other("tenant issuer key is not root-private"));
+    let key_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&policy.ca_key)?;
+    let key = key_file.metadata()?;
+    if !key.is_file() || key.uid() != 0 || key.mode() & 0o077 != 0 || key.nlink() != 1 {
+        return Err(io::Error::other(
+            "tenant issuer key must be a root-private single-link regular file",
+        ));
     }
     let runtime = Path::new(&policy.runtime);
     let meta = fs::metadata(runtime)?;
@@ -168,8 +174,16 @@ pub(super) fn issue(policy: &Policy, lease: &Saved, script: Option<&[u8]>) -> io
         )?;
     }
     if let Some(script) = script {
-        fs::write(files.join("batch"), script)?;
-        fs::set_permissions(files.join("batch"), fs::Permissions::from_mode(0o555))?;
+        let batch_path = files.join("batch");
+        let mut batch = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&batch_path)?;
+        batch.write_all(script)?;
+        batch.sync_all()?;
+        fs::set_permissions(&batch_path, fs::Permissions::from_mode(0o555))?;
     }
     for name in ["key.pem", "svid.pem", "bundle.pem"] {
         let path = files.join(name);

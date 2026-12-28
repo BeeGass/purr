@@ -104,6 +104,20 @@ impl Daemon {
                 self.runs.insert(run, record);
                 return self.abandon(run);
             }
+            if record.tenant
+                && matches!(
+                    crate::tenant::pending(&self.options.spool_dir),
+                    Ok(Some(_)) | Err(_)
+                )
+            {
+                // The supervisor could have written tenant intent before its
+                // control connection failed, or the intent state is unreadable.
+                // Settle its cgroup and durable intent through the same
+                // recovery gate as a later crash.
+                self.tenant_owner = Some(run);
+                self.runs.insert(run, record);
+                return self.abandon(run);
+            }
             record.report = Some(report.clone());
             self.send(&NodeMsg::Report(Box::new(report)));
         }

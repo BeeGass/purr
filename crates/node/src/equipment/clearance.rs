@@ -48,7 +48,7 @@ fn invalid() -> io::Error {
 fn read(dir: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
     let file = match File::options()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(dir.join(name))
     {
         Ok(f) => f,
@@ -74,8 +74,7 @@ fn read(dir: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
 fn persist(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let path = dir.join(name);
     spool::write(&path, bytes)?;
-    File::open(path)?.sync_all()?;
-    File::open(dir)?.sync_all()
+    spool::sync_dir(dir)
 }
 
 fn epoch(dir: &Path) -> io::Result<[u8; 16]> {
@@ -163,7 +162,7 @@ pub(crate) fn enroll(dir: &Path, current: [u8; 16]) -> io::Result<()> {
     }
     let identity = File::options()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(dir.join("epoch"))?;
     rustix::fs::fsetxattr(&identity, ANCHOR, &current, rustix::fs::XattrFlags::CREATE)?;
     identity.sync_all()?;
@@ -315,4 +314,216 @@ pub(crate) fn released(dir: &Path, current: [u8; 16], run: Run, managed: bool) -
     }
     state.undelivered = Some(run);
     state.save(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::equipment::{Phase, driver::Device};
+    use purr_core::equipment::{Caps, Driver, Profile};
+    use purr_core::ids::JobId;
+
+    const RUN_ONE: Run = Run {
+        job: JobId(91),
+        attempt: 0,
+    };
+    const RUN_TWO: Run = Run {
+        job: JobId(92),
+        attempt: 1,
+    };
+
+    fn test_dir() -> Option<(tempfile::TempDir, [u8; 16])> {
+        let dir = tempfile::tempdir().unwrap();
+        spool::make_dir(dir.path(), 0o700).unwrap();
+        let ep = spool::epoch(dir.path()).unwrap();
+        let probe = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(dir.path().join("epoch"))
+            .unwrap();
+        match rustix::fs::fsetxattr(
+            &probe,
+            "user.purr.probe",
+            b"1",
+            rustix::fs::XattrFlags::CREATE,
+        ) {
+            Ok(()) => {
+                rustix::fs::fremovexattr(&probe, "user.purr.probe").unwrap();
+                Some((dir, ep))
+            }
+            Err(rustix::io::Errno::OPNOTSUPP) => {
+                println!("skipped: filesystem does not support user xattrs");
+                None
+            }
+            Err(e) => panic!("xattr probe failed: {e}"),
+        }
+    }
+
+    fn saved_for(run: Run, owner: &str) -> Saved {
+        Saved {
+            run,
+            owner: owner.into(),
+            profile: Profile {
+                name: "p".into(),
+                partition: "main".into(),
+                default: true,
+                driver: Driver::Sysfs {
+                    cpu: Some("/sys/constraint_0_power_limit_uw".into()),
+                    gpu: None,
+                },
+                caps: Caps { cpu: 100, gpu: 0 },
+                peak: None,
+                layout: None,
+                attach_mib: None,
+                timeout: 1,
+            },
+            baseline: Device {
+                owner: "-".into(),
+                cpu: 120_000_000,
+                gpu: 0,
+                layout: "-".into(),
+                attached: 0,
+            },
+            phase: Phase::Preparing,
+            paths: (None, None),
+            boot: "00000000-0000-0000-0000-000000000001".into(),
+        }
+    }
+
+    #[test]
+    fn half_enrolled_anchor_without_register_fails_closed() {
+        let Some((dir, ep)) = test_dir() else {
+            return;
+        };
+        let path = dir.path();
+        let identity = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path.join("epoch"))
+            .unwrap();
+        rustix::fs::fsetxattr(&identity, ANCHOR, &ep, rustix::fs::XattrFlags::CREATE).unwrap();
+        assert!(Register::read(path).is_err());
+        assert!(enroll(path, ep).is_err());
+        assert!(pending(path).is_err());
+        assert!(available(path, RUN_ONE).is_err());
+        assert!(offer(path, RUN_ONE).is_err());
+        assert!(confirmed(path, RUN_ONE, false).is_err());
+        assert!(released(path, ep, RUN_ONE, false).is_err());
+        assert!(!before_payload(path, RUN_ONE));
+    }
+
+    #[test]
+    fn half_enrolled_register_without_anchor_and_bad_anchor_fail_closed() {
+        let Some((dir, ep)) = test_dir() else {
+            return;
+        };
+        let path = dir.path();
+        enroll(path, ep).unwrap();
+        let identity = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path.join("epoch"))
+            .unwrap();
+        // Stripped xattr: (None, Some(register)).
+        rustix::fs::fremovexattr(&identity, ANCHOR).unwrap();
+        assert!(Register::read(path).is_err());
+        assert!(enroll(path, ep).is_err());
+        assert!(offer(path, RUN_ONE).is_err());
+        assert!(released(path, ep, RUN_ONE, false).is_err());
+        // Wrong length xattr.
+        rustix::fs::fsetxattr(&identity, ANCHOR, b"short", rustix::fs::XattrFlags::CREATE).unwrap();
+        assert!(Register::read(path).is_err());
+        // Mismatched epoch value in xattr.
+        let mut wrong = ep;
+        wrong[0] ^= 0xff;
+        rustix::fs::fsetxattr(&identity, ANCHOR, &wrong, rustix::fs::XattrFlags::REPLACE).unwrap();
+        assert!(Register::read(path).is_err());
+    }
+
+    #[test]
+    fn stage_transitions_offered_owned_restored_withdrawn_and_undelivered() {
+        let Some((dir, ep)) = test_dir() else {
+            return;
+        };
+        let path = dir.path();
+        enroll(path, ep).unwrap();
+        // Idle -> Offered.
+        offer(path, RUN_ONE).unwrap();
+        assert_eq!(pending(path).unwrap(), Some(RUN_ONE));
+        assert!(before_payload(path, RUN_ONE));
+        assert!(available(path, RUN_ONE).is_err());
+        assert!(available(path, RUN_TWO).is_err());
+        assert!(admitted(path, RUN_ONE).is_ok());
+        assert!(admitted(path, RUN_TWO).is_err());
+
+        // Offered -> Withdrawn (no intent written).
+        withdraw(path, RUN_ONE).unwrap();
+        assert_eq!(pending(path).unwrap(), None);
+        assert!(!before_payload(path, RUN_ONE));
+        assert!(confirmed(path, RUN_ONE, false).is_ok());
+        assert!(confirmed(path, RUN_ONE, true).is_err());
+        assert!(offer(path, RUN_ONE).is_err());
+        // Withdrawn is terminal and idempotent for released/withdraw.
+        withdraw(path, RUN_ONE).unwrap();
+        released(path, ep, RUN_ONE, false).unwrap();
+
+        // Offered -> Owned -> Restored for RUN_TWO.
+        offer(path, RUN_TWO).unwrap();
+        let intent = saved_for(RUN_TWO, "owner000000000000000000000000001");
+        let bytes = postcard::to_stdvec(&intent).unwrap();
+        persist(path, super::super::INTENT, &bytes).unwrap();
+        activate(path, &intent).unwrap();
+        assert!(owns(path, &intent).unwrap());
+        assert_eq!(pending(path).unwrap(), Some(RUN_TWO));
+        assert!(withdraw(path, RUN_TWO).is_err());
+        assert!(released(path, ep, RUN_TWO, false).is_err());
+        assert!(confirmed(path, RUN_TWO, true).is_err());
+        // Restored under lock while intent still exists.
+        restored(path, &intent).unwrap();
+        assert!(!owns(path, &intent).unwrap());
+        assert_eq!(pending(path).unwrap(), Some(RUN_TWO));
+        assert!(confirmed(path, RUN_TWO, true).is_err());
+        // Removing intent completes restoration.
+        fs::remove_file(path.join(super::super::INTENT)).unwrap();
+        spool::sync_dir(path).unwrap();
+        assert_eq!(pending(path).unwrap(), None);
+        assert!(confirmed(path, RUN_TWO, true).is_ok());
+        assert!(confirmed(path, RUN_TWO, false).is_ok());
+        released(path, ep, RUN_TWO, false).unwrap();
+
+        // Undelivered grant sealing on a fresh run.
+        let run_three = Run {
+            job: JobId(93),
+            attempt: 0,
+        };
+        released(path, ep, run_three, false).unwrap();
+        assert!(available(path, run_three).is_err());
+        assert!(offer(path, run_three).is_err());
+        assert!(confirmed(path, run_three, false).is_err());
+        released(path, ep, run_three, false).unwrap();
+    }
+
+    #[test]
+    fn symlink_and_fifo_register_are_rejected() {
+        let Some((dir, ep)) = test_dir() else {
+            return;
+        };
+        let path = dir.path();
+        enroll(path, ep).unwrap();
+        let reg = path.join(REGISTER);
+        let backup = path.join("reg-bak");
+        fs::rename(&reg, &backup).unwrap();
+        std::os::unix::fs::symlink(&backup, &reg).unwrap();
+        assert!(Register::read(path).is_err());
+        fs::remove_file(&reg).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &reg,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        assert!(Register::read(path).is_err());
+    }
 }

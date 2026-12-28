@@ -25,6 +25,7 @@ mod cluster;
 mod equipment;
 mod fixture;
 mod gpu_mode;
+mod gpu_scrub;
 mod hooks;
 mod hostile;
 mod interactive;
@@ -149,6 +150,7 @@ fn run(args: &[String]) {
         soak::TESTS,
         hooks::TESTS,
         gpu_mode::TESTS,
+        gpu_scrub::TESTS,
         mps_broker::TESTS,
         throwaway::TESTS,
         mpi::TESTS,

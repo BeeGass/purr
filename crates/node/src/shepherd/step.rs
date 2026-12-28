@@ -99,6 +99,14 @@ pub(super) struct Plan {
 
 impl Plan {
     fn oci<'a>(&'a self, job: &'a purr_core::spec::JobSpec) -> Option<&'a purr_core::oci::Bundle> {
+        // Exact debug sessions enter the already-running target's pinned kernel
+        // runtime rather than spawning a new OCI container wrapper.
+        if self.extras.oci.is_none()
+            && self.extras.rank_slot.is_some()
+            && self.extras.debug_pin.is_some()
+        {
+            return None;
+        }
         self.extras.oci.as_ref().or(job.oci.as_ref())
     }
 
@@ -440,6 +448,65 @@ fn signal_leader(pid: u32, fd: Option<&OwnedFd>, signal: i32) {
             let _ = purr_sys::process::kill(pid as i32, signal);
         }
     }
+}
+
+#[test]
+fn exact_debug_session_does_not_relaunch_job_oci_bundle() {
+    let bundle = purr_core::oci::Bundle {
+        path: "/image".into(),
+        id: None,
+    };
+    let job = purr_core::spec::JobSpec {
+        oci: Some(bundle.clone()),
+        ..purr_core::spec::JobSpec::default()
+    };
+    let slot = purr_core::step::RankSlot {
+        run: purr_core::ids::Run {
+            job: purr_core::ids::JobId(1),
+            attempt: 0,
+        },
+        node: 0,
+        step: StepId::Batch,
+        serial: 1,
+        started: Time(0),
+        rank: 0,
+        pid: 42,
+    };
+    let plan_with = |extras: Extras| Plan {
+        id: StepId::Num(0),
+        name: "dbg".into(),
+        argv: vec!["/bin/sh".into()],
+        cwd: "/".into(),
+        env: Vec::new(),
+        umask: 0o022,
+        stdio: Stdio::default(),
+        tasks: TaskOptions::default(),
+        layout: Vec::new(),
+        cpus_per_task: Some(1),
+        limit: None,
+        overlap: true,
+        extras: Arc::new(extras),
+        programs: None,
+    };
+    assert_eq!(plan_with(Extras::default()).oci(&job), Some(&bundle));
+    let legacy = Extras {
+        rank_slot: Some(slot),
+        ..Extras::default()
+    };
+    assert_eq!(plan_with(legacy).oci(&job), Some(&bundle));
+    let exact = Extras {
+        rank_slot: Some(slot),
+        debug_pin: Some([7; 32]),
+        ..Extras::default()
+    };
+    assert_eq!(plan_with(exact).oci(&job), None);
+    let smuggled = Extras {
+        rank_slot: Some(slot),
+        debug_pin: Some([7; 32]),
+        oci: Some(bundle.clone()),
+        ..Extras::default()
+    };
+    assert_eq!(plan_with(smuggled).oci(&job), Some(&bundle));
 }
 
 #[test]

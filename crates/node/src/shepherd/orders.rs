@@ -178,6 +178,9 @@ impl Shepherd {
             CtlMsg::Signal { signal, scope, .. } => self.signal(signal, scope),
             CtlMsg::Limit { limit, .. } => self.limit = limit,
             CtlMsg::Freeze { on, .. } => {
+                if on && self.ending.is_some() {
+                    return;
+                }
                 self.suspended = on;
                 self.stop_or_go();
             }

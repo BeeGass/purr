@@ -64,6 +64,30 @@ pub(super) fn make(
     Ok(made)
 }
 
+/// Opt-in, best-effort overwrite, truncate, and unlink of a job-private tmpfs
+/// scratch directory before unmount.
+///
+/// Default teardown stays a fast unmount without calling this helper. This
+/// helper does **not** guarantee physical RAM erasure against cold-boot
+/// attacks, DMA, rowhammer, swap/zswap, COW snapshots, kernel copies, or
+/// hardware caches.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "E10-WAVE2: opt-in pre-unmount tmpfs wipe helper awaiting Wave 2 caller wiring"
+    )
+)]
+pub(super) fn wipe_scratch(dir: &Path) -> io::Result<u64> {
+    if !dir.is_absolute() || dir == Path::new("/") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to wipe relative or root directory",
+        ));
+    }
+    Temporary::wipe_dir(dir)
+}
+
 /// The first filesystem mounted below `dir`, as `/proc/self/mountinfo` lists them.
 fn mounted_below(mountinfo: &[u8], dir: &Path) -> Option<PathBuf> {
     mountinfo
@@ -94,6 +118,26 @@ fn unescape(field: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wipe_scratch_refuses_relative_and_root_and_clears_contents() {
+        assert!(wipe_scratch(Path::new("relative")).is_err());
+        assert!(wipe_scratch(Path::new("/")).is_err());
+
+        let base = tempfile::tempdir().unwrap();
+        let scratch = base.path().join("scratch");
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(scratch.join("nested")).unwrap();
+        std::fs::write(&outside, b"keep-me").unwrap();
+        std::fs::write(scratch.join("secret"), b"sensitive-bytes").unwrap();
+        std::fs::write(scratch.join("nested/more"), vec![0xaa_u8; 4096]).unwrap();
+        std::os::unix::fs::symlink(&outside, scratch.join("link")).unwrap();
+
+        let wiped = wipe_scratch(&scratch).unwrap();
+        assert!(wiped >= 15 + 4096, "wiped {wiped}");
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep-me");
+    }
 
     #[test]
     fn filesystems_below_a_directory_are_found() {

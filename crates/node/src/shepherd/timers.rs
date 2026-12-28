@@ -8,12 +8,23 @@ use purr_core::job::NodeEnd;
 use super::{AGAIN, Kill, Shepherd, span, transfer};
 use crate::procfs;
 
+fn effective_over_time(
+    params: &purr_core::cluster::NodeParams,
+    partition: &str,
+) -> purr_core::time::Span {
+    params
+        .part_over_time
+        .get(partition)
+        .copied()
+        .unwrap_or(params.over_time)
+}
+
 impl Shepherd {
     fn deadline(&self) -> Option<Instant> {
         if self.limit.is_unlimited() || self.ending.is_some() || self.frozen.is_some() {
             return None;
         }
-        let over = self.order.params.over_time;
+        let over = effective_over_time(&self.order.params, &self.order.launch.info.partition);
         if over.is_unlimited() {
             return None;
         }
@@ -163,5 +174,30 @@ impl Shepherd {
                 self.done = true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use purr_core::cluster::NodeParams;
+    use purr_core::time::Span;
+
+    use super::effective_over_time;
+
+    #[test]
+    fn effective_over_time_prefers_partition_override_then_global() {
+        let mut params = NodeParams {
+            over_time: Span::from_secs(120),
+            ..NodeParams::default()
+        };
+        params
+            .part_over_time
+            .insert("short".to_owned(), Span::from_secs(30));
+        params
+            .part_over_time
+            .insert("open".to_owned(), Span::UNLIMITED);
+        assert_eq!(effective_over_time(&params, "short"), Span::from_secs(30));
+        assert!(effective_over_time(&params, "open").is_unlimited());
+        assert_eq!(effective_over_time(&params, "other"), Span::from_secs(120));
     }
 }

@@ -26,6 +26,8 @@ tests!(
     a_never_delivered_grant_is_sealed_before_acknowledgement,
     a_lost_intent_cannot_acknowledge_a_still_active_device,
     an_admitted_launch_that_fails_before_spawn_also_gets_a_clearance,
+    half_enrolled_anchor_without_register_blocks_daemon_startup,
+    withdrawn_and_undelivered_grants_survive_daemon_restart,
 );
 
 const ORIGINAL: &str = "- 140000011 230000037 full 0\n";
@@ -361,5 +363,76 @@ fn an_admitted_launch_that_fails_before_spawn_also_gets_a_clearance() {
     let other = alices(&node, "#!/bin/sh\necho resumed\n");
     let next = other.launch(&mut node);
     assert!(node.report(next).exit.success());
+    restored(&ctl, &node);
+}
+
+fn half_enrolled_anchor_without_register_blocks_daemon_startup() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool");
+    fs::create_dir_all(&spool).unwrap();
+    fs::set_permissions(&spool, fs::Permissions::from_mode(0o700)).unwrap();
+    let epoch = [0x11_u8; 16];
+    let epoch_path = spool.join("epoch");
+    fs::write(&epoch_path, epoch).unwrap();
+    fs::set_permissions(&epoch_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&epoch_path)
+        .unwrap();
+    match rustix::fs::fsetxattr(
+        &file,
+        "user.purr.hardware-enrolled-v1",
+        &epoch,
+        rustix::fs::XattrFlags::CREATE,
+    ) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::OPNOTSUPP) => {
+            println!("skipped: filesystem does not support user xattrs");
+            return;
+        }
+        Err(e) => panic!("failed to set enrollment anchor: {e}"),
+    }
+    let stop = purr_net::poll::Waker::new().unwrap();
+    let options = purr_node::NodeOptions {
+        name: "n".into(),
+        controller: dir.path().join("absent.sock"),
+        run_dir: dir.path().join("run"),
+        spool_dir: spool,
+        link: None,
+    };
+    assert!(purr_node::run(options, stop).is_err());
+}
+
+fn withdrawn_and_undelivered_grants_survive_daemon_restart() {
+    if !root_with_users() {
+        return;
+    }
+    let ctl = Ctl::new();
+    let mut node = host(&ctl, false);
+    // 1. Undelivered grant sealed across restart.
+    let undelivered = alices(&node, "#!/bin/sh\ntouch late\n");
+    let u_run = undelivered.run();
+    node.send(&CtlMsg::CheckMemory(u_run));
+    assert!(matches!(node.next(), NodeMsg::MemoryReleased(r) if r == u_run));
+    node.stop_daemon(true);
+    node.start_daemon();
+    undelivered.launch(&mut node);
+    assert_eq!(node.report(u_run).end, NodeEnd::BadNode);
+    assert!(!undelivered.work().join("late").exists());
+
+    // 2. Offered grant withdrawn before spawn persists across restart.
+    let withdrawn = alices(&node, "#!/bin/sh\ntouch unexpected\n");
+    let w_run = withdrawn.run();
+    let dir = node.spool(w_run);
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("sock"), "occupied").unwrap();
+    withdrawn.launch(&mut node);
+    assert_eq!(node.report(w_run).end, NodeEnd::BadNode);
+    node.stop_daemon(true);
+    node.start_daemon();
+    node.send(&CtlMsg::CheckMemory(w_run));
+    assert!(matches!(node.next(), NodeMsg::MemoryReleased(r) if r == w_run));
     restored(&ctl, &node);
 }
