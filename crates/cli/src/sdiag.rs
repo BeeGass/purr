@@ -232,6 +232,7 @@ fn reset(target: &Target) -> i32 {
 }
 
 /// Runs the command and returns its exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     let args = match parse(args) {
         Ok(args) => args,

@@ -91,7 +91,19 @@ fn heard(
     match reply {
         Reply::Event(JobEvent::Started(info)) if open.contains(&info.run.job) => started(&info),
         Reply::Event(JobEvent::Finished(job)) if open.remove(&job.id) => ended(job.id, Some(&job)),
-        _ => {}
+        Reply::Event(_)
+        | Reply::Submitted { .. }
+        | Reply::Refused(_)
+        | Reply::Estimate { .. }
+        | Reply::Reserved(_)
+        | Reply::Failed(_)
+        | Reply::Accounted(_)
+        | Reply::Undone { .. }
+        | Reply::Service(_)
+        | Reply::Sweep(_)
+        | Reply::Dispatch(_)
+        | Reply::Federation(_)
+        | Reply::Artifact(..) => {}
     }
 }
 

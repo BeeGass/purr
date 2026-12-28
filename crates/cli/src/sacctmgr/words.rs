@@ -484,6 +484,7 @@ pub(super) fn setting(into: &mut Settings, key_word: &str, item: &Item) -> Resul
                 "parent" | "2147483647" => Some(Shares::Parent),
                 "-1" => None,
                 _ => {
+                    // exhaustive-ok: matching &str shares value; numeric count parsed in fallback
                     let n = value.parse().map_err(|_| bad(key_word, value))?;
                     Some(Shares::Count(n))
                 }

@@ -97,6 +97,7 @@ impl Session<'_> {
             {
                 end.queue(&ToStep::Mpi(down));
                 // A full socket is flushed by the loop; a broken one shows when read.
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=poll loop drains socket backlog and surfaces broken link on read
                 let _ = end.flush();
             }
         }

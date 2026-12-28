@@ -170,6 +170,7 @@ impl Selection {
                         run: info.run,
                         started: info.started,
                     };
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort channel send; receiver may have exited early
                     let _ = tx.send(Update::Started(identity));
                 };
                 // A short job can finish between the first query and the watch.
@@ -182,10 +183,12 @@ impl Selection {
                             run: job.run(),
                             started,
                         };
+                        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort channel send; receiver may have exited early
                         let _ = tx.send(Update::Started(identity));
                     }
                 };
                 let done = follow::with_starts(ctl, &|| home.try_connect(), [id], ended, found);
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort channel send; receiver may have exited early
                 let _ = tx.send(Update::Done(
                     done.map_err(|e| io::Error::other(e.to_string())),
                 ));

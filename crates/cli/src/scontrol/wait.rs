@@ -91,7 +91,17 @@ fn await_start(home: &Target, run: Run) -> Result<(), CtlError> {
             }
             Reply::Event(JobEvent::Waiting(_)) => {}
             Reply::Refused(e) => return Err(CtlError::Refused(e)),
-            _ => return Err(CtlError::Unexpected),
+            Reply::Submitted { .. }
+            | Reply::Estimate { .. }
+            | Reply::Reserved(_)
+            | Reply::Failed(_)
+            | Reply::Accounted(_)
+            | Reply::Undone { .. }
+            | Reply::Service(_)
+            | Reply::Sweep(_)
+            | Reply::Dispatch(_)
+            | Reply::Federation(_)
+            | Reply::Artifact(_, _) => return Err(CtlError::Unexpected),
         }
         let ServerMsg::Reply(next) = ctl.receive()? else {
             return Err(CtlError::Unexpected);

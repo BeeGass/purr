@@ -264,6 +264,7 @@ impl Session<'_> {
             if let Some(end) = &mut link.end {
                 self.said.iter().for_each(|message| end.queue(message));
                 // A full socket is flushed by the loop; a broken one shows when read.
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=poll loop drains socket backlog and surfaces broken link on read
                 let _ = end.flush();
             }
             self.links.push(link);

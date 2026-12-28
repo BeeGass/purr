@@ -94,6 +94,7 @@ enum Timer {
 }
 
 /// The connection to one node.
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal per-node link flags (fed, started, holder, told)
 struct Link {
     /// Gone once the node said its last word.
     end: Option<Endpoint>,
@@ -118,6 +119,7 @@ pub(super) struct Beside {
     pub(super) bcast: Option<Bcast>,
 }
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal session flags (over, lost, running, waited, quiet_deaths, capture_failed)
 pub(super) struct Session<'s> {
     cmd: Cmd,
     set: &'s Settings,

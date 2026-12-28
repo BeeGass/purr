@@ -296,6 +296,7 @@ fn listen(
 }
 
 /// Runs the command and returns its exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     let mut options = match parse(args) {
         Ok(options) => options,

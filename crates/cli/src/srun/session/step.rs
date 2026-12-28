@@ -172,6 +172,7 @@ impl Session<'_> {
             // The job's first node waits with its tasks.
             if let Some(end) = self.links.first_mut().and_then(|l| l.end.as_mut()) {
                 end.queue(&ToStep::Start);
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort flush of Start; poll loop drains backlog
                 let _ = end.flush();
             }
         }

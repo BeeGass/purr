@@ -332,6 +332,7 @@ fn reservation_words(call: &mut Call, members: &[(String, Value)]) -> Result<Vec
             }
             "tres" => (*value != Value::Null).then(|| "set".to_owned()),
             _ => {
+                // exhaustive-ok: matching &str reservation field name
                 let list = values::list(value, name)?;
                 if name == "node_list" {
                     values::bounded(list.iter().copied())?;
@@ -368,7 +369,16 @@ fn create_or_change(call: &mut Call, members: &[(String, Value)]) -> Result<Stri
             Some((_, why)) => Err(Failure::refused(&why, RESERVE)),
             None => Err(Failure::lost(&CtlError::Unexpected, RESERVE)),
         },
-        _ => Err(Failure::lost(&CtlError::Unexpected, RESERVE)),
+        Reply::Submitted { .. }
+        | Reply::Estimate { .. }
+        | Reply::Event(_)
+        | Reply::Accounted(_)
+        | Reply::Undone { .. }
+        | Reply::Service(_)
+        | Reply::Sweep(_)
+        | Reply::Dispatch(_)
+        | Reply::Federation(_)
+        | Reply::Artifact(_, _) => Err(Failure::lost(&CtlError::Unexpected, RESERVE)),
     }
 }
 

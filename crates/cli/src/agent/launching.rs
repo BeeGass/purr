@@ -66,7 +66,19 @@ fn go(args: &[String]) -> Result<i32, Halt> {
             crate::emit(&Json::compact(quote));
             Ok(0)
         }
-        _ => {
+        Reply::Submitted { .. }
+        | Reply::Estimate { .. }
+        | Reply::Refused(_)
+        | Reply::Reserved(_)
+        | Reply::Failed(_)
+        | Reply::Event(_)
+        | Reply::Accounted(_)
+        | Reply::Undone { .. }
+        | Reply::Service(_)
+        | Reply::Sweep(_)
+        | Reply::Dispatch(_)
+        | Reply::Federation(_)
+        | Reply::Artifact(..) => {
             Error::from(&CtlError::Unexpected).report(None);
             Ok(1)
         }
@@ -90,7 +102,12 @@ fn next(
     }
     match ctl.receive()? {
         ServerMsg::Reply(reply) => Ok(reply),
-        _ => Err(CtlError::Unexpected),
+        ServerMsg::WrongVersion { .. }
+        | ServerMsg::Answer(_)
+        | ServerMsg::Done(_)
+        | ServerMsg::Note(_)
+        | ServerMsg::Token(_)
+        | ServerMsg::SiteDirectory(_) => Err(CtlError::Unexpected),
     }
 }
 
@@ -176,6 +193,7 @@ fn record(ctl: &mut Controller, job: JobId) -> Option<Arc<Job>> {
 
 /// Writes the object about a job that is over and returns its exit status as ours.
 fn report(ctl: &mut Controller, done: Arc<Job>, known: bool) -> Result<i32, Error> {
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort clearing of read timeout; following query reports I/O errors
     let _ = ctl.conn().stream().set_read_timeout(None);
     write_result(ctl, &done, Some(known)).map_err(|why| Error::from(&why))?;
     // The exit status is the job's, and there is nothing more to say about it.

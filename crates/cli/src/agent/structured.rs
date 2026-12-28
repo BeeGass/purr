@@ -126,6 +126,7 @@ impl Session {
                 j.str("data", text);
             } else {
                 use std::fmt::Write as _;
+                // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=callers bound bytes.len() <= RECORD (256 KiB)
                 let mut hex = String::with_capacity(bytes.len() * 2);
                 for byte in bytes {
                     let _ = write!(hex, "{byte:02x}");
@@ -225,13 +226,17 @@ impl Session {
             return Err(e.into());
         }
         let status = action();
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort stdout flush before fd restore
         let _ = io::stdout().flush();
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort stderr flush before fd restore
         let _ = io::stderr().flush();
         rustix::stdio::dup2_stdout(&saved_out)?;
         rustix::stdio::dup2_stderr(&saved_err)?;
         // A long-lived descendant or an agent's saved stderr may still have a
         // duplicate. Finish just the writer side, preserving every queued byte.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort half-close of stdout pipe writer before reader join
         let _ = to_out.shutdown(Shutdown::Write);
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort half-close of stderr pipe writer before reader join
         let _ = to_err.shutdown(Shutdown::Write);
         for reader in [stdout, stderr] {
             reader
@@ -244,6 +249,7 @@ impl Session {
 
 /// Used by the binary when it dispatches a leading versioned JSON option. Only
 /// one command may own the descriptors for the lifetime of this process.
+#[must_use]
 pub fn run(command: &str, supported: bool, action: impl FnOnce() -> i32) -> i32 {
     let Ok(output) = rustix::io::fcntl_dupfd_cloexec(rustix::stdio::stdout(), 3) else {
         crate::emit(&Json::compact(|j| {
@@ -304,6 +310,7 @@ pub fn run(command: &str, supported: bool, action: impl FnOnce() -> i32) -> i32 
 }
 
 /// Whether the leading JSON option selected the versioned dispatcher.
+#[must_use]
 pub fn enabled() -> bool {
     SESSION.get().is_some()
 }
@@ -371,6 +378,7 @@ pub(crate) fn application_exit(status: i32) -> i32 {
 
 /// Private subprocess protocols may replace the process image or use the
 /// standard descriptors for credentials. They cannot share public framing.
+#[must_use]
 pub fn private_helper() -> i32 {
     problem(&Error::new(
         "UNSUPPORTED",
@@ -401,7 +409,7 @@ pub(crate) fn ended(job: &Job) {
         JobState::Deadline => "DEADLINE",
         JobState::NodeFail | JobState::BootFail => "NODE_FAILURE",
         JobState::Failed => "JOB_EXIT",
-        _ => return,
+        JobState::Pending | JobState::Running | JobState::Suspended | JobState::Completed => return,
     };
     s.with_sink(|sink| {
         sink.ended.get_or_insert_with(|| {

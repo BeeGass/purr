@@ -53,6 +53,7 @@ const PLAIN: &str = "json: help:h version:V";
 const RETRY: Duration = Duration::from_secs(1);
 
 /// `purr agent`.
+#[must_use]
 pub fn run(mut args: Vec<String>) -> i32 {
     let command = if args.is_empty() {
         String::new()
@@ -108,7 +109,7 @@ fn named(args: &Args) -> Result<Option<String>, Error> {
     match &args.operands[..] {
         [] => Ok(None),
         [name] => Ok(Some(within(name))),
-        _ => Err(invalid("One name at most")),
+        _ => Err(invalid("One name at most")), // exhaustive-ok: slice pattern match
     }
 }
 
@@ -125,7 +126,17 @@ fn ask(request: Request) -> Result<(), Error> {
             Some((_, why)) => Err(Error::refused(&why, None)),
             None => Ok(()),
         },
-        _ => Err(Error::from(&CtlError::Unexpected)),
+        Reply::Submitted { .. }
+        | Reply::Estimate { .. }
+        | Reply::Reserved(_)
+        | Reply::Event(_)
+        | Reply::Accounted(_)
+        | Reply::Undone { .. }
+        | Reply::Service(_)
+        | Reply::Sweep(_)
+        | Reply::Dispatch(_)
+        | Reply::Federation(_)
+        | Reply::Artifact(..) => Err(Error::from(&CtlError::Unexpected)),
     }
 }
 
@@ -311,6 +322,7 @@ fn keep(args: &[String]) -> i32 {
         return 1;
     };
     // So that what ends the caller and its process group leaves this alone.
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort setsid; caller may already be session leader
     let _ = rustix::process::setsid();
     let Ok((_, holder)) = process(pid) else {
         return 0;
@@ -496,6 +508,7 @@ fn gate(args: &Args) -> Result<(), Error> {
     let controller = paths::controller(&paths::find_run_dir());
     let job = super::surrounding_job();
     let served = gate::serve(listener, controller, path, job, stop.waker());
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort socket cleanup before returning served error
     let _ = std::fs::remove_file(&socket);
     served.map_err(failed)
 }

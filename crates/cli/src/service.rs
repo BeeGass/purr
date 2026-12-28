@@ -30,6 +30,7 @@ generation at side-effect boundaries. See docs/services.md.
 ";
 
 /// Entry point of the service commands.
+#[must_use]
 pub fn run(args: &[String]) -> i32 {
     match args {
         [] => {
@@ -149,7 +150,17 @@ fn start(args: &[String]) -> Result<i32, Halt> {
             Ok(0)
         }
         Reply::Refused(e) => Err(cmd.fail(&e.to_string())),
-        _ => Err(cmd.fail("unexpected service reply")),
+        Reply::Estimate { .. }
+        | Reply::Reserved(_)
+        | Reply::Failed(_)
+        | Reply::Event(_)
+        | Reply::Accounted(_)
+        | Reply::Undone { .. }
+        | Reply::Service(_)
+        | Reply::Sweep(_)
+        | Reply::Dispatch(_)
+        | Reply::Federation(_)
+        | Reply::Artifact(_, _) => Err(cmd.fail("unexpected service reply")),
     }
 }
 
@@ -165,7 +176,17 @@ fn exchange(ctl: &mut Controller, base: JobId, command: Command) -> Result<Box<V
     match ctl.request(Request::Service(base, command))? {
         Reply::Service(view) => Ok(view),
         Reply::Refused(e) => Err(CtlError::Refused(e)),
-        _ => Err(CtlError::Unexpected),
+        Reply::Submitted { .. }
+        | Reply::Estimate { .. }
+        | Reply::Reserved(_)
+        | Reply::Failed(_)
+        | Reply::Event(_)
+        | Reply::Accounted(_)
+        | Reply::Undone { .. }
+        | Reply::Sweep(_)
+        | Reply::Dispatch(_)
+        | Reply::Federation(_)
+        | Reply::Artifact(_, _) => Err(CtlError::Unexpected),
     }
 }
 

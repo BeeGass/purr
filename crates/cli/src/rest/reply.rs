@@ -95,6 +95,31 @@ pub(super) const fn status(code: ErrorCode) -> u16 {
         | E::Credits => 409,
         E::TooManyJobs | E::Rate | E::ScopeJobs => 429,
         E::Internal => 500,
-        _ => 400,
+        E::InvalidPartition
+        | E::NodeConfig
+        | E::Memory
+        | E::Gres
+        | E::InvalidNodeName
+        | E::TimeLimit
+        | E::NodeCount
+        | E::Dependency
+        | E::Array
+        | E::BatchOnly
+        | E::NodeState
+        | E::Unsupported
+        | E::Invalid
+        | E::Feature
+        | E::ScopeUnknown
+        | E::ScopeRequired
+        | E::KeyReused
+        | E::Reservation
+        | E::InvalidAccount
+        | E::InvalidQos
+        | E::AccountingPolicy
+        | E::License
+        | E::PreferFeature
+        | E::Topology
+        | E::Rejected
+        | E::InvalidDeadline => 400,
     }
 }

@@ -152,7 +152,7 @@ fn read(words: &[String], now: Time) -> Result<Asked, String> {
         let (name, op) = match (name.strip_suffix('+'), name.strip_suffix('-')) {
             (Some(name), _) => (name, Op::Add),
             (_, Some(name)) => (name, Op::Remove),
-            _ => (name, Op::Set),
+            _ => (name, Op::Set), // exhaustive-ok: tuple of optional '+'/'-' suffix strips
         };
         let found = key(name).ok_or_else(unknown)?;
         let listed = || value.split(',').filter(|v| !v.is_empty());
@@ -234,7 +234,7 @@ fn read(words: &[String], now: Time) -> Result<Asked, String> {
                 let flags = listed().map(|flag| match flag.split_at_checked(1) {
                     Some(("+", flag)) => (Op::Add, flag.to_ascii_uppercase()),
                     Some(("-", flag)) => (Op::Remove, flag.to_ascii_uppercase()),
-                    _ => (op, flag.to_ascii_uppercase()),
+                    _ => (op, flag.to_ascii_uppercase()), // exhaustive-ok: Option<(&str, &str)> for non-'+'/'-' flag prefixes
                 });
                 asked.flags.extend(flags);
             }

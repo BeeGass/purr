@@ -214,7 +214,7 @@ fn step_lines(rows: &[Row<'_>], look: &Look<'_>, out: &mut String) {
                     "JobId" => job.id.to_string().into(),
                     "TimeUsed" | "Partition" | "UserName" | "UserId" | "StartTime"
                     | "ArrayJobId" | "ArrayTaskId" => job_value(column.name, row, look).0,
-                    _ => "".into(),
+                    _ => "".into(), // exhaustive-ok: matching &str step column name
                 };
                 buffer.push_str(&text);
                 false

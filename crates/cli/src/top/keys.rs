@@ -63,7 +63,7 @@ pub(super) fn read(bytes: &[u8], all: bool) -> (Vec<Key>, usize) {
                     0xc0..=0xdf => 2,
                     0xe0..=0xef => 3,
                     0xf0..=0xf7 => 4,
-                    _ => 1,
+                    _ => 1, // exhaustive-ok: matching u8 UTF-8 lead byte; invalid continuation advances 1 byte
                 };
                 match bytes.get(at..at + length) {
                     Some(whole) => {
@@ -74,7 +74,7 @@ pub(super) fn read(bytes: &[u8], all: bool) -> (Vec<Key>, usize) {
                     None => break,
                 }
             }
-            _ => (None, 1),
+            _ => (None, 1), // exhaustive-ok: matching u8 byte; unused control bytes ignored
         };
         keys.extend(key);
         at += length;

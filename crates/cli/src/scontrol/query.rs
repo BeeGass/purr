@@ -308,7 +308,7 @@ impl Scontrol {
         match id {
             Some(id) if records.is_empty() => self.fail(missing(id)),
             None if records.is_empty() => crate::emit("No job steps in the system\n"),
-            _ => self.records(&records),
+            _ => self.records(&records), // exhaustive-ok: Option<&str> when records is non-empty
         }
     }
 
@@ -317,7 +317,21 @@ impl Scontrol {
         let call = "slurm_load_ctl_conf";
         let ping = |c: &mut Controller| match c.ask(Query::Ping)? {
             Answer::Pong { host, started, .. } => Ok((host, started)),
-            _ => Err(CtlError::Unexpected),
+            Answer::Jobs(_)
+            | Answer::Cluster(_)
+            | Answer::Config(_)
+            | Answer::Stats(_)
+            | Answer::History(_)
+            | Answer::Script(_)
+            | Answer::Explained(_)
+            | Answer::News(_)
+            | Answer::Scopes(_, _)
+            | Answer::Accounts(_)
+            | Answer::Priorities(_)
+            | Answer::Report(_)
+            | Answer::Accounting(_)
+            | Answer::Bundle(_)
+            | Answer::ConfigFile(_, _, _) => Err(CtlError::Unexpected),
         };
         let Some((host, started)) = self.ask(call, ping) else {
             return;
@@ -486,6 +500,7 @@ impl Scontrol {
             .cloned()
             .unwrap_or_else(|| format!("slurm-{id}.sh"));
         if file == "-" {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort stdout write for '-'; preserves exit behavior on closed pipe
             let _ = std::io::stdout().write_all(&script);
         } else if let Err(e) = std::fs::write(&file, &script) {
             self.fail(format_args!("scontrol: error: {file}: {e}"));

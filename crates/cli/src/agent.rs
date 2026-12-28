@@ -55,6 +55,7 @@ pub(crate) fn formatted(value: Option<String>) -> bool {
 }
 
 /// True if commands answer for programs.
+#[must_use]
 pub fn on() -> bool {
     configured() || structured::records()
 }
@@ -333,9 +334,12 @@ impl Held {
 
     /// Gives standard error back and returns what was written to it since the last time.
     fn end(&self) -> String {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort stderr restoration with no error sink
         let _ = rustix::stdio::dup2_stderr(&self.stderr);
         let (mut said, mut kept) = (Vec::new(), &self.kept);
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort read of scratch stderr capture file
         let _ = kept.rewind().and_then(|()| kept.read_to_end(&mut said));
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort truncate of scratch stderr capture file
         let _ = rustix::fs::ftruncate(kept, 0);
         String::from_utf8_lossy(&said).into_owned()
     }
@@ -357,6 +361,7 @@ pub(crate) fn as_slurm() {
 
 /// Runs a command. For a program, every way it can fail ends in one line on standard output
 /// that says so, and nothing goes to standard error.
+#[must_use]
 pub fn answer(command: impl FnOnce() -> i32) -> i32 {
     if !on() || structured::enabled() {
         return command();
@@ -376,6 +381,7 @@ fn hold(command: impl FnOnce() -> i32) -> i32 {
         // A panic is still to be seen.
         let say = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |panic| {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort stderr restoration inside panic hook
             let _ = rustix::stdio::dup2_stderr(&held.stderr);
             say(panic);
         }));

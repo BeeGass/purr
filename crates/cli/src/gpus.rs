@@ -336,6 +336,7 @@ fn ask(controller: &mut Controller) -> Result<(ClusterView, JobsView), CtlError>
 }
 
 /// Runs the command and returns its exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     let args = match Args::command("purr gpus", OPTIONS, HELP, args, &[]) {
         Ok(args) => args,

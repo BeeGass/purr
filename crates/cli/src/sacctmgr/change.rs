@@ -40,7 +40,30 @@ fn added(subject: Subject, items: &[Item]) -> Result<Added, String> {
                 let each = item.value.split(',').filter(|p| !p.is_empty());
                 out.partitions.extend(each.map(str::to_owned));
             }
-            _ => setting(&mut out.settings, &item.key, item)?,
+            Key::Users
+            | Key::Parent
+            | Key::Organization
+            | Key::Description
+            | Key::DefaultAccount
+            | Key::DefaultQos
+            | Key::AdminLevel
+            | Key::NewName
+            | Key::Flags
+            | Key::Shares
+            | Key::Priority
+            | Key::Qos
+            | Key::UsageFactor
+            | Key::UsageThreshold
+            | Key::LimitFactor
+            | Key::GraceTime
+            | Key::Preempt
+            | Key::PreemptMode
+            | Key::PreemptExemptTime
+            | Key::RawUsage
+            | Key::Count(_)
+            | Key::Tres(_)
+            | Key::One(..)
+            | Key::Format => setting(&mut out.settings, &item.key, item)?,
         }
     }
     Ok(out)
@@ -97,7 +120,24 @@ pub(super) fn condition(subject: Subject, filter: &mut Filter, item: &Item) -> R
             filter.admin = settings.admin;
         }
         Key::Qos if subject == Subject::Qos => filter.names.extend(given()),
-        _ => return Err(format!("Unknown condition: {}={}", item.key, item.value)),
+        Key::Qos
+        | Key::DefaultQos
+        | Key::NewName
+        | Key::Flags
+        | Key::Shares
+        | Key::Priority
+        | Key::UsageFactor
+        | Key::UsageThreshold
+        | Key::LimitFactor
+        | Key::GraceTime
+        | Key::Preempt
+        | Key::PreemptMode
+        | Key::PreemptExemptTime
+        | Key::RawUsage
+        | Key::Count(_)
+        | Key::Tres(_)
+        | Key::One(..)
+        | Key::Format => return Err(format!("Unknown condition: {}={}", item.key, item.value)),
     }
     Ok(())
 }
@@ -109,7 +149,7 @@ fn entity(subject: Subject) -> Option<Entity> {
         Subject::Qos => Entity::Qos,
         Subject::Cluster => Entity::Cluster,
         Subject::Coordinator => Entity::Coordinator,
-        _ => return None,
+        Subject::Association | Subject::Problem | Subject::Tres | Subject::Other(_) => return None,
     })
 }
 
@@ -150,7 +190,9 @@ pub(super) fn operation(verb: Verb, subject: Subject, items: &[Item]) -> Result<
                     accounts,
                     users: names,
                 },
-                _ => return Err(unsupported()),
+                Subject::Association | Subject::Problem | Subject::Tres | Subject::Other(_) => {
+                    return Err(unsupported());
+                }
             }
         }
         Verb::Modify => {
@@ -416,7 +458,7 @@ fn modified_report(cluster: &str, op: &Op, outcome: &Outcome) -> String {
                 || settings.admin.is_some()
                 || settings.new_name.is_some()
         }
-        _ => false,
+        Entity::Qos | Entity::Cluster | Entity::Coordinator => false,
     };
     match entity {
         Entity::Qos => {
@@ -433,10 +475,12 @@ fn modified_report(cluster: &str, op: &Op, outcome: &Outcome) -> String {
             out.push_str(" Modified cluster defaults for associations...\n");
             associations(&mut out, cluster, &outcome.assocs);
         }
-        _ => {
+        Entity::Account | Entity::User | Entity::Coordinator => {
             let (records, lines) = match entity {
                 Entity::Account => (" Modified accounts...", " Modified account associations..."),
-                _ => (" Modified users...", " Modified user associations..."),
+                Entity::User | Entity::Qos | Entity::Cluster | Entity::Coordinator => {
+                    (" Modified users...", " Modified user associations...")
+                }
             };
             if about_record {
                 section(&mut out, records, &outcome.names);
@@ -577,7 +621,12 @@ pub(super) fn run(session: &mut Session, op: &Op) -> i32 {
                 String::new()
             }
         }
-        _ => added_report(&cluster, op, &outcome),
+        Op::AddAccounts { .. }
+        | Op::AddUsers { .. }
+        | Op::AddQos { .. }
+        | Op::AddCluster(_)
+        | Op::AddCoordinators { .. }
+        | Op::Load { .. } => added_report(&cluster, op, &outcome),
     };
     crate::emit(&report);
     if nothing {

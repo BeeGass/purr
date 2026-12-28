@@ -132,6 +132,7 @@ impl Session<'_> {
                     link.sent += data.len() as u64;
                 }
                 // A full socket is flushed by the loop; a broken one shows when read.
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=poll loop drains socket backlog and surfaces broken link on read
                 let _ = end.flush();
             }
         }
@@ -183,6 +184,7 @@ impl Session<'_> {
     pub(super) fn restore_terminal(&mut self) {
         if let Some(saved) = self.terminal.take() {
             let stdin = rustix::stdio::stdin();
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort termios restore on session end
             let _ = termios::tcsetattr(stdin, OptionalActions::Drain, &saved);
         }
     }

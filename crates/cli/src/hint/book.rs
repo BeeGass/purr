@@ -118,6 +118,7 @@ impl Book {
             .and_then(|()| std::fs::write(&new, out))
             .and_then(|()| std::fs::rename(&new, &self.path));
         if written.is_err() {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort temp file cleanup after failed cache write
             let _ = std::fs::remove_file(new);
         }
     }

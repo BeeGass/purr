@@ -60,7 +60,17 @@ fn ask(ctl: &mut Controller, request: Request) -> Result<Vec<(JobSel, ErrorCode)
             .map(|(sel, why)| (sel, why.code))
             .collect()),
         Reply::Refused(why) => Err(CtlError::Refused(why)),
-        _ => Err(CtlError::Unexpected),
+        Reply::Submitted { .. }
+        | Reply::Estimate { .. }
+        | Reply::Reserved(_)
+        | Reply::Event(_)
+        | Reply::Accounted(_)
+        | Reply::Undone { .. }
+        | Reply::Service(_)
+        | Reply::Sweep(_)
+        | Reply::Dispatch(_)
+        | Reply::Federation(_)
+        | Reply::Artifact(_, _) => Err(CtlError::Unexpected),
     }
 }
 
@@ -147,6 +157,7 @@ fn begin(
 }
 
 /// `purr off`.
+#[must_use]
 pub fn off(args: Vec<String>) -> i32 {
     const CMD: &str = "purr off";
     let options = "clusters=M drain: help:h version:V +glob:";
@@ -275,6 +286,7 @@ fn until_gone(ctl: &mut Controller, nodes: &[String]) -> Result<String, CtlError
 }
 
 /// `purr on`.
+#[must_use]
 pub fn on(args: Vec<String>) -> i32 {
     const CMD: &str = "purr on";
     let (_, mut ctl, nodes) = match begin(CMD, "clusters=M help:h version:V +glob:", ON, args) {

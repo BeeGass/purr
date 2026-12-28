@@ -199,6 +199,7 @@ impl Pool {
         let mut slot = match Slot::launch(self) {
             Ok(slot) => Some(slot),
             Err(e) => {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort startup error notification; receiver may already be dropped
                 let _ = ready.send(Err(e.clone()));
                 return Err(e);
             }
@@ -342,6 +343,7 @@ fn start(args: &[String]) -> Result<i32, String> {
 }
 
 /// Run a private warm pool or its internal worker adapter.
+#[must_use]
 pub fn run(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("-h" | "--help" | "help") => {

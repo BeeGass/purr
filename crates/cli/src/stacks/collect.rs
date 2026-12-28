@@ -276,6 +276,7 @@ fn output_within(child: Child, limit: Duration) -> Option<Output> {
     std::thread::spawn(move || send.send(child.wait_with_output()));
     receive.recv_timeout(limit).ok().map_or_else(
         || {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort kill of timed-out py-spy child; may have already exited
             let _ = rustix::process::kill_process(pid, Signal::KILL);
             None
         },

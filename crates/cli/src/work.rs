@@ -94,11 +94,23 @@ fn send(command: &str, value: &str, every: Option<&str>) -> Result<(), String> {
     match reply {
         Reply::Failed(errors) if errors.is_empty() => Ok(()),
         Reply::Refused(e) => Err(ctl::detail(&e).unwrap_or_else(|| e.code.text()).into()),
-        _ => Err("unexpected response from controller".into()),
+        Reply::Submitted { .. }
+        | Reply::Estimate { .. }
+        | Reply::Reserved(_)
+        | Reply::Failed(_)
+        | Reply::Event(_)
+        | Reply::Accounted(_)
+        | Reply::Undone { .. }
+        | Reply::Service(_)
+        | Reply::Sweep(_)
+        | Reply::Dispatch(_)
+        | Reply::Federation(_)
+        | Reply::Artifact(_, _) => Err("unexpected response from controller".into()),
     }
 }
 
 /// Runs `purr progress`, `purr checkpoint` or `purr yield`.
+#[must_use]
 pub fn run(command: &str, args: &[String]) -> i32 {
     let (value, every) = match args {
         [value] => (value, None),

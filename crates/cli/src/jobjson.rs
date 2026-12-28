@@ -11,6 +11,7 @@ use crate::json::{Json, Num};
 use crate::text;
 
 /// The whole document for the rows of each cluster. `command` is what was run.
+#[must_use]
 pub fn document(clusters: &[(Vec<Row<'_>>, Facts<'_>)], command: &[&str]) -> String {
     Json::document(|j| {
         members(j, clusters);

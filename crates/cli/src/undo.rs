@@ -133,7 +133,17 @@ fn undo(cmd: &str, target: &Target, options: &Options) -> Result<i32, CtlError> 
     let (back, failed) = match target.connect()?.request(request)? {
         Reply::Undone { back, failed } => (back, failed),
         Reply::Refused(why) => return Err(CtlError::Refused(why)),
-        _ => return Err(CtlError::Unexpected),
+        Reply::Submitted { .. }
+        | Reply::Estimate { .. }
+        | Reply::Reserved(_)
+        | Reply::Failed(_)
+        | Reply::Event(_)
+        | Reply::Accounted(_)
+        | Reply::Service(_)
+        | Reply::Sweep(_)
+        | Reply::Dispatch(_)
+        | Reply::Federation(_)
+        | Reply::Artifact(_, _) => return Err(CtlError::Unexpected),
     };
     let compact = agent::on() && !options.json;
     if options.json || compact {
@@ -153,6 +163,7 @@ fn undo(cmd: &str, target: &Target, options: &Options) -> Result<i32, CtlError> 
 }
 
 /// Runs the command and returns its exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     let options = match parse(args) {
         Ok(options) => options,

@@ -78,6 +78,7 @@ impl Listener {
             Self::Tcp(listener) => match listener.accept() {
                 Ok((s, address)) => {
                     s.set_nonblocking(false)?;
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort TCP_NODELAY optimization on accepted socket
                     let _ = s.set_nodelay(true);
                     Ok(Some((Stream::Tcp(s), Peer::Net(address))))
                 }

@@ -17,6 +17,7 @@ The command prints each component's job ID, in submission order.
 ";
 
 /// Submit a heterogeneous group to the current cluster.
+#[must_use]
 pub fn group(args: &[String]) -> i32 {
     if matches!(args, [arg] if arg == "--help" || arg == "-h") {
         crate::emit(HELP);
@@ -32,6 +33,7 @@ fn submit(args: &[String]) -> Result<i32, Halt> {
     if !(2..=Group::MAX).contains(&members.len()) || members.iter().any(|m| m.is_empty()) {
         return Err(CMD.fail(HELP));
     }
+    // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=checked bound 2..=Group::MAX (32 components)
     let mut components = Vec::with_capacity(members.len());
     for args in members {
         let job = read(CMD, args)?;
@@ -62,7 +64,17 @@ fn submit(args: &[String]) -> Result<i32, Halt> {
     let first = match reply {
         Reply::Submitted { job, .. } => job,
         Reply::Refused(e) => return Err(CMD.fail(&e.to_string())),
-        _ => return Err(CMD.fail("unexpected group reply")),
+        Reply::Estimate { .. }
+        | Reply::Reserved(_)
+        | Reply::Failed(_)
+        | Reply::Event(_)
+        | Reply::Accounted(_)
+        | Reply::Undone { .. }
+        | Reply::Service(_)
+        | Reply::Sweep(_)
+        | Reply::Dispatch(_)
+        | Reply::Federation(_)
+        | Reply::Artifact(_, _) => return Err(CMD.fail("unexpected group reply")),
     };
     for JobId(id) in (Group { first, count }).jobs() {
         plugins::submitted(CMD, JobId(id), None);

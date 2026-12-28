@@ -51,7 +51,11 @@ impl Call {
             .map_err(|e| Failure::bad(format!("the body is not JSON: {e}")))?;
         match value {
             Value::Object(members) => Ok(values::once(members)),
-            _ => Err(Failure::bad("the body is not a JSON object")),
+            Value::Null
+            | Value::Bool(_)
+            | Value::Number(_)
+            | Value::String(_)
+            | Value::Array(_) => Err(Failure::bad("the body is not a JSON object")),
         }
     }
 }

@@ -329,6 +329,7 @@ fn dispatch(op: &str, mut args: &[String]) -> Result<i32, String> {
 }
 
 /// Stage layer contents using only an existing allocation and its node links.
+#[must_use]
 pub fn run(args: &[String]) -> i32 {
     if let Some((op, rest)) = args.split_first()
         && !matches!(op.as_str(), "-h" | "--help")

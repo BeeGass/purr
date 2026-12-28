@@ -25,6 +25,7 @@ mod group;
 pub use group::group;
 
 /// Runs the command and returns its exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     launch::status(read(CMD, &args).and_then(|job| submit(CMD, &job)))
 }
@@ -251,6 +252,7 @@ fn make_aside(cwd: &Path) -> bool {
     let dir = cwd.join(ASIDE);
     match std::fs::create_dir(&dir) {
         Ok(()) => {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort .gitignore marker inside newly created .purr directory
             let _ = std::fs::write(dir.join(".gitignore"), "*\n");
             true
         }

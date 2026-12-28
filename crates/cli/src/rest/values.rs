@@ -83,7 +83,7 @@ pub(super) fn list<'v>(value: &'v Value, field: &str) -> Result<Vec<&'v str>, Fa
             .iter()
             .map(|item| item.as_str().ok_or_else(strings))
             .collect(),
-        _ => Err(strings()),
+        Value::Bool(_) | Value::Number(_) | Value::Object(_) => Err(strings()),
     }
 }
 

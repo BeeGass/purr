@@ -66,7 +66,9 @@ fn raw(argv: &[String]) -> io::Result<()> {
     let mut data = Vec::new();
     source.take(MAX_OUTPUT as u64 + 1).read_to_end(&mut data)?;
     if data.len() > MAX_OUTPUT {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort kill on oversized output before returning Err
         let _ = child.kill();
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reap on oversized output before returning Err
         let _ = child.wait();
         return Err(io::Error::other("sandbox output too long"));
     }

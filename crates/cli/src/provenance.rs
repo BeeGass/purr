@@ -68,7 +68,9 @@ fn root(path: &Path) -> io::Result<File> {
                     true,
                 )?;
             }
-            _ => return Err(io::Error::other("invalid bundle working directory")),
+            Component::Prefix(_) | Component::CurDir | Component::ParentDir => {
+                return Err(io::Error::other("invalid bundle working directory"));
+            }
         }
     }
     Ok(here)
@@ -107,6 +109,7 @@ impl Capture {
             FileType::RegularFile => false,
             FileType::Directory if kind != Kind::Image => true,
             _ => {
+                // exhaustive-ok: external rustix::fs::FileType rejects links, devices, and non-regular files
                 return Err(io::Error::other(
                     "expected a regular file or directory, never a link or device",
                 ));

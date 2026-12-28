@@ -35,6 +35,7 @@ pub(super) enum Part {
     Nothing,
 }
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal CLI flags (header, allocations, nothing, duplicates, array, truncate, no_convert, expand, json, scripts, agent)
 #[derive(Debug)]
 pub(crate) struct Options {
     pub(super) fields: Vec<Field>,

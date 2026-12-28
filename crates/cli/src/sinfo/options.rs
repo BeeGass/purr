@@ -150,6 +150,7 @@ pub(super) fn matches(filter: &StateFilter, node: &NodeView, view: &ClusterView)
     filter.is_empty() || filter.iter().any(|group| group.iter().all(term))
 }
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal CLI flags (fitted, all, per_node, exact, reservations, header, banner, json, agent)
 #[derive(Debug)]
 pub(super) struct Options {
     pub(super) layout: Layout<Heading>,

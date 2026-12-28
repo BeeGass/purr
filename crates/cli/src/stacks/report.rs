@@ -51,6 +51,7 @@ impl Record {
     /// The line for it, without a line break.
     pub(super) fn line(&self) -> String {
         let bytes = postcard::to_stdvec(self).unwrap_or_default();
+        // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=bounded by PREFIX.len() + 2 * bytes.len() of capped local Record
         let mut line = String::with_capacity(PREFIX.len() + 2 * bytes.len());
         line.push_str(PREFIX);
         for byte in bytes {

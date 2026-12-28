@@ -57,7 +57,7 @@ impl World<'_> {
         let resource = broken.tres.as_deref();
         let amount = |n: u64| match resource {
             Some("mem") => text::mem(n),
-            _ => n.to_string(),
+            _ => n.to_string(), // exhaustive-ok: Option<&str> TRES name; only "mem" formats with units
         };
         let of = |n: u64| match resource {
             Some(r) => format!("{r}={}", amount(n)),

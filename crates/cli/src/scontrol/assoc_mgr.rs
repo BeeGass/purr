@@ -16,6 +16,7 @@ use crate::facts::People;
 use crate::sacctmgr::tree;
 
 /// What the words after `show assoc_mgr` ask for.
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal section flags (user_records, assoc_records, qos_records)
 #[derive(Debug, Default)]
 struct Wanted {
     accounts: Vec<String>,
@@ -306,7 +307,9 @@ impl Look<'_> {
         let accounts: Vec<(u32, Whose)> = (self.held.keys().chain(self.submitted.keys()))
             .filter_map(|&w| match w {
                 Whose::QosAccount(qos, account) if qos == id => Some((account, w)),
-                _ => None,
+                Whose::Assoc(_) | Whose::Qos(_) | Whose::QosUser(..) | Whose::QosAccount(..) => {
+                    None
+                }
             })
             .collect::<BTreeMap<_, _>>()
             .into_iter()
@@ -335,7 +338,9 @@ impl Look<'_> {
         let users: Vec<(u32, Whose)> = (self.held.keys().chain(self.submitted.keys()))
             .filter_map(|&w| match w {
                 Whose::QosUser(qos, uid) if qos == id => Some((uid, w)),
-                _ => None,
+                Whose::Assoc(_) | Whose::Qos(_) | Whose::QosUser(..) | Whose::QosAccount(..) => {
+                    None
+                }
             })
             .collect::<BTreeMap<_, _>>()
             .into_iter()
@@ -371,7 +376,21 @@ impl Scontrol {
         let asked = self.ask("slurm_load_assoc_mgr_info", |c| {
             match c.ask(Query::Accounts)? {
                 Answer::Accounts(view) => Ok(view),
-                _ => Err(CtlError::Unexpected),
+                Answer::Jobs(_)
+                | Answer::Cluster(_)
+                | Answer::Config(_)
+                | Answer::Stats(_)
+                | Answer::History(_)
+                | Answer::Script(_)
+                | Answer::Pong { .. }
+                | Answer::Explained(_)
+                | Answer::News(_)
+                | Answer::Scopes(_, _)
+                | Answer::Priorities(_)
+                | Answer::Report(_)
+                | Answer::Accounting(_)
+                | Answer::Bundle(_)
+                | Answer::ConfigFile(_, _, _) => Err(CtlError::Unexpected),
             }
         });
         let Some(view) = asked else { return };

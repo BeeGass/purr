@@ -132,7 +132,9 @@ impl Drop for Wire {
         // No failed process is ever reused. Closing its srun links retires
         // the job and lets the shepherd remove the whole cgroup.
         if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort child kill during Drop teardown
             let _ = self.child.kill();
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort child reap during Drop teardown
             let _ = self.child.wait();
         }
     }

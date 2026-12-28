@@ -87,6 +87,7 @@ const WITHOUT: &[(&str, &str)] = &[
     ("priority", "one line is shown for each job"),
 ];
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal CLI flags (not_me, custom, all, array, steps, header, banner, json, no_convert, expand, agent)
 #[derive(Debug)]
 pub(super) struct Options {
     pub(super) layout: Layout<Heading>,

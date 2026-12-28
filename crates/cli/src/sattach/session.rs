@@ -89,6 +89,7 @@ impl Drop for Raw {
     fn drop(&mut self) {
         if let Some(saved) = self.0.take() {
             let stdin = rustix::stdio::stdin();
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort termios restore in Drop
             let _ = termios::tcsetattr(stdin, OptionalActions::Drain, &saved);
         }
     }
@@ -161,6 +162,7 @@ impl<'a> Session<'a> {
             return self.write(err, data);
         }
         let width = self.width;
+        // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=bounded by received output chunk data.len() + 16
         let mut labelled = Vec::with_capacity(data.len() + 16);
         for line in data.split_inclusive(|&b| b == b'\n') {
             if !self.open_lines.contains(&(err, task)) {
@@ -428,6 +430,7 @@ impl<'a> Session<'a> {
                         if events.contains(PollFlags::OUT)
                             && let Some(end) = &mut links[i].end
                         {
+                            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort flush on writable poll; broken link surfaces on read
                             let _ = end.flush();
                         }
                         if events.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
@@ -487,6 +490,7 @@ fn type_in(links: &mut [Link], typed: &mut Typed) {
             && one.is_none_or(|one| one == i)
         {
             end.queue(&message);
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort flush after queueing stdin; poll loop drains backlog
             let _ = end.flush();
         }
     }

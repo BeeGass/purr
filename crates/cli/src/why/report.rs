@@ -124,6 +124,7 @@ impl<'a> World<'a> {
             [] => "of which there is no record".to_owned(),
             [one] => format!("which is {}", self.doing(one)),
             _ => {
+                // exhaustive-ok: slice pattern for 2+ jobs in array
                 let over = others.iter().filter(|j| j.state.is_final()).count();
                 format!("of which {over} of {} tasks are over", others.len())
             }

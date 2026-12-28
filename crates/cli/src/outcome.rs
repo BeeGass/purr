@@ -123,7 +123,17 @@ fn record(target: &Target, options: &Options) -> Result<i32, CtlError> {
     let why = match target.connect()?.request(request)? {
         Reply::Failed(failed) => failed.into_iter().next().map(|f| f.1),
         Reply::Refused(why) => Some(why),
-        _ => return Err(CtlError::Unexpected),
+        Reply::Submitted { .. }
+        | Reply::Estimate { .. }
+        | Reply::Reserved(_)
+        | Reply::Event(_)
+        | Reply::Accounted(_)
+        | Reply::Undone { .. }
+        | Reply::Service(_)
+        | Reply::Sweep(_)
+        | Reply::Dispatch(_)
+        | Reply::Federation(_)
+        | Reply::Artifact(_, _) => return Err(CtlError::Unexpected),
     };
     let Some(why) = why else {
         return Ok(0);
@@ -138,6 +148,7 @@ fn record(target: &Target, options: &Options) -> Result<i32, CtlError> {
 }
 
 /// Runs the command and returns its exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     let options = match parse(args, |name| std::env::var(name).ok()) {
         Ok(options) => options,

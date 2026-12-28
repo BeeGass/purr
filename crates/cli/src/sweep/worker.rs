@@ -108,8 +108,10 @@ impl CommandLine {
             if left.is_zero() {
                 // The unreaped group leader still owns this pid.
                 if let Some(group) = Pid::from_raw(child.id() as i32) {
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort process group kill on task lease expiry
                     let _ = kill_process_group(group, Signal::KILL);
                 }
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort child kill before child.wait() on task lease expiry
                 let _ = child.kill();
                 child.wait().map_err(|e| e.to_string())?;
                 return Ok(None);
@@ -151,7 +153,9 @@ pub(super) fn work(client: &mut Client, cmd: &CommandLine) -> Result<i32, String
                 };
                 match client.ask(Operation::Complete(ticket, code))?.0 {
                     Answer::Accepted | Answer::Stale => {}
-                    _ => return Err("unexpected sweep completion reply".into()),
+                    Answer::Status(_) | Answer::Granted(..) | Answer::Wait(_) => {
+                        return Err("unexpected sweep completion reply".into());
+                    }
                 }
             }
             Answer::Stale => {}

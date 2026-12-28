@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::json::Json;
 
 fn hex(bytes: &[u8]) -> String {
+    // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=bounded by fixed 32-byte SHA-256 digest slice bytes.len() * 2
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         let _ = write!(out, "{b:02x}");

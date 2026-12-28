@@ -207,7 +207,16 @@ fn lines(view: &JobsView, cluster: &ClusterView, people: &People) -> Vec<Line> {
         match job.state {
             JobState::OutOfMemory => groups.entry(key).or_default().out_of_memory += 1,
             JobState::Timeout => groups.entry(key).or_default().out_of_time += 1,
-            _ => {}
+            JobState::Pending
+            | JobState::Running
+            | JobState::Suspended
+            | JobState::Completed
+            | JobState::Cancelled
+            | JobState::Failed
+            | JobState::NodeFail
+            | JobState::Preempted
+            | JobState::BootFail
+            | JobState::Deadline => {}
         }
         let Some(run) = measure(job, view, cluster, &totals) else {
             continue;
@@ -384,6 +393,7 @@ fn ask(options: &Options) -> Result<(JobsView, ClusterView), CtlError> {
 }
 
 /// Runs the command and returns its exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     let options = match parse(args, text::now()) {
         Ok(options) => options,

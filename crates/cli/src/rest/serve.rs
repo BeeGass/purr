@@ -179,6 +179,7 @@ impl Server {
         let up = match *last {
             Some((at, up)) if at.elapsed() < Duration::from_secs(1) => up,
             _ => {
+                // exhaustive-ok: Option<(Instant, bool)> cache miss or stale entry
                 let up = answers();
                 *last = Some((Instant::now(), up));
                 up
@@ -197,6 +198,7 @@ impl Server {
         if !self.enter(from) {
             let why = Failure::new(503, "Too many connections", "try again later", "http");
             let response = document_of(&why);
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort 503 response before dropping refused connection
             let _ = response.write(
                 &mut Timed::new(&stream, Duration::from_secs(1)),
                 false,
@@ -239,6 +241,7 @@ impl Server {
             Err(why) => {
                 if let Some(why) = unread(&why) {
                     let out = &mut Timed::new(stream, ANSWER);
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort error response before closing malformed request
                     let _ = document_of(&why).write(out, false, false);
                 }
                 return Next::Close;
@@ -336,7 +339,7 @@ impl Server {
                     Err(why) => request.refuse(&why),
                 };
             }
-            _ => {}
+            _ => {} // exhaustive-ok: URL path segment slice; non-special paths fall through to router
         }
         let (route, args) = match route::find(method, &segments) {
             Found::Route(route, args) => (route, args),
@@ -394,6 +397,7 @@ impl Server {
         if request.has_body && request.head.expects_continue() {
             let out = &mut Timed::new(request.stream, ANSWER);
             // A connection that does not take this much takes nothing.
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort 100-Continue; closed socket fails body read next
             let _ = out.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
         }
         let body = http::read_body(reader, request.framing, BODY).map_err(|why| {
@@ -521,7 +525,8 @@ fn accept(server: &Arc<Server>, listeners: &[Listener]) -> io::Result<()> {
 
 fn run(options: &Options) -> Result<(), String> {
     // Each connection takes a descriptor of its own, and one to the controller.
-    more_descriptors();
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort RLIMIT_NOFILE raise
+    let _ = more_descriptors();
     let server = Arc::new(Server::new(options));
     if options.listen.is_empty() {
         let (stream, peer) =
@@ -543,6 +548,7 @@ fn run(options: &Options) -> Result<(), String> {
     let served = accept(&server, &listeners);
     for listener in &listeners {
         if let Listener::Unix(_, path) = listener {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort Unix socket unlink during shutdown
             let _ = std::fs::remove_file(path);
         }
     }

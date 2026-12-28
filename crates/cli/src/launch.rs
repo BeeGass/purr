@@ -168,6 +168,7 @@ impl Cmd {
     }
 
     pub(crate) fn help(self) -> Halt {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=closed stdout on --help is not a failure
         let _ = std::io::stdout()
             .lock()
             .write_all(help::text(self).as_bytes());

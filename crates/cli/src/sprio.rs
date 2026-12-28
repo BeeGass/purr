@@ -308,6 +308,7 @@ fn wanted(args: &Args) -> Result<Wanted, Stop> {
 }
 
 /// Runs `sprio` and returns the exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     let args = match Args::command("sprio", OPTIONS, HELP, args, &[]) {
         Ok(args) => args,

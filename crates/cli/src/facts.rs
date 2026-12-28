@@ -36,11 +36,13 @@ pub(crate) fn tres_per_socket(job: &Job) -> String {
 pub const QOS: &str = "normal";
 
 /// The quality of service of a job.
+#[must_use]
 pub fn qos(job: &Job) -> &str {
     job.spec.qos.as_deref().unwrap_or(QOS)
 }
 
 /// The association a job is charged to, zero without one.
+#[must_use]
 pub fn association(job: &Job) -> u32 {
     let held = job.alloc.as_ref().map_or(0, |a| a.assoc);
     if held == 0 { job.spec.assoc } else { held }
@@ -90,12 +92,14 @@ pub struct People {
 
 impl People {
     /// The login name of a user of one of these jobs. Another cluster says itself who they are.
+    #[must_use]
     pub fn user_in(&self, view: &JobsView, uid: u32) -> Arc<str> {
         let named = view.users.iter().find(|(known, _)| *known == uid);
         named.map_or_else(|| self.user(uid), |(_, name)| name.as_str().into())
     }
 
     /// The login name of a user, or the number if there is none.
+    #[must_use]
     pub fn user(&self, uid: u32) -> Arc<str> {
         let find = || purr_sys::user::by_uid(uid).map_or_else(|| uid.to_string(), |u| u.name);
         Arc::clone(
@@ -107,6 +111,7 @@ impl People {
     }
 
     /// The name of a group, or the number if there is none.
+    #[must_use]
     pub fn group(&self, gid: u32) -> Arc<str> {
         let find = || purr_sys::user::group_name(gid).unwrap_or_else(|| gid.to_string());
         Arc::clone(

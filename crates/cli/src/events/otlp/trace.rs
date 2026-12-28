@@ -188,7 +188,13 @@ pub(super) fn spans(
                 let why = format!("{}: {}", job.state.name(), job.reason.name());
                 j.str("message", &why);
             }
-            _ => j.raw("code", 0),
+            JobState::Pending
+            | JobState::Running
+            | JobState::Suspended
+            | JobState::Cancelled
+            | JobState::Preempted
+            | JobState::BootFail
+            | JobState::Deadline => j.raw("code", 0),
         });
     });
     let started = job.start.filter(|_| job.alloc.is_some());

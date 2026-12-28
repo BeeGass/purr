@@ -62,6 +62,7 @@ pub(crate) fn preempt_mode(mode: PreemptMode) -> String {
 }
 
 /// What the options say, and what is learnt of the cluster along the way.
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal CLI/session flags (immediate, header, associations, readonly, interactive, tree)
 #[derive(Debug, Default)]
 struct Session {
     immediate: bool,
@@ -118,7 +119,17 @@ impl Session {
                 eprintln!("sacctmgr: error: {why}");
                 Err(1)
             }
-            _ => {
+            Reply::Submitted { .. }
+            | Reply::Estimate { .. }
+            | Reply::Reserved(_)
+            | Reply::Failed(_)
+            | Reply::Event(_)
+            | Reply::Undone { .. }
+            | Reply::Service(_)
+            | Reply::Sweep(_)
+            | Reply::Dispatch(_)
+            | Reply::Federation(_)
+            | Reply::Artifact(_, _) => {
                 eprintln!("sacctmgr: error: Unexpected message received");
                 Err(1)
             }
@@ -165,13 +176,16 @@ impl Session {
         crate::emit(question);
         let line = if self.interactive {
             let mut line = String::new();
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=EOF/IO error leaves line empty, failing closed to no
             let _ = std::io::stdin().lock().read_line(&mut line);
             line
         } else {
             let (sender, receiver) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let mut line = String::new();
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=EOF/IO error leaves line empty, failing closed to no
                 let _ = std::io::stdin().lock().read_line(&mut line);
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reply; timed receiver may have dropped after DECIDE
                 let _ = sender.send(line);
             });
             receiver.recv_timeout(DECIDE).unwrap_or_default()
@@ -293,7 +307,7 @@ fn command(session: &mut Session, words: &[String]) -> Flow {
         Verb::Quit => return Flow::Quit,
         Verb::Dump => return Flow::Status(file::run_dump(&words::items(rest))),
         Verb::Load => return Flow::Status(file::run_load(session, &words::items(rest))),
-        _ => {}
+        Verb::Add | Verb::Delete | Verb::Modify | Verb::Show => {}
     }
     let subject = rest.first().and_then(|w| words::subject(w));
     let Some(subject) = subject else {
@@ -321,6 +335,7 @@ fn command(session: &mut Session, words: &[String]) -> Flow {
 }
 
 /// Runs `sacctmgr` and returns the exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     let mut session = Session {
         header: true,

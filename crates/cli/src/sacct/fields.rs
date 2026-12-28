@@ -306,7 +306,7 @@ impl Line<'_> {
         let gpus = kinds.any(|k| k.starts_with("gres/gpu") || k == "gres/shard");
         let first = match job.spec.kind {
             JobKind::Batch => StepId::Batch,
-            _ => StepId::Num(0),
+            JobKind::Run | JobKind::Alloc => StepId::Num(0),
         };
         let ran = job.elapsed(self.facts.view.now).0.unsigned_abs();
         let busy = (job.usage.gpu_us / 10).checked_div(ran).unwrap_or(0);

@@ -1,6 +1,7 @@
 //! Durations, instants, sizes, node lists and the other small things, written the way Slurm
 //! writes them. Scripts compare this output, so the odd cases are deliberate.
 
+// GUARDRAIL-ALLOW(DESIGN-PARSE-DONT-VALIDATE): owner=API-DESIGN reason=unrelated formatting helpers check .is_empty() on distinct output buffers and inputs
 use std::borrow::Cow;
 use std::fmt::Write;
 use std::sync::OnceLock;
@@ -14,6 +15,7 @@ use purr_sys::localtime::{self, Local};
 pub const VERSION: &str = concat!("purr ", env!("CARGO_PKG_VERSION"));
 
 /// The current instant.
+#[must_use]
 pub fn now() -> Time {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     Time(since.map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX / 4)))
@@ -23,12 +25,14 @@ pub fn now() -> Time {
 /// text a user chose is shown to every other user and to an administrator, and none of it is
 /// a place to move a cursor, rewrite a title bar or write to a terminal's clipboard. Replaced
 /// one character for one, so a column that counts characters for width still lines up.
+#[must_use]
 pub fn safe(text: &str) -> Cow<'_, str> {
     replaced(text, char::is_control)
 }
 
 /// [`safe`] for what people copy to submit a job again, a script or the line that was typed:
 /// line breaks and tabs stay, as Slurm shows them.
+#[must_use]
 pub fn safe_lines(text: &str) -> Cow<'_, str> {
     replaced(text, |c| c.is_control() && c != '\n' && c != '\t')
 }
@@ -48,6 +52,7 @@ fn replaced(text: &str, unfit: fn(char) -> bool) -> Cow<'_, str> {
 // --- durations --------------------------------------------------------------------------
 
 /// `M:SS`, `H:MM:SS` or `D-HH:MM:SS`, as the columns of squeue and sinfo show time.
+#[must_use]
 pub fn short_duration(secs: i64) -> String {
     let s = secs.max(0);
     let (d, h, m, s) = (s / 86_400, s / 3600 % 24, s / 60 % 60, s % 60);
@@ -61,6 +66,7 @@ pub fn short_duration(secs: i64) -> String {
 }
 
 /// `HH:MM:SS` or `D-HH:MM:SS`, as scontrol and sacct show time.
+#[must_use]
 pub fn long_duration(secs: i64) -> String {
     let s = secs.max(0);
     let d = s / 86_400;
@@ -74,6 +80,7 @@ pub fn long_duration(secs: i64) -> String {
 
 /// CPU time in microseconds as sacct shows it: below an hour with milliseconds, if there
 /// are any.
+#[must_use]
 pub fn cpu_time(us: u64) -> String {
     let (secs, ms) = (us / 1_000_000, us / 1000 % 1000);
     if secs >= 3600 {
@@ -86,6 +93,7 @@ pub fn cpu_time(us: u64) -> String {
 }
 
 /// A duration as people type it, in whole minutes: `30m`, `1h30m`, `2d`.
+#[must_use]
 pub fn typed_duration(span: Span) -> String {
     let minutes = span.secs().max(0) / 60;
     let mut text = String::new();
@@ -102,6 +110,7 @@ pub fn typed_duration(span: Span) -> String {
 }
 
 /// A time limit in the form of squeue and sinfo, or `UNLIMITED`.
+#[must_use]
 pub fn short_limit(limit: Span) -> String {
     if limit.is_unlimited() {
         "UNLIMITED".to_owned()
@@ -111,6 +120,7 @@ pub fn short_limit(limit: Span) -> String {
 }
 
 /// A time limit in the form of scontrol and sacct, or `UNLIMITED`.
+#[must_use]
 pub fn long_limit(limit: Span) -> String {
     if limit.is_unlimited() {
         "UNLIMITED".to_owned()
@@ -159,16 +169,18 @@ pub enum TimeStyle {
 
 impl TimeStyle {
     /// Reads the value of `SLURM_TIME_FORMAT`; `None` if it is not a valid one.
+    #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "" | "standard" => Some(Self::Standard),
             "relative" => Some(Self::Relative),
             f if f.contains('%') && f.len() < 32 => Some(Self::Format(f.to_owned())),
-            _ => None,
+            _ => None, // exhaustive-ok: matching &str input for SLURM_TIME_FORMAT
         }
     }
 
     /// The style the environment asks for; an invalid one is reported and ignored.
+    #[must_use]
     pub fn from_env() -> Self {
         let value = std::env::var("SLURM_TIME_FORMAT").unwrap_or_default();
         Self::parse(&value).unwrap_or_else(|| {
@@ -199,7 +211,7 @@ impl TimeStyle {
                     1 => write!(out, "Tomorr {time}"),
                     2..=6 => write!(out, "{} {time}", day_name(&local)),
                     -365..=365 => write!(out, "{day} {month} {time}"),
-                    _ => write!(out, "{day} {month} {year}"),
+                    _ => write!(out, "{day} {month} {year}"), // exhaustive-ok: matching i64 day delta outside +-365
                 };
             }
             Self::Format(format) => strftime(out, format, &local, t.secs()),
@@ -207,6 +219,7 @@ impl TimeStyle {
     }
 
     /// An instant as a new string.
+    #[must_use]
     pub fn show(&self, t: Time, now: Time) -> String {
         let mut out = String::new();
         self.write(&mut out, t, now);
@@ -215,12 +228,14 @@ impl TimeStyle {
 }
 
 /// An instant in the style of `SLURM_TIME_FORMAT`.
+#[must_use]
 pub fn timestamp(t: Time) -> String {
     static STYLE: OnceLock<TimeStyle> = OnceLock::new();
     STYLE.get_or_init(TimeStyle::from_env).show(t, now())
 }
 
 /// `Fri Dec 25 22:25:57 2026`, the banner of long listings.
+#[must_use]
 pub fn date_banner(t: Time) -> String {
     let local = localtime::local(t.secs());
     let (day, month) = (day_name(&local), month_name(&local));
@@ -284,6 +299,7 @@ fn strftime(out: &mut String, format: &str, l: &Local, secs: i64) {
 const UNITS: [&str; 6] = ["", "K", "M", "G", "T", "P"];
 
 /// Position of a unit letter in [`UNITS`], for `--units`.
+#[must_use]
 pub fn unit(letter: &str) -> Option<usize> {
     let letter = letter.to_ascii_uppercase();
     let letter = letter
@@ -304,6 +320,7 @@ fn decimal(value: f64, unit: usize) -> String {
 
 /// A count in units of 1024 to the `from`, moved up while that loses no precision:
 /// `1536` MB is `1.50G`, `1537` MB stays `1537M`. Zero has no unit.
+#[must_use]
 pub fn scaled(value: u64, from: usize) -> String {
     let (mut value, mut at) = (value as f64, from);
     while value >= 1024.0 && value % 512.0 == 0.0 && at < 5 {
@@ -318,17 +335,20 @@ pub fn scaled(value: u64, from: usize) -> String {
 }
 
 /// A count in units of 1024 to the `from`, written in the unit `to`.
+#[must_use]
 pub fn in_unit(value: u64, from: usize, to: usize) -> String {
     let factor = 1024f64.powi(from as i32 - to as i32);
     decimal(value as f64 * factor, to)
 }
 
 /// A memory size given in MB: `8G`, `1.50G`, `1537M`, `0`.
+#[must_use]
 pub fn mem(mb: u64) -> String {
     scaled(mb, 2)
 }
 
 /// `code:signal`.
+#[must_use]
 pub fn exit_pair(exit: Exit) -> String {
     format!("{}:{}", exit.code, exit.signal)
 }
@@ -342,6 +362,7 @@ fn tail(name: &str) -> (&str, &str) {
 }
 
 /// Node names sorted and compressed, which is how squeue and scontrol print them.
+#[must_use]
 pub fn node_list<S: AsRef<str>>(names: &[S]) -> String {
     let mut sorted: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
     if sorted.len() > 1 {
@@ -356,6 +377,7 @@ pub fn node_list<S: AsRef<str>>(names: &[S]) -> String {
 
 /// Host names compressed without changing their order or dropping repeats, as
 /// `scontrol show hostlist` does it: `b2,a1,a10,a2` becomes `b2,a[1,10,2]`.
+#[must_use]
 pub fn ranges_in_order<S: AsRef<str>>(names: &[S]) -> String {
     /// Consecutive numbers: first and last as written, and the last as a number.
     type Run<'a> = (&'a str, &'a str, u64);
@@ -419,6 +441,7 @@ pub fn ranges_in_order<S: AsRef<str>>(names: &[S]) -> String {
 }
 
 /// Increasing numbers as ranges: `0-3,7,9-12`.
+#[must_use]
 pub fn number_set(numbers: &[u32]) -> String {
     let mut out = String::new();
     let mut at = 0;
@@ -438,6 +461,7 @@ pub fn number_set(numbers: &[u32]) -> String {
 }
 
 /// The number by which people know a job: `123`, or `123_4` for a task of an array.
+#[must_use]
 pub fn job_id(job: &Job) -> String {
     match job.array {
         Some(array) => format!("{}_{}", array.base, array.task),
@@ -447,6 +471,7 @@ pub fn job_id(job: &Job) -> String {
 
 /// The task indices of an array as squeue and scontrol show them, at most `limit`
 /// characters (zero: no limit). A long regular stride is written `first-last:step`.
+#[must_use]
 pub fn task_set(tasks: &[u32], throttle: Option<u32>, limit: usize) -> String {
     let stride = match tasks {
         [a, b, .., last] if tasks.len() > 5 && last - a >= 10 && b - a > 1 => {

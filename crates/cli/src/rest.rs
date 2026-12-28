@@ -21,6 +21,7 @@ mod submit;
 mod values;
 
 /// Runs the server and returns its exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     match options::parse(args, &env) {

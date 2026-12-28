@@ -347,6 +347,7 @@ fn asked(cmd: Cmd, help: &str, args: &[String]) -> Result<(Args, Call), i32> {
 }
 
 /// `purr run`.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     match asked(Cmd::Run, RUN, &args) {
         Ok((_, call)) => launch::status(srun::launch(Cmd::Run, &call.typed, call.command, &args)),
@@ -355,6 +356,7 @@ pub fn run(args: Vec<String>) -> i32 {
 }
 
 /// `purr batch`.
+#[must_use]
 pub fn batch(args: Vec<String>) -> i32 {
     match asked(Cmd::Batch, BATCH, &args) {
         Ok((read, call)) => launch::status(submit(&read, call, &args)),
@@ -415,6 +417,7 @@ fn sweep(dir: &Path, ctl: &mut Controller) {
     if fresh(&last, Duration::from_hours(24)) || agent::scope().is_some() {
         return;
     }
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort sweep marker update; failure does not block submission
     let _ = std::fs::write(&last, "");
     // One that has printed nothing for two weeks may still be running.
     let filter = JobFilter {

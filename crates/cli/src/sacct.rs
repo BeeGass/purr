@@ -158,6 +158,7 @@ fn running_steps(home: &Target, cluster: &mut Cluster, options: &Options) {
 }
 
 /// Runs the command and returns its exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     let flags = args.iter().filter(|a| a.starts_with('-')).cloned();
     let command: Vec<String> = std::iter::once("sacct".to_owned()).chain(flags).collect();

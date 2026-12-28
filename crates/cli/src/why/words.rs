@@ -178,7 +178,9 @@ impl World<'_> {
                 let (option, had, each, most) = match job.spec.res.mem {
                     Some(MemReq::PerCpu(m)) => ("--mem-per-cpu", m, " for each CPU", u64::MAX),
                     Some(MemReq::PerGpu(m)) => ("--mem-per-gpu", m, " for each GPU", u64::MAX),
-                    _ => ("--mem", held.max()?, "", largest),
+                    None | Some(MemReq::PerNode(_) | MemReq::WholeNode) => {
+                        ("--mem", held.max()?, "", largest)
+                    }
                 };
                 let next = had.saturating_mul(2).min(most);
                 let (size, more) = (text::mem(had), text::mem(next));
@@ -193,7 +195,15 @@ impl World<'_> {
                 let id = self.facts.id_text(&row, 0);
                 Some(format!("What it printed: purr logs {id}"))
             }
-            _ => None,
+            JobState::Pending
+            | JobState::Running
+            | JobState::Suspended
+            | JobState::Completed
+            | JobState::Cancelled
+            | JobState::Failed
+            | JobState::NodeFail
+            | JobState::Preempted
+            | JobState::BootFail => None,
         }
     }
 

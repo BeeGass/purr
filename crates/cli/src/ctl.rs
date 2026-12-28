@@ -1,4 +1,5 @@
 //! Talking to the controller.
+// GUARDRAIL-ALLOW(DESIGN-PARSE-DONT-VALIDATE): owner=API-DESIGN reason=unrelated emptiness checks on query missing list, error detail, and cluster names
 
 use std::fmt;
 use std::io;
@@ -27,6 +28,7 @@ const START: Duration = Duration::from_secs(1);
 
 /// Why the controller could not be asked.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum CtlError {
     /// It does not answer.
     Unreachable(io::Error),
@@ -87,11 +89,18 @@ pub struct Controller {
 
 impl Controller {
     /// Connects to the controller of the own cluster.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if connecting to the local controller socket fails.
     pub fn connect() -> Result<Self, CtlError> {
         Target::own().connect()
     }
 
     /// Waits for the next message.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if scope or token entry is refused, the connection drops, the protocol
+    /// version mismatches, or an I/O error occurs.
     pub fn receive(&mut self) -> Result<ServerMsg, CtlError> {
         self.entered()?;
         self.next("stream")
@@ -140,7 +149,13 @@ impl Controller {
                 ServerMsg::Reply(Reply::Refused(why)) => {
                     self.refused.get_or_insert(why);
                 }
-                _ => return Err(CtlError::Unexpected),
+                ServerMsg::Done(Err(_))
+                | ServerMsg::Reply(_)
+                | ServerMsg::WrongVersion { .. }
+                | ServerMsg::Answer(_)
+                | ServerMsg::Note(_)
+                | ServerMsg::Token(_)
+                | ServerMsg::SiteDirectory(_) => return Err(CtlError::Unexpected),
             }
         }
         let refused = self.refused.clone();
@@ -148,35 +163,80 @@ impl Controller {
     }
 
     /// Asks a question.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if the exchange fails, the controller refuses the query, or the reply
+    /// is unexpected.
     pub fn ask(&mut self, query: Query) -> Result<Answer, CtlError> {
         let first = self.exchange(&ClientMsg::Query(query))?;
         Self::answered(first)
     }
 
     /// Waits for a further answer to a question that has several.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if receiving fails, the controller refuses the query, or the message is
+    /// not an `Answer`.
     pub fn answer(&mut self) -> Result<Answer, CtlError> {
         let next = self.receive()?;
         Self::answered(next)
     }
 
     /// The jobs in memory that pass `filter`.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::Jobs`.
     pub fn jobs(&mut self, filter: JobFilter) -> Result<JobsView, CtlError> {
         match self.ask(Query::Jobs(filter))? {
             Answer::Jobs(view) => Ok(view),
-            _ => Err(CtlError::Unexpected),
+            Answer::Cluster(_)
+            | Answer::Config(_)
+            | Answer::Stats(_)
+            | Answer::History(_)
+            | Answer::Script(_)
+            | Answer::Pong { .. }
+            | Answer::Explained(_)
+            | Answer::News(_)
+            | Answer::Scopes(..)
+            | Answer::Accounts(_)
+            | Answer::Priorities(_)
+            | Answer::Report(_)
+            | Answer::Accounting(_)
+            | Answer::Bundle(_)
+            | Answer::ConfigFile(..) => Err(CtlError::Unexpected),
         }
     }
 
     /// The recorded jobs that pass `filter`, and those still in memory.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::History`.
     pub fn history(&mut self, filter: HistoryFilter) -> Result<JobsView, CtlError> {
         match self.ask(Query::History(filter))? {
             Answer::History(view) => Ok(view),
-            _ => Err(CtlError::Unexpected),
+            Answer::Jobs(_)
+            | Answer::Cluster(_)
+            | Answer::Config(_)
+            | Answer::Stats(_)
+            | Answer::Script(_)
+            | Answer::Pong { .. }
+            | Answer::Explained(_)
+            | Answer::News(_)
+            | Answer::Scopes(..)
+            | Answer::Accounts(_)
+            | Answer::Priorities(_)
+            | Answer::Report(_)
+            | Answer::Accounting(_)
+            | Answer::Bundle(_)
+            | Answer::ConfigFile(..) => Err(CtlError::Unexpected),
         }
     }
 
     /// The last run of each of these jobs, by id: from memory, or else from the records.
     /// Those that are in neither are just not there.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if querying in-memory jobs or history records fails.
     pub fn look_up(&mut self, jobs: Vec<JobSel>) -> Result<JobsView, CtlError> {
         let filter = JobFilter {
             jobs,
@@ -195,18 +255,52 @@ impl Controller {
     }
 
     /// Nodes and partitions.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::Cluster`.
     pub fn cluster(&mut self) -> Result<ClusterView, CtlError> {
         match self.ask(Query::Cluster)? {
             Answer::Cluster(view) => Ok(view),
-            _ => Err(CtlError::Unexpected),
+            Answer::Jobs(_)
+            | Answer::Config(_)
+            | Answer::Stats(_)
+            | Answer::History(_)
+            | Answer::Script(_)
+            | Answer::Pong { .. }
+            | Answer::Explained(_)
+            | Answer::News(_)
+            | Answer::Scopes(..)
+            | Answer::Accounts(_)
+            | Answer::Priorities(_)
+            | Answer::Report(_)
+            | Answer::Accounting(_)
+            | Answer::Bundle(_)
+            | Answer::ConfigFile(..) => Err(CtlError::Unexpected),
         }
     }
 
     /// The configuration in use.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::Config`.
     pub fn config(&mut self) -> Result<Box<ClusterConfig>, CtlError> {
         match self.ask(Query::Config)? {
             Answer::Config(config) => Ok(config),
-            _ => Err(CtlError::Unexpected),
+            Answer::Jobs(_)
+            | Answer::Cluster(_)
+            | Answer::Stats(_)
+            | Answer::History(_)
+            | Answer::Script(_)
+            | Answer::Pong { .. }
+            | Answer::Explained(_)
+            | Answer::News(_)
+            | Answer::Scopes(..)
+            | Answer::Accounts(_)
+            | Answer::Priorities(_)
+            | Answer::Report(_)
+            | Answer::Accounting(_)
+            | Answer::Bundle(_)
+            | Answer::ConfigFile(..) => Err(CtlError::Unexpected),
         }
     }
 
@@ -229,10 +323,27 @@ impl Controller {
     }
 
     /// The batch script of a job, if it has one.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::Script`.
     pub fn script(&mut self, job: JobId) -> Result<Option<Vec<u8>>, CtlError> {
         match self.ask(Query::Script(job))? {
             Answer::Script(script) => Ok(script),
-            _ => Err(CtlError::Unexpected),
+            Answer::Jobs(_)
+            | Answer::Cluster(_)
+            | Answer::Config(_)
+            | Answer::Stats(_)
+            | Answer::History(_)
+            | Answer::Pong { .. }
+            | Answer::Explained(_)
+            | Answer::News(_)
+            | Answer::Scopes(..)
+            | Answer::Accounts(_)
+            | Answer::Priorities(_)
+            | Answer::Report(_)
+            | Answer::Accounting(_)
+            | Answer::Bundle(_)
+            | Answer::ConfigFile(..) => Err(CtlError::Unexpected),
         }
     }
 
@@ -240,12 +351,20 @@ impl Controller {
         match message {
             ServerMsg::Answer(answer) => Ok(answer),
             ServerMsg::Reply(Reply::Refused(why)) => Err(CtlError::Refused(why)),
-            _ => Err(CtlError::Unexpected),
+            ServerMsg::Reply(_)
+            | ServerMsg::WrongVersion { .. }
+            | ServerMsg::Done(_)
+            | ServerMsg::Note(_)
+            | ServerMsg::Token(_)
+            | ServerMsg::SiteDirectory(_) => Err(CtlError::Unexpected),
         }
     }
 
     /// Makes a request and returns the direct answer. Further events, if any, follow with
     /// [`Self::receive`].
+    ///
+    /// # Errors
+    /// Returns `CtlError` if the exchange fails or the controller sends a non-`Reply` message.
     pub fn request(&mut self, request: Request) -> Result<Reply, CtlError> {
         self.reply(&ClientMsg::Request(request))
     }
@@ -283,6 +402,10 @@ impl Controller {
 
     /// Submits a job, or only checks it. If it is `strict`, one that could never start because of
     /// the limits of its partitions is refused, and not left waiting as Slurm does.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if inventory glob resolution fails, the exchange fails, or the reply is
+    /// unexpected.
     pub fn submit(
         &mut self,
         mut spec: JobSpec,
@@ -313,7 +436,12 @@ impl Controller {
     pub(crate) fn reply(&mut self, msg: &ClientMsg) -> Result<Reply, CtlError> {
         match self.exchange(msg)? {
             ServerMsg::Reply(reply) => Ok(reply),
-            _ => Err(CtlError::Unexpected),
+            ServerMsg::WrongVersion { .. }
+            | ServerMsg::Answer(_)
+            | ServerMsg::Done(_)
+            | ServerMsg::Note(_)
+            | ServerMsg::Token(_)
+            | ServerMsg::SiteDirectory(_) => Err(CtlError::Unexpected),
         }
     }
 
@@ -324,7 +452,12 @@ impl Controller {
         match self.exchange(&ClientMsg::SiteDirectory { summaries })? {
             ServerMsg::SiteDirectory(view) => Ok(*view),
             ServerMsg::Reply(Reply::Refused(error)) => Err(CtlError::Refused(error)),
-            _ => Err(CtlError::Unexpected),
+            ServerMsg::Reply(_)
+            | ServerMsg::WrongVersion { .. }
+            | ServerMsg::Answer(_)
+            | ServerMsg::Done(_)
+            | ServerMsg::Note(_)
+            | ServerMsg::Token(_) => Err(CtlError::Unexpected),
         }
     }
 
@@ -403,16 +536,29 @@ impl Controller {
     }
 
     /// Has a token made.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if the exchange fails, the controller refuses to mint a token, or the
+    /// reply is unexpected.
     pub fn token(&mut self, ask: &ClientMsg) -> Result<String, CtlError> {
         match self.exchange(ask)? {
             ServerMsg::Token(token) => Ok(token),
             ServerMsg::Reply(Reply::Refused(why)) => Err(CtlError::Refused(why)),
-            _ => Err(CtlError::Unexpected),
+            ServerMsg::Reply(_)
+            | ServerMsg::WrongVersion { .. }
+            | ServerMsg::Answer(_)
+            | ServerMsg::Done(_)
+            | ServerMsg::Note(_)
+            | ServerMsg::SiteDirectory(_) => Err(CtlError::Unexpected),
         }
     }
 
     /// Sends an administrative order. Opt-in structured refusals are never
     /// retried as legacy orders, even if the peer closes the connection.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if `msg` is not an administrative operation, the exchange fails, a
+    /// structured request is refused, or the reply is unexpected.
     pub fn command(&mut self, msg: &ClientMsg) -> Result<Result<(), String>, CtlError> {
         let detailed;
         let msg = if agent::structured::client() {
@@ -421,7 +567,17 @@ impl Controller {
                 ClientMsg::Shutdown => ControlOperation::Shutdown,
                 ClientMsg::ResetStats => ControlOperation::ResetStats,
                 ClientMsg::DetailedControl(op) => *op,
-                _ => return Err(CtlError::Unexpected),
+                ClientMsg::Submit { .. }
+                | ClientMsg::Request(_)
+                | ClientMsg::Query(_)
+                | ClientMsg::Enter { .. }
+                | ClientMsg::Token { .. }
+                | ClientMsg::MintToken { .. }
+                | ClientMsg::Group(_)
+                | ClientMsg::DetailedSubmit { .. }
+                | ClientMsg::Publish(..)
+                | ClientMsg::Fetch(..)
+                | ClientMsg::SiteDirectory { .. } => return Err(CtlError::Unexpected),
             });
             &detailed
         } else {
@@ -434,11 +590,17 @@ impl Controller {
             {
                 Err(CtlError::Refused(why))
             }
-            _ => Err(CtlError::Unexpected),
+            ServerMsg::Reply(_)
+            | ServerMsg::WrongVersion { .. }
+            | ServerMsg::Answer(_)
+            | ServerMsg::Note(_)
+            | ServerMsg::Token(_)
+            | ServerMsg::SiteDirectory(_) => Err(CtlError::Unexpected),
         }
     }
 
     /// The connection, for polling and timeouts.
+    #[must_use]
     pub const fn conn(&self) -> &Conn {
         &self.conn
     }
@@ -452,6 +614,7 @@ pub(crate) fn latest(jobs: &mut Vec<Arc<Job>>) {
 
 /// The explanation the controller added to an error, for a second line after Slurm's text. The
 /// reason of a plugin's refusal is the text itself.
+#[must_use]
 pub fn detail(e: &ApiError) -> Option<&str> {
     let worded = e.code == ErrorCode::Rejected;
     e.detail.as_deref().filter(|d| !worded && !d.is_empty())
@@ -482,6 +645,7 @@ pub struct Target {
 
 impl Target {
     /// The cluster of this host. Its name is not known without asking and left empty.
+    #[must_use]
     pub fn own() -> Self {
         Self {
             name: String::new(),
@@ -490,11 +654,15 @@ impl Target {
     }
 
     /// True for the cluster of this host, whose daemons are reached directly.
+    #[must_use]
     pub fn is_own(&self) -> bool {
         self.socket == Self::own().socket
     }
 
     /// Connects to the controller of this cluster. If it is just being started, waits for it.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if connecting still fails after waiting for restart or startup.
     pub fn connect(&self) -> Result<Controller, CtlError> {
         let asked = Instant::now();
         loop {
@@ -513,6 +681,9 @@ impl Target {
     }
 
     /// Like [`Self::connect`], but without waiting.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if connecting to the socket or queuing the initial greeting fails.
     pub fn try_connect(&self) -> Result<Controller, CtlError> {
         // Nothing is entered in other clusters.
         let scope = agent::scope().filter(|_| self.is_own());
@@ -576,6 +747,10 @@ impl Target {
     /// environment is used, and the connection is never made anew by itself. `vouch` says whom
     /// it is from, which the controller believes from root and from its own user, and `token`
     /// whom it speaks for.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if connecting fails or `vouch` requests acting for another user without
+    /// root or controller-user credentials.
     #[cfg(target_os = "linux")]
     pub fn connect_for(
         &self,
@@ -618,6 +793,9 @@ impl Target {
     /// Connects to the node daemon of a node of this cluster on another host. Whatever is sent
     /// next is for that daemon. The way leads through the gate of this host; another cluster,
     /// or a host without a gate, is reached by way of the controller.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if connecting to the gate or controller or sending `name` fails.
     pub fn node(&self, name: &str) -> io::Result<Conn> {
         if self.is_own() {
             match Conn::connect(&paths::gate(&paths::find_run_dir())) {
@@ -634,6 +812,9 @@ impl Target {
     /// Tells a controller of another version that the client of an interactive job is still
     /// there, and goes on doing so as long as the connection is open. The controller sends one
     /// `bool` at once and another one at the end of the job: whether the job exists.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if connecting, queuing the greeting, or flushing fails.
     pub fn hold(&self, job: JobId) -> io::Result<Conn> {
         let mut conn = self.greet(Role::Holder(job))?;
         conn.flush()?;
@@ -657,6 +838,7 @@ impl Target {
 ///
 /// # Errors
 /// Says which name is not known here and which are.
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves CLI error contract
 pub fn clusters(list: &str) -> Result<Vec<Target>, String> {
     resolve(list, &paths::find_run_dir(), || match Controller::connect()
         .and_then(|mut c| c.ask(Query::Ping))

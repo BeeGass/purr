@@ -78,7 +78,17 @@ pub(super) fn changed(
     match reply.map_err(during(source))? {
         Reply::Failed(failed) => Ok(failed),
         Reply::Refused(why) => Err(Failure::refused(&why, source)),
-        _ => Err(Failure::lost(&CtlError::Unexpected, source)),
+        Reply::Submitted { .. }
+        | Reply::Estimate { .. }
+        | Reply::Reserved(_)
+        | Reply::Event(_)
+        | Reply::Accounted(_)
+        | Reply::Undone { .. }
+        | Reply::Service(_)
+        | Reply::Sweep(_)
+        | Reply::Dispatch(_)
+        | Reply::Federation(_)
+        | Reply::Artifact(_, _) => Err(Failure::lost(&CtlError::Unexpected, source)),
     }
 }
 

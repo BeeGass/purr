@@ -99,6 +99,7 @@ fn execute(args: &[String]) -> io::Result<()> {
 }
 
 /// Runs the stored script as this process, retaining the job's PID and signals.
+#[must_use]
 pub fn run(args: &[String]) -> i32 {
     if let Err(why) = execute(args) {
         eprintln!("purr: cannot launch pinned bundle: {why}");

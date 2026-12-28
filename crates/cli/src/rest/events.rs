@@ -61,7 +61,21 @@ fn filter(head: &Head, params: &[(String, String)]) -> Result<NewsFilter, Failur
 fn ask(way: &mut Way, filter: &NewsFilter) -> Result<NewsView, CtlError> {
     match way.ctl()?.ask(Query::News(filter.clone()))? {
         Answer::News(view) => Ok(view),
-        _ => Err(CtlError::Unexpected),
+        Answer::Jobs(_)
+        | Answer::Cluster(_)
+        | Answer::Config(_)
+        | Answer::Stats(_)
+        | Answer::History(_)
+        | Answer::Script(_)
+        | Answer::Pong { .. }
+        | Answer::Explained(_)
+        | Answer::Scopes(_, _)
+        | Answer::Accounts(_)
+        | Answer::Priorities(_)
+        | Answer::Report(_)
+        | Answer::Accounting(_)
+        | Answer::Bundle(_)
+        | Answer::ConfigFile(_, _, _) => Err(CtlError::Unexpected),
     }
 }
 

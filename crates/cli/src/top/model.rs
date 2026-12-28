@@ -298,7 +298,14 @@ impl Model {
                     self.filter.clone_from(&text);
                     self.ask = Some(Ask::Filter(text));
                 }
-                _ => self.ask = Some(Ask::Filter(text)),
+                Key::Ctrl(_)
+                | Key::Up
+                | Key::Down
+                | Key::Left
+                | Key::PageUp
+                | Key::PageDown
+                | Key::Home
+                | Key::End => self.ask = Some(Ask::Filter(text)),
             },
         }
         self.settle();

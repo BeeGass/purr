@@ -147,6 +147,7 @@ fn words(line: &str) -> Vec<String> {
 }
 
 /// The settings of a run, which typed commands can change.
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal CLI flags (all, glob, details, oneliner, quiet, json, agent)
 #[derive(Clone, Copy, Debug, Default)]
 struct Options {
     all: bool,
@@ -290,6 +291,7 @@ impl Scontrol {
 }
 
 /// Runs `scontrol`.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     let args = match Args::command("scontrol", OPTIONS, HELP, args, &[]) {
         Ok(args) => args,

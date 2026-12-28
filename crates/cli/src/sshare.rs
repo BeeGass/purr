@@ -219,6 +219,7 @@ fn render(view: &AccountsView, wanted: &Wanted, args: &Args) -> Result<String, S
 }
 
 /// Runs `sshare` and returns the exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     let args = match Args::command("sshare", OPTIONS, HELP, args, &["users", "accounts"]) {
         Ok(args) => args,

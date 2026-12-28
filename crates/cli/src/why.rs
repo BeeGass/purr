@@ -218,7 +218,21 @@ fn answer(controller: &mut Controller, options: &Options) -> Result<(String, i32
     let accounts = if limited {
         match controller.ask(Query::Accounts)? {
             Answer::Accounts(view) => Some(view),
-            _ => return Err(CtlError::Unexpected),
+            Answer::Jobs(_)
+            | Answer::Cluster(_)
+            | Answer::Config(_)
+            | Answer::Stats(_)
+            | Answer::History(_)
+            | Answer::Script(_)
+            | Answer::Pong { .. }
+            | Answer::Explained(_)
+            | Answer::News(_)
+            | Answer::Scopes(_, _)
+            | Answer::Priorities(_)
+            | Answer::Report(_)
+            | Answer::Accounting(_)
+            | Answer::Bundle(_)
+            | Answer::ConfigFile(_, _, _) => return Err(CtlError::Unexpected),
         }
     } else {
         None
@@ -295,6 +309,7 @@ pub(crate) fn words_for(controller: &mut Controller, job: JobSel) -> Result<Stri
 }
 
 /// Runs the command and returns its exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     let options = match parse(args) {
         Ok(options) => options,

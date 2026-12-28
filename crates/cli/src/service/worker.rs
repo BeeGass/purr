@@ -24,9 +24,12 @@ impl Drop for Rank {
         if !self.reaped {
             // Until the leader is reaped its pid cannot refer to another job.
             if let Some(pid) = Pid::from_raw(self.child.id() as i32) {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort process group kill during Drop teardown
                 let _ = kill_process_group(pid, Signal::KILL);
             }
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort child kill during Drop teardown
             let _ = self.child.kill();
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort child reap during Drop teardown
             let _ = self.child.wait();
         }
     }

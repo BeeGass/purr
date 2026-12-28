@@ -29,6 +29,7 @@ pub enum Base {
 }
 
 /// The base state of a node and its flags.
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal Slurm node state flags (drain, completing, busy, planned, silent, reserved, maintenance)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
     /// What it is doing.
@@ -50,6 +51,7 @@ pub struct State {
 }
 
 /// The reservation that is on and holds a node, one for maintenance before others.
+#[must_use]
 pub fn kept<'a>(view: &'a ClusterView, node: &NodeView) -> Option<&'a Reservation> {
     let name = &node.config.name;
     let holds = |r: &&Reservation| r.period.is_on(view.now) && r.nodes.contains(name);
@@ -61,6 +63,7 @@ pub fn kept<'a>(view: &'a ClusterView, node: &NodeView) -> Option<&'a Reservatio
 
 impl State {
     /// Reads the state of a node.
+    #[must_use]
     pub fn of(node: &NodeView) -> Self {
         let held = node
             .alloc_devices
@@ -96,6 +99,7 @@ impl State {
     }
 
     /// The state of a node, with what the reservations add to it.
+    #[must_use]
     pub fn in_view(node: &NodeView, view: &ClusterView) -> Self {
         let mut state = Self::of(node);
         if let Some(reservation) = kept(view, node) {
@@ -106,6 +110,7 @@ impl State {
     }
 
     /// The word of sinfo and its marker; `long` picks `%T` over `%t`.
+    #[must_use]
     pub fn word(self, long: bool) -> String {
         let busy = self.busy || self.completing;
         let (short, full) = if self.drain && busy {
@@ -142,6 +147,7 @@ impl State {
     }
 
     /// `BASE` and its flags, as `scontrol show node` and JSON list them.
+    #[must_use]
     pub fn list(self) -> Vec<&'static str> {
         let base = match self.base {
             Base::Unknown => "UNKNOWN",
@@ -165,11 +171,13 @@ impl State {
     }
 
     /// Whether the node can take no new allocation by administrative policy.
+    #[must_use]
     pub fn unavailable(self) -> bool {
         self.drain || matches!(self.base, Base::Down | Base::Soak | Base::Quarantine)
     }
 
     /// Where the state sorts: flagged states first, then mixed, allocated, idle, down.
+    #[must_use]
     pub fn rank(self) -> u32 {
         let flags = u32::from(self.maintenance) * 16
             + u32::from(self.drain) * 8
@@ -219,6 +227,7 @@ fn affinity(config: &NodeConfig, devices: &[usize]) -> &'static str {
 }
 
 /// `gpu:a100:2(S:0),shard:96(S:0)`, or an empty string.
+#[must_use]
 pub fn gres(config: &NodeConfig) -> String {
     let mut all = Vec::new();
     for (kind, model, devices) in groups(config) {
@@ -249,6 +258,7 @@ fn held(node: &NodeView, config: &DeviceConfig, at: usize) -> (bool, u32) {
 }
 
 /// `gpu:(null):0(IDX:N/A),shard:(null):8(8/96)`.
+#[must_use]
 pub fn gres_used(node: &NodeView) -> String {
     let config = &node.config;
     let mut all = Vec::new();
@@ -288,6 +298,7 @@ pub fn gres_used(node: &NodeView) -> String {
 }
 
 /// `CfgTRES` without the node count.
+#[must_use]
 pub fn configured(config: &NodeConfig) -> Tres {
     let mut tres = Tres {
         cpu: config.cpus().into(),
@@ -312,6 +323,7 @@ pub fn configured(config: &NodeConfig) -> Tres {
 }
 
 /// `AllocTRES`.
+#[must_use]
 pub fn allocated(node: &NodeView) -> Tres {
     let config = &node.config;
     let mut tres = Tres {
@@ -340,6 +352,7 @@ pub fn allocated(node: &NodeView) -> Tres {
 }
 
 /// Hidden partitions and those closed to the user's groups are left out without `--all`.
+#[must_use]
 pub fn closed(partition: &PartitionConfig) -> bool {
     let uid = rustix::process::getuid().as_raw();
     let mine = || {

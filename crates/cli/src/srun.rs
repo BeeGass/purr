@@ -26,6 +26,7 @@ use crate::multi;
 use crate::opts::Order;
 
 /// Runs the command and returns its exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     launch::status(start(&args))
 }
@@ -41,11 +42,13 @@ removable cgroup below its step. The shell ends with the target task.
 ";
 
 /// `purr shell`: a way into a running job.
+#[must_use]
 pub fn shell(args: Vec<String>) -> i32 {
     run_shell(args, "purr shell", SHELL_USAGE, None)
 }
 
 /// Always select a live task, even when its rank defaults to zero.
+#[must_use]
 pub fn sdebug(args: Vec<String>) -> i32 {
     const USAGE: &str = "\
 Usage: sdebug JOBID [--rank N] [--step N|batch] [--exact] [--] [COMMAND [ARGUMENT]...]
@@ -165,25 +168,32 @@ fn environment_options(typed: &[Given], var: impl Fn(&str) -> Option<String>) ->
         .and_then(|o| o.1.as_deref())
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"));
     if none {
-        options.retain_mut(|(key, value)| match key {
-            Key::Gpus
-            | Key::GpusPerNode
-            | Key::GpusPerTask
-            | Key::NtasksPerGpu
-            | Key::CpusPerGpu
-            | Key::MemPerGpu
-            | Key::Gres
-            | Key::GpuBind
-            | Key::TresBind => false,
-            Key::TresPerTask => value.as_mut().is_some_and(|list| {
-                *list = list
-                    .split(',')
-                    .filter(|item| item.starts_with("cpu=") || item.starts_with("cpu:"))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                !list.is_empty()
-            }),
-            _ => true,
+        options.retain_mut(|(key, value)| {
+            if matches!(
+                key,
+                Key::Gpus
+                    | Key::GpusPerNode
+                    | Key::GpusPerTask
+                    | Key::NtasksPerGpu
+                    | Key::CpusPerGpu
+                    | Key::MemPerGpu
+                    | Key::Gres
+                    | Key::GpuBind
+                    | Key::TresBind
+            ) {
+                false
+            } else if *key == Key::TresPerTask {
+                value.as_mut().is_some_and(|list| {
+                    *list = list
+                        .split(',')
+                        .filter(|item| item.starts_with("cpu=") || item.starts_with("cpu:"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    !list.is_empty()
+                })
+            } else {
+                true
+            }
         });
     }
     if given(Key::MemBind) {
@@ -473,7 +483,19 @@ fn new_job(
             launch::estimate(cmd, &reply, None);
             Ok(0)
         }
-        _ => Err(cmd.fail("Unexpected message received")),
+        Reply::Submitted { .. }
+        | Reply::Estimate { .. }
+        | Reply::Refused(_)
+        | Reply::Reserved(_)
+        | Reply::Failed(_)
+        | Reply::Event(_)
+        | Reply::Accounted(_)
+        | Reply::Undone { .. }
+        | Reply::Service(_)
+        | Reply::Sweep(_)
+        | Reply::Dispatch(_)
+        | Reply::Federation(_)
+        | Reply::Artifact(_, _) => Err(cmd.fail("Unexpected message received")),
     }
 }
 

@@ -74,6 +74,7 @@ pub(crate) struct Filters {
     pub(crate) nothing: bool,
 }
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal CLI flags (undo, interactive, verbose, quiet, agent)
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Options {
     undo: bool,
@@ -444,7 +445,7 @@ impl Scancel {
     fn refused(&mut self, scope: SignalScope, label: &str, why: impl std::fmt::Display) {
         let step = match scope {
             SignalScope::Step(_) => "step ",
-            _ => "",
+            SignalScope::Steps | SignalScope::Batch | SignalScope::Full => "",
         };
         self.error(format_args!(
             "Kill job error on job {step}id {label}: {why}"
@@ -644,6 +645,7 @@ impl Scancel {
 }
 
 /// Runs the command and returns its exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     let options = match parse(args, &|name| std::env::var(name).ok()) {
         Ok(options) => options,

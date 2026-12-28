@@ -46,6 +46,7 @@ pub(crate) enum Source {
 }
 
 /// Everything the options of one command said.
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal CLI flags (contiguous, spread, disable_status, exact, exclusive, get_user_env, hold, indexed_logs, label, extra_node, one_thread, overcommit, overlap, parsable, pty, quiet, quit_on_interrupt, test_only, spot, unbuffered, wait, throwaway, bundle, preflight, size_hints, save_and_yield, movable, multi_prog, broadcast_glob)
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Settings {
     pub(crate) account: Option<String>,
@@ -521,7 +522,7 @@ impl Settings {
             Key::SendLibs => match v.to_ascii_lowercase().as_str() {
                 "" | "yes" => self.send_libs = Some(true),
                 "no" => self.send_libs = Some(false),
-                _ => return Err(cmd.fail(&format!("Invalid --send-libs value: {v}"))),
+                _ => return Err(cmd.fail(&format!("Invalid --send-libs value: {v}"))), // exhaustive-ok: string slice match
             },
             Key::Relative => self.relative = Some(number("relative", 0)?),
             Key::TaskEpilog => self.task_epilog = Some(v),
@@ -586,7 +587,7 @@ impl Settings {
             Key::Exclusive => match v.as_str() {
                 "" => self.exclusive = true,
                 "user" | "mcs" | "topo" => self.note("exclusive=user|mcs|topo", from),
-                _ => return Err(cmd.usage("Invalid --exclusive specification")),
+                _ => return Err(cmd.usage("Invalid --exclusive specification")), // exhaustive-ok: string slice match
             },
             Key::Export => self.export = Some(v),
             Key::ExportFile => self.export_file = Some(v),
@@ -598,7 +599,7 @@ impl Settings {
                     Key::Gres => grammar::gres(&v, Per::Node),
                     Key::Gpus => grammar::gpus(&v, Per::Job),
                     Key::GpusPerNode => grammar::gpus(&v, Per::Node),
-                    _ => grammar::gpus(&v, Per::Task),
+                    _ => grammar::gpus(&v, Per::Task), // exhaustive-ok: narrowed by outer Gres|Gpus|GpusPerNode|GpusPerTask arm
                 };
                 let list =
                     list.map_err(|_| cmd.fail("Invalid generic resource (gres) specification"))?;
@@ -607,7 +608,7 @@ impl Settings {
                     Key::Gpus => self.var("SLURM_GPUS", &v),
                     Key::GpusPerNode => self.var("SLURM_GPUS_PER_NODE", &v),
                     Key::GpusPerTask => self.var("SLURM_GPUS_PER_TASK", &v),
-                    _ => {}
+                    _ => {} // exhaustive-ok: narrowed by outer Gres|Gpus|GpusPerNode|GpusPerTask arm
                 }
             }
             Key::Help => return Err(cmd.help()),
@@ -622,6 +623,7 @@ impl Settings {
                     return Err(Halt(0));
                 }
                 _ => {
+                    // exhaustive-ok: string slice match
                     let why = format!("unrecognized --hint argument \"{v}\", see --hint=help");
                     return Err(cmd.fail(&why));
                 }
@@ -661,7 +663,7 @@ impl Settings {
                 self.kill_on_invalid_dep = Some(match v.as_str() {
                     "yes" => true,
                     "no" => false,
-                    _ => return Err(cmd.usage("Invalid --kill-on-invalid-dep specification")),
+                    _ => return Err(cmd.usage("Invalid --kill-on-invalid-dep specification")), // exhaustive-ok: string slice match
                 });
             }
             Key::Label => self.label = true,
@@ -683,7 +685,7 @@ impl Settings {
                 let name = match key {
                     Key::Mem => "mem",
                     Key::MemPerCpu => "mem-per-cpu",
-                    _ => "mem-per-gpu",
+                    _ => "mem-per-gpu", // exhaustive-ok: narrowed by outer Mem|MemPerCpu|MemPerGpu arm
                 };
                 let mb = grammar::memory_mb(&v)
                     .map_err(|_| cmd.usage(&format!("Invalid --{name} specification")))?;
@@ -691,7 +693,7 @@ impl Settings {
                     (0, _) => MemReq::WholeNode,
                     (_, Key::Mem) => MemReq::PerNode(mb),
                     (_, Key::MemPerCpu) => MemReq::PerCpu(mb),
-                    _ => MemReq::PerGpu(mb),
+                    _ => MemReq::PerGpu(mb), // exhaustive-ok: tuple narrowed by outer Mem|MemPerCpu|MemPerGpu arm
                 };
                 if self.mem.is_some_and(|m| m.1 == from && m.0 != key) {
                     let why = "--mem, --mem-per-cpu, and --mem-per-gpu are mutually exclusive.";
@@ -738,7 +740,7 @@ impl Settings {
             Key::NtasksPerCore | Key::ThreadsPerCore => {
                 let (name, var) = match key {
                     Key::NtasksPerCore => ("ntasks-per-core", "SLURM_NTASKS_PER_CORE"),
-                    _ => ("threads-per-core", "SLURM_THREADS_PER_CORE"),
+                    _ => ("threads-per-core", "SLURM_THREADS_PER_CORE"), // exhaustive-ok: narrowed by outer NtasksPerCore|ThreadsPerCore arm
                 };
                 let count = number(name, 1)?;
                 if key == Key::ThreadsPerCore {
@@ -748,7 +750,7 @@ impl Settings {
                 match count {
                     1 => self.one_thread = true,
                     2 => {}
-                    _ => self.fail_later("Requested node configuration is not available", name),
+                    _ => self.fail_later("Requested node configuration is not available", name), // exhaustive-ok: integer match
                 }
                 self.var(var, &v);
             }
@@ -803,7 +805,7 @@ impl Settings {
                 let append = match v.chars().next() {
                     Some('a') => true,
                     Some('t') => false,
-                    _ => return Err(cmd.usage("Invalid --open-mode specification")),
+                    _ => return Err(cmd.usage("Invalid --open-mode specification")), // exhaustive-ok: Option<char> match
                 };
                 self.append = Some(append);
                 self.var("SLURM_OPEN_MODE", if append { "a" } else { "t" });
@@ -903,7 +905,7 @@ impl Settings {
                     Key::IoMibps => ("io-mibps", &mut self.budget.io_mibps),
                     Key::MetadataOps => ("metadata-ops", &mut self.budget.metadata_ops),
                     Key::NvmeMib => ("nvme-mib", &mut self.budget.nvme_mib),
-                    _ => ("network-mbps", &mut self.budget.network_mbps),
+                    _ => ("network-mbps", &mut self.budget.network_mbps), // exhaustive-ok: narrowed by outer capacity Key arm
                 };
                 *amount = grammar::capacity(name, &v, false)
                     .filter(|n| *n > 0)
@@ -979,7 +981,7 @@ impl Settings {
                 let kind = match key {
                     Key::BundleCode => Kind::Code,
                     Key::BundleImage => Kind::Image,
-                    _ => Kind::Input,
+                    _ => Kind::Input, // exhaustive-ok: narrowed by outer BundleCode|BundleInput|BundleImage arm
                 };
                 self.inputs.push((kind, v));
             }

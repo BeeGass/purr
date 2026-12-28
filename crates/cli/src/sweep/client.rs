@@ -33,7 +33,17 @@ impl Client {
         match ctl.request(Request::Sweep { run: self.run, op })? {
             Reply::Sweep(answer) => Ok(answer),
             Reply::Refused(e) => Err(CtlError::Refused(e)),
-            _ => Err(CtlError::Unexpected),
+            Reply::Submitted { .. }
+            | Reply::Estimate { .. }
+            | Reply::Reserved(_)
+            | Reply::Failed(_)
+            | Reply::Event(_)
+            | Reply::Accounted(_)
+            | Reply::Undone { .. }
+            | Reply::Service(_)
+            | Reply::Dispatch(_)
+            | Reply::Federation(_)
+            | Reply::Artifact(_, _) => Err(CtlError::Unexpected),
         }
     }
 
@@ -55,7 +65,9 @@ impl Client {
     pub(super) fn status(&mut self) -> Result<Status, String> {
         match self.ask(Operation::Status)?.0 {
             Answer::Status(status) => Ok(status),
-            _ => Err("unexpected sweep status response".into()),
+            Answer::Granted(..) | Answer::Wait(_) | Answer::Accepted | Answer::Stale => {
+                Err("unexpected sweep status response".into())
+            }
         }
     }
 }

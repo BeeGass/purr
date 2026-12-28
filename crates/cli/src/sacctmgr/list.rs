@@ -32,6 +32,7 @@ const TRES: &str = "type,name%15,id";
 const PROBLEM: &str = "cluster,account,user,problem";
 
 /// What `show` was asked for besides conditions.
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal display flags (with_assoc, with_coord, tree, raw_qos)
 #[derive(Debug, Default)]
 struct Shown {
     filter: Filter,
@@ -457,7 +458,7 @@ fn value(session: &Session, view: &AccountsView, row: &Row<'_>, field: &str, raw
                 "flags" => account
                     .filter(|a| a.users_are_coords)
                     .map_or_else(String::new, |_| "UsersAreCoords".to_owned()),
-                _ => assoc.map_or_else(String::new, |id| association(view, id, field, raw)),
+                _ => assoc.map_or_else(String::new, |id| association(view, id, field, raw)), // exhaustive-ok: matching &str column name; remaining fields delegate to association()
             }
         }
         Row::User { name, assoc } => {
@@ -469,7 +470,7 @@ fn value(session: &Session, view: &AccountsView, row: &Row<'_>, field: &str, raw
                     .unwrap_or_default(),
                 "adminlevel" => user.map_or_else(String::new, |u| format!("{:?}", u.admin)),
                 "coordinators" => db.coordinated(name).join(","),
-                _ => assoc.map_or_else(String::new, |id| association(view, id, field, raw)),
+                _ => assoc.map_or_else(String::new, |id| association(view, id, field, raw)), // exhaustive-ok: matching &str column name; remaining fields delegate to association()
             }
         }
         Row::Qos(id) => quality(view, *id, field),
@@ -483,7 +484,7 @@ fn value(session: &Session, view: &AccountsView, row: &Row<'_>, field: &str, raw
                 tres.extend(session.cluster_tres.clone());
                 limits::tres(&tres)
             }
-            _ => association(view, ROOT_ASSOC, field, raw),
+            _ => association(view, ROOT_ASSOC, field, raw), // exhaustive-ok: matching &str column name; remaining fields delegate to association()
         },
         Row::Tres(name, position) => {
             let (kind, own) = name.split_once('/').unwrap_or((name, ""));
@@ -491,7 +492,7 @@ fn value(session: &Session, view: &AccountsView, row: &Row<'_>, field: &str, raw
                 "type" => kind.to_owned(),
                 "name" => own.to_owned(),
                 "id" => tres_id(name, *position).to_string(),
-                _ => String::new(),
+                _ => String::new(), // exhaustive-ok: matching &str column name; unknown fields render empty
             }
         }
         Row::Problem {
@@ -503,7 +504,7 @@ fn value(session: &Session, view: &AccountsView, row: &Row<'_>, field: &str, raw
             "account" => (*account).to_owned(),
             "user" => (*user).to_owned(),
             "problem" => (*problem).to_owned(),
-            _ => String::new(),
+            _ => String::new(), // exhaustive-ok: matching &str column name; unknown fields render empty
         },
     }
 }

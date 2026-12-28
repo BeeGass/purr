@@ -37,14 +37,24 @@ fn exchange(message: &ClientMsg) -> Result<(Box<Artifact>, Option<Vec<u8>>), Str
     match answer {
         Reply::Artifact(info, data) => Ok((info, data)),
         Reply::Refused(e) => Err(e.to_string()),
-        _ => Err("unexpected artifact reply".into()),
+        Reply::Submitted { .. }
+        | Reply::Estimate { .. }
+        | Reply::Reserved(_)
+        | Reply::Failed(_)
+        | Reply::Event(_)
+        | Reply::Accounted(_)
+        | Reply::Undone { .. }
+        | Reply::Service(_)
+        | Reply::Sweep(_)
+        | Reply::Dispatch(_)
+        | Reply::Federation(_) => Err("unexpected artifact reply".into()),
     }
 }
 
 fn transfer(args: &[String]) -> Result<Box<Artifact>, String> {
     let (args, expected) = match args {
         [rest @ .., flag, value] if flag == "--expect" => (rest, Some(value.as_str())),
-        _ => (args, None),
+        _ => (args, None), // exhaustive-ok: slice pattern match
     };
     match args {
         [put, name, path] if put == "put" && artifact::valid(name) => {
@@ -109,6 +119,7 @@ fn transfer(args: &[String]) -> Result<Box<Artifact>, String> {
 }
 
 /// Entry point for the artifact commands.
+#[must_use]
 pub fn run(args: &[String]) -> i32 {
     if matches!(args,[s] if s=="--help" || s=="-h") {
         crate::emit(HELP);

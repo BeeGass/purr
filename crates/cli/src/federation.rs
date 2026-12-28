@@ -48,14 +48,36 @@ fn action(ctl: &mut Controller, operation: Action) -> Result<Reply, String> {
 fn records(ctl: &mut Controller, operation: Action) -> Result<Vec<Record>, String> {
     match action(ctl, operation)? {
         Reply::Federation(items) => Ok(items),
-        _ => Err("unexpected federation reply".into()),
+        Reply::Submitted { .. }
+        | Reply::Refused(_)
+        | Reply::Estimate { .. }
+        | Reply::Reserved(_)
+        | Reply::Failed(_)
+        | Reply::Event(_)
+        | Reply::Accounted(_)
+        | Reply::Undone { .. }
+        | Reply::Service(_)
+        | Reply::Sweep(_)
+        | Reply::Dispatch(_)
+        | Reply::Artifact(..) => Err("unexpected federation reply".into()),
     }
 }
 
 fn permit(ctl: &mut Controller, operation: Action) -> Result<Box<Dispatch>, String> {
     match action(ctl, operation)? {
         Reply::Dispatch(grant) => Ok(grant),
-        _ => Err("the home did not authorize the dispatch".into()),
+        Reply::Submitted { .. }
+        | Reply::Refused(_)
+        | Reply::Estimate { .. }
+        | Reply::Reserved(_)
+        | Reply::Failed(_)
+        | Reply::Event(_)
+        | Reply::Accounted(_)
+        | Reply::Undone { .. }
+        | Reply::Service(_)
+        | Reply::Sweep(_)
+        | Reply::Federation(_)
+        | Reply::Artifact(..) => Err("the home did not authorize the dispatch".into()),
     }
 }
 
@@ -346,7 +368,17 @@ impl Queue {
         match reply {
             Reply::Submitted { .. } => self.list(Some(key)),
             Reply::Refused(e) => Err(ctl::detail(&e).unwrap_or(e.reason()).to_owned()),
-            _ => Err("unexpected submission reply".into()),
+            Reply::Estimate { .. }
+            | Reply::Reserved(_)
+            | Reply::Failed(_)
+            | Reply::Event(_)
+            | Reply::Accounted(_)
+            | Reply::Undone { .. }
+            | Reply::Service(_)
+            | Reply::Sweep(_)
+            | Reply::Dispatch(_)
+            | Reply::Federation(_)
+            | Reply::Artifact(..) => Err("unexpected submission reply".into()),
         }
     }
 }
@@ -390,11 +422,12 @@ fn go(args: Vec<String>) -> Result<(), String> {
             let job = sbatch::read(Cmd::Sbatch, &batch).map_err(|_| "invalid batch job")?;
             Queue::new()?.submit(job, &options)
         }
-        _ => Err(HELP.to_owned()),
+        _ => Err(HELP.to_owned()), // exhaustive-ok: string/slice command tuple
     }
 }
 
 /// Command entry for the federated batch queue.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     match go(args) {
         Ok(()) => 0,

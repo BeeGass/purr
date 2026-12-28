@@ -99,6 +99,7 @@ impl Unit {
 }
 
 /// What the command line asks for.
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal CLI flags (header, tree, flat, job_counts)
 #[derive(Debug, Default)]
 pub(crate) struct Asked {
     pub(crate) report: Report,
@@ -286,7 +287,12 @@ pub(crate) fn unit_line(asked: &Asked) -> String {
     };
     match asked.unit {
         Unit::Percent => format!("Usage reported in {}", asked.unit.words()),
-        _ => format!("Usage reported in {what} {}", asked.unit.words()),
+        Unit::Seconds
+        | Unit::Minutes
+        | Unit::Hours
+        | Unit::SecPer
+        | Unit::MinPer
+        | Unit::HourPer => format!("Usage reported in {what} {}", asked.unit.words()),
     }
 }
 
@@ -330,6 +336,7 @@ fn answer(asked: &Asked, now: Time) -> Result<String, i32> {
 }
 
 /// Runs `sreport` and returns the exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     if args.iter().any(|a| a == "-V" || a == "--version") {
         crate::emit(&format!("{}\n", text::VERSION));

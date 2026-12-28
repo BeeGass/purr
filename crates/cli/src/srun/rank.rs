@@ -180,7 +180,27 @@ impl Pick {
             let slots = match answer {
                 FromStep::RankSlots(slots) => slots,
                 FromStep::Refused(why) => return Err(format!("{name}: {why}")),
-                _ => return Err(format!("unexpected rank lookup response from {name}")),
+                FromStep::Waiting
+                | FromStep::Granted { .. }
+                | FromStep::Started
+                | FromStep::Output { .. }
+                | FromStep::TaskExit { .. }
+                | FromStep::Ended { .. }
+                | FromStep::Usage(_)
+                | FromStep::Mpi(_)
+                | FromStep::Took(_)
+                | FromStep::StepUsage(_)
+                | FromStep::Watching(_)
+                | FromStep::Skipped(_)
+                | FromStep::Residents(_)
+                | FromStep::Holder(_)
+                | FromStep::Adopted
+                | FromStep::MeasuredSteps(_)
+                | FromStep::Ready(..)
+                | FromStep::Notified(_)
+                | FromStep::DebugPin(..) => {
+                    return Err(format!("unexpected rank lookup response from {name}"));
+                }
             };
             for slot in slots {
                 if slot.node as usize != node || slot.run != run || slot.rank != self.rank {

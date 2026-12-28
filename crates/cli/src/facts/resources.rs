@@ -12,11 +12,13 @@ use super::Facts;
 use crate::text;
 
 /// Socket, core or thread minimum for text job listings.
+#[must_use]
 pub fn dimension(n: u16) -> String {
     if n == 0 { "*".into() } else { n.to_string() }
 }
 
 /// The three configured topology minima separated as in `squeue -o %z`.
+#[must_use]
 pub fn topology(job: &Job) -> String {
     let m = job.spec.res.node_minimum();
     format!(
@@ -28,6 +30,7 @@ pub fn topology(job: &Job) -> String {
 }
 
 /// `gres/gpu:1,gres/shard:4`: what was asked for per node, task or job.
+#[must_use]
 pub fn gres_per(job: &Job, per: Per) -> String {
     let sockets = job
         .spec
@@ -48,6 +51,7 @@ pub fn gres_per(job: &Job, per: Per) -> String {
 }
 
 /// `TresPerTask`: CPUs and generic resources given for each task.
+#[must_use]
 pub fn tres_per_task(job: &Job) -> String {
     let cpus = job.spec.res.cpus_per_task.map(|n| format!("cpu={n}"));
     let gres = Some(gres_per(job, Per::Task)).filter(|g| !g.is_empty());
@@ -87,6 +91,7 @@ pub struct Tres {
 impl Tres {
     /// The entries that are not zero, in the order of Slurm's TRES numbers. Billing counts
     /// CPUs, the default weighting.
+    #[must_use]
     pub fn entries(&self, node: bool, billing: bool) -> Vec<(&str, u64)> {
         let mut list = vec![("cpu", self.cpu), ("mem", self.mem_mb)];
         if node {
@@ -109,11 +114,13 @@ impl Tres {
     }
 
     /// `cpu=8,mem=8G,node=1,billing=8,gres/gpu=1`, as scontrol and squeue print it.
+    #[must_use]
     pub fn listing(&self, node: bool, billing: bool) -> String {
         Self::join(&self.entries(node, billing), text::mem)
     }
 
     /// The same sorted by name, which is sacct's order, with memory written by `mem`.
+    #[must_use]
     pub fn sorted(&self, billing: bool, mem: impl Fn(u64) -> String) -> String {
         let mut list = self.entries(true, billing);
         list.sort_unstable_by_key(|(name, _)| *name);
@@ -144,6 +151,7 @@ impl<'a> Facts<'a> {
     }
 
     /// What a job asked for.
+    #[must_use]
     pub fn asked(&self, job: &Job) -> Asked {
         let res = &job.spec.res;
         let cpus_per_task = res.cpus_per_task.unwrap_or(1).max(1);
@@ -181,6 +189,7 @@ impl<'a> Facts<'a> {
     }
 
     /// Hardware threads a job holds, or asks for.
+    #[must_use]
     pub fn cpus(&self, job: &Job) -> u32 {
         job.alloc
             .as_ref()
@@ -188,12 +197,14 @@ impl<'a> Facts<'a> {
     }
 
     /// Nodes a job holds, or asks for.
+    #[must_use]
     pub fn nodes(&self, job: &Job) -> u32 {
         let held = job.alloc.as_ref().map(|a| a.nodes.len() as u32);
         held.unwrap_or_else(|| self.asked(job).nodes)
     }
 
     /// Tasks of a job.
+    #[must_use]
     pub fn tasks(&self, job: &Job) -> u32 {
         job.alloc
             .as_ref()
@@ -201,6 +212,7 @@ impl<'a> Facts<'a> {
     }
 
     /// `MinMemoryCPU` (true) or `MinMemoryNode` in MB; zero stands for all of a node.
+    #[must_use]
     pub fn min_memory(&self, job: &Job) -> (bool, u64) {
         match self.asked(job).mem {
             Some(MemReq::PerCpu(m)) => (true, m),
@@ -221,6 +233,7 @@ impl<'a> Facts<'a> {
     }
 
     /// What an allocation holds.
+    #[must_use]
     pub fn held(&self, alloc: &Alloc) -> Tres {
         let mut tres = Tres {
             cpu: alloc.cpus().into(),
@@ -248,6 +261,7 @@ impl<'a> Facts<'a> {
 
     /// `ReqTRES`: what was asked for. Once a job holds resources the memory and generic
     /// resources are what it was given.
+    #[must_use]
     pub fn requested(&self, job: &Job) -> Tres {
         let asked = self.asked(job);
         if let Some(alloc) = &job.alloc {

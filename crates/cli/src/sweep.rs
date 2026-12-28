@@ -164,6 +164,7 @@ fn launch(
                 .map(|s| s.issued);
             if answer.is_err() || quiescent.is_some() && quiescent == idle {
                 // Closing this step client's links reaps only this step.
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort kill before child.wait(); child may already have exited
                 let _ = child.kill();
                 child.wait().map_err(|e| e.to_string())?;
                 return answer;
@@ -232,6 +233,7 @@ fn go(mode: &str, args: &[String]) -> Result<i32, String> {
 }
 
 /// Entry point for `purr sweep`.
+#[must_use]
 pub fn run(args: &[String]) -> i32 {
     let Some((mode, rest)) = args.split_first() else {
         crate::emit(HELP);

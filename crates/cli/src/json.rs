@@ -40,6 +40,7 @@ pub struct Json {
 
 impl Json {
     /// [`Self::compact`] if `compact`, else [`Self::document`].
+    #[must_use]
     pub fn shaped(compact: bool, members: impl FnOnce(&mut Self)) -> String {
         if compact {
             Self::compact(members)
@@ -50,6 +51,7 @@ impl Json {
 
     /// A document that is one object, on one line and with nothing that JSON does not ask for:
     /// for programs, which pay for every character.
+    #[must_use]
     pub fn compact(members: impl FnOnce(&mut Self)) -> String {
         let mut json = Self {
             flat: true,
@@ -62,6 +64,7 @@ impl Json {
     }
 
     /// A document that is one object.
+    #[must_use]
     pub fn document(members: impl FnOnce(&mut Self)) -> String {
         let mut json = Self::default();
         json.nest('{', '}', members);
@@ -70,6 +73,7 @@ impl Json {
     }
 
     /// An object on a line of its own.
+    #[must_use]
     pub fn line(members: impl FnOnce(&mut Self)) -> String {
         let mut json = Self {
             flat: true,

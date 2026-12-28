@@ -49,6 +49,7 @@ fn listing(
     right: &[&str],
 ) -> String {
     let mut head: Vec<&str> = head.to_vec();
+    // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=bounded by already-materialized rows.len() + 1
     let mut all = Vec::with_capacity(rows.len() + 1);
     if whose {
         head.insert(1, "USER");
@@ -157,6 +158,7 @@ pub(super) fn render_queue(facts: &Facts<'_>) -> String {
 }
 
 /// `purr queue`.
+#[must_use]
 pub fn queue(args: Vec<String>) -> i32 {
     const CMD: &str = "purr queue";
     let options = "clusters=M help:h json? me: version:V";
@@ -350,6 +352,7 @@ pub(super) fn render_history(facts: &Facts<'_>, jobs: &[&Job]) -> String {
 }
 
 /// `purr history`.
+#[must_use]
 pub fn history(args: Vec<String>) -> i32 {
     const CMD: &str = "purr history";
     let options = "all:a clusters=M count=n failed: help:h json? name= since=S version:V";

@@ -106,7 +106,7 @@ impl Line<'_> {
         match of {
             // The first of equals: the lowest task.
             Of::Min => each.min_by_key(|e| (e.0, e.2)),
-            _ => each.min_by_key(|e| (std::cmp::Reverse(e.0), e.2)),
+            Of::Max | Of::Ave | Of::Total => each.min_by_key(|e| (std::cmp::Reverse(e.0), e.2)),
         }
     }
 

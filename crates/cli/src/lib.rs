@@ -90,11 +90,13 @@ pub enum Stop {
 
 impl Stop {
     /// `squeue: error: ...` for standard error, the way every command words a mistake.
+    #[must_use]
     pub fn error(cmd: &str, what: impl std::fmt::Display) -> Self {
         Self::Fail(format!("{cmd}: error: {what}\n"))
     }
 
     /// Writes what there is to say and returns the exit status.
+    #[must_use]
     pub fn report(&self) -> i32 {
         match self {
             Self::Print(text) => {
@@ -110,6 +112,7 @@ impl Stop {
 }
 
 /// A mistake of `getopt_long`, followed by the pointer to `--help`.
+#[must_use]
 pub fn bad_option(cmd: &str, mistake: &opts::Mistake) -> Stop {
     Stop::Fail(format!(
         "{cmd}: {mistake}\nTry \"{cmd} --help\" for more information\n"
@@ -121,5 +124,6 @@ pub fn bad_option(cmd: &str, mistake: &opts::Mistake) -> Stop {
 pub fn emit(text: &str) {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=broken pipe on stdout (e.g. squeue | head) is not a failure
     let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
 }

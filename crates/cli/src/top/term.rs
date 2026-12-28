@@ -42,6 +42,7 @@ fn write(text: &str) -> io::Result<()> {
             // Somebody else made the terminal not wait, as a program before us may have.
             Err(Errno::AGAIN) => {
                 let mut fds = [PollFd::new(&out, PollFlags::OUT)];
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort wait for stdout writability; write loop retries
                 let _ = poll(&mut fds, None);
             }
             Err(e) => return Err(e.into()),
@@ -53,8 +54,10 @@ fn write(text: &str) -> io::Result<()> {
 /// Puts the terminal back, once.
 fn restore() {
     if ACTIVE.swap(false, Ordering::SeqCst) {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort terminal leave sequence during restore or panic hook
         let _ = write(LEAVE);
         if let Some(saved) = SAVED.get() {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort termios restore during restore or panic hook
             let _ = termios::tcsetattr(rustix::stdio::stdin(), OptionalActions::Flush, saved);
         }
     }
@@ -87,6 +90,7 @@ pub(super) struct Terminal {
 
 impl Terminal {
     pub(super) fn enter(color: bool) -> io::Result<Self> {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=OnceLock keeps original pre-raw termios on re-entry
         let _ = SAVED.set(termios::tcgetattr(rustix::stdio::stdin())?);
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {

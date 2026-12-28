@@ -35,6 +35,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_millis(500);
 
 /// Runs the command and returns its exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     launch::status(allocate(&args))
 }
@@ -86,6 +87,7 @@ struct Allocation<'s> {
 
 impl Allocation<'_> {
     fn adopt(&mut self, ctl: Controller) {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort nonblocking setup on adopted controller socket
         let _ = ctl.conn().stream().set_nonblocking(true);
         self.ctl = Some(ctl);
     }
@@ -127,7 +129,7 @@ impl Allocation<'_> {
                     self.holder = None;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                _ => self.holder = None,
+                _ => self.holder = None, // exhaustive-ok: Result<Option<bool>, io::Error> handles EOF, closed, and non-WouldBlock errors
             }
         }
         while let Some(ctl) = &mut self.ctl {
@@ -145,7 +147,17 @@ impl Allocation<'_> {
             match reply {
                 Reply::Event(event) => events.push(event),
                 Reply::Refused(e) => return Err(CMD.fail(e.code.text())),
-                _ => {}
+                Reply::Submitted { .. }
+                | Reply::Estimate { .. }
+                | Reply::Reserved(_)
+                | Reply::Failed(_)
+                | Reply::Accounted(_)
+                | Reply::Undone { .. }
+                | Reply::Service(_)
+                | Reply::Sweep(_)
+                | Reply::Dispatch(_)
+                | Reply::Federation(_)
+                | Reply::Artifact(_, _) => {}
             }
         }
         Ok((events, over))
@@ -166,6 +178,7 @@ impl Allocation<'_> {
         let left = until.map(|u| u.saturating_duration_since(Instant::now()));
         let timeout = left.and_then(|l| Timespec::try_from(l).ok());
         // An interrupted wait is as good as a finished one: the caller looks again.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=interrupted poll wait retries on next loop iteration
         let _ = poll(&mut fds, timeout.as_ref());
     }
 
@@ -173,8 +186,11 @@ impl Allocation<'_> {
         let Some(mut ctl) = self.ctl.take() else {
             return;
         };
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort blocking mode restore during cancel cleanup
         let _ = ctl.conn().stream().set_nonblocking(false);
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort read timeout setup during cancel cleanup
         let _ = ctl.conn().stream().set_read_timeout(Some(PATIENCE));
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort cancel request during abort or revoke teardown
         let _ = ctl.request(Request::Cancel {
             jobs: vec![JobSel::job(self.job)],
             signal: None,
@@ -277,6 +293,7 @@ impl Allocation<'_> {
         let wanted = self.set.bell.unwrap_or(waited > Duration::from_secs(10));
         let mut out = std::io::stdout();
         if wanted && termios::isatty(rustix::stdio::stdout()) {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort terminal bell notification
             let _ = out.write_all(b"\x07").and_then(|()| out.flush());
         }
     }
@@ -312,8 +329,10 @@ impl Allocation<'_> {
         let exit = self.follow(pid, job_control);
         if job_control {
             let own = rustix::process::getpgrp().as_raw_nonzero().get();
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort terminal foreground restore after child exits
             let _ = purr_sys::terminal::give(stdin, own);
             if let Some(saved) = saved {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort termios restore after child exits
                 let _ = termios::tcsetattr(stdin, OptionalActions::Drain, &saved);
             }
         }
@@ -349,6 +368,7 @@ impl Allocation<'_> {
                 return Ok(Exit { code: 0, signal: 1 });
             }
             if got(Signal::TERM) {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort SIGTERM forward; child may have already exited
                 let _ = rustix::process::kill_process(pid, Signal::TERM);
             }
             self.sleep(None);
@@ -365,6 +385,7 @@ impl Allocation<'_> {
             };
             // The option is read as a number of Linux, and the command is here.
             let signal = purr_sys::signal::from_linux(signal).and_then(Signal::from_named_raw);
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort revocation signal; command may have already exited
             let _ = rustix::process::kill_process(command, signal.unwrap_or(default));
         }
     }
@@ -412,11 +433,15 @@ impl Allocation<'_> {
 fn suspend(child: Pid) {
     let stdin = rustix::stdio::stdin();
     let own = rustix::process::getpgrp();
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort terminal handover on child suspend
     let _ = purr_sys::terminal::give(stdin, own.as_raw_nonzero().get());
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort self-stop so parent shell regains control
     let _ = rustix::process::kill_process_group(own, Signal::STOP);
     if launch::in_foreground(stdin) {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort terminal return to resumed child
         let _ = purr_sys::terminal::give(stdin, child.as_raw_nonzero().get());
     }
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort SIGCONT resume to child process group
     let _ = rustix::process::kill_process_group(child, Signal::CONT);
 }
 

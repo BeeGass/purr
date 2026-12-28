@@ -63,7 +63,7 @@ impl Settings {
             let count = match gpu.per {
                 Per::Node => gpu.count.checked_mul(nodes).ok_or_else(overflow)?,
                 Per::Job if gpu.count.is_multiple_of(nodes) => gpu.count,
-                _ => {
+                Per::Job | Per::Task => {
                     return Err(cmd.usage("GPU counts must divide evenly over the requested nodes"));
                 }
             };

@@ -404,7 +404,7 @@ const SALLOC_ENV: &str = "ACCOUNT ACCTG_FREQ BELL BURST_BUFFER=bb CLUSTERS CONST
 pub(super) fn table(cmd: Cmd) -> Vec<Opt<Key>> {
     let (run, takes) = match cmd {
         Cmd::AgentRun => (true, B | cmd.bit()),
-        _ => (false, cmd.bit()),
+        Cmd::Sbatch | Cmd::Srun | Cmd::Salloc | Cmd::Run | Cmd::Batch => (false, cmd.bit()),
     };
     // There `--wait` says how long to wait.
     let mine = TABLE
