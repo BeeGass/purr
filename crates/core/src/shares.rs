@@ -2,6 +2,7 @@
 //! rounding rule, even when a card's memory is not a multiple of its shard count.
 
 /// Memory allowed to a job with `held` of the `parts` shards of this card.
+#[must_use]
 pub fn allowance(total: u64, parts: u32, held: u32) -> u64 {
     if parts == 0 {
         return 0;
@@ -12,6 +13,7 @@ pub fn allowance(total: u64, parts: u32, held: u32) -> u64 {
 
 /// Largest aggregate guest allocation whose allowance fits in `free` MiB. A card
 /// without a measurable MiB per shard does not lend. See PurrProofs.Lending.
+#[must_use]
 pub fn offer(total: u64, parts: u32, free: u64) -> u32 {
     if parts == 0 || total < u64::from(parts) {
         return 0;

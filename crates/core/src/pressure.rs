@@ -49,6 +49,7 @@ pub struct Profiles(BTreeMap<Key, (Time, u32)>);
 
 impl Profiles {
     /// Charge an observed maximum for seven days after its last observation.
+    #[must_use]
     pub fn prediction(&self, spec: &JobSpec, now: Time) -> Option<u32> {
         let (at, watts) = self.0.get(&Key::of(spec)?)?;
         (now >= *at && now - *at < Span::from_secs(7 * 86400)).then_some(*watts)
@@ -69,6 +70,7 @@ impl Profiles {
 }
 
 /// A dataset tag matches a data_TAG feature or a fresh cache report.
+#[must_use]
 pub fn dataset(tag: &str) -> bool {
     !tag.is_empty()
         && tag.len() <= 128
@@ -97,6 +99,7 @@ pub struct Sample {
 
 impl Sample {
     /// Reports from the wire and from the meter must satisfy the same limits.
+    #[must_use]
     pub fn valid(&self) -> bool {
         self.inlet <= 150
             && self.gpu <= 150
@@ -107,6 +110,7 @@ impl Sample {
     }
 
     /// The site replaces a single line atomically. Refuse partial records.
+    #[must_use]
     pub fn parse(line: &str) -> Option<Self> {
         let mut words = line.split_ascii_whitespace();
         let sample = Self {
@@ -123,6 +127,7 @@ impl Sample {
 
 /// Link load in thousandths. Reservations and measurements overlap, so
 /// use the greater of the two. Zero LinkSpeed means unknown capacity.
+#[must_use]
 pub fn per_mille(reserved: u64, measured: u64, capacity: u32) -> u32 {
     (u128::from(reserved.max(measured)) * 1000)
         .checked_div(u128::from(capacity))
@@ -132,6 +137,7 @@ pub fn per_mille(reserved: u64, measured: u64, capacity: u32) -> u32 {
 
 /// Integer preference within a node weight and availability class.
 /// The leading cache bit dominates every possible sum below it.
+#[must_use]
 pub fn cost(miss: bool, path: u32, rack_watts: u64, meter: Option<&Sample>) -> u32 {
     let local = meter.map_or(0, |m| {
         m.inlet.min(150) * 50 + m.gpu.min(150) * 25 + m.queue_us.min(100_000) / 10

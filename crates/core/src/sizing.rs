@@ -22,6 +22,7 @@ const PER_USER: usize = 512;
 /// Never go below the user floor, half the request, one and a half times
 /// the largest observed peak, or the peak plus 128 MiB. A refusal leaves
 /// the user's original request in place.
+#[must_use]
 pub fn reduction(request: u64, floor: u64, peak: u64, count: usize, blocked: bool) -> Option<u64> {
     if blocked || count < 5 || floor == 0 || peak == 0 || peak.checked_mul(2)? >= request {
         return None;
@@ -175,6 +176,7 @@ impl Book {
     }
 
     /// A test submission observes exactly the same history but records nothing.
+    #[must_use]
     pub fn advise(
         &self,
         uid: u32,

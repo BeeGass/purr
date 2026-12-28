@@ -20,6 +20,7 @@ impl Historical {
     /// Fixed demand on a new grant, capped by the granted wall time. A
     /// missing runtime consumes the full available limit. The second value
     /// means the model must report a timeout instead of the archived exit.
+    #[must_use]
     pub fn release(start: Time, demand: Option<Span>, limit: Span) -> (Time, bool) {
         let ran = demand.unwrap_or(Span::UNLIMITED);
         (start + ran.min(limit), demand.is_none() || ran > limit)
@@ -27,6 +28,7 @@ impl Historical {
 
     /// Retain the prefix's owners. Presence and admin changes come from the
     /// archive. Connections, heartbeat timeouts and new probes cannot be inferred.
+    #[must_use]
     pub fn new(mut cfg: ClusterConfig, state: State, now: Time) -> Self {
         cfg.params.node.soak = None;
         cfg.params.first_job = 1;
@@ -51,16 +53,21 @@ impl Historical {
     }
 
     /// Current alternative state, including actual alternative grants.
+    #[must_use]
     pub const fn state(&self) -> &State {
         self.0.state()
     }
 
     /// Next scheduler wake-up even in an otherwise silent archive interval.
+    #[must_use]
     pub fn next_deadline(&self) -> Option<Time> {
         self.0.next_deadline()
     }
 
     /// Schedule a batch and discard all externally actionable effects.
+    ///
+    /// # Errors
+    /// Returns [`Inconsistent`] if the state machine detected an internal contradiction.
     pub fn settle(&mut self, now: Time) -> Result<Vec<Event>, Inconsistent> {
         self.0.settle(now);
         let output = self.0.take();
@@ -73,6 +80,11 @@ impl Historical {
     /// Apply one exogenous historical decision. Returns false when the
     /// addressed job or reservation no longer exists in this trajectory.
     /// Admissions retain their resolved request, ID, association and limits.
+    ///
+    /// # Errors
+    /// Returns an error string when the event is unsupported, references an
+    /// unregistered node or partition, violates lifecycle preconditions, or is derived.
+    // GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, String> contract
     pub fn input(&mut self, now: Time, event: &Event) -> Result<bool, String> {
         let c = &mut self.0;
         c.tick(now);

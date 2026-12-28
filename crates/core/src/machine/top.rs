@@ -16,6 +16,7 @@ const MOST: usize = 131_072;
 
 /// Highest score that cannot overtake the former occupant of a slot
 /// or the preceding job already placed. A lower ID wins ties.
+#[must_use]
 pub fn ceiling(id: JobId, slot: (JobId, u32), previous: Option<(JobId, u32)>) -> Option<u32> {
     let bound = |(other, score): (JobId, u32)| score.checked_sub(u32::from(id < other));
     let limit = bound(slot)?;
@@ -30,6 +31,7 @@ pub fn ceiling(id: JobId, slot: (JobId, u32), previous: Option<(JobId, u32)>) ->
 /// The score loss relative to this slot is paid for in nice. Summing over
 /// the permutation, total nice cannot decrease. Never create or deepen
 /// an operator's negative adjustment, even when invoked by an operator.
+#[must_use]
 pub fn adjust(nice: i32, priority: u32, nominal: i128, limit: u32) -> Option<(i32, u32)> {
     if !(1..=MAX_PRIORITY).contains(&limit) {
         return None;

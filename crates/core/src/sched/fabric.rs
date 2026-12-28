@@ -193,7 +193,7 @@ impl Fabric {
     pub(super) fn leaf_for(&self, shape: &Shape, node: NodeIdx) -> Option<usize> {
         match self.of(shape) {
             Plugin::Flat => None,
-            _ => self.leaf_of.get(node.idx()).copied().flatten(),
+            Plugin::Tree | Plugin::Block => self.leaf_of.get(node.idx()).copied().flatten(),
         }
     }
 
@@ -266,6 +266,7 @@ impl Scheduler {
         let mut weights: Vec<u32> = room.iter().map(|(i, _)| weight(i)).collect();
         weights.sort_unstable();
         weights.dedup();
+        // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=bounded by room.len()
         let mut lighter = Vec::with_capacity(room.len());
         weights.into_iter().find_map(|most| {
             lighter.clear();

@@ -117,7 +117,44 @@ impl Core {
                 change: JobChange::Limit(_),
                 ..
             } => *job,
-            _ => return,
+            Event::Named(..)
+            | Event::Submitted { .. }
+            | Event::Ending { .. }
+            | Event::NodeDone { .. }
+            | Event::Finished { .. }
+            | Event::Requeued { .. }
+            | Event::Held { .. }
+            | Event::Changed { .. }
+            | Event::Suspended { .. }
+            | Event::Purged(_)
+            | Event::NodeSet { .. }
+            | Event::NodeSeen { .. }
+            | Event::PartitionSet { .. }
+            | Event::Reprioritized(_)
+            | Event::Layouts(_)
+            | Event::ScopeOpened { .. }
+            | Event::ScopeEnded { .. }
+            | Event::ScopeResumed { .. }
+            | Event::ScopeSpent { .. }
+            | Event::ScopesForgotten { .. }
+            | Event::Reserved(_)
+            | Event::Unreserved(_)
+            | Event::Accounts(_)
+            | Event::Relicensed { .. }
+            | Event::Undone { .. }
+            | Event::Work { .. }
+            | Event::Service(_)
+            | Event::Sweep { .. }
+            | Event::GpuProfile { .. }
+            | Event::PowerProfile { .. }
+            | Event::Routed { .. }
+            | Event::Artifact(_)
+            | Event::Phase { .. }
+            | Event::Accrual(_)
+            | Event::Eligible { .. }
+            | Event::Mail(_)
+            | Event::Reboot(..)
+            | Event::MemoryReleased(..) => return,
         };
         if let Some(job) = self.job(id) {
             self.watch_mail(&job);

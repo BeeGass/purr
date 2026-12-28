@@ -197,6 +197,7 @@ pub struct Holder {
 }
 
 /// The scheduler. All of it can be rebuilt from the cluster state.
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (select_memory, socket_requests, plain)
 #[derive(Clone, Debug, Default)]
 pub struct Scheduler {
     nodes: Vec<Node>,
@@ -290,6 +291,7 @@ pub struct NodeInput {
 impl Scheduler {
     /// A scheduler for the given nodes and partitions with nothing running or queued.
     /// Positions in `nodes` and `parts` are node and partition indices.
+    #[must_use]
     pub fn new(
         nodes: &[NodeInput],
         parts: &[Option<(PartitionConfig, Vec<NodeIdx>)>],
@@ -369,6 +371,7 @@ impl Scheduler {
     }
 
     /// See [`Self::set_patience`].
+    #[must_use]
     pub const fn patience(&self) -> Span {
         self.patience
     }
@@ -424,6 +427,7 @@ impl Scheduler {
     }
 
     /// The reservations that keep nodes now or later.
+    #[must_use]
     pub fn reservations(&self) -> &[Holder] {
         &self.holders
     }
@@ -435,11 +439,13 @@ impl Scheduler {
     }
 
     /// Counters since the scheduler was created.
+    #[must_use]
     pub const fn stats(&self) -> Stats {
         self.stats
     }
 
     /// Jobs waiting in the queue, counting a job once for each of its partitions.
+    #[must_use]
     pub fn queued(&self) -> usize {
         self.queue.len()
     }
@@ -452,11 +458,13 @@ impl Scheduler {
     }
 
     /// Planned starts from the latest pass, in queue order.
+    #[must_use]
     pub fn planned(&self) -> &[(JobId, Time)] {
         &self.pass.starts
     }
 
     /// True if [`Self::run`] could decide something new.
+    #[must_use]
     pub fn is_stale(&self) -> bool {
         !self.pass.valid || self.pass.next < self.queue.slots() || self.guests.is_stale()
     }
@@ -464,6 +472,7 @@ impl Scheduler {
     // --- accounting -----------------------------------------------------------------
 
     /// The limits of accounts and QOS.
+    #[must_use]
     pub const fn ledger(&self) -> &Ledger {
         &self.ledger
     }
@@ -481,6 +490,7 @@ impl Scheduler {
     /// Why the least that a request could get in a partition breaks a limit of a profile,
     /// whatever else runs.
     #[allow(clippy::too_many_arguments)]
+    #[must_use]
     pub fn over_alone(
         &self,
         (part, profile): (PartIdx, u32),
@@ -600,6 +610,7 @@ impl Scheduler {
         if let Some((array, max)) = throttle {
             self.throttles.entry(array).or_insert((0, max)).1 = max;
         }
+        // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=bounded by caller parts.len()
         let mut ranks = Vec::with_capacity(parts.len());
         let mut accepted = false;
         for (i, part) in parts.iter().enumerate() {
@@ -711,6 +722,7 @@ impl Scheduler {
     }
 
     /// True if a job is in the queue.
+    #[must_use]
     pub fn is_queued(&self, job: JobId) -> bool {
         self.ranks.contains_key(&job) || self.guests.is_queued(job) || self.is_arriving(job)
     }
@@ -765,6 +777,7 @@ impl Scheduler {
 
     /// Why a queued job waits. If it could run in several partitions that is said of the one in
     /// which the least is missing. None if no pass has come to it yet.
+    #[must_use]
     pub fn reason(&self, job: JobId) -> Option<Reason> {
         let ranks = self.ranks.get(&job).map_or(&[][..], Vec::as_slice);
         let owner = ranks.iter().flat_map(|r| self.queue.reasons(*r));
@@ -843,6 +856,7 @@ impl Scheduler {
             self.hold_guest(job, alloc, throttle);
             return self.set_end(job, now, until);
         }
+        // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=bounded by alloc.nodes.len()
         let mut nodes = Vec::with_capacity(alloc.nodes.len());
         for a in &alloc.nodes {
             let Some(n) = self.nodes.get_mut(a.node.idx()) else {
@@ -981,6 +995,7 @@ impl Scheduler {
 
     /// The nodes on which nothing can start because they are down, drained, not answering or no
     /// longer configured, in order.
+    #[must_use]
     pub fn out_of_service(&self) -> &[NodeIdx] {
         &self.away
     }
@@ -993,6 +1008,7 @@ impl Scheduler {
     /// The nodes that each job could use which waits because too many of them are out of service
     /// or kept for others, in order and once for each partition where that is so. Many of the
     /// lists are the same one.
+    #[must_use]
     pub fn reaches(&self) -> Vec<(JobId, Arc<[NodeIdx]>)> {
         if self.all_there() {
             return Vec::new();
@@ -1100,11 +1116,13 @@ impl Scheduler {
     }
 
     /// True if a waiting job is planned to use the node.
+    #[must_use]
     pub fn is_planned(&self, node: NodeIdx) -> bool {
         self.nodes.get(node.idx()).is_some_and(Node::has_plan)
     }
 
     /// Free cores, free memory in MB, and the free units of every other dimension.
+    #[must_use]
     pub fn free_now(&self, node: NodeIdx) -> Option<&[u32]> {
         self.nodes.get(node.idx()).map(|n| n.base.current())
     }

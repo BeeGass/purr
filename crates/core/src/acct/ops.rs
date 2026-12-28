@@ -44,6 +44,7 @@ pub struct Outcome {
 
 impl Outcome {
     /// True if nothing was changed.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.names.is_empty() && self.assocs.is_empty() && self.orphans.is_empty()
     }
@@ -134,7 +135,17 @@ impl Editor<'_> {
             Change::PutAssoc(id, new) => (self.db.assoc(*id))
                 .filter(|old| old.parent != new.parent)
                 .map(|old| (*id, old.parent)),
-            _ => None,
+            Change::PutAccount(..)
+            | Change::DropAccount(_)
+            | Change::PutUser(..)
+            | Change::DropUser(_)
+            | Change::DropAssoc(_)
+            | Change::PutQos(..)
+            | Change::DropQos(_)
+            | Change::Used(_)
+            | Change::Reset { .. }
+            | Change::ResetAll(_)
+            | Change::Moved { .. } => None,
         };
         self.db.apply(&change)?;
         self.changes.push(change);

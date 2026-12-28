@@ -72,7 +72,38 @@ fn over(part: &PartitionConfig, limit: Span, blocked: Reason) -> Option<ApiError
         }
         Reason::AccountNotAllowed => return Some(ErrorCode::InvalidAccount.into()),
         Reason::QosNotAllowed => return Some(ErrorCode::InvalidQos.into()),
-        _ => return None,
+        Reason::None
+        | Reason::Priority
+        | Reason::Resources
+        | Reason::Dependency
+        | Reason::DependencyNeverSatisfied
+        | Reason::BeginTime
+        | Reason::JobHeldUser
+        | Reason::JobHeldAdmin
+        | Reason::PartitionDown
+        | Reason::PartitionInactive
+        | Reason::ReqNodeNotAvail
+        | Reason::JobArrayTaskLimit
+        | Reason::JobLaunchFailure
+        | Reason::JobRequeuedHeld
+        | Reason::NonZeroExitCode
+        | Reason::RaisedSignal
+        | Reason::TimeLimit
+        | Reason::OutOfMemory
+        | Reason::NodeDown
+        | Reason::ClientGone
+        | Reason::InactiveLimit
+        | Reason::ScopeStopped
+        | Reason::ScopeEnded
+        | Reason::Reservation
+        | Reason::ReservationDeleted
+        | Reason::NodesReserved
+        | Reason::Limit(_)
+        | Reason::QosUsageThreshold
+        | Reason::InvalidAccount
+        | Reason::InvalidQos
+        | Reason::Licenses
+        | Reason::Deadline => return None,
     };
     Some(ApiError::new(code, detail))
 }
@@ -507,7 +538,47 @@ impl Core {
             | ErrorCode::Gres
             | ErrorCode::TimeLimit => {}
             // Another amount of something is no help.
-            _ => return error,
+            ErrorCode::InvalidJobId
+            | ErrorCode::AlreadyDone
+            | ErrorCode::AccessDenied
+            | ErrorCode::InvalidPartition
+            | ErrorCode::InvalidNodeName
+            | ErrorCode::Dependency
+            | ErrorCode::Array
+            | ErrorCode::TooManyJobs
+            | ErrorCode::Pending
+            | ErrorCode::BatchOnly
+            | ErrorCode::NotRequeueable
+            | ErrorCode::NotRunning
+            | ErrorCode::NodeState
+            | ErrorCode::NodeTransition
+            | ErrorCode::JobState
+            | ErrorCode::WrongUser
+            | ErrorCode::Unsupported
+            | ErrorCode::Invalid
+            | ErrorCode::Internal
+            | ErrorCode::Feature
+            | ErrorCode::ScopeUnknown
+            | ErrorCode::ScopeEnded
+            | ErrorCode::ScopeStopped
+            | ErrorCode::Budget
+            | ErrorCode::ScopeJobs
+            | ErrorCode::Rate
+            | ErrorCode::ScopeRequired
+            | ErrorCode::KeyReused
+            | ErrorCode::Reservation
+            | ErrorCode::ReservationAccess
+            | ErrorCode::ReservationBusy
+            | ErrorCode::InvalidAccount
+            | ErrorCode::InvalidQos
+            | ErrorCode::AccountingPolicy
+            | ErrorCode::License
+            | ErrorCode::PreferFeature
+            | ErrorCode::Topology
+            | ErrorCode::Rejected
+            | ErrorCode::Authentication
+            | ErrorCode::InvalidDeadline
+            | ErrorCode::Credits => return error,
         }
         let Some((idx, limit)) = checked else {
             return error;

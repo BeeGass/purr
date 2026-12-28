@@ -366,7 +366,14 @@ impl Core {
                 // One node has sent a guest away: the others make room the same way, and the
                 // script's node says whether it was over before it heard.
                 NodeEnd::Yielded => EndCause::Yield,
-                _ => EndCause::Done,
+                NodeEnd::Ended
+                | NodeEnd::TimeLimit
+                | NodeEnd::OutOfMemory
+                | NodeEnd::BadJob
+                | NodeEnd::BadNode
+                | NodeEnd::ClientGone
+                | NodeEnd::ShardLimit
+                | NodeEnd::CleanupFailed => EndCause::Done,
             };
             self.end(&job, cause);
         }
@@ -703,7 +710,13 @@ impl Core {
                 record.state = match job.node_end {
                     NodeEnd::Lost | NodeEnd::BadNode => JobState::NodeFail,
                     NodeEnd::Yielded => JobState::Preempted,
-                    _ => JobState::Cancelled,
+                    NodeEnd::Ended
+                    | NodeEnd::TimeLimit
+                    | NodeEnd::OutOfMemory
+                    | NodeEnd::BadJob
+                    | NodeEnd::ClientGone
+                    | NodeEnd::ShardLimit
+                    | NodeEnd::CleanupFailed => JobState::Cancelled,
                 };
             }
             if !self.cfg.params.ctld_epilog.is_empty() && job.alloc.is_some() {

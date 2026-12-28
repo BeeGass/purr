@@ -28,6 +28,7 @@ pub struct Load {
 
 impl Load {
     /// Invalid measurements are never predictions.
+    #[must_use]
     pub fn valid(self) -> bool {
         self.compute <= 100
             && self.resident <= 100
@@ -57,6 +58,7 @@ impl Load {
 
     /// Dot product in six dimensions. An unknown preference has zero
     /// weight. An unknown live rate uses the midpoint of the scale.
+    #[must_use]
     pub fn interference(self, live: Option<Self>) -> u32 {
         let dot = |demand: Option<u8>, pressure: Option<u8>| {
             u32::from(demand.unwrap_or(0)) * u32::from(pressure.unwrap_or(50))
@@ -133,6 +135,7 @@ pub struct Profiles(BTreeMap<Key, (Time, Mean)>);
 
 impl Profiles {
     /// A prediction learned from earlier runs of this workload.
+    #[must_use]
     pub fn prediction(&self, spec: &JobSpec, now: Time) -> Option<Load> {
         if self.0.is_empty() {
             return None;

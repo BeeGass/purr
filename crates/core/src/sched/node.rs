@@ -78,6 +78,7 @@ pub(super) struct Demand {
 }
 
 /// Scheduling state of one node.
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (usable, expected, planned)
 #[derive(Clone, Debug)]
 pub(super) struct Node {
     /// The same configured fields seen by a placement filter.

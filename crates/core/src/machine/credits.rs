@@ -133,7 +133,22 @@ impl Core {
                         .checked_div(price.rate)
                         .is_none_or(|n| (time.0.max(0) as u64).div_ceil(1000) > n)
             }
-            _ => false,
+            JobChange::Priority(_)
+            | JobChange::Nice(_)
+            | JobChange::Name(_)
+            | JobChange::Comment(_)
+            | JobChange::Dependency(_)
+            | JobChange::Partitions(_)
+            | JobChange::Requeue(_)
+            | JobChange::Throttle(_)
+            | JobChange::Reservation(_)
+            | JobChange::Account { .. }
+            | JobChange::Qos(_)
+            | JobChange::Licenses(_)
+            | JobChange::Switches(_)
+            | JobChange::Outcome(_)
+            | JobChange::Deadline(_)
+            | JobChange::Specialization(_) => false,
         };
         if outside {
             return Err(ApiError::new(

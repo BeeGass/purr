@@ -1,4 +1,5 @@
 //! Compact lists of host names: `node[1-3,07-09],login`.
+// GUARDRAIL-ALLOW(DESIGN-PARSE-DONT-VALIDATE): owner=API-DESIGN reason=distinct string and slice inputs check emptiness independently
 
 use std::fmt::Write;
 
@@ -21,11 +22,13 @@ fn items(list: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Splits at commas that are outside brackets.
+#[must_use]
 pub fn split(list: &str) -> Vec<&str> {
     items(list).filter(|s| !s.is_empty()).collect()
 }
 
 /// Expands a list. `None` if it is malformed or absurdly long.
+#[must_use]
 pub fn expand(list: &str) -> Option<Vec<String>> {
     let mut bytes = MAX_BYTES;
     let mut out = Vec::new();
@@ -38,6 +41,7 @@ pub fn expand(list: &str) -> Option<Vec<String>> {
 /// Expand a selector, including globs left for the caller to match. Unlike a
 /// plain host list, empty entries are errors. Free-form names may also have
 /// literal nonnumeric brackets such as `model[test]` alongside numeric ranges.
+#[must_use]
 pub fn patterns(list: &str, max: usize, free_form: bool) -> Option<Vec<String>> {
     let mut bytes = MAX_BYTES;
     let mut out = Vec::new();
@@ -133,11 +137,13 @@ fn expand_one(
 }
 
 /// Whether a selector needs an inventory to expand.
+#[must_use]
 pub fn magic(pattern: &str) -> bool {
     pattern.contains(['*', '?'])
 }
 
 /// Match a complete name. `?` consumes one character. Case folding is ASCII only.
+#[must_use]
 pub fn matches(mut pattern: &str, mut word: &str, fold: bool) -> bool {
     if !magic(pattern) {
         return if fold {
@@ -178,6 +184,11 @@ pub fn matches(mut pattern: &str, mut word: &str, fold: bool) -> bool {
 
 /// Resolve every pattern or refuse the entire selection. Preserve expression
 /// order and inventory order within each wildcard, without duplicate names.
+///
+/// # Errors
+/// Returns an error if wildcard comparisons exceed the budget, any pattern
+/// matches no known name, or the resulting list is empty.
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, String> contract
 pub fn resolve<'a>(
     kind: &str,
     patterns: &[String],

@@ -293,6 +293,7 @@ impl Ledger {
     }
 
     /// Why a job of a profile cannot start at all, whatever runs.
+    #[must_use]
     pub fn blocked(&self, profile: u32) -> Option<Reason> {
         self.rules(profile).and_then(|r| r.blocked)
     }
@@ -307,6 +308,7 @@ impl Ledger {
 
     /// Each group with how many running jobs count in it and what they hold, so that a checker
     /// can compare this with the jobs themselves.
+    #[must_use]
     pub fn holdings(&self) -> Vec<Holding<'_>> {
         let held = |t: &Tally| {
             let names = self.names.iter().map(String::as_str);
@@ -321,6 +323,7 @@ impl Ledger {
 
     /// The limits on jobs that are not over, for a job of a profile: the group, the most it
     /// may have, and what is said of one that goes over.
+    #[must_use]
     pub fn submit_limits(&self, profile: u32) -> Vec<(Whose, u64, Reason)> {
         let caps = self.rules(profile).into_iter().flat_map(|r| &r.caps);
         caps.filter_map(|c| {
@@ -341,6 +344,7 @@ impl Ledger {
     }
 
     /// The longest that a single job of a profile may be, if a limit says.
+    #[must_use]
     pub fn max_wall(&self, profile: u32) -> Option<Span> {
         let caps = self.rules(profile).into_iter().flat_map(|r| &r.caps);
         let walls = caps.filter(|c| c.bound == Bound::MaxWall);
@@ -745,11 +749,13 @@ impl Ledger {
     }
 
     /// True if usage over time must be said before a pass.
+    #[must_use]
     pub const fn uses_time(&self) -> bool {
         self.uses_time
     }
 
     /// The limits on usage over time, each once; `need` is zero.
+    #[must_use]
     pub fn usage_limits(&self) -> Vec<Timed> {
         let caps = self.rules.iter().flat_map(|r| &r.caps);
         let mut out: Vec<(Whose, Bound, Option<usize>, u64)> = caps
@@ -794,6 +800,7 @@ impl Ledger {
     }
 
     /// How many jobs of a group hold their place, and how much of each resource.
+    #[must_use]
     pub fn holds(&self, whose: Whose) -> Option<(u64, Vec<(&str, u64)>)> {
         let tally = &self.tallies[*self.by_whose.get(&whose)?];
         let held = self.names.iter().zip(&tally.held);

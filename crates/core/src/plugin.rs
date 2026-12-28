@@ -24,6 +24,7 @@ pub struct Profile {
 
 impl Profile {
     /// Fields used in the numeric filter ABI.
+    #[must_use]
     pub fn of(node: &crate::cluster::NodeConfig) -> Self {
         Self {
             cpus: node.cpus(),
@@ -45,6 +46,7 @@ pub struct Permit {
 
 /// A missing policy leaves eligibility unchanged. Empty lists deny every
 /// node. All other hard requirements still apply after this test.
+#[must_use]
 pub fn eligible(allowed: Option<&[Permit]>, id: crate::ids::NodeIdx, profile: Profile) -> bool {
     allowed.is_none_or(|nodes| {
         nodes
@@ -59,12 +61,14 @@ pub const QUEUE: usize = 1024;
 pub const QUEUE_BYTES: usize = 64 << 20;
 
 /// The subtraction is guarded so a huge request cannot wrap the charge.
+#[must_use]
 pub const fn queue_fits(count: usize, used: usize, more: usize) -> bool {
     count < QUEUE && used <= QUEUE_BYTES && more <= QUEUE_BYTES - used
 }
 
 /// Only one result grants permission. A distinguished zero declines the
 /// request. Any other word is a protocol failure and must stop the worker.
+#[must_use]
 pub const fn policy_decision(word: i32) -> Option<bool> {
     match word {
         1 => Some(true),
@@ -120,6 +124,7 @@ impl Hook {
     ];
 
     /// What the configuration and the protocol call it.
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Submit => "submit",
@@ -138,11 +143,13 @@ impl Hook {
     }
 
     /// The hook of this name.
+    #[must_use]
     pub fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|h| h.name() == name)
     }
 
     /// Asked by the controller.
+    #[must_use]
     pub const fn in_controller(self) -> bool {
         matches!(
             self,
@@ -151,6 +158,7 @@ impl Hook {
     }
 
     /// Asked by `sbatch`, `srun` and `salloc`.
+    #[must_use]
     pub const fn in_command(self) -> bool {
         matches!(
             self,
@@ -159,6 +167,7 @@ impl Hook {
     }
 
     /// Asked on the nodes of a job.
+    #[must_use]
     pub const fn on_node(self) -> bool {
         !self.in_controller() && !self.in_command()
     }
@@ -176,6 +185,7 @@ pub struct PluginOption {
 }
 
 /// The variable of a job's environment in which the value of a plugin's option travels.
+#[must_use]
 pub fn option_variable(option: &str) -> String {
     let name: String = option
         .chars()
@@ -213,6 +223,7 @@ impl Plugin {
 
     /// Policy modules and endpoints are arguments to a trusted runner, never
     /// the program to execute. Ordinary Program entries cannot set this marker.
+    #[must_use]
     pub fn confined(&self) -> bool {
         self.command.get(1).is_some_and(|s| s == Self::POLICY)
     }
@@ -221,6 +232,7 @@ impl Plugin {
     pub const TIMEOUT: Span = Span::from_secs(10);
 
     /// True if it is asked about this.
+    #[must_use]
     pub fn asks(&self, hook: Hook) -> bool {
         self.hooks.contains(&hook)
     }

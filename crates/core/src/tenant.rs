@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Offset within a private /16 for one nonoverlapping /30 per identity.
+#[must_use]
 pub fn network_slot(first: u32, count: u32, uid: u32) -> Option<u32> {
     (first >= 65_536
         && (1..=4096).contains(&count)
@@ -13,6 +14,7 @@ pub fn network_slot(first: u32, count: u32, uid: u32) -> Option<u32> {
 
 /// Reserve the five-second hook allowance before programming the packet
 /// filter. The networking program rejects a lease outside the site window.
+#[must_use]
 pub fn network_ttl(now_ms: u128, end_s: u64) -> Option<u64> {
     let delta = (u128::from(end_s) * 1000).checked_sub(now_ms)?;
     (5001..=86_400_000)
@@ -52,6 +54,7 @@ pub struct Policy {
 }
 
 /// A policy name also forms one component of its workload identity.
+#[must_use]
 pub fn name(s: &str) -> bool {
     (1..=63).contains(&s.len())
         && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
@@ -61,6 +64,7 @@ pub fn name(s: &str) -> bool {
 
 impl Policy {
     /// Check bounds at both admission and launch.
+    #[must_use]
     pub fn valid(&self) -> bool {
         let path = |s: &str| {
             s.starts_with('/')
@@ -104,6 +108,10 @@ impl Policy {
 
 /// A tag on a stored job must match its configured partition even after
 /// reconfiguration. A missing policy is never a fallback to ordinary execution.
+///
+/// # Errors
+/// Returns an error if the partition's policy does not match `tag` or fails validation.
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, &'static str> contract
 pub fn selected<'a>(
     policies: &'a [Policy],
     partition: &str,
@@ -118,11 +126,13 @@ pub fn selected<'a>(
 
 /// Additional job visibility restriction for protected views. Scope
 /// membership and the requested operation are checked separately.
+#[must_use]
 pub const fn visible(restricted: bool, tagged: bool, owner: u32, caller: u32) -> bool {
     !restricted || tagged && owner == caller
 }
 
 /// Whether an access check applies to the live, unexpired generation.
+#[must_use]
 pub const fn live(expected: u128, presented: u128, now: u64, end: u64, revoked: bool) -> bool {
     expected == presented && !revoked && now < end
 }

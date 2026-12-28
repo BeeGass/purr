@@ -196,7 +196,7 @@ impl Core {
                         task: Some(a.task),
                         ..*t
                     },
-                    _ => *t,
+                    _ => *t, // exhaustive-ok: Option match with guard
                 };
                 all(twin, Progress::Succeeded, Progress::Failed)
             }
@@ -441,7 +441,41 @@ impl Core {
                 let until = match reason {
                     Reason::BeginTime => job.spec.begin,
                     Reason::Dependency => self.after_time(&job),
-                    _ => None,
+                    Reason::None
+                    | Reason::Priority
+                    | Reason::Resources
+                    | Reason::DependencyNeverSatisfied
+                    | Reason::JobHeldUser
+                    | Reason::JobHeldAdmin
+                    | Reason::PartitionDown
+                    | Reason::PartitionInactive
+                    | Reason::PartitionTimeLimit
+                    | Reason::PartitionNodeLimit
+                    | Reason::ReqNodeNotAvail
+                    | Reason::JobArrayTaskLimit
+                    | Reason::JobLaunchFailure
+                    | Reason::JobRequeuedHeld
+                    | Reason::NonZeroExitCode
+                    | Reason::RaisedSignal
+                    | Reason::TimeLimit
+                    | Reason::OutOfMemory
+                    | Reason::NodeDown
+                    | Reason::ClientGone
+                    | Reason::MaxMemPerLimit
+                    | Reason::InactiveLimit
+                    | Reason::ScopeStopped
+                    | Reason::ScopeEnded
+                    | Reason::Reservation
+                    | Reason::ReservationDeleted
+                    | Reason::NodesReserved
+                    | Reason::Limit(_)
+                    | Reason::AccountNotAllowed
+                    | Reason::QosNotAllowed
+                    | Reason::QosUsageThreshold
+                    | Reason::InvalidAccount
+                    | Reason::InvalidQos
+                    | Reason::Licenses
+                    | Reason::Deadline => None,
                 };
                 if let Some(at) = until {
                     self.timer(at, Timer::Eligible(id));

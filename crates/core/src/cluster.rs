@@ -14,6 +14,7 @@ use crate::topology::Topology;
 
 /// A complete cluster configuration.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+// EXHAUSTIVE-CLOSED-DOMAIN: workspace-internal config struct constructed via struct literals
 pub struct ClusterConfig {
     /// `ClusterName`.
     pub name: String,
@@ -32,6 +33,7 @@ pub struct ClusterConfig {
 
 /// One node.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+// EXHAUSTIVE-CLOSED-DOMAIN: workspace-internal config struct constructed via struct literals
 pub struct NodeConfig {
     /// `NodeName`.
     pub name: String,
@@ -89,6 +91,7 @@ pub fn node_capacity(
 
 impl NodeConfig {
     /// A node with the given size and no special resources.
+    #[must_use]
     pub fn simple(name: &str, cores: u16, threads_per_core: u16, mem_mb: u64) -> Self {
         Self {
             name: name.to_owned(),
@@ -111,16 +114,19 @@ impl NodeConfig {
     }
 
     /// Physical cores in the node.
+    #[must_use]
     pub fn cores(&self) -> u32 {
         u32::from(self.sockets) * u32::from(self.cores_per_socket)
     }
 
     /// Hardware threads in the node, which is what Slurm calls CPUs.
+    #[must_use]
     pub fn cpus(&self) -> u32 {
         self.cores() * u32::from(self.threads_per_core)
     }
 
     /// Normal schedulable processors, after the site's system reservation.
+    #[must_use]
     pub fn usable_cpus(&self) -> u32 {
         self.cores()
             .saturating_sub(self.specialized.len() as u32)
@@ -129,6 +135,7 @@ impl NodeConfig {
 
     /// Says what the positions in a [`crate::job::NodeAlloc`] mean on this node. An allocation
     /// that was made under another layout makes no sense here.
+    #[must_use]
     pub fn layout(&self, select: SelectBy) -> String {
         use std::fmt::Write;
         let by = match select {
@@ -154,6 +161,7 @@ impl NodeConfig {
 
 /// A device that jobs hold individually, such as one GPU.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+// EXHAUSTIVE-CLOSED-DOMAIN: workspace-internal config struct constructed via struct literals
 pub struct DeviceConfig {
     /// Resource name, for example "gpu".
     pub kind: String,
@@ -170,6 +178,7 @@ pub struct DeviceConfig {
 
 /// A resource with a count and nothing else.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+// EXHAUSTIVE-CLOSED-DOMAIN: workspace-internal config struct constructed via struct literals
 pub struct CountConfig {
     /// Resource name.
     pub kind: String,
@@ -209,6 +218,7 @@ pub enum PreemptType {
 
 impl PreemptType {
     /// The spelling used by the configuration files.
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "preempt/none",
@@ -232,6 +242,7 @@ pub enum Disposition {
 
 impl Disposition {
     /// The spelling used by the configuration files.
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Off => "OFF",
@@ -243,6 +254,8 @@ impl Disposition {
 
 /// One partition.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+// EXHAUSTIVE-CLOSED-DOMAIN: workspace-internal config struct constructed via struct literals
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (default, exclusive, hidden, root_only, require_scope, require_reservation, lln, compact, gpu_pairing)
 pub struct PartitionConfig {
     /// `PartitionName`.
     pub name: String,
@@ -344,6 +357,7 @@ pub struct Sharing {
 impl Sharing {
     /// True if a job that asked for these resources lends what it does not use. One that wants
     /// its nodes for itself never does.
+    #[must_use]
     pub const fn lends(&self, res: &Resources) -> bool {
         self.lend && !res.exclusive
     }
@@ -351,11 +365,13 @@ impl Sharing {
 
 impl PartitionConfig {
     /// The partition can require exclusivity even if the job did not.
+    #[must_use]
     pub const fn lends(&self, res: &Resources) -> bool {
         !self.exclusive && self.sharing.lends(res)
     }
 
     /// A partition with Slurm's defaults.
+    #[must_use]
     pub fn simple(name: &str, nodes: Vec<String>) -> Self {
         Self {
             name: name.to_owned(),
@@ -409,11 +425,13 @@ pub enum PartitionState {
 
 impl PartitionState {
     /// True if new jobs may be submitted.
+    #[must_use]
     pub const fn accepts(self) -> bool {
         matches!(self, Self::Up | Self::Down)
     }
 
     /// True if queued jobs may start.
+    #[must_use]
     pub const fn starts(self) -> bool {
         matches!(self, Self::Up | Self::Drain)
     }
@@ -482,6 +500,7 @@ impl Default for PriorityWeights {
 
 impl PriorityWeights {
     /// True if priorities never change with time.
+    #[must_use]
     pub const fn is_fifo(&self) -> bool {
         self.age == 0 && self.fairshare == 0
     }
@@ -489,6 +508,7 @@ impl PriorityWeights {
 
 /// Cluster-wide settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (keep_events, requeue, select_memory, kill_invalid_dep, allow_zero_lic, lln, pack_nodes, one_task_per_core, enable_user_top, allow_spec_resources_usage, spec_cores_first)
 pub struct Params {
     /// `FirstJobId`.
     pub first_job: u32,
@@ -633,6 +653,7 @@ pub struct Params {
 
 impl Params {
     /// Named pools for normal licences and configured admission budgets.
+    #[must_use]
     pub fn pools(&self) -> Vec<(String, u32)> {
         let extra = self
             .budgets
@@ -709,6 +730,7 @@ impl Default for Params {
 
 /// Private temporary directories shared by a job's steps on one node.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (auto_base, shm, var_tmp)
 pub struct PrivateTmp {
     /// Where to construct the private tmpfs. Defaults to the run's spool directory.
     pub base: Option<String>,
@@ -733,6 +755,7 @@ impl Default for PrivateTmp {
 
 /// Settings the controller passes to every node daemon when it registers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (constrain_cores, constrain_ram, constrain_swap, constrain_devices, enforce_shards, gpu_pairing, balance_fabric, learn_power, trace_phases, require_tenant)
 pub struct NodeParams {
     /// `ConstrainCores`.
     pub constrain_cores: bool,

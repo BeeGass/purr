@@ -73,6 +73,7 @@ fn power(t: i64, half: i64) -> u128 {
 }
 
 /// What is left of `value` after `after`. A half-life of zero keeps everything.
+#[must_use]
 pub fn decayed(value: u128, after: Span, half: Span) -> u128 {
     if half.0 <= 0 || after.0 <= 0 {
         return value;
@@ -82,6 +83,7 @@ pub fn decayed(value: u128, after: Span, half: Span) -> u128 {
 
 /// What holding `rate` for `ran` is worth at the end of that time: the integral of the rate,
 /// each moment decayed from then until the end. Without decay it is the plain product.
+#[must_use]
 pub fn gathered(rate: u128, ran: Span, half: Span) -> u128 {
     let ran = ran.0.max(0);
     if half.0 <= 0 {

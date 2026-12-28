@@ -21,6 +21,7 @@ pub struct Skyline {
 
 impl Skyline {
     /// A node with nothing planned: `free` is available for ever.
+    #[must_use]
     pub fn new(origin: Time, free: &[u32]) -> Self {
         Self {
             dims: free.len(),
@@ -37,21 +38,25 @@ impl Skyline {
     }
 
     /// Number of segments.
+    #[must_use]
     pub fn segments(&self) -> usize {
         self.times.len()
     }
 
     /// When the last segment begins, after which nothing changes.
+    #[must_use]
     pub fn last_change(&self) -> Time {
         self.times[self.times.len() - 1]
     }
 
     /// When the first segment begins.
+    #[must_use]
     pub fn origin(&self) -> Time {
         self.times[0]
     }
 
     /// What is free in the first segment.
+    #[must_use]
     pub fn current(&self) -> &[u32] {
         self.at(0)
     }
@@ -160,6 +165,7 @@ impl Skyline {
 
     /// The earliest `start >= from` such that `fits` accepts what is free during all of
     /// `[start, start + length)`, or `None` if there is none. `low` receives that amount.
+    #[must_use]
     pub fn earliest(
         &self,
         from: Time,
@@ -207,6 +213,7 @@ impl Skyline {
     }
 
     /// The first segment boundary after `t`.
+    #[must_use]
     pub fn next_change(&self, t: Time) -> Option<Time> {
         self.times
             .get(self.times.partition_point(|s| *s <= t))

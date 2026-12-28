@@ -20,6 +20,7 @@ fn part(s: &str) -> bool {
 }
 
 /// Accept up to eight independently named layers.
+#[must_use]
 pub fn valid(bounds: &[Bound]) -> bool {
     let mut seen = BTreeSet::new();
     bounds.len() <= 8
@@ -29,6 +30,7 @@ pub fn valid(bounds: &[Bound]) -> bool {
 }
 
 /// Parse --domains=nvlink:1,leaf:2,rack:1.
+#[must_use]
 pub fn parse(text: &str) -> Option<Vec<Bound>> {
     let items: Vec<Bound> = text
         .split(',')
@@ -46,6 +48,7 @@ pub fn parse(text: &str) -> Option<Vec<Bound>> {
 
 impl Bound {
     /// A missing or ambiguous membership cannot satisfy a hard constraint.
+    #[must_use]
     pub fn location<'a>(&self, features: &'a [String]) -> Option<&'a str> {
         let mut matches = features.iter().filter_map(|s| {
             let (layer, value) = s.strip_prefix("domain.")?.split_once('.')?;
@@ -58,6 +61,7 @@ impl Bound {
 
 /// Number of groups in a maximal search alternative. Every admissible
 /// smaller subset can be extended to one of these supersets.
+#[must_use]
 pub fn width(groups: usize, maximum: u32) -> usize {
     groups.min(maximum as usize)
 }

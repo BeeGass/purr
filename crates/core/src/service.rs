@@ -28,6 +28,7 @@ pub struct Plan {
 impl Plan {
     /// All slots are admitted at submission. Growth cannot evade the site's
     /// scope, credit, file quotas, accounting limits or submission plugin.
+    #[must_use]
     pub fn slots(self) -> ArraySpec {
         ArraySpec {
             ranges: vec![TaskRange {
@@ -40,6 +41,7 @@ impl Plan {
     }
 
     /// Require the canonical slot range even for native API clients.
+    #[must_use]
     pub fn accepts(self, spec: &JobSpec) -> bool {
         self.replicas > 0
             && self.capacity <= MAX
@@ -122,11 +124,13 @@ impl Membership {
     }
 
     /// Currently assigned ranks. An elastic set can be incomplete during repair.
+    #[must_use]
     pub fn active(&self) -> &[Run] {
         &self.ready[..self.ready.len().min(self.desired as usize)]
     }
 
     /// Exact authorization at the controller's current log position.
+    #[must_use]
     pub fn permits(&self, run: Run, generation: u64) -> bool {
         self.generation == generation
             && self.active().contains(&run)
@@ -135,6 +139,7 @@ impl Membership {
     }
 
     /// All active rank assignments have been acknowledged.
+    #[must_use]
     pub fn formed(&self) -> bool {
         self.desired != 0
             && self.joined.len() == self.desired as usize

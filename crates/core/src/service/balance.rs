@@ -29,11 +29,13 @@ pub struct Balance {
 
 /// Number of whole items that fit the time bound, saturated at the largest
 /// representable batch. Both input factors can be maximal.
+#[must_use]
 pub fn capacity(rate: u64, ms: u64) -> u32 {
     (u128::from(rate) * u128::from(ms) / 1_000_000).min(u128::from(u32::MAX)) as u32
 }
 
 /// Exact minimax assignment in the constant, independent rate model.
+#[must_use]
 pub fn distribute(mut rates: Vec<(Run, u64)>, total: u32) -> Option<Balance> {
     if rates.is_empty()
         || rates.len() > super::MAX as usize

@@ -13,25 +13,27 @@ use crate::spec::{DepTerm, Dependency, MemReq, Per};
 const UNLIMITED_END: i64 = 365 * 24 * 60 * 60;
 
 /// Writes per-node counts as Slurm does: `8(x2),4`.
+#[must_use]
 pub fn run_length(values: impl IntoIterator<Item = u32>) -> String {
     let mut runs: Vec<(u32, u32)> = Vec::new();
     for v in values {
         match runs.last_mut() {
             Some((last, n)) if *last == v => *n += 1,
-            _ => runs.push((v, 1)),
+            _ => runs.push((v, 1)), // exhaustive-ok: Option<(u32, u32)> with guard
         }
     }
     let written: Vec<String> = runs
         .into_iter()
         .map(|(v, n)| match n {
             1 => v.to_string(),
-            _ => format!("{v}(x{n})"),
+            _ => format!("{v}(x{n})"), // exhaustive-ok: matching primitive u32 count
         })
         .collect();
     written.join(",")
 }
 
 /// One term as written in `SLURM_JOB_DEPENDENCY`. Range expansion must fit this variable.
+#[must_use]
 pub fn dependency_term(t: &DepTerm) -> String {
     match t {
         DepTerm::After(job, delay) if delay.0 > 0 => {
@@ -56,6 +58,7 @@ fn dependency(d: &Dependency) -> String {
 /// Variables set for everything that runs in a job: batch scripts, tasks and the shell of
 /// `salloc`. `rank` is the position of the node in the job, or `None` on the submitting host,
 /// where what concerns one node has no place.
+#[must_use]
 pub fn job_env(info: &RunInfo, rank: Option<usize>) -> Vec<(String, String)> {
     let spec = &info.spec;
     let res = &spec.res;

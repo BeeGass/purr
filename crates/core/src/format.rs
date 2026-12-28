@@ -32,12 +32,14 @@ fn scoped<T: Copy, R>(cell: &Cell<T>, value: T, run: impl FnOnce() -> R) -> R {
 }
 
 /// Runs `decode` on what was written by this version of the files or an earlier one.
+// GUARDRAIL-ALLOW(API-PUB-MUST-USE): owner=API-DESIGN reason=scoped closure runner may return ()
 pub fn read_as<T>(version: u32, decode: impl FnOnce() -> T) -> T {
     READING.with(|cell| scoped(cell, version, decode))
 }
 
 /// Encode one supported job-listing or submission response for an older
 /// local command. Never use this scope for the store, node orders or feeds.
+// GUARDRAIL-ALLOW(API-PUB-MUST-USE): owner=API-DESIGN reason=scoped closure runner may return ()
 pub fn reply_as<T>(version: u32, encode: impl FnOnce() -> T) -> T {
     REPLY.with(|cell| scoped(cell, version, encode))
 }

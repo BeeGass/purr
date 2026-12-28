@@ -47,6 +47,7 @@ flags! {
 
 impl QosFlags {
     /// True if every flag of `other` is set.
+    #[must_use]
     pub const fn has(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
@@ -108,6 +109,7 @@ pub struct Qos {
 
 impl Qos {
     /// A QOS with no limits and Slurm's defaults.
+    #[must_use]
     pub fn new(name: &str) -> Self {
         Self {
             name: name.to_owned(),

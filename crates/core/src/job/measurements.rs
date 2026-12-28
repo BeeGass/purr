@@ -103,6 +103,7 @@ impl GpuSamples {
     }
 
     /// Percentage of observed device time spent computing, rounded to nearest.
+    #[must_use]
     pub fn average(&self) -> Option<u8> {
         let duration = u128::from(self.observed_us);
         let pct = (100 * u128::from(self.busy_us) + duration / 2).checked_div(duration)?;
@@ -123,6 +124,7 @@ pub struct Energy {
 impl Energy {
     /// Difference between two readings with the same exclusive owner and
     /// device. Missing samples, meter resets and long gaps close a window.
+    #[must_use]
     pub fn between(before_mj: u64, after_mj: u64, elapsed_us: u64) -> Option<Self> {
         if !(1..=5_000_000).contains(&elapsed_us) {
             return None;

@@ -81,6 +81,7 @@ pub(super) struct ShapeGres {
 }
 
 /// How the nodes and cores of a job are chosen, beyond what each node has to offer.
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (contiguous, spread, lln, pack, core_per_task)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) struct Layout {
     /// `--contiguous`: nodes next to each other in the configuration.
@@ -112,6 +113,7 @@ pub(super) struct SwitchLimit {
 }
 
 /// See the module documentation.
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (socket_plan, one_thread, exclusive, lends)
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Shape {
     pub(super) part: PartIdx,
@@ -168,6 +170,7 @@ pub(super) struct Shape {
 
 /// Smallest whole-core allocation satisfying three independent logical
 /// processor bounds. One-thread layouts pass one usable thread per core.
+#[must_use]
 pub fn processor_cores(tasks: u32, devices: u32, minimum: u32, threads: u32) -> Option<u32> {
     (threads != 0).then(|| tasks.max(devices).max(minimum).div_ceil(threads))
 }

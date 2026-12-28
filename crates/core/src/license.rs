@@ -13,6 +13,7 @@ pub struct Licenses<'a> {
 
 /// Reads `name[:count]` separated by `,` or `;`, which ask for all of them, or by `|`, which
 /// asks for any one. `None` if both are used or a count is no number.
+#[must_use]
 pub fn parse(text: &str) -> Option<Licenses<'_>> {
     let any = text.contains('|');
     if any && text.contains([',', ';']) {

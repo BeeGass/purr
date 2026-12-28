@@ -23,7 +23,9 @@ fn requires(constraint: &Constraint, feature: &str) -> bool {
     match constraint {
         Constraint::Has(name) => name == feature,
         Constraint::All(items) => items.iter().any(|c| requires(c, feature)),
-        _ => false,
+        Constraint::Any(_) | Constraint::Not(_) | Constraint::Count(..) | Constraint::OneOf(_) => {
+            false
+        }
     }
 }
 

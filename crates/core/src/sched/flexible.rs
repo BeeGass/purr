@@ -10,6 +10,7 @@ use super::{Shape, Span, Time};
 /// For a proof of maximality the successful probes must form a prefix of the
 /// interval, as for a fixed reservation window. Even with a heuristic placement
 /// oracle the returned grant always has a successful probe of exactly that size.
+#[must_use]
 pub fn longest_grant<T>(
     minimum: Span,
     cap: Span,

@@ -6,6 +6,7 @@
 //! reaches the controller in the note of its report, for the same reason: a report is part of
 //! the stored log.
 
+// GUARDRAIL-ALLOW(DESIGN-PARSE-DONT-VALIDATE): owner=API-DESIGN reason=distinct label, note, line, and condition functions check unrelated inputs for emptiness
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -29,6 +30,7 @@ const IN_NOTE: &str = "\u{1}outcome\n";
 pub type Entries = Vec<(String, String)>;
 
 /// Whether a name can be recorded: letters, digits, `_`, `-` and `.`.
+#[must_use]
 pub fn valid_key(key: &str) -> bool {
     let fine = |c: char| c.is_ascii_alphanumeric() || "_-.".contains(c);
     !key.is_empty() && key.len() <= KEY && key.chars().all(fine)
@@ -57,6 +59,7 @@ pub fn set(entries: &mut Entries, key: &str, text: &str) {
 
 /// The `name=value` lines of a file. Empty lines and those that start with `#` are passed
 /// over, as are those that are nothing of the kind.
+#[must_use]
 pub fn parse(text: &str) -> Entries {
     let mut entries = Entries::new();
     let lines = text.lines().map(str::trim);
@@ -91,6 +94,7 @@ pub fn merge(labels: &mut Entries, entries: &[(String, String)]) {
 
 /// Whether `merge` would keep all of these, so that nothing is dropped in silence. It only
 /// looks: an update of a large array asks this once for every task.
+#[must_use]
 pub fn fits(labels: &[(String, String)], entries: &[(String, String)]) -> bool {
     let adds = entries.iter().filter(|e| !e.1.is_empty());
     if !adds.clone().all(|(key, _)| valid_key(key)) {
@@ -113,6 +117,7 @@ pub fn forget(labels: &mut Entries) {
 }
 
 /// The note of a report with these entries behind it.
+#[must_use]
 pub fn attach(note: Option<String>, entries: &[(String, String)]) -> Option<String> {
     if entries.is_empty() {
         return note;
@@ -129,6 +134,7 @@ pub fn attach(note: Option<String>, entries: &[(String, String)]) -> Option<Stri
 }
 
 /// The note of a report and the entries that came with it.
+#[must_use]
 pub fn detach(note: Option<String>) -> (Option<String>, Entries) {
     let Some(mut note) = note else {
         return (None, Entries::new());
@@ -190,6 +196,7 @@ pub struct Condition {
 
 impl Condition {
     /// Reads `NAME.OP.VALUE`, at the first of `.lt.`, `.le.`, `.gt.`, `.ge.`, `.eq.` and `.ne.`.
+    #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         let found = Op::ALL.iter().filter_map(|&(op, name)| {
             let mark = format!(".{name}.");
@@ -207,6 +214,7 @@ impl Condition {
 
     /// Whether the outcome among these labels meets it. A name that is not there, and a value
     /// that is no number where one is compared, do not.
+    #[must_use]
     pub fn holds(&self, labels: &[(String, String)]) -> bool {
         let Some((_, said)) = of(labels).find(|(key, _)| *key == self.key) else {
             return false;
@@ -216,7 +224,7 @@ impl Condition {
             return match self.op {
                 Op::Eq => said == self.value,
                 Op::Ne => said != self.value,
-                _ => false,
+                Op::Lt | Op::Le | Op::Gt | Op::Ge => false,
             };
         }
         // No order if one of them is no number.
@@ -237,6 +245,7 @@ impl Condition {
 }
 
 /// Conditions as a dependency writes them, `loss.lt.0.5:acc.ge.0.9`.
+#[must_use]
 pub fn written(conditions: &[Condition]) -> String {
     let each: Vec<String> = conditions.iter().map(ToString::to_string).collect();
     each.join(":")

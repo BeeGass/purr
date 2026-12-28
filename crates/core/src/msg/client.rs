@@ -25,17 +25,20 @@ pub struct JobSel {
 
 impl JobSel {
     /// Selects a job, or an array with all its tasks.
+    #[must_use]
     pub const fn job(job: JobId) -> Self {
         Self { job, tasks: None }
     }
 
     /// True if the selection names a job with this id and place in an array.
+    #[must_use]
     pub fn names(&self, id: JobId, array: Option<ArrayTask>) -> bool {
         array.is_some_and(|a| a.base == self.job && self.includes(Some(a.task)))
             || (id == self.job && self.tasks.is_none())
     }
 
     /// True if the selection covers an array task with this index.
+    #[must_use]
     pub fn includes(&self, task: Option<u32>) -> bool {
         match (&self.tasks, task) {
             (None, _) => true,
@@ -274,6 +277,7 @@ pub enum Request {
 
 /// What `scontrol create reservation` and `scontrol update ReservationName=...` say.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (update, ignore_jobs, overlap)
 pub struct ReserveSpec {
     /// `ReservationName`; one is made up if there is none.
     pub name: Option<String>,
@@ -410,6 +414,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// A name for programs. It never changes.
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::InvalidJobId => "INVALID_JOB_ID",
@@ -464,6 +469,7 @@ impl ErrorCode {
     }
 
     /// The message Slurm prints.
+    #[must_use]
     pub const fn text(self) -> &'static str {
         match self {
             Self::InvalidJobId => "Invalid job id specified",
@@ -551,6 +557,7 @@ pub struct ApiError {
 
 impl ApiError {
     /// An error with an explanation.
+    #[must_use]
     pub fn new(code: ErrorCode, detail: impl Into<String>) -> Self {
         Self {
             detail: Some(detail.into()),
@@ -559,11 +566,58 @@ impl ApiError {
     }
 
     /// What a command says went wrong: Slurm's words, or those of the plugin that refused.
+    #[must_use]
     pub fn reason(&self) -> &str {
         let said = self.detail.as_deref().filter(|d| !d.is_empty());
         match self.code {
             ErrorCode::Rejected => said.unwrap_or(self.code.text()),
-            _ => self.code.text(),
+            ErrorCode::InvalidJobId
+            | ErrorCode::AlreadyDone
+            | ErrorCode::AccessDenied
+            | ErrorCode::InvalidPartition
+            | ErrorCode::PartitionUnavailable
+            | ErrorCode::PartitionAccess
+            | ErrorCode::NodeConfig
+            | ErrorCode::Memory
+            | ErrorCode::Gres
+            | ErrorCode::InvalidNodeName
+            | ErrorCode::TimeLimit
+            | ErrorCode::NodeCount
+            | ErrorCode::Dependency
+            | ErrorCode::Array
+            | ErrorCode::TooManyJobs
+            | ErrorCode::Pending
+            | ErrorCode::BatchOnly
+            | ErrorCode::NotRequeueable
+            | ErrorCode::NotRunning
+            | ErrorCode::NodeState
+            | ErrorCode::NodeTransition
+            | ErrorCode::JobState
+            | ErrorCode::WrongUser
+            | ErrorCode::Unsupported
+            | ErrorCode::Invalid
+            | ErrorCode::Internal
+            | ErrorCode::Feature
+            | ErrorCode::ScopeUnknown
+            | ErrorCode::ScopeEnded
+            | ErrorCode::ScopeStopped
+            | ErrorCode::Budget
+            | ErrorCode::ScopeJobs
+            | ErrorCode::Rate
+            | ErrorCode::ScopeRequired
+            | ErrorCode::KeyReused
+            | ErrorCode::Reservation
+            | ErrorCode::ReservationAccess
+            | ErrorCode::ReservationBusy
+            | ErrorCode::InvalidAccount
+            | ErrorCode::InvalidQos
+            | ErrorCode::AccountingPolicy
+            | ErrorCode::License
+            | ErrorCode::PreferFeature
+            | ErrorCode::Topology
+            | ErrorCode::Authentication
+            | ErrorCode::InvalidDeadline
+            | ErrorCode::Credits => self.code.text(),
         }
     }
 

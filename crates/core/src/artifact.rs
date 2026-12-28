@@ -13,6 +13,7 @@ pub const MOST: usize = 8;
 pub const PREFIX: &str = "artifact.";
 
 /// A single component. Dots delimit outcome fields.
+#[must_use]
 pub fn valid(name: &str) -> bool {
     name.len() <= 40
         && !name.contains('.')
@@ -21,6 +22,7 @@ pub fn valid(name: &str) -> bool {
 }
 
 /// Number of newline-delimited records. Count a final unterminated line.
+#[must_use]
 pub fn rows(data: &[u8]) -> u32 {
     data.split_inclusive(|&byte| byte == b'\n')
         .count()
@@ -46,6 +48,7 @@ pub struct Artifact {
 
 impl Artifact {
     /// Computed outcome fields consumers can use in afterif.
+    #[must_use]
     pub fn fields(&self) -> Entries {
         let key = |suffix| format!("{PREFIX}{}.{suffix}", self.name);
         vec![

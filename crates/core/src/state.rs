@@ -172,31 +172,37 @@ fn wrong<T>(what: impl Into<String>) -> Result<T, Inconsistent> {
 
 impl State {
     /// Index of a node name.
+    #[must_use]
     pub fn node(&self, name: &str) -> Option<NodeIdx> {
         position(&self.node_names, name).map(|i| NodeIdx(i as u32))
     }
 
     /// Index of a partition name.
+    #[must_use]
     pub fn part(&self, name: &str) -> Option<PartIdx> {
         position(&self.part_names, name).map(|i| PartIdx(i as u16))
     }
 
     /// Index of a generic resource name.
+    #[must_use]
     pub fn gres(&self, name: &str) -> Option<GresIdx> {
         position(&self.gres_names, name).map(|i| GresIdx(i as u8))
     }
 
     /// Final state of a job, if it is over and still remembered.
+    #[must_use]
     pub fn outcome(&self, job: JobId) -> Option<Outcome> {
         self.outcomes.get(&job).copied()
     }
 
     /// Ids of the tasks of an array, whether they still exist or not.
+    #[must_use]
     pub fn array_ids(&self, base: JobId) -> Option<std::ops::Range<u32>> {
         self.arrays.get(&base).map(|a| base.0..base.0 + a.count)
     }
 
     /// Id of the task with a given index in an array, whether it still exists or not.
+    #[must_use]
     pub fn array_task(&self, base: JobId, meta: &ArrayMeta, task: u32) -> Option<JobId> {
         let regular = meta.min + (meta.count - 1) * meta.step == meta.max;
         if regular {
@@ -242,7 +248,41 @@ impl State {
                 | Event::Finished { run, .. } => Some(*run),
                 Event::NodeDone { report, .. } => Some(report.run),
                 Event::Suspended { job, .. } => self.jobs.get(*job).map(|j| j.run()),
-                _ => None,
+                Event::Named(..)
+                | Event::Submitted { .. }
+                | Event::Started { .. }
+                | Event::Held { .. }
+                | Event::Changed { .. }
+                | Event::Resumed { .. }
+                | Event::Purged(_)
+                | Event::NodeSet { .. }
+                | Event::NodeSeen { .. }
+                | Event::PartitionSet { .. }
+                | Event::Reprioritized(_)
+                | Event::Layouts(_)
+                | Event::ScopeOpened { .. }
+                | Event::ScopeEnded { .. }
+                | Event::ScopeResumed { .. }
+                | Event::ScopeSpent { .. }
+                | Event::ScopesForgotten { .. }
+                | Event::Reserved(_)
+                | Event::Unreserved(_)
+                | Event::Accounts(_)
+                | Event::Relicensed { .. }
+                | Event::Undone { .. }
+                | Event::Work { .. }
+                | Event::Service(_)
+                | Event::Sweep { .. }
+                | Event::GpuProfile { .. }
+                | Event::PowerProfile { .. }
+                | Event::Routed { .. }
+                | Event::Artifact(_)
+                | Event::Phase { .. }
+                | Event::Accrual(_)
+                | Event::Eligible { .. }
+                | Event::Mail(_)
+                | Event::Reboot(..)
+                | Event::MemoryReleased(..) => None,
             };
             if let Some(run) = withdrawing
                 && let Some(slot) = self.jobs.get(run.job).and_then(|j| j.array)

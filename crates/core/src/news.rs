@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Next ticket after a closed range in an offline event segment.
+#[must_use]
 pub fn next_ticket(expected: u64, first: u64, last: u64) -> Option<u64> {
     if first != expected || last < first {
         return None;
@@ -23,6 +24,7 @@ use crate::time::Time;
 
 /// First position after which to send retained changes. A different value
 /// from the follower's cursor signals a gap. See PurrProofs.Journal.
+#[must_use]
 pub fn resume(oldest: u64, latest: u64, seen: u64) -> u64 {
     seen.max(oldest).min(latest)
 }
@@ -144,6 +146,7 @@ pub struct NewsFilter {
 
 impl NewsFilter {
     /// Whether something is to be told.
+    #[must_use]
     pub fn wants(&self, what: &What) -> bool {
         let mine = |uid: &u32| self.uids.is_empty() || self.uids.contains(uid);
         let inside = |path: Option<&str>| {
@@ -164,7 +167,9 @@ impl NewsFilter {
             What::Scope { uid, path, .. } => {
                 mine(uid) && inside(Some(path)) && self.jobs.is_empty()
             }
-            _ => self.jobs.is_empty() && self.uids.is_empty() && self.scope.is_none(),
+            What::Node { .. } | What::Partition { .. } => {
+                self.jobs.is_empty() && self.uids.is_empty() && self.scope.is_none()
+            }
         }
     }
 }
@@ -184,6 +189,7 @@ pub struct NewsView {
 impl What {
     /// What there is to tell about an event, and the event's own time if it has one. `st` is
     /// the state immediately after this event, before another can change its job.
+    #[must_use]
     pub fn of(event: &Event, st: &State) -> Option<(Self, Option<Time>)> {
         let (job, step, at) = match event {
             Event::Submitted {

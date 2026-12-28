@@ -7,6 +7,7 @@ use crate::time::Span;
 /// `AccountingStorageEnforce`. `limits`, `qos` and `safe` imply `associations`, and `safe`
 /// implies `limits`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (associations, limits, qos, safe)
 pub struct Enforce {
     /// Only users with an association may submit.
     pub associations: bool,
@@ -40,6 +41,7 @@ pub enum ResetPeriod {
 
 /// The parts of `PriorityFlags` that purr follows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (accrue_always, classic_fair_share, max_tres, small_relative_to_time, raw_assoc, raw_partition, raw_qos, raw_tres)
 pub struct PriorityFlags {
     /// Waiting jobs gain age from when they were submitted, whatever held them.
     pub accrue_always: bool,

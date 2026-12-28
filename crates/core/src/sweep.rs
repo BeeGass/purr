@@ -34,6 +34,10 @@ pub struct Plan {
 impl Plan {
     /// Validate and expand once at creation. A malformed RPC cannot silently
     /// select a different range from the one the client intended.
+    ///
+    /// # Errors
+    /// Returns an error if the lease, attempt count, array ranges, or concurrency limit are out of bounds or expand beyond `MAX_TASKS`.
+    // GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, &'static str> contract
     pub fn tasks(&self) -> Result<Vec<u32>, &'static str> {
         if !(1000..=86_400_000).contains(&self.lease.0) || !(1..=64).contains(&self.attempts) {
             return Err("sweep lease must be 1s to 24h and attempts 1 to 64");
@@ -74,6 +78,7 @@ pub struct Ticket {
 impl Ticket {
     /// Exact worker and generation, with an exclusive expiry boundary.
     /// This is the predicate checked by `Purr.SweepLease.fresh`.
+    #[must_use]
     pub fn accepts(self, sent: Self, now: Time, due: Time) -> bool {
         self == sent && now < due
     }
@@ -126,6 +131,7 @@ pub struct Status {
 
 impl Status {
     /// Whether every input has a terminal result.
+    #[must_use]
     pub fn done(self) -> bool {
         self.succeeded + self.failed + self.exhausted == self.total
     }

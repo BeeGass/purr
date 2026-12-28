@@ -42,16 +42,19 @@ impl OfUser {
 
 impl Keys {
     /// How many there are.
+    #[must_use]
     pub fn len(&self) -> usize {
         self.0.values().map(|of| of.jobs.len()).sum()
     }
 
     /// True if there are none.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
     /// The job that a key stands for, and when it was submitted.
+    #[must_use]
     pub fn find(&self, uid: u32, key: &str) -> Option<(JobId, Time)> {
         let of = self.0.get(&uid)?;
         let job = *of.keys.get(key)?;
@@ -59,6 +62,7 @@ impl Keys {
     }
 
     /// True if there is a key that stands for this job.
+    #[must_use]
     pub fn has(&self, uid: u32, job: JobId) -> bool {
         self.0
             .get(&uid)

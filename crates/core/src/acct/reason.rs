@@ -23,6 +23,7 @@ pub enum TresClass {
 
 impl TresClass {
     /// The kind of a resource by its name.
+    #[must_use]
     pub fn of(name: &str) -> Self {
         match name {
             "cpu" => Self::Cpu,
@@ -66,6 +67,7 @@ pub enum Bound {
 
 impl Bound {
     /// The name of the limit as `sacctmgr` sets it.
+    #[must_use]
     pub const fn keyword(self) -> &'static str {
         match self {
             Self::GrpJobs => "GrpJobs",
@@ -113,6 +115,7 @@ macro_rules! by_tres {
 
 impl Exceeded {
     /// The name Slurm prints.
+    #[must_use]
     #[rustfmt::skip]
     pub const fn name(self) -> &'static str {
         use Bound as B;

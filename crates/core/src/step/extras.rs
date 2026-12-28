@@ -36,6 +36,7 @@ pub struct Extras {
 
 impl Extras {
     /// True if a node that knows nothing of them would do the same.
+    #[must_use]
     pub fn is_plain(&self) -> bool {
         *self == Self::default()
     }

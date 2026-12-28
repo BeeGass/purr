@@ -274,6 +274,7 @@ impl Scheduler {
         self.guests.arrivals += 1;
         let number = self.guests.arrivals;
         for (n, _, amount) in self.held.get(&start.job).iter().flat_map(|h| &h.nodes) {
+            // GUARDRAIL-ALLOW(API-PRIV-PANIC-CALL): owner=API-AUDIT reason=Node::expect is a non-panicking reservation method
             self.nodes[n.idx()].expect(number, amount, shape.lends);
         }
         let until = self.held.get(&start.job).map_or(Time(0), |h| h.until);
@@ -336,17 +337,20 @@ impl Scheduler {
     }
 
     /// True if an owner has its place and waits for guests to leave it.
+    #[must_use]
     pub fn is_arriving(&self, job: JobId) -> bool {
         self.arrival(job).is_some()
     }
 
     /// The place already charged to an owner while it waits for guests to leave.
+    #[must_use]
     pub fn arrival(&self, job: JobId) -> Option<&Start> {
         let mut arriving = self.guests.arriving.iter();
         arriving.find(|a| a.start.job == job).map(|a| &a.start)
     }
 
     /// Owners that are going to start on a node.
+    #[must_use]
     pub fn arriving_on(&self, node: NodeIdx) -> Vec<JobId> {
         let here = |a: &&Arrival| a.nodes().contains(&node);
         let arriving = self.guests.arriving.iter().filter(here);

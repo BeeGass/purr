@@ -59,6 +59,7 @@ const NAMES: &[(Kind, &str)] = &[
 
 impl Kind {
     /// Spelling shared by the CLI and the provider environment.
+    #[must_use]
     pub fn name(self) -> &'static str {
         NAMES[self as usize].1
     }
@@ -75,6 +76,10 @@ pub struct Plan {
 
 impl Plan {
     /// A recipient alone does not enable notifications.
+    ///
+    /// # Errors
+    /// Returns an error if `types` contains an unknown mail type or `user` fails recipient validation.
+    // GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, &'static str> contract
     pub fn parse(types: Option<&str>, user: Option<&str>) -> Result<Option<Self>, &'static str> {
         let mut events = BTreeSet::new();
         let mut none = false;
@@ -120,6 +125,7 @@ impl Plan {
 }
 
 /// Domain labels accepted by MailDomain and qualified recipients.
+#[must_use]
 pub fn valid_domain(s: &str) -> bool {
     s.len() <= 253
         && s.split('.').all(|part| {
@@ -133,6 +139,10 @@ pub fn valid_domain(s: &str) -> bool {
 
 /// Restrict each address to one ordinary mailbox. In particular, no options,
 /// aliases starting with a pipe, file paths, control characters or display names.
+///
+/// # Errors
+/// Returns an error if `raw` exceeds length or recipient limits, contains an invalid mailbox or domain, or lacks a valid address.
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, &'static str> contract
 pub fn recipients(raw: &str, domain: Option<&str>) -> Result<String, &'static str> {
     const BAD: &str = "invalid --mail-user address or too many recipients";
     if raw.len() > 2048 {
@@ -310,6 +320,7 @@ pub struct Summary {
 
 impl Outbox {
     /// Statistics safe to publish without message contents.
+    #[must_use]
     pub fn summary(&self) -> Summary {
         Summary {
             pending: self.pending.len() as u64,
@@ -321,6 +332,7 @@ impl Outbox {
     }
 
     /// Next due message, skipping delayed retries.
+    #[must_use]
     pub fn next(&self) -> Option<(Time, Claim)> {
         if self.claimed.is_some() {
             return None;

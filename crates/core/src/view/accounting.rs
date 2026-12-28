@@ -87,6 +87,7 @@ impl Factors {
     }
 
     /// What they come to: between one, since zero means held, and the largest.
+    #[must_use]
     pub fn total(&self) -> u32 {
         (self.nominal() - i128::from(self.nice)).clamp(1, i128::from(u32::MAX) - 1) as u32
     }

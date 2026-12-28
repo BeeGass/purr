@@ -35,6 +35,7 @@ fn path(s: &str) -> bool {
 
 impl Policy {
     /// Validate both configuration and recovered records before use.
+    #[must_use]
     pub fn valid(&self) -> bool {
         crate::equipment::name(&self.partition)
             && crate::equipment::name(&self.host)
@@ -61,6 +62,7 @@ impl Policy {
 
 /// The site verifier must report the entire immutable device capacity,
 /// with no nonzero bytes, surviving contexts or host mappings.
+#[must_use]
 pub fn cleared(capacity: u64, examined: u64, dirty: u64, clients: u64, mappings: u64) -> bool {
     capacity > 0 && examined == capacity && dirty == 0 && clients == 0 && mappings == 0
 }

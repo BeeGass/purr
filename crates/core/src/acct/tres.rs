@@ -35,6 +35,7 @@ pub fn on_node(
 }
 
 /// Everything an allocation holds, `node` and `billing` among it.
+#[must_use]
 pub fn tres_of<'a>(
     alloc: &Alloc,
     node: &dyn Fn(usize) -> Option<&'a NodeConfig>,

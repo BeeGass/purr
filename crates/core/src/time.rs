@@ -54,21 +54,25 @@ impl Span {
     pub const UNLIMITED: Self = Self(FAR);
 
     /// A span of `secs` seconds.
+    #[must_use]
     pub const fn from_secs(secs: i64) -> Self {
         Self(secs * 1000)
     }
 
     /// A span of `mins` minutes.
+    #[must_use]
     pub const fn from_mins(mins: i64) -> Self {
         Self(mins * 60_000)
     }
 
     /// Whole seconds, rounded down.
+    #[must_use]
     pub const fn secs(self) -> i64 {
         self.0.div_euclid(1000)
     }
 
     /// True for [`Span::UNLIMITED`] and anything longer.
+    #[must_use]
     pub const fn is_unlimited(self) -> bool {
         self.0 >= FAR
     }

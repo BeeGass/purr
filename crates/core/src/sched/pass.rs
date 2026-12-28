@@ -87,6 +87,7 @@ impl Scheduler {
     }
 
     /// True if all that was allowed has been looked at.
+    #[must_use]
     pub fn is_tired(&self) -> bool {
         self.budget == Some(0)
     }
@@ -630,6 +631,7 @@ impl Scheduler {
             grace: spare.map_or(Span(0), |s| s.grace),
             ..Alloc::default()
         };
+        // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=bounded by places.len()
         let mut held = Vec::with_capacity(places.len());
         for (idx, d) in places {
             let n = &self.nodes[idx.idx()];

@@ -175,7 +175,7 @@ impl Core {
                 let why = format!("this connection is confined to scope {outer}");
                 Err(ApiError::new(ErrorCode::AccessDenied, why))
             }
-            _ => Ok(()),
+            _ => Ok(()), // exhaustive-ok: Option match with guard
         }
     }
 
@@ -318,6 +318,7 @@ impl Core {
     /// On an opted-in cluster a scoped credential must belong to a branch
     /// restricted to protected partitions, including inherited restrictions.
     /// Ending the branch must not stop any ordinary work left by an earlier policy.
+    #[must_use]
     pub fn token_scope_allowed(&self, uid: u32, path: &str) -> bool {
         let tenants = &self.cfg.params.node.tenants;
         if tenants.is_empty() {
@@ -853,6 +854,7 @@ impl Core {
     // --- looking --------------------------------------------------------------------
 
     /// Scopes as they are now.
+    #[must_use]
     pub fn scopes(&self, filter: &ScopeFilter) -> Vec<ScopeView> {
         let attended = self.presence.attended();
         let wanted = |(uid, path, _): &(u32, &str, &scope::Scope)| {

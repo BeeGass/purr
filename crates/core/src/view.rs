@@ -203,6 +203,7 @@ pub struct JobsView {
 
 impl JobsView {
     /// True if this user is among those that were asked for, of whom one may be [`ME`].
+    #[must_use]
     pub fn asked_for(&self, uids: &[u32], uid: u32) -> bool {
         uids.contains(&uid) || uid == self.me && uids.contains(&ME)
     }
@@ -210,6 +211,7 @@ impl JobsView {
 
 /// One node.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (responding, completing, planned)
 pub struct NodeView {
     /// Its index.
     pub node: NodeIdx,

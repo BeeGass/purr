@@ -49,6 +49,7 @@ impl Topology {
     /// For each node, the switches or the block that it is on, from the top down, and the kinds
     /// that go with their names: what `SLURM_TOPOLOGY_ADDR` and `SLURM_TOPOLOGY_ADDR_PATTERN`
     /// have before the node.
+    #[must_use]
     pub fn addresses(&self) -> BTreeMap<String, (String, String)> {
         let kind = match self.plugin {
             Plugin::Flat => return BTreeMap::new(),
@@ -82,6 +83,7 @@ impl Topology {
     }
 
     /// How many base blocks make up a block of this level.
+    #[must_use]
     pub fn blocks_in(&self, level: usize) -> usize {
         let base = self.block_sizes.first().copied().unwrap_or(1).max(1);
         let size = self.block_sizes.get(level).copied().unwrap_or(base);

@@ -58,6 +58,7 @@ pub struct Record {
 
 impl Record {
     /// Is scheduler admission fenced already?
+    #[must_use]
     pub fn blocks(&self) -> bool {
         self.order.asap || self.order.force || self.phase != Phase::Waiting
     }
@@ -79,12 +80,14 @@ pub struct Dispatch {
 }
 
 /// Decide whether one fresh registration proves the machine changed boots.
+#[must_use]
 pub fn changed(old: &str, new: &str, now: Time, until: Time) -> bool {
     !old.is_empty() && !new.is_empty() && old != new && now < until
 }
 
 /// A zero watermark denotes no receipt on this boot. Journal positions
 /// start at one and must strictly advance even after a lost reply.
+#[must_use]
 pub fn fresh_ticket(saved: u64, incoming: u64) -> bool {
     saved < incoming
 }

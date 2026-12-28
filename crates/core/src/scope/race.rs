@@ -1,5 +1,6 @@
 //! A scope's rule applies only after a job in that scope has succeeded.
 
+// GUARDRAIL-ALLOW(DESIGN-PARSE-DONT-VALIDATE): owner=API-DESIGN reason=validates condition slice non-emptiness and individual string value targets across separate checks
 use serde::{Deserialize, Serialize};
 
 use crate::outcome::{self, Condition, Op};
@@ -29,6 +30,7 @@ impl From<bool> for Race {
 
 impl Race {
     /// Whether a reported outcome can decide this race.
+    #[must_use]
     pub const fn conditional(&self) -> bool {
         matches!(self, Self::FirstMatch(_))
     }
@@ -38,6 +40,7 @@ impl Race {
     /// # Errors
     /// Rejects empty, ambiguous or excessively large rules, invalid names and
     /// non-finite targets. Ordering requires a numeric threshold.
+    // GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, &'static str> contract
     pub fn check(&self) -> Result<(), &'static str> {
         let Self::FirstMatch(conditions) = self else {
             return Ok(());
@@ -60,7 +63,7 @@ impl Race {
                 Err(_) if !matches!(c.op, Op::Eq | Op::Ne) => {
                     return Err("--win-if ordering needs a numeric threshold");
                 }
-                _ => {}
+                _ => {} // exhaustive-ok: Result<f64, ParseFloatError> with guards
             }
         }
         Ok(())
@@ -69,6 +72,7 @@ impl Race {
     /// Tests the final outcome of a successful job. An absent or non-finite
     /// measurement can never win, even with `ne`. A numeric target requires
     /// an actual number on the job too.
+    #[must_use]
     pub fn accepts(&self, labels: &[(String, String)]) -> bool {
         match self {
             Self::None => false,
@@ -87,7 +91,7 @@ impl Race {
                         match value.parse::<f64>() {
                             Ok(n) if !n.is_finite() => false,
                             Err(_) if condition.value.parse::<f64>().is_ok() => false,
-                            _ => condition.holds(labels),
+                            _ => condition.holds(labels), // exhaustive-ok: Result<f64, ParseFloatError> with guards
                         }
                     })
             }

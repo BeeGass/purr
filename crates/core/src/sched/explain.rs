@@ -123,6 +123,7 @@ fn largest(most: u64, mut works: impl FnMut(u64) -> bool) -> Option<u64> {
 impl Scheduler {
     /// Explains why a queued job waits, for each partition it could run in. `res`, `limit` and
     /// `one_client` are what it was queued with. Empty if it is not queued.
+    #[must_use]
     pub fn explain(
         &self,
         job: JobId,
@@ -143,6 +144,7 @@ impl Scheduler {
         let mut left = self.ranks.get(&job).map_or(0, Vec::len);
         let mut s = self.clone();
         s.begin_pass(now);
+        // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=left is self.ranks.get(&job).map_or(0, Vec::len)
         let mut out = Vec::with_capacity(left);
         let mut ahead = HashSet::new();
         // When the jobs planned in this pass would be over.
@@ -391,6 +393,7 @@ impl Scheduler {
     }
 
     /// Changes of which any single one makes a request acceptable in a partition.
+    #[must_use]
     pub fn remedies(
         &self,
         part: PartIdx,

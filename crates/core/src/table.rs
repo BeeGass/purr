@@ -36,21 +36,25 @@ pub struct JobTable {
 impl JobTable {
     /// Two retained snapshots have exactly the same rows and holes. Mutation
     /// detaches the directory even if it only changes an unlogged wait reason.
+    #[must_use]
     pub fn same_snapshot(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.chunks, &other.chunks)
     }
 
     /// Number of jobs.
+    #[must_use]
     pub const fn len(&self) -> usize {
         self.len
     }
 
     /// True if there are no jobs.
+    #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
 
     /// Looks a job up.
+    #[must_use]
     pub fn get(&self, id: JobId) -> Option<&Arc<Job>> {
         let chunk = (id.idx() / CHUNK).checked_sub(self.first)?;
         self.chunks.get(chunk)?.as_ref()?.0[id.idx() % CHUNK].as_ref()

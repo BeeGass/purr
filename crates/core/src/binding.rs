@@ -12,7 +12,11 @@ pub struct List {
 
 impl List {
     /// Read decimal or 0x-prefixed IDs (map) or hexadecimal bit sets (mask).
-    /// Return the offending item on error.
+    ///
+    /// # Errors
+    /// Returns the offending item if the list syntax, repeat count, digit
+    /// range, mask width, or aggregate element limit is invalid.
+    // GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, &str> contract
     pub fn parse(list: &str, mask: bool) -> Result<Self, &str> {
         // No kernel CPU, NUMA node or configured device number is this large.
         const LIMIT: usize = 1 << 16;
@@ -68,6 +72,7 @@ impl List {
     }
 
     /// Reuse the list from its beginning if it is shorter than the number of tasks.
+    #[must_use]
     pub fn at(&self, rank: u32) -> &[usize] {
         let offset = rank % self.len;
         &self.entries[self.entries.partition_point(|(end, _)| *end <= offset)].1
@@ -91,6 +96,7 @@ pub enum Gpu {
 
 impl Gpu {
     /// A GPU binding, without the `gres/gpu:` prefix, and whether to report it.
+    #[must_use]
     pub fn parse(value: &str) -> Option<(Self, bool)> {
         let verbose = value.strip_prefix("verbose,");
         let count = |n: &str| n.parse::<u32>().ok().filter(|&n| n > 0);
@@ -136,6 +142,7 @@ pub enum MemoryKind {
 
 impl Memory {
     /// Read a memory policy and its modifiers. A list consumes all remaining items.
+    #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         let mut binding = Self::default();
         let mut rest = value;

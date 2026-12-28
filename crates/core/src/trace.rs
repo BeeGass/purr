@@ -10,6 +10,7 @@ use crate::time::Time;
 
 /// Stable identifiers, never authentication tokens. The controller and
 /// all shepherds know the same allocation start and run.
+#[must_use]
 pub fn ids(cluster: &str, run: crate::ids::Run, anchor: Time) -> (String, u64) {
     let of = format!("{cluster}/{}/{}/{}", run.job.0, run.attempt, anchor.0);
     let hash = |seed: u64| {
@@ -24,6 +25,7 @@ pub fn ids(cluster: &str, run: crate::ids::Run, anchor: Time) -> (String, u64) {
 }
 
 /// Parent context for applications instrumenting work below this attempt.
+#[must_use]
 pub fn traceparent(cluster: &str, run: crate::ids::Run, anchor: Time) -> String {
     let (trace, root) = ids(cluster, run, anchor);
     format!("00-{trace}-{root:016x}-01")
@@ -67,6 +69,7 @@ pub enum Kind {
 
 impl Kind {
     /// Stable metric and trace vocabulary.
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Submit => "controller.submit",
@@ -85,6 +88,7 @@ impl Kind {
     }
 
     /// A node cannot report controller-side activity.
+    #[must_use]
     pub const fn controller(self) -> bool {
         matches!(self, Self::Submit | Self::Schedule | Self::ControllerProlog)
     }
@@ -110,6 +114,7 @@ pub struct Interval {
 impl Interval {
     /// OTLP timestamps are unsigned nanoseconds. Saturate instead of
     /// wrapping when ranks disagree about the time or report extreme values.
+    #[must_use]
     pub fn nanos(&self) -> (u64, u64) {
         let start = (self.at.0.max(0) as u64).saturating_mul(1_000_000);
         (start, start.saturating_add(self.us.saturating_mul(1_000)))

@@ -76,6 +76,7 @@ pub struct Profile {
 
 /// The partition limits that a QOS sets aside (`Flags=Partition...`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (time, max_nodes, min_nodes)
 pub struct Overrides {
     /// `MaxTime`.
     pub time: bool,

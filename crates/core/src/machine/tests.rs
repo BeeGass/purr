@@ -247,7 +247,7 @@ impl World {
             .iter()
             .find_map(|e| match e {
                 Effect::Reply(c, r) if c.0 == conn => Some(r.clone()),
-                _ => None,
+                _ => None, // exhaustive-ok: guarded Effect::Reply match
             })
             .expect("every request is answered")
     }
@@ -314,7 +314,14 @@ impl World {
             .iter()
             .filter_map(|e| match e {
                 Effect::Launch { node, info, .. } => Some((node.0, info.run)),
-                _ => None,
+                Effect::Reply(..)
+                | Effect::Accept(..)
+                | Effect::Refuse(..)
+                | Effect::ToNode(..)
+                | Effect::History(_)
+                | Effect::Prolog(_)
+                | Effect::Epilog(_)
+                | Effect::Log(_) => None,
             })
             .collect()
     }
@@ -388,7 +395,17 @@ fn failed(reply: &Reply) -> Option<ErrorCode> {
     match reply {
         Reply::Failed(list) => list.first().map(|(_, e)| e.code),
         Reply::Refused(e) => Some(e.code),
-        _ => None,
+        Reply::Submitted { .. }
+        | Reply::Estimate { .. }
+        | Reply::Reserved(_)
+        | Reply::Event(_)
+        | Reply::Accounted(_)
+        | Reply::Undone { .. }
+        | Reply::Service(_)
+        | Reply::Sweep(_)
+        | Reply::Dispatch(_)
+        | Reply::Federation(_)
+        | Reply::Artifact(..) => None,
     }
 }
 

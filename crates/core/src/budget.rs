@@ -65,6 +65,7 @@ pub struct Domain {
 
 impl Domain {
     /// One line of operator output. Floors have the same units as their limits.
+    #[must_use]
     pub fn describe(&self) -> String {
         let mut text = format!("{} Partitions={}", self.name, self.partitions.join(","));
         for (i, key) in ["Watts", "IoMiBps", "NetworkMbps", "MetadataOps", "NvmeMiB"]
@@ -98,6 +99,7 @@ impl Domain {
 
 /// Minimum viable charge for a single dimension under this site's floor.
 /// See `PurrProofs.Budget`. The planner separately checks other jobs over time.
+#[must_use]
 pub fn charge(limit: u32, floor: u32, requested: u32) -> Option<u32> {
     let amount = floor.max(requested);
     (amount <= limit).then_some(amount)

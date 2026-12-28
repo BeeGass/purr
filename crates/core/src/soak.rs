@@ -51,6 +51,7 @@ impl Default for Policy {
 
 impl Policy {
     /// Configuration and daemon both check bounds before starting any work.
+    #[must_use]
     pub fn valid(&self) -> bool {
         self.sensor.starts_with('/')
             && !self.sensor.split('/').any(|part| part == "..")
@@ -72,6 +73,9 @@ impl Policy {
     }
 
     /// Checked independently by the controller and daemon.
+    ///
+    /// # Errors
+    /// Returns a [`Fault`] if the policy is invalid, fabric carrier is absent, available memory is below the minimum, or the temperature reading is out of range or over limit.
     pub fn assess(&self, sample: Sample) -> Result<(), Fault> {
         if !self.valid() {
             return Err(Fault::Policy);
@@ -86,6 +90,9 @@ impl Policy {
     }
 
     /// Reject missing, implausible and over-limit readings.
+    ///
+    /// # Errors
+    /// Returns `Fault::Sensor` if `milli_c` is outside the plausible range or `Fault::Hot` if it meets or exceeds `max_celsius`.
     pub fn temperature(&self, milli_c: i32) -> Result<(), Fault> {
         if !(-40_000..=200_000).contains(&milli_c) {
             Err(Fault::Sensor)
@@ -125,6 +132,7 @@ pub enum Occasion {
 
 impl Trigger {
     /// Strip job identifiers before publishing node-wide information.
+    #[must_use]
     pub const fn occasion(self) -> Occasion {
         match self {
             Self::Registration => Occasion::Registration,
@@ -186,17 +194,20 @@ pub enum Fault {
 pub type Lanes = [u32; 16];
 
 /// Every rank must have contributed checked evidence. See PurrProofs.Soak.
+#[must_use]
 pub fn unanimous(peers: u16, passed: &std::collections::BTreeSet<u16>) -> bool {
     peers > 0 && (0..peers).all(|rank| passed.contains(&rank))
 }
 
 /// A node reduces its two local ranks before sending a partial sum.
+#[must_use]
 pub fn contribution(node: u16) -> Lanes {
     let first = u32::from(node) * 2 + 1;
     std::array::from_fn(|i| first * (i as u32 + 1) + (first + 1) * (i as u32 + 1))
 }
 
 /// The independent closed form of the sum over ranks 1 through 2N.
+#[must_use]
 pub fn expected(peers: u16) -> Lanes {
     let n = u32::from(peers.min(64)) * 2;
     std::array::from_fn(|i| n * (n + 1) / 2 * (i as u32 + 1))
@@ -217,6 +228,7 @@ pub enum Stage {
 
 impl Stage {
     /// The part of the stage visible in the operator's progress display.
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Memory => "memory",

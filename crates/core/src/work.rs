@@ -25,11 +25,12 @@ pub struct Thresholds {
 
 /// Count independent low-clock observations. A rollback or a long gap
 /// invalidates the earlier sequence. Duplicate samples keep the old time.
+#[must_use]
 pub fn clock_sample(now: Time, previous: Option<(Time, u8)>) -> (Time, u8) {
     match previous {
         Some((at, n)) if (0..1_000).contains(&(now - at).0) => (at, n),
         Some((at, n)) if (1_000..=15_000).contains(&(now - at).0) => (now, n.saturating_add(1)),
-        _ => (now, 1),
+        _ => (now, 1), // exhaustive-ok: Option<(Time, u8)> with range guards
     }
 }
 
@@ -46,6 +47,7 @@ pub enum Symptom {
 
 impl Symptom {
     /// The site thresholds also apply at the controller, after reload.
+    #[must_use]
     pub fn exceeds(self, policy: Thresholds) -> bool {
         match self {
             Self::Launch(_, ms) => policy.launch_ms > 0 && ms >= u64::from(policy.launch_ms),
@@ -54,6 +56,7 @@ impl Symptom {
         }
     }
     /// Stable key for event consumers.
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Launch(..) => "slow_launch",
@@ -102,6 +105,7 @@ pub struct IdleWarning {
 
 /// A stale, frozen, busy, missing or conflicting reading cannot stand in
 /// for a current idle observation. Reports are normally five seconds apart.
+#[must_use]
 pub fn idle_sample(age: Span, idle: Span, busy: u8, frozen: bool) -> Option<Span> {
     ((0..=15_000).contains(&age.0) && !frozen && busy == 0 && idle.0 >= 0).then_some(idle)
 }
@@ -151,6 +155,7 @@ pub struct Progress {
 impl Progress {
     /// Fraction of the current interval completed, on a fixed 64-bit scale.
     /// A step on a save boundary begins a fresh interval. No hint scores zero.
+    #[must_use]
     pub fn interval_progress(self) -> u64 {
         self.every.map_or(0, |n| {
             let remainder = self.steps % n;
@@ -252,6 +257,7 @@ pub struct Relocation {
 
 impl Relocation {
     /// Apply only on the first retry, strictly before the cutoff.
+    #[must_use]
     pub fn applies(self, attempt: u32, now: Time) -> bool {
         self.attempt.checked_add(1) == Some(attempt) && now < self.until
     }
@@ -259,6 +265,7 @@ impl Relocation {
 
 impl Work {
     /// The previous attempt's counters do not measure this attempt's rate.
+    #[must_use]
     pub fn sample(&self, attempt: u32) -> Option<Progress> {
         self.progress.filter(|p| p.attempt == attempt)
     }
@@ -277,6 +284,7 @@ pub enum Decision {
 
 /// A cancellation wins even if a checkpoint was already acknowledged. See
 /// `PurrProofs.Checkpoint` and `proof/tla/Checkpoint.tla`.
+#[must_use]
 pub fn decide(attempt: u32, saved: Option<u32>, cancelled: bool, repeat: bool) -> Decision {
     if cancelled || !repeat {
         Decision::Stop

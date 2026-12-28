@@ -39,11 +39,13 @@ const fn moves(change: &JobChange, pending: bool) -> bool {
 impl Core {
     /// True for root, the configured operators of this cluster and users with an
     /// `AdminLevel`.
+    #[must_use]
     pub fn is_operator(&self, who: &Caller) -> bool {
         self.runs_cluster(who) || self.admin_level(who) >= Admin::Operator
     }
 
     /// Whether an update from this caller may reach the job, including its scope.
+    #[must_use]
     pub fn may_touch(&self, who: &Caller, job: &Job) -> bool {
         let theirs = job.spec.cred.uid == who.cred.uid
             || self.is_operator(who)
@@ -575,7 +577,21 @@ impl Core {
                 JobChange::Limit(l) => operator || *l <= job.limit,
                 JobChange::Nice(n) => operator || *n >= job.spec.nice,
                 JobChange::Priority(_) => operator,
-                _ => true,
+                JobChange::Name(_)
+                | JobChange::Comment(_)
+                | JobChange::Begin(_)
+                | JobChange::Dependency(_)
+                | JobChange::Partitions(_)
+                | JobChange::Requeue(_)
+                | JobChange::Throttle(_)
+                | JobChange::Reservation(_)
+                | JobChange::Account { .. }
+                | JobChange::Qos(_)
+                | JobChange::Licenses(_)
+                | JobChange::Switches(_)
+                | JobChange::Outcome(_)
+                | JobChange::Deadline(_)
+                | JobChange::Specialization(_) => true,
             };
             if let JobChange::Outcome(entries) = change {
                 if entries
@@ -661,7 +677,20 @@ impl Core {
                     JobChange::Deadline(t) => deadline = *t,
                     JobChange::Limit(span) => limit = *span,
                     JobChange::Reservation(name) => reservation = name.as_deref(),
-                    _ => {}
+                    JobChange::Priority(_)
+                    | JobChange::Nice(_)
+                    | JobChange::Name(_)
+                    | JobChange::Comment(_)
+                    | JobChange::Dependency(_)
+                    | JobChange::Partitions(_)
+                    | JobChange::Requeue(_)
+                    | JobChange::Throttle(_)
+                    | JobChange::Account { .. }
+                    | JobChange::Qos(_)
+                    | JobChange::Licenses(_)
+                    | JobChange::Switches(_)
+                    | JobChange::Outcome(_)
+                    | JobChange::Specialization(_) => {}
                 }
             }
             self.check_deadline(
@@ -769,7 +798,17 @@ impl Core {
                 JobChange::Licenses(text) => spec
                     .res
                     .set_extras(|extras| extras.licenses.clone_from(text)),
-                _ => {}
+                JobChange::Priority(_)
+                | JobChange::Nice(_)
+                | JobChange::Name(_)
+                | JobChange::Comment(_)
+                | JobChange::Dependency(_)
+                | JobChange::Requeue(_)
+                | JobChange::Throttle(_)
+                | JobChange::Account { .. }
+                | JobChange::Qos(_)
+                | JobChange::Switches(_)
+                | JobChange::Outcome(_) => {}
             }
         }
         // As if its owner did it, but with no more rights than the caller has.

@@ -28,6 +28,7 @@ pub struct Share {
 }
 
 /// The classic factor, `2^(-usage / shares / dampening)`.
+#[must_use]
 pub fn classic_factor(usage: f64, shares: f64, dampening: u32) -> f64 {
     if shares <= 0.0 {
         return 0.0;
@@ -52,6 +53,7 @@ fn ratio(part: f64, whole: f64) -> f64 {
 
 impl<'a> FairShare<'a> {
     /// Computes the whole tree.
+    #[must_use]
     pub fn compute(
         db: &'a Accounts,
         usage: &'a dyn Fn(u32) -> u128,
@@ -117,6 +119,7 @@ impl<'a> FairShare<'a> {
             .map(u64::from)
             .sum();
         let used: u128 = members.iter().map(|&m| (self.usage)(m)).sum();
+        // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=bounded by in-memory Accounts tree child count
         let mut out = Vec::with_capacity(members.len());
         for id in members {
             let raw = self.shares_of(id);

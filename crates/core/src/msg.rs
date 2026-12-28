@@ -228,11 +228,19 @@ pub struct Report {
 impl Report {
     /// About a run that never reached its node and is to be ended for `cause`. A guest that
     /// was to leave has left, and a job whose client has gone has no result to keep.
+    #[must_use]
     pub fn never_ran(run: Run, cause: EndCause) -> Self {
         let end = match cause {
             EndCause::Yield => NodeEnd::Yielded,
             EndCause::ClientGone => NodeEnd::ClientGone,
-            _ => NodeEnd::Ended,
+            EndCause::Done
+            | EndCause::Released(_)
+            | EndCause::Cancelled(_)
+            | EndCause::Requeue { .. }
+            | EndCause::NodeFail
+            | EndCause::GpuIdle
+            | EndCause::ScopeEnded
+            | EndCause::UsageLimit => NodeEnd::Ended,
         };
         Self {
             run,
@@ -244,6 +252,7 @@ impl Report {
 
 /// How strictly a node can hold jobs to their limits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (memory, cores, cpu_time, devices)
 pub struct Enforcement {
     /// Memory is limited by the kernel.
     pub memory: bool,

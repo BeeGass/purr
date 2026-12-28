@@ -191,6 +191,7 @@ impl Scheduler {
             offer.device_ranks = Some(std::sync::Arc::new(order.collect()));
             self.choose(&offer, &room)?
         };
+        // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=bounded by chosen.len()
         let mut out = Vec::with_capacity(chosen.len());
         for (idx, tasks) in chosen {
             let n = &self.nodes[idx.idx()];

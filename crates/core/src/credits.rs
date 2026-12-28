@@ -9,11 +9,13 @@ use crate::time::{Span, Time};
 
 impl JobSpec {
     /// The applicable rate, if this is an accepted job at a priced site.
+    #[must_use]
     pub fn price(&self) -> Option<Price> {
         self.pricing.as_ref()?.contract
     }
 
     /// User choices only. A saved or submitted price is never authoritative.
+    #[must_use]
     pub fn credit_order(&self) -> Order {
         let mut order = self.pricing.as_deref().copied().unwrap_or_default();
         order.contract = None;
@@ -102,6 +104,7 @@ pub struct Balance {
 
 impl Balance {
     /// Lowering an allowance leaves existing reservations intact.
+    #[must_use]
     pub const fn available(self, allowance: u64) -> u64 {
         allowance
             .saturating_sub(self.spent)
@@ -133,6 +136,7 @@ fn seconds(elapsed: Span) -> u64 {
 
 impl Price {
     /// No condition during cleanup can increase the agreed maximum.
+    #[must_use]
     pub fn debit(self, elapsed: Span) -> u64 {
         self.rate.saturating_mul(seconds(elapsed)).min(self.reserve)
     }
@@ -140,6 +144,7 @@ impl Price {
 
 impl Market {
     /// Operator-visible configuration in the syntax of `purr.conf`.
+    #[must_use]
     pub fn describe(self) -> String {
         format!(
             "{} CpuRate={} GpuRate={} CheapHoursUTC={}-{} CheapPercent={}",
@@ -149,6 +154,7 @@ impl Market {
 
     /// Spot requests wait for cheap hours. The rate is locked at eligibility,
     /// even if the queue extends into a more expensive period.
+    #[must_use]
     pub fn eligibility(self, from: Time, spot: bool) -> (Time, u8) {
         const HOUR: i64 = 3_600_000;
         const DAY: i64 = 24 * HOUR;
@@ -171,6 +177,7 @@ impl Market {
 
     /// GPU shares are in millionths, as in the scope estimator. Round up
     /// once, after combining CPU and GPU charges and applying the discount.
+    #[must_use]
     pub fn price(
         self,
         eligible: Time,

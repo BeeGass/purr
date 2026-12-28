@@ -1,4 +1,5 @@
 //! The controller's record of a job.
+// GUARDRAIL-ALLOW(DESIGN-PARSE-DONT-VALIDATE): owner=API-DESIGN reason=distinct types check emptiness of unrelated slices and bitsets
 
 use std::sync::Arc;
 
@@ -60,12 +61,14 @@ impl JobState {
     ];
 
     /// True once the job can no longer run.
+    #[must_use]
     pub const fn is_final(self) -> bool {
         !matches!(self, Self::Pending | Self::Running | Self::Suspended)
     }
 
     /// True if a job that ended like this ran to an end of its own, good or bad. Others were
     /// cancelled or lost, and the same job is worth another try.
+    #[must_use]
     pub const fn is_result(self) -> bool {
         matches!(
             self,
@@ -74,6 +77,7 @@ impl JobState {
     }
 
     /// The long name, for example `RUNNING`.
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Pending => "PENDING",
@@ -92,6 +96,7 @@ impl JobState {
     }
 
     /// The short code, for example `R`.
+    #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
             Self::Pending => "PD",
@@ -193,6 +198,7 @@ pub enum Reason {
 impl Reason {
     /// True for what the scheduler says about the jobs in its queue: nothing but room on nodes,
     /// or licences, is missing.
+    #[must_use]
     pub const fn is_for_nodes(self) -> bool {
         matches!(self, Self::Priority | Self::Resources | Self::Licenses)
             || self.is_for_absent_nodes()
@@ -208,18 +214,47 @@ impl Reason {
             Self::Reservation => 3,
             Self::NodesReserved => 4,
             Self::ReqNodeNotAvail => 5,
-            // Something about the partition itself.
-            _ => 6,
+            // Something about the partition itself or non-scheduling state.
+            Self::None
+            | Self::Dependency
+            | Self::DependencyNeverSatisfied
+            | Self::BeginTime
+            | Self::JobHeldUser
+            | Self::JobHeldAdmin
+            | Self::PartitionDown
+            | Self::PartitionInactive
+            | Self::PartitionTimeLimit
+            | Self::PartitionNodeLimit
+            | Self::JobLaunchFailure
+            | Self::JobRequeuedHeld
+            | Self::NonZeroExitCode
+            | Self::RaisedSignal
+            | Self::TimeLimit
+            | Self::OutOfMemory
+            | Self::NodeDown
+            | Self::ClientGone
+            | Self::MaxMemPerLimit
+            | Self::InactiveLimit
+            | Self::ScopeStopped
+            | Self::ScopeEnded
+            | Self::ReservationDeleted
+            | Self::AccountNotAllowed
+            | Self::QosNotAllowed
+            | Self::InvalidAccount
+            | Self::InvalidQos
+            | Self::Deadline => 6,
         }
     }
 
     /// True if there would be no room even if nothing ran: nodes are out of service, or kept
     /// for others.
+    #[must_use]
     pub const fn is_for_absent_nodes(self) -> bool {
         matches!(self, Self::ReqNodeNotAvail | Self::NodesReserved)
     }
 
     /// The name Slurm prints.
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "None",
@@ -285,6 +320,7 @@ pub struct Exit {
 
 impl Exit {
     /// True for exit code zero and no signal.
+    #[must_use]
     pub const fn success(self) -> bool {
         self.code == 0 && self.signal == 0
     }
@@ -477,6 +513,7 @@ pub struct NodeAlloc {
 
 impl NodeAlloc {
     /// Processors available to steps. The job's CPU charge can differ.
+    #[must_use]
     pub fn usable_cpus(&self) -> u32 {
         self.application
             .as_ref()
@@ -516,16 +553,19 @@ pub struct Alloc {
 
 impl Alloc {
     /// Total hardware threads.
+    #[must_use]
     pub fn cpus(&self) -> u32 {
         self.nodes.iter().map(|n| n.cpus).sum()
     }
 
     /// Total tasks.
+    #[must_use]
     pub fn tasks(&self) -> u32 {
         self.nodes.iter().map(|n| n.tasks).sum()
     }
 
     /// Total memory in MB.
+    #[must_use]
     pub fn mem_mb(&self) -> u64 {
         self.nodes.iter().map(|n| n.mem_mb).sum()
     }
@@ -609,6 +649,7 @@ pub enum NodeEnd {
 impl NodeEnd {
     /// The pre-launch exception to --no-requeue must not apply after a
     /// step ran, even when another node reported a launch failure first.
+    #[must_use]
     pub fn before_execution(self, steps: &[Step]) -> bool {
         self == Self::BadNode && steps.is_empty()
     }
@@ -699,6 +740,7 @@ pub struct Job {
 
 impl Job {
     /// The current run.
+    #[must_use]
     pub const fn run(&self) -> Run {
         Run {
             job: self.id,
@@ -707,17 +749,20 @@ impl Job {
     }
 
     /// True while the job holds resources.
+    #[must_use]
     pub fn holds_resources(&self) -> bool {
         !self.active.is_empty()
     }
 
     /// True while nodes are cleaning up after the job.
+    #[must_use]
     pub const fn is_completing(&self) -> bool {
         self.ending.is_some()
     }
 
     /// True if no result can be expected of it: it was cancelled or lost, or is just being
     /// cancelled.
+    #[must_use]
     pub fn is_void(&self) -> bool {
         use EndCause::{Cancelled, ClientGone, ScopeEnded};
         let cause = self.ending.as_ref().map(|e| e.cause);
@@ -726,6 +771,7 @@ impl Job {
     }
 
     /// Time spent running so far, not counting suspension.
+    #[must_use]
     pub fn elapsed(&self, now: Time) -> Span {
         let Some(start) = self.start else {
             return Span(0);

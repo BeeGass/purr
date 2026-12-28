@@ -28,6 +28,7 @@ pub enum Mpi {
 
 impl Mpi {
     /// The names `--mpi`, `SLURM_MPI_TYPE` and `MpiDefault` use, in small letters.
+    #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "none" => Self::None,
@@ -36,11 +37,12 @@ impl Mpi {
             "pmix_v3" => Self::Pmix(Some(3)),
             "pmix_v4" => Self::Pmix(Some(4)),
             "pmix_v5" => Self::Pmix(Some(5)),
-            _ => return None,
+            _ => return None, // exhaustive-ok: matching &str MPI type names
         })
     }
 
     /// The name that `--mpi` takes for it.
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "none",

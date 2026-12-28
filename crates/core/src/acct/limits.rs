@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 pub type Tres = BTreeMap<String, u64>;
 
 /// Where a kind of resource is listed: as `sacctmgr show tres` numbers them.
+#[must_use]
 pub fn tres_order(name: &str) -> (u8, &str) {
     let rank = match name {
         "cpu" => 1,
@@ -115,6 +116,7 @@ kinds! {
 impl Count {
     /// True for a limit on each job or user, which an association takes over from the
     /// account above it. Limits on a whole group hold where they are written.
+    #[must_use]
     pub const fn inherited(self) -> bool {
         !matches!(
             self,
@@ -125,6 +127,7 @@ impl Count {
 
 impl Amount {
     /// The same for a limit on resources.
+    #[must_use]
     pub const fn inherited(self) -> bool {
         !matches!(
             self,
@@ -144,11 +147,13 @@ pub struct Limits {
 
 impl Limits {
     /// A count, if limited.
+    #[must_use]
     pub fn count(&self, kind: Count) -> Option<u64> {
         self.counts.get(&kind).copied()
     }
 
     /// The limit on a resource, if any.
+    #[must_use]
     pub fn amount(&self, kind: Amount, tres: &str) -> Option<u64> {
         self.tres.get(&kind)?.get(tres).copied()
     }
@@ -182,6 +187,7 @@ impl Limits {
     }
 
     /// True if nothing is limited.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.counts.is_empty() && self.tres.is_empty()
     }

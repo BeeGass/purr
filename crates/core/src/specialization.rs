@@ -18,12 +18,14 @@ pub enum Request {
 
 impl Request {
     /// Option value without the unit.
+    #[must_use]
     pub const fn count(self) -> u32 {
         match self {
             Self::Cores(n) | Self::Threads(n) => n,
         }
     }
     /// Field used for job display and pending changes.
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Cores(_) => "CoreSpec",
@@ -34,6 +36,7 @@ impl Request {
 
 /// Physical core at position `rank` in the default reservation order.
 /// Walk across packages at one core depth before moving to the next.
+#[must_use]
 pub fn core_at(sockets: u16, width: u16, first: bool, rank: u32) -> Option<u32> {
     let (s, w) = (u32::from(sockets), u32::from(width));
     if rank >= s * w {
@@ -46,6 +49,7 @@ pub fn core_at(sockets: u16, width: u16, first: bool, rank: u32) -> Option<u32> 
 /// Application processors and job charge. Core reservations exclude their
 /// CPUs from both counts. Thread reservations affect application access and
 /// leave billing intact. A site-reserved CPU never increases the job charge.
+#[must_use]
 pub fn counts(total: u32, threads: u32, site: u32, request: Request) -> Option<(u32, u32)> {
     if threads == 0 || !total.is_multiple_of(threads) {
         return None;
@@ -81,6 +85,7 @@ pub struct Policy {
 
 impl Policy {
     /// None for a machine with no specialized resources and no override.
+    #[must_use]
     pub fn for_node(node: &NodeConfig, params: &Params) -> Option<Self> {
         (params.allow_spec_resources_usage || !node.specialized.is_empty()).then(|| Self {
             geometry: [node.sockets, node.cores_per_socket, node.threads_per_core],
@@ -102,6 +107,7 @@ impl Policy {
 
     /// Physical cores of the ordinary schedulable pool translated to the
     /// units chosen by SelectTypeParameters. Preserve all sparse positions.
+    #[must_use]
     pub fn available(&self, select: SelectBy) -> Option<BitSet> {
         let (cores, threads, _) = self.dimensions()?;
         let width = if select == SelectBy::Core { 1 } else { threads };
@@ -119,6 +125,7 @@ impl Policy {
 
     /// Exact application CPU positions and CPU charge for an explicit
     /// request. Use site-listed cores before adding any further reservation.
+    #[must_use]
     pub fn grant(&self, request: Request) -> Option<(BitSet, u32)> {
         if !self.allow {
             return None;
@@ -168,6 +175,7 @@ impl Policy {
 
     /// Verify the scheduler's footprint and application mask independently
     /// from the transmitted allocation, including the ordinary site default.
+    #[must_use]
     pub fn accepts(&self, select: SelectBy, request: Option<Request>, node: &NodeAlloc) -> bool {
         let Some(available) = self.available(select) else {
             return false;

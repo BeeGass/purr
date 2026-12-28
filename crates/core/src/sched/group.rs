@@ -20,7 +20,7 @@ impl Scheduler {
         starts: &mut Vec<Start>,
         waiting: &mut Vec<Waiting>,
     ) -> usize {
-        let mut slots = Vec::with_capacity(group.count as usize);
+        let mut slots = Vec::with_capacity((group.count as usize).min(Group::MAX));
         for id in group.jobs() {
             let index = self
                 .ranks
@@ -54,6 +54,7 @@ impl Scheduler {
         let mut why = Reason::Resources;
         for _ in 0..slots.len() {
             let mut trial = self.clone();
+            // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=bounded by slots.len() <= Group::MAX
             let mut chosen = Vec::with_capacity(slots.len());
             let mut delayed = false;
             let mut feasible = true;

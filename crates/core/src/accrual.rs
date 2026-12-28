@@ -6,11 +6,13 @@ use crate::time::{Span, Time};
 use serde::{Deserialize, Serialize};
 
 /// A recovered controller's wall clock can lag the previous writer.
+#[must_use]
 pub fn eligible_since(submitted: Time, previous: Time, now: Time) -> Time {
     now.max(submitted).max(previous)
 }
 
 /// Admit together only if all applicable counters can take one more job.
+#[must_use]
 pub fn room(groups: impl IntoIterator<Item = (u64, Option<u64>)>) -> bool {
     groups
         .into_iter()
@@ -30,6 +32,7 @@ pub struct Clock {
 
 impl Clock {
     /// Time earned by a given instant, ignoring any backwards clock movement.
+    #[must_use]
     pub fn earned(self, now: Time) -> Span {
         self.banked + self.since.map_or(Span(0), |t| (now - t).max(Span(0)))
     }
@@ -65,6 +68,7 @@ impl Clock {
 impl Job {
     /// Ordinary eligibility for an age slot. Waiting for resources or a
     /// running-job cap is allowed. Holds, dependencies and policy blocks are not.
+    #[must_use]
     pub fn age_eligible(&self) -> bool {
         self.state == JobState::Pending
             && self.hold.is_none()
@@ -91,6 +95,7 @@ impl Job {
     }
 
     /// Actual start of the current or last accrual interval.
+    #[must_use]
     pub fn accrue_time(&self) -> Option<Time> {
         if let Some(clock) = &self.accrual {
             return clock.since;
@@ -99,6 +104,7 @@ impl Job {
     }
 
     /// Total earned age, excluding paused intervals and time spent running.
+    #[must_use]
     pub fn accrued(&self, now: Time) -> Span {
         let until = self.start.or(self.end).unwrap_or(now).min(now);
         self.accrual.as_ref().map_or_else(

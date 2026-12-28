@@ -20,6 +20,7 @@ use crate::time::{Span, Time};
 use crate::view::accounting::AccountsView;
 
 /// What the core keeps about accounting. All of it can be worked out again.
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (on, age_policy, age_tracking, age_dirty, moved)
 #[derive(Clone, Debug, Default)]
 pub(super) struct Accounting {
     /// Accounting is enforced, somebody was added, or a partition says who may use it. Without
@@ -452,7 +453,17 @@ impl Core {
         let gone: BTreeSet<u32> = (changes.iter())
             .filter_map(|c| match c {
                 Change::DropAssoc(id) => Some(*id),
-                _ => None,
+                Change::PutAccount(..)
+                | Change::DropAccount(_)
+                | Change::PutUser(..)
+                | Change::DropUser(_)
+                | Change::PutAssoc(..)
+                | Change::PutQos(..)
+                | Change::DropQos(_)
+                | Change::Used(_)
+                | Change::Reset { .. }
+                | Change::ResetAll(_)
+                | Change::Moved { .. } => None,
             })
             .collect();
         let waiting: Vec<JobId> = (self.st.jobs.iter())
@@ -590,11 +601,13 @@ impl Core {
 
 impl Core {
     /// True if anything about accounts makes a difference here.
+    #[must_use]
     pub fn accounting_active(&self) -> bool {
         self.acct.on
     }
 
     /// The accounts with what has been used and what runs now.
+    #[must_use]
     pub fn accounts_view(&self) -> AccountsView {
         let half = self.cfg.params.accounting.half_life;
         let now = self.now;

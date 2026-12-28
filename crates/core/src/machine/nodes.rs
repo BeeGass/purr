@@ -313,6 +313,7 @@ impl Core {
 
     /// The state of a node as others should see it: a node that waits for its jobs to end is
     /// draining, whether an administrator wants that or a new configuration does.
+    #[must_use]
     pub fn node_status(&self, node: NodeIdx) -> NodeStatus {
         let record = self.st.nodes.get(node.idx());
         let status = record.map(|r| r.status.clone()).unwrap_or_default();

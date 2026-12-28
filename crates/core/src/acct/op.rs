@@ -107,6 +107,7 @@ pub struct Filter {
 
 impl Filter {
     /// True if there is no condition.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }

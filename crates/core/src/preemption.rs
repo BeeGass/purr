@@ -5,6 +5,7 @@
 /// dispensable victims in reverse preference order and re-check every survivor.
 /// The last check matters for non-monotone placement heuristics. More than 64
 /// candidates or an inconclusive trial leaves all jobs in place.
+#[must_use]
 pub fn select(n: usize, mut fits: impl FnMut(&[usize]) -> bool) -> Vec<usize> {
     let mut picked = Vec::new();
     if n == 0 || n > 64 || fits(&[]) {

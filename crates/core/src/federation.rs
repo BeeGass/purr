@@ -23,6 +23,7 @@ pub struct Policy {
 }
 
 /// Names that can also be used as features or client identifiers.
+#[must_use]
 pub fn valid(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
@@ -55,6 +56,7 @@ pub struct Route {
 
 impl Route {
     /// Validated independently at both ends of a dispatch.
+    #[must_use]
     pub fn allowed(&self, policy: &Policy) -> bool {
         self.federation == policy.name
             && self.home == policy.home
@@ -140,6 +142,7 @@ pub enum Admission {
 }
 
 /// Local decision after checking the request and the immutable route.
+#[must_use]
 pub fn delivery(
     target: &str,
     site: &str,
@@ -157,6 +160,7 @@ pub fn delivery(
 
 impl Book {
     /// A restart must preserve the roles of this log and its authority.
+    #[must_use]
     pub fn compatible(&self, policy: Option<&Policy>, cluster: &str) -> bool {
         self.0.values().flat_map(BTreeMap::values).all(|row| {
             policy.is_some_and(|p| row.route.allowed(p) && p.sites.iter().any(|s| s == cluster))
@@ -167,6 +171,7 @@ impl Book {
 
     /// Recheck an approval queued for journal acknowledgement. A later
     /// cancellation may already have made a pending approval obsolete.
+    #[must_use]
     pub fn current(&self, grant: &Dispatch) -> bool {
         self.lookup(&grant.route.owner, &grant.route.key)
             .is_some_and(|r| r.route == grant.route && r.cancelled == grant.cancel)

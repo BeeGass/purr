@@ -25,6 +25,7 @@ const TEMPLATES_KEPT: usize = 4096;
 
 /// Fewest identical nodes with this many slots needed for all tasks. No
 /// positive job can run on nodes with zero slots. See PurrProofs.Uniform.
+#[must_use]
 pub fn uniform_nodes(minimum: u32, tasks: u32, per_node: u32) -> Option<u32> {
     (per_node > 0).then(|| minimum.max(tasks.div_ceil(per_node)))
 }

@@ -170,6 +170,7 @@ impl Accounts {
     ///
     /// # Errors
     /// If the change contradicts the database.
+    // GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, String> contract
     pub fn apply(&mut self, change: &Change) -> Result<(), String> {
         match change {
             Change::PutAccount(name, account) => {
@@ -212,6 +213,7 @@ impl Accounts {
     }
 
     /// An account.
+    #[must_use]
     pub fn account(&self, name: &str) -> Option<&Account> {
         self.records.get(name)
     }
@@ -222,6 +224,7 @@ impl Accounts {
     }
 
     /// A user.
+    #[must_use]
     pub fn user(&self, name: &str) -> Option<&User> {
         self.users.get(name)
     }
@@ -232,6 +235,7 @@ impl Accounts {
     }
 
     /// An association.
+    #[must_use]
     pub fn assoc(&self, id: u32) -> Option<&Assoc> {
         self.assocs.get(&id)
     }
@@ -254,17 +258,20 @@ impl Accounts {
     }
 
     /// The association of exactly these.
+    #[must_use]
     pub fn find(&self, account: &str, user: &str, partition: &str) -> Option<u32> {
         let slot = self.index.get(account)?;
         slot.get(&(user.to_owned(), partition.to_owned())).copied()
     }
 
     /// The association of an account.
+    #[must_use]
     pub fn account_assoc(&self, account: &str) -> Option<u32> {
         self.find(account, "", "")
     }
 
     /// The association that a job of this user in this account is charged to in a partition.
+    #[must_use]
     pub fn assoc_for(&self, account: &str, user: &str, partition: &str) -> Option<u32> {
         let own = self.find(account, user, partition);
         own.or_else(|| self.find(account, user, ""))
@@ -277,6 +284,7 @@ impl Accounts {
     }
 
     /// A QOS.
+    #[must_use]
     pub fn qos(&self, id: u32) -> Option<&Qos> {
         self.qos.get(&id)
     }
@@ -287,11 +295,13 @@ impl Accounts {
     }
 
     /// The id of a QOS.
+    #[must_use]
     pub fn qos_id(&self, name: &str) -> Option<u32> {
         self.names.get(name).copied()
     }
 
     /// The QOS that an association may use.
+    #[must_use]
     pub fn allowed_qos(&self, assoc: u32) -> BTreeSet<&str> {
         let mut chain: Vec<&Assoc> = self.path(assoc).map(|(_, a)| a).collect();
         chain.reverse();
@@ -313,12 +323,14 @@ impl Accounts {
     }
 
     /// `DefaultQOS` of an association, or of the nearest one above it that has one.
+    #[must_use]
     pub fn default_qos(&self, assoc: u32) -> Option<&str> {
         self.path(assoc).find_map(|(_, a)| a.default_qos.as_deref())
     }
 
     /// True if a job of QOS `a` may displace one of QOS `b`. Which of them runs where is for
     /// the scheduler to say.
+    #[must_use]
     pub fn may_preempt(&self, a: u32, b: u32) -> bool {
         let (Some(by), Some(other)) = (self.qos.get(&a), self.qos.get(&b)) else {
             return false;
@@ -328,6 +340,7 @@ impl Accounts {
 
     /// The users who may act for an account: its coordinators and those of the accounts above
     /// it, and the users of those with `UsersAreCoords`.
+    #[must_use]
     pub fn coordinates(&self, user: &str, account: &str) -> bool {
         let Some(at) = self.account_assoc(account) else {
             return false;
@@ -341,12 +354,14 @@ impl Accounts {
     }
 
     /// The accounts that a user coordinates, with those below them.
+    #[must_use]
     pub fn coordinated(&self, user: &str) -> Vec<&str> {
         let all = self.records.keys().map(String::as_str);
         all.filter(|a| self.coordinates(user, a)).collect()
     }
 
     /// True if there is anything beyond what a new cluster has.
+    #[must_use]
     pub fn in_use(&self) -> bool {
         // A new cluster has two associations, one account, one user and one QOS.
         let sizes = (
@@ -362,6 +377,7 @@ impl Accounts {
 impl Accounts {
     /// The limits that hold for jobs and users of an association: its own, and of the limits
     /// on one job or user that it does not set, those of the nearest account above that does.
+    #[must_use]
     pub fn inherited(&self, id: u32) -> Limits {
         let mut out = self.assoc(id).map(|a| a.limits.clone()).unwrap_or_default();
         for (_, above) in self.path(id).skip(1) {
@@ -384,6 +400,7 @@ impl Accounts {
     }
 
     /// `Priority` of an association, or of the nearest one above it that has one.
+    #[must_use]
     pub fn priority(&self, id: u32) -> Option<u32> {
         self.path(id).find_map(|(_, a)| a.priority)
     }

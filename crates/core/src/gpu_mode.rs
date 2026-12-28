@@ -7,6 +7,7 @@ use crate::spec::{Per, Resources};
 
 /// Check on admission and again at launch. A single owner's opt-in cannot
 /// authorize another component, tenant, service or hardware transition.
+#[must_use]
 pub fn compatible(job: &crate::spec::JobSpec) -> bool {
     job.res.gpu_consent().is_none()
         || (job.group.is_none()
@@ -30,17 +31,19 @@ pub enum Workload {
 
 impl Workload {
     /// The exact CLI and site vocabulary.
+    #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "inference" => Some(Self::Inference),
             "dev" => Some(Self::Dev),
             "eval" => Some(Self::Eval),
             "backfill" => Some(Self::Backfill),
-            _ => None,
+            _ => None, // exhaustive-ok: matching &str input vocabulary
         }
     }
 
     /// Stable display text.
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Inference => "inference",
@@ -79,6 +82,7 @@ pub struct Mps {
 
 impl Mps {
     /// A checked service definition. No implicit public MPS pipe.
+    #[must_use]
     pub fn valid(&self) -> bool {
         let path = |p: &str| {
             p.starts_with('/')
@@ -98,6 +102,7 @@ impl Mps {
 
     /// The sample is measured at the broker, after earlier reservations.
     /// Unknown or stale data, pressure and insufficient room all refuse.
+    #[must_use]
     pub fn admits(&self, age_ms: u64, busy: u64, free_mb: u64, reserved: u64) -> bool {
         age_ms <= 1000
             && busy <= u64::from(self.max_busy)
@@ -118,6 +123,7 @@ pub enum Backend {
 
 impl Backend {
     /// Stable display text.
+    #[must_use]
     pub const fn name(&self) -> &'static str {
         match self {
             Self::Mig => "mig",
@@ -139,6 +145,7 @@ pub struct Pool {
 
 impl Pool {
     /// Rechecked at admission, shape construction and launch.
+    #[must_use]
     pub fn accepts(&self, requested: Consent) -> bool {
         requested.class == self.class
             && match &self.backend {
@@ -163,15 +170,22 @@ pub enum Rule {
 
 impl Rule {
     /// Filter which partitions a request may consider.
+    #[must_use]
     pub fn permits(&self, consent: Option<Consent>) -> bool {
         match (self, consent) {
             (Self::Packed(pool), Some(request)) => pool.accepts(request),
             (Self::Whole | Self::Legacy, None) => true,
-            _ => false,
+            (Self::Packed(_), None) | (Self::Whole | Self::Legacy, Some(_)) => false,
         }
     }
 
     /// Only a single GPU of one node can enter an automatic packing pool.
+    ///
+    /// # Errors
+    /// Returns an error if the request lacks matching consent and policy, asks
+    /// to share GPUs outside an opted-in pool, or requests more than one GPU
+    /// or node from a packed pool.
+    // GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, String> contract
     pub fn check(&self, r: &Resources) -> Result<(), String> {
         if !self.permits(r.gpu_consent()) {
             return Err(

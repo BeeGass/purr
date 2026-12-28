@@ -12,11 +12,13 @@ pub struct BitSet {
 
 impl BitSet {
     /// The empty set.
+    #[must_use]
     pub const fn new() -> Self {
         Self { words: Vec::new() }
     }
 
     /// The set `{0, 1, ..., n - 1}`.
+    #[must_use]
     pub fn first(n: usize) -> Self {
         let mut words = vec![u64::MAX; n / 64];
         if !n.is_multiple_of(64) {
@@ -42,6 +44,7 @@ impl BitSet {
     }
 
     /// True if `i` is in the set.
+    #[must_use]
     pub fn contains(&self, i: usize) -> bool {
         self.words
             .get(i / 64)
@@ -49,11 +52,13 @@ impl BitSet {
     }
 
     /// Number of members.
+    #[must_use]
     pub fn len(&self) -> usize {
         self.words.iter().map(|w| w.count_ones() as usize).sum()
     }
 
     /// True if the set has no members.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.words.iter().all(|w| *w == 0)
     }
@@ -99,12 +104,14 @@ impl BitSet {
     }
 
     /// Number of members that the two sets share.
+    #[must_use]
     pub fn common(&self, other: &Self) -> usize {
         let both = self.words.iter().zip(&other.words);
         both.map(|(a, b)| (a & b).count_ones() as usize).sum()
     }
 
     /// True if the two sets share a member.
+    #[must_use]
     pub fn intersects(&self, other: &Self) -> bool {
         self.words.iter().zip(&other.words).any(|(a, b)| a & b != 0)
     }

@@ -44,11 +44,13 @@ pub struct Backing {
 
 impl MemoryPool {
     /// Stored with a grant. The namespace cannot be requested as a licence.
+    #[must_use]
     pub fn key(&self) -> String {
         format!("{}cxl.{}.attached_mib", crate::budget::PREFIX, self.name)
     }
 
     /// Whether a selected hardware profile uses this fabric.
+    #[must_use]
     pub fn contains(&self, profile: &Profile) -> bool {
         self.profiles
             .iter()
@@ -56,6 +58,7 @@ impl MemoryPool {
     }
 
     /// Operator view, with no control paths.
+    #[must_use]
     pub fn describe(&self) -> String {
         let names = self
             .profiles
@@ -72,18 +75,21 @@ impl MemoryPool {
 }
 
 /// Pool claims retain their committed identity and width across a reload.
+#[must_use]
 pub fn pooled(key: &str) -> bool {
     key.starts_with("purr.budget.cxl.") && key.ends_with(".attached_mib")
 }
 
 /// The physical attachment is indivisible, even for a smaller job memory
 /// request. A zero or unrepresentable claim is never a free allocation.
+#[must_use]
 pub fn attachment(per_node: u32, nodes: u32, available: u32) -> Option<u32> {
     let required = per_node.checked_mul(nodes)?;
     (required > 0 && required <= available).then_some(required)
 }
 
 /// Extract the extra memory available to a node from a committed allocation.
+#[must_use]
 pub fn per_node(alloc: &crate::job::Alloc) -> Option<u32> {
     let mut claims = alloc.licenses.iter().filter(|(k, _)| pooled(k));
     let (_, amount) = claims.next()?;
@@ -93,6 +99,11 @@ pub fn per_node(alloc: &crate::job::Alloc) -> Option<u32> {
 }
 
 /// Enforce the same choice at the node, during reload and on recovery.
+///
+/// # Errors
+/// Returns an error if the allocation's pooled memory claim differs from the
+/// selected hardware profile.
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, &'static str> contract
 pub fn check_grant(
     params: &crate::cluster::NodeParams,
     partition: &str,
@@ -126,6 +137,7 @@ pub fn check_grant(
 
 /// Pool capacity may be lowered under running holders. A grant cannot be
 /// forgotten, moved to another pool or retroactively attached.
+#[must_use]
 pub fn compatible(cfg: &crate::cluster::ClusterConfig, state: &crate::state::State) -> bool {
     let params = &cfg.params.node;
     for (node, hold) in &state.backing {
@@ -173,6 +185,7 @@ pub struct Window {
 
 impl Window {
     /// Midnight can fall inside a window. Equal endpoints are invalid.
+    #[must_use]
     pub const fn contains(self, minute: u16) -> bool {
         if self.start >= 1440 || self.end >= 1440 || minute >= 1440 {
             false
@@ -184,6 +197,7 @@ impl Window {
     }
 
     /// UTC, including timestamps before the epoch.
+    #[must_use]
     pub fn active(self, now: Time) -> bool {
         self.contains(now.secs().div_euclid(60).rem_euclid(1440) as u16)
     }
@@ -236,6 +250,7 @@ pub struct Profile {
 }
 
 /// A single short name, safe to include in a driver request.
+#[must_use]
 pub fn name(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.as_bytes()[0].is_ascii_alphanumeric()
@@ -245,6 +260,11 @@ pub fn name(s: &str) -> bool {
 
 /// Select a named profile only within the winning partition. A missing
 /// explicit request is always an error, including after a policy reload.
+///
+/// # Errors
+/// Returns an error if an explicitly requested profile is not available in
+/// the given partition.
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, &'static str> contract
 pub fn select<'a>(
     profiles: &'a [Profile],
     partition: &str,
@@ -259,6 +279,7 @@ pub fn select<'a>(
 }
 
 /// Only the power-limit attributes are writable by the native adapter.
+#[must_use]
 pub fn constraint_name(label: &str, cpu: bool) -> bool {
     let number = if cpu {
         label
@@ -274,6 +295,7 @@ pub fn constraint_name(label: &str, cpu: bool) -> bool {
 
 impl Profile {
     /// Peak windows can only tighten an existing limit.
+    #[must_use]
     pub fn valid(&self) -> bool {
         let peak = self.peak.map_or(Caps::default(), |(_, caps)| caps);
         let cpu = self.caps.cpu > 0 || peak.cpu > 0;
@@ -322,6 +344,7 @@ impl Profile {
 
     /// Limits for this instant, in microwatts. Even a configured base cap
     /// must not increase a tighter original device limit.
+    #[must_use]
     pub fn limits(&self, now: Time, cpu: u64, gpu: u64) -> (u64, u64) {
         let peak = self
             .peak
@@ -335,6 +358,7 @@ impl Profile {
 }
 
 /// Per-device cap in microwatts. A nonzero peak overrides the base.
+#[must_use]
 pub fn cap(old: u64, base: u32, high: u32) -> u64 {
     let watts = if high > 0 { high } else { base };
     if watts == 0 {

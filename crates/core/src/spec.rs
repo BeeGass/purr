@@ -32,6 +32,7 @@ impl Group {
 
     /// The commit must contain every requested ID exactly once. A representable
     /// successor is required so admission cannot wrap the job counter.
+    #[must_use]
     pub fn complete(self, chosen: impl IntoIterator<Item = JobId>) -> bool {
         if !(2..=Self::MAX as u32).contains(&self.count)
             || self.first.0.checked_add(self.count).is_none()
@@ -69,6 +70,7 @@ pub enum JobKind {
 
 impl JobKind {
     /// True if the job must not outlive the client that submitted it.
+    #[must_use]
     pub const fn is_interactive(self) -> bool {
         matches!(self, Self::Run | Self::Alloc)
     }
@@ -80,6 +82,7 @@ thread_local! {
 
 /// Runs `encode` so that the parts of a job which no listing shows are written empty: resource
 /// limits, supplementary groups and the submitted line, together about half of a job.
+#[must_use]
 pub fn brief<T>(encode: impl FnOnce() -> T) -> T {
     let before = BRIEF.replace(true);
     let out = encode();
@@ -203,6 +206,7 @@ fn nested<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::
 impl Constraint {
     /// The original step protocol only has the four boolean forms.
     /// Whether this constraint uses only protocol 1 and 2 variants.
+    #[must_use]
     pub fn known_to_first_client(&self) -> bool {
         match self {
             Self::Has(_) => true,
@@ -215,6 +219,7 @@ impl Constraint {
     /// True if a node with these features may be part of an allocation that satisfies the
     /// expression. Counts and matching ORs say more about the nodes together: see
     /// [`Self::parts`].
+    #[must_use]
     pub fn matches(&self, features: &[String]) -> bool {
         match self {
             Self::Has(name) => features.iter().any(|f| f == name),
@@ -233,6 +238,7 @@ impl Constraint {
     }
 
     /// What the expression says about each node, and about the nodes together.
+    #[must_use]
     pub fn parts(&self) -> Parts<'_> {
         let mut parts = Parts::default();
         self.sort_into(&mut parts);
@@ -272,7 +278,10 @@ impl fmt::Display for Constraint {
         fn count(f: &mut fmt::Formatter<'_>, of: &Constraint, n: u32) -> fmt::Result {
             match of {
                 Constraint::All(_) | Constraint::Any(_) => write!(f, "({of})*{n}"),
-                _ => write!(f, "{of}*{n}"),
+                Constraint::Has(_)
+                | Constraint::Not(_)
+                | Constraint::Count(..)
+                | Constraint::OneOf(_) => write!(f, "{of}*{n}"),
             }
         }
         fn join(f: &mut fmt::Formatter<'_>, parts: &[Constraint], sep: char) -> fmt::Result {
@@ -398,6 +407,7 @@ pub struct NodeMinimum {
 
 impl NodeMinimum {
     /// A node must meet every requested dimension at the same time.
+    #[must_use]
     pub fn fits(self, capacity: Self) -> bool {
         self.sockets <= capacity.sockets
             && self.cores <= capacity.cores
@@ -516,11 +526,13 @@ pub struct Extras {
 
 impl Resources {
     /// A job-specific reservation, including an explicit override of zero.
+    #[must_use]
     pub fn specialization(&self) -> Option<crate::specialization::Request> {
         self.extras.as_deref()?.specialization
     }
 
     /// Task or GPU placement local to a physical package.
+    #[must_use]
     pub fn socket_placement(&self) -> Option<SocketPlacement> {
         self.extras.as_deref()?.socket
     }
@@ -544,31 +556,37 @@ impl Resources {
     }
 
     /// Per-node processor floor, independent of the task count.
+    #[must_use]
     pub fn min_cpus(&self) -> u32 {
         self.extras.as_ref().map_or(0, |e| e.min_cpus)
     }
 
     /// Hard placement bounds specified by the submitter.
+    #[must_use]
     pub fn domains(&self) -> &[crate::domains::Bound] {
         self.extras.as_ref().map_or(&[], |e| e.domains.as_slice())
     }
 
     /// A cache preference, independent of hardware constraints.
+    #[must_use]
     pub fn dataset(&self) -> Option<&str> {
         self.extras.as_ref()?.dataset.as_deref()
     }
 
     /// The hardware profile selected for an exclusive partition.
+    #[must_use]
     pub fn hardware_profile(&self) -> Option<&str> {
         self.extras.as_ref()?.hardware_profile.as_deref()
     }
 
     /// Fail the job if the partition cannot supply exactly this tenant policy.
+    #[must_use]
     pub fn required_tenant(&self) -> Option<&str> {
         self.extras.as_ref()?.require_tenant.as_deref()
     }
 
     /// No consent is inferred from a partition, account, name or GPU request.
+    #[must_use]
     pub fn gpu_consent(&self) -> Option<crate::gpu_mode::Consent> {
         self.extras.as_deref()?.gpu_sharing
     }
@@ -590,11 +608,13 @@ impl Resources {
     }
 
     /// A filter result remains mandatory for every scheduling pass.
+    #[must_use]
     pub fn policy_nodes(&self) -> Option<&[crate::plugin::Permit]> {
         self.extras.as_deref()?.policy_nodes.as_deref()
     }
 
     /// Per-node requirements, with zeroes for unrestricted dimensions.
+    #[must_use]
     pub fn node_minimum(&self) -> NodeMinimum {
         self.extras
             .as_deref()
@@ -602,6 +622,7 @@ impl Resources {
     }
 
     /// Requested capacity before site floors.
+    #[must_use]
     pub fn budget(&self) -> crate::budget::Demand {
         self.extras.as_ref().map_or_else(Default::default, |e| {
             let mut demand = e.budget;
@@ -611,11 +632,13 @@ impl Resources {
     }
 
     /// The shortest duration acceptable to the submitter, if the time is flexible.
+    #[must_use]
     pub fn time_min(&self) -> Option<Span> {
         self.extras.as_ref().and_then(|e| e.time_min)
     }
 
     /// `--cpus-per-gpu`, or zero if the task count alone decides.
+    #[must_use]
     pub fn cpus_per_gpu(&self) -> u32 {
         self.extras
             .as_ref()
@@ -624,6 +647,7 @@ impl Resources {
     }
 
     /// Total CPUs the GPUs of this request require at least.
+    #[must_use]
     pub fn gpu_cpus(&self, nodes: u64, tasks: u64) -> u64 {
         let per = u64::from(self.cpus_per_gpu());
         if per == 0 {
@@ -644,31 +668,37 @@ impl Resources {
     }
 
     /// `--licenses`.
+    #[must_use]
     pub fn licenses(&self) -> Option<&str> {
         self.extras.as_ref()?.licenses.as_deref()
     }
 
     /// `--prefer`.
+    #[must_use]
     pub fn prefer(&self) -> Option<&Constraint> {
         self.extras.as_ref()?.prefer.as_ref()
     }
 
     /// `--contiguous`.
+    #[must_use]
     pub fn contiguous(&self) -> bool {
         self.extras.as_ref().is_some_and(|e| e.contiguous)
     }
 
     /// `--spread-job`.
+    #[must_use]
     pub fn spread(&self) -> bool {
         self.extras.as_ref().is_some_and(|e| e.spread)
     }
 
     /// `--segment`.
+    #[must_use]
     pub fn segment(&self) -> Option<u32> {
         self.extras.as_ref()?.segment
     }
 
     /// `--switches`.
+    #[must_use]
     pub fn switches(&self) -> Option<(u32, Option<Span>)> {
         self.extras.as_ref()?.switches
     }
@@ -771,6 +801,7 @@ pub struct ArraySpec {
 
 impl ArraySpec {
     /// Every task index once, in increasing order. `None` if there are more than `limit`.
+    #[must_use]
     pub fn tasks(&self, limit: usize) -> Option<Vec<u32>> {
         let mut out = Vec::new();
         for r in &self.ranges {
@@ -804,6 +835,8 @@ pub struct Stdio {
 
 /// Options that shape how tasks run rather than what they are given.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+// EXHAUSTIVE-CLOSED-DOMAIN: workspace-internal config struct constructed via struct literals
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (label, unbuffered, kill_on_bad_exit, overcommit)
 pub struct TaskOptions {
     /// `--label`: prefix output lines with the task number.
     pub label: bool,
@@ -819,6 +852,7 @@ pub struct TaskOptions {
 
 /// Everything a user submitted, plus where it came from. Shared by all tasks of an array.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (hold, tied, throwaway, save_and_yield, movable)
 pub struct JobSpec {
     /// Batch, run or allocation.
     pub kind: JobKind,
@@ -979,11 +1013,13 @@ pub struct JobSpec {
 impl JobSpec {
     /// Preserve input and hardware evidence for a branch even when
     /// interval collection is disabled for the rest of the cluster.
+    #[must_use]
     pub fn audit_inputs(&self) -> bool {
         self.scope.is_some() || self.tied || self.labels.iter().any(|(k, _)| k == BUNDLE_LABEL)
     }
 
     /// Content sharing is a separate namespace from explicit idempotency keys.
+    #[must_use]
     pub fn content_key(&self) -> Option<&str> {
         if self.key.is_some() || !self.tied {
             return None;

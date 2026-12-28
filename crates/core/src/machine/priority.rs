@@ -46,9 +46,10 @@ fn asked(res: &Resources, name: &str) -> u64 {
         "mem" => match res.mem {
             Some(MemReq::PerNode(m)) => m.saturating_mul(nodes),
             Some(MemReq::PerCpu(m)) => m.saturating_mul(cpus),
-            _ => 0,
+            Some(MemReq::PerGpu(_) | MemReq::WholeNode) | None => 0,
         },
         _ => {
+            // exhaustive-ok: primitive &str match for gres/ prefixes
             let kinds = res.gres.iter().filter(|g| {
                 let kind = name.strip_prefix("gres/");
                 let model = g.model.as_deref().map(|m| format!("{}:{m}", g.kind));
@@ -130,6 +131,7 @@ impl Core {
     /// The waiting jobs with what their priorities are made of, for `sprio`: one row for each
     /// partition a job asks for. A job has one priority, in which its best partition counts,
     /// so the rows of one job say the same.
+    #[must_use]
     pub fn priorities(&self, sees: impl Fn(&Job) -> bool) -> PrioritiesView {
         // A held job has no priority to take apart.
         let waiting =

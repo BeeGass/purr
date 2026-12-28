@@ -6,6 +6,7 @@ use crate::ids::Run;
 pub const MAX: usize = 16;
 
 /// The root has no parent. A cached worker can itself serve as a relay.
+#[must_use]
 pub fn parent(width: usize, rank: usize) -> Option<usize> {
     if !(1..=MAX).contains(&width) {
         return None;
@@ -21,6 +22,7 @@ pub fn targets(width: usize, rank: usize, hits: &[bool]) -> impl Iterator<Item =
 }
 
 /// A partial scan or a single missing digest prevents the launch.
+#[must_use]
 pub fn verified(count: usize, reports: &[bool]) -> bool {
     count > 0 && count == reports.len() && reports.iter().all(|v| *v)
 }
@@ -28,6 +30,7 @@ pub fn verified(count: usize, reports: &[bool]) -> bool {
 /// Check one cancellation against the connection's still-armed run and
 /// the sender's role. Only the controller opens rank zero. A non-root
 /// receives data from the cluster tunnel. Consumption is a separate step.
+#[must_use]
 pub fn admit_cancel(
     armed: Option<(Run, usize)>,
     offered: Run,

@@ -30,6 +30,7 @@ pub struct Fence {
 impl Fence {
     /// A mismatched, late or failed reset cannot return a process to service.
     /// Trust in the backend's actual scrub is a separate deployment obligation.
+    #[must_use]
     pub fn permits(&self, reply: &Self, clean: bool) -> bool {
         clean && self == reply
     }

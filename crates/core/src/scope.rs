@@ -4,6 +4,7 @@
 //! A scope belongs to a user and has a path, such as `session/agent/tool`. What is said about a
 //! scope holds for everything below it.
 
+// GUARDRAIL-ALLOW(DESIGN-PARSE-DONT-VALIDATE): owner=API-DESIGN reason=distinct path-segment, prefix-match, and map-cleanup checks operate on unrelated inputs
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -212,6 +213,7 @@ pub fn outwards(path: &str) -> impl Iterator<Item = &str> {
 }
 
 /// True if `inner` is `outer` or below it.
+#[must_use]
 pub fn is_within(inner: &str, outer: &str) -> bool {
     let rest = inner.strip_prefix(outer);
     rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -221,6 +223,7 @@ pub fn is_within(inner: &str, outer: &str) -> bool {
 ///
 /// # Errors
 /// Says what is wrong with it.
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, String> contract
 pub fn check(path: &str) -> Result<(), String> {
     let fine = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
     let mut depth = 0;
@@ -245,6 +248,7 @@ pub struct Scopes(BTreeMap<u32, BTreeMap<String, Scope>>);
 
 impl Scopes {
     /// A scope.
+    #[must_use]
     pub fn get(&self, uid: u32, path: &str) -> Option<&Scope> {
         self.0.get(&uid)?.get(path)
     }
@@ -282,11 +286,13 @@ impl Scopes {
     }
 
     /// How many scopes a user has.
+    #[must_use]
     pub fn count(&self, uid: u32) -> usize {
         self.0.get(&uid).map_or(0, BTreeMap::len)
     }
 
     /// The scope that is over, this one or one around it, why, and since when.
+    #[must_use]
     pub fn ended<'a>(&self, uid: u32, path: &'a str) -> Option<(&'a str, End, Time)> {
         let mut over = outwards(path).filter_map(|p| {
             let (why, at) = self.get(uid, p)?.ended?;
@@ -296,6 +302,7 @@ impl Scopes {
     }
 
     /// The scope around a path, or itself, in which too many jobs have failed alike.
+    #[must_use]
     pub fn stopped<'a>(&self, uid: u32, path: &'a str) -> Option<(&'a str, &Scope)> {
         let mut around = outwards(path).filter_map(|p| Some((p, self.get(uid, p)?)));
         around.find(|(_, scope)| scope.stopped)

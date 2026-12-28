@@ -15,6 +15,7 @@ pub struct Bundle {
 }
 
 /// Syntax only. A lookup or canonicalization here would use the wrong credentials.
+#[must_use]
 pub fn absolute(path: &str) -> bool {
     path.len() <= 4096
         && path.starts_with('/')
@@ -24,6 +25,10 @@ pub fn absolute(path: &str) -> bool {
 
 impl Bundle {
     /// A container ID cannot select a running container or supply a path.
+    ///
+    /// # Errors
+    /// Returns an error if `id` is set without `path`, or if the bundle path or container ID is invalid.
+    // GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, &'static str> contract
     pub fn parse(path: Option<&str>, id: Option<&str>) -> Result<Option<Self>, &'static str> {
         let Some(path) = path else {
             return if id.is_some() {
@@ -41,6 +46,10 @@ impl Bundle {
     }
 
     /// Recheck input supplied over the wire.
+    ///
+    /// # Errors
+    /// Returns an error if the bundle path is not normalized absolute syntax or the container ID has invalid length or characters.
+    // GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, &'static str> contract
     pub fn validate(&self) -> Result<(), &'static str> {
         if !absolute(&self.path) {
             return Err(
@@ -63,6 +72,10 @@ impl Bundle {
 
     /// A rootless CPU workload has a narrower execution contract than a
     /// general job. Both the controller and the launching node check it.
+    ///
+    /// # Errors
+    /// Returns an error if the bundle is invalid, OCI execution is disabled, credentials are privileged, constraints are missing, or incompatible job/node features are requested.
+    // GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, &'static str> contract
     pub fn admit(&self, spec: &JobSpec, node: &NodeParams) -> Result<(), &'static str> {
         self.validate()?;
         if node

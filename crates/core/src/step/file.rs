@@ -8,6 +8,7 @@ use crate::ids::JobId;
 /// [`ToStep::Stdin`](super::ToStep::Stdin) and then `StdinEnd`. The answer is
 /// [`FromStep::Ended`](super::FromStep::Ended), or why not.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (force, make_dir, remove)
 pub struct FileSpec {
     /// The job.
     pub job: JobId,

@@ -98,6 +98,7 @@ impl Accounts {
     }
 
     /// Why a partition does not take a job of this account and QOS, if it does not.
+    #[must_use]
     pub fn partition_refuses(
         &self,
         part: &PartitionConfig,
