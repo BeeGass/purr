@@ -125,11 +125,39 @@ chmod 644 "$bundle/config.json"
 if as alice srun "${args[@]}" /bin/busybox sh -c 'exit 17'; then exit 1; else [[ $? == 17 ]]; fi
 job=$(as alice sbatch --parsable "${args[@]}" -o slow --wrap='/bin/check ready && /bin/busybox sleep 40')
 until_true 'OCI batch running' grep -F ready /home/alice/slow
-deny 'no exact rank entry' as alice sdebug "$job" --rank 0 --step batch --exact -- /usr/bin/touch /home/alice/host-exec
+as alice sdebug "$job" --rank 0 --step batch --exact -- /bin/busybox sh -c '
+    set -eu
+    bb=/bin/busybox
+    test -f /image-marker
+    test ! -e /etc/slurm/slurm.conf
+    test ! -e /home/alice
+    test "$($bb id -u)" = 0
+    $bb grep -Eq "^ *0 +1001 +1$" /proc/self/uid_map
+    $bb grep -Eq "^ *0 +1001 +1$" /proc/self/gid_map
+    $bb grep -Eq "^CapEff:[[:space:]]*0+$" /proc/self/status
+    $bb grep -Eq "^NoNewPrivs:[[:space:]]*1$" /proc/self/status
+    $bb grep -Eq "/job_'"$job"'([.0-9]*)/step_" /proc/self/cgroup
+    test "$$" -gt 1
+    test -d "/proc/$$"
+    $bb grep -qa purr-batch /proc/1/cmdline
+'
+if as alice sdebug "$job" --rank 0 --step batch --exact -- /bin/busybox sh -c 'exit 23'; then exit 1; else [[ $? == 23 ]]; fi
+deny 'missing host command in exact OCI debug' as alice sdebug "$job" --rank 0 --step batch --exact -- /usr/bin/touch /home/alice/host-exec
+deny 'host root exact OCI debug' sdebug "$job" --rank 0 --step batch --exact -- /bin/busybox true
+deny 'no non-exact OCI sdebug' as alice sdebug "$job" --rank 0 --step batch -- /usr/bin/touch /home/alice/host-exec
 deny 'no rank shell' as alice purr shell --rank 0 --step batch "$job" -- /usr/bin/touch /home/alice/host-exec
+as alice sdebug "$job" --rank 0 --step batch --exact -- /bin/busybox sh -c 'echo debug-ready; /bin/busybox sleep 40' >/tmp/oci-debug.out 2>&1 &
+dbg=$!
+until_true 'exact OCI debug running' grep -F debug-ready /tmp/oci-debug.out
 as alice scancel "$job"
 until_true 'cancelled OCI job' over "$job"
 [[ $(state "$job") == CANCELLED ]]
+until_true 'exact OCI debug ended' sh -c "! kill -0 $dbg 2>/dev/null"
+if wait "$dbg"; then
+    echo 'unexpected success from cancelled exact OCI debug'
+    exit 1
+fi
+[[ ! -e /home/alice/host-exec ]]
 until_true 'step group removed' test ! -e "/sys/fs/cgroup/purr/job_$job"
 until_true 'spool removed' test ! -e "/var/spool/slurmd/job$job.0"
 chmod 777 /usr/local/bin/runc

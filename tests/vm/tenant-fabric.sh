@@ -65,6 +65,7 @@ lease_slot() {
     local gw=$1 id=$2 uid=$3
     mkdir -p "/run/$gw/lease-$id"
     printf %s "$id" >"/run/$gw/uid-$uid"
+    chmod 600 "/run/$gw/uid-$uid"
     touch "/run/$gw/lease-$id"/{key.pem,svid.pem}
 }
 access() {
@@ -145,7 +146,8 @@ access two 220000 8443
 lease_slot alpha "$new" 210000
 short=$(($(date +%s) + 9))
 callback alpha activate "$new" "$short" /run/netns/again 210000
-callback alpha revoke "$a" "$cutoff" - 210000
+stale_out=$(callback alpha revoke "$a" "$cutoff" - 210000)
+echo "$stale_out" | grep -q 'stale-ignored'
 access again 210000 8443
 open_session again
 sleep 5
@@ -153,11 +155,40 @@ blocked_session again
 if access again 210000 8443; then exit 1; fi
 access two 220000 8443
 callback alpha revoke "$new" "$short" - 210000
+already_out=$(callback alpha revoke "$new" "$short" - 210000)
+echo "$already_out" | grep -q 'already-revoked'
+# Simulate a crash between veth creation (token-bound pt-<hash> temp peer) and alias set.
+crash_id=dddddddddddddddddddddddddddddddd
+gw_ino=$(stat -Lc%i /run/netns/alpha)
+temp_hash=$(printf '%s:%s:%s:%s' "$crash_id" 210000 alpha "$gw_ino" | sha256sum | cut -c1-12)
+temp_if="pt-$temp_hash"
+ip netns add crashed
+ip -n crashed link add veth-crashed type veth peer name "$temp_if" netns alpha
+printf 'active %s alpha %s 10.179.0.1 10.179.0.2' "$crash_id" "$gw_ino" >/run/alpha/fabric-210000
+chmod 600 /run/alpha/fabric-210000
+callback alpha revoke "$crash_id" "$cutoff" - 210000
+if ip -n alpha link show "$temp_if" >/dev/null 2>&1; then exit 1; fi
+grep -qx "revoked $crash_id" /run/alpha/fabric-210000
+# An unaliased pu<uid> must never be deleted on revoke.
+mismatch_id=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+ip -n crashed link add veth-foreign type veth peer name pu210000 netns alpha
+printf 'active %s alpha %s 10.179.0.1 10.179.0.2' "$mismatch_id" "$gw_ino" >/run/alpha/fabric-210000
+chmod 600 /run/alpha/fabric-210000
+if callback alpha revoke "$mismatch_id" "$cutoff" - 210000; then exit 1; fi
+ip -n alpha link show pu210000 >/dev/null
+ip -n alpha link del pu210000
+ip netns del crashed
+# A changed gateway netns inode must fail closed on revoke.
+printf 'active %s alpha %s 10.179.0.1 10.179.0.2' "$mismatch_id" "$((gw_ino + 1))" >/run/alpha/fabric-210000
+chmod 600 /run/alpha/fabric-210000
+if callback alpha revoke "$mismatch_id" "$cutoff" - 210000; then exit 1; fi
+printf 'revoked %s' "$crash_id" >/run/alpha/fabric-210000
+chmod 600 /run/alpha/fabric-210000
 callback beta revoke "$b" "$cutoff" - 220000
 kill "$survivor" || true
 : >/run/alpha/uid-210000
 : >/run/beta/uid-220000
-echo 'separate gateway namespaces, port restriction, stale denial, live withdrawal and kernel expiry passed'
+echo 'separate gateway namespaces, port restriction, stale denial, crash recovery, inode check, live withdrawal and kernel expiry passed'
 
 cat >/etc/slurm/slurm.conf <<EOF
 ClusterName=sandbox
