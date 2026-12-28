@@ -1,0 +1,9 @@
+# Cgroup-safe thread budgets and timeouts for cargo-nextest.
+[profile.default]
+test-threads = 4
+fail-fast = false
+slow-timeout = { period = "30s", terminate-after = 3 }
+
+[[profile.default.overrides]]
+filter = "test(/ffi|pool|multiprocess|storm|race_dispatch/)"
+threads-required = 4

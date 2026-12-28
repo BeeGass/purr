@@ -21,12 +21,15 @@ purr-node = { path = "crates/node" }
 purr-ctld = { path = "crates/ctld" }
 purr-cli = { path = "crates/cli" }
 purr-sim = { path = "crates/sim" }
+purr-plugin = { path = "crates/plugin" }
 
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 postcard = { version = "1.1.3", default-features = false, features = ["use-std"] }
 rustix = { version = "1.1.7", features = ["event", "fs", "mm", "net", "param", "pipe", "process", "pty", "rand", "stdio", "system", "termios", "thread", "time"] }
 libc = "0.2"
 crc32c = "0.6"
+sha2 = { version = "0.11", default-features = false }
+regex-lite = "0.1.9"
 snow = { version = "0.10", default-features = false, features = ["default-resolver", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom", "std"] }
 
 proptest = "1.11"
@@ -37,6 +40,25 @@ unsafe_code = "forbid"
 unsafe_op_in_unsafe_fn = "deny"
 missing_docs = "warn"
 unreachable_pub = "warn"
+unused_must_use = "deny"
+non_ascii_idents = "forbid"
+improper_ctypes = "deny"
+improper_ctypes_definitions = "deny"
+unsafe_attr_outside_unsafe = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(kani)',
+    'cfg(miri)',
+    'cfg(loom)',
+    'cfg(fuzzing)',
+    'cfg(verus_keep_ghost)',
+    'cfg(creusot)',
+    'cfg(flux)',
+    'cfg(no_panic)',
+] }
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -2 }
@@ -47,6 +69,9 @@ panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 dbg_macro = "warn"
+mem_forget = "deny"
+rc_mutex = "deny"
+await_holding_lock = "deny"
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
@@ -62,6 +87,13 @@ cast_possible_wrap = "allow"
 cast_precision_loss = "allow"
 cast_lossless = "allow"
 
+[profile.dev]
+debug = "line-tables-only"
+overflow-checks = true
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
@@ -76,3 +108,8 @@ debug = "line-tables-only"
 # Tests exercise the scheduler heavily; keep them quick without losing checks.
 [profile.test]
 opt-level = 1
+debug = "line-tables-only"
+overflow-checks = true
+
+[profile.test.package."*"]
+debug = false
