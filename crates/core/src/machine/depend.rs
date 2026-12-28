@@ -6,8 +6,9 @@ use super::{Core, Timer};
 use crate::ids::JobId;
 use crate::job::{Hold, Job, JobState, Reason};
 use crate::msg::{ApiError, ErrorCode};
+use crate::outcome::{self, Condition};
 use crate::spec::{DepJob, DepTerm, Dependency, JobKind};
-use crate::time::Time;
+use crate::time::{Span, Time};
 
 /// Whether something stands in the way of a job besides resources.
 enum Ready {
@@ -23,7 +24,8 @@ const fn target(term: &DepTerm) -> Option<DepJob> {
         | DepTerm::AfterAny(t)
         | DepTerm::AfterOk(t)
         | DepTerm::AfterNotOk(t)
-        | DepTerm::AfterCorr(t) => Some(*t),
+        | DepTerm::AfterCorr(t)
+        | DepTerm::AfterIf(t, _) => Some(*t),
         DepTerm::Singleton => None,
     }
 }
@@ -55,6 +57,15 @@ impl Core {
             }
             if Some(t.job) == own {
                 let why = format!("job {job} is part of array {t} and cannot wait for it");
+                return Err(ApiError::new(ErrorCode::Dependency, why));
+            }
+            // An outcome is known only as long as its job is in memory.
+            if matches!(term, DepTerm::AfterIf(..))
+                && self
+                    .members(t)
+                    .any(|id| self.st.jobs.get(JobId(id)).is_none())
+            {
+                let why = format!("job {t} has left memory, and with it its outcome");
                 return Err(ApiError::new(ErrorCode::Dependency, why));
             }
             // Without knowing the result these could never be decided.
@@ -177,6 +188,7 @@ impl Core {
                 }
             }
             DepTerm::AfterOk(t) => all(*t, Progress::Succeeded, Progress::Failed),
+            DepTerm::AfterIf(t, conditions) => self.check_outcome(job, *t, conditions),
             DepTerm::AfterNotOk(t) => all(*t, Progress::Failed, Progress::Succeeded),
             DepTerm::AfterCorr(t) => {
                 let twin = match job.array {
@@ -191,9 +203,75 @@ impl Core {
         }
     }
 
+    /// `afterif`: all of them succeeded, and what each found meets every condition.
+    fn check_outcome(&self, job: &Job, t: DepJob, conditions: &[Condition]) -> Ready {
+        let mut open = false;
+        for id in self.members(t) {
+            match self.progress(JobId(id)) {
+                Progress::Open => open = true,
+                Progress::Failed => return Ready::Never,
+                Progress::Succeeded | Progress::Unknown => {
+                    let found = self.st.jobs.get(JobId(id));
+                    let met = found.map_or(
+                        // Forgotten since. A job that has run before had it met then.
+                        job.attempt > 0,
+                        |f| {
+                            conditions.iter().all(|c| {
+                                if let Some(suffix) = c.key.strip_prefix(crate::artifact::PREFIX) {
+                                    let Some((name, _)) = suffix.split_once('.') else {
+                                        return false;
+                                    };
+                                    if !f.work.as_ref().is_some_and(|w| {
+                                        w.artifacts
+                                            .iter()
+                                            .any(|a| a.run == f.run() && a.name == name)
+                                    }) {
+                                        return false;
+                                    }
+                                }
+                                c.holds(&f.spec.labels)
+                            })
+                        },
+                    );
+                    if !met {
+                        return Ready::Never;
+                    }
+                }
+            }
+        }
+        if open {
+            Ready::Wait(Reason::Dependency)
+        } else {
+            Ready::Now
+        }
+    }
+
+    /// True if a pending job waits for what this one found, so it has to be kept.
+    pub(super) fn is_asked_for(&self, job: &Job) -> bool {
+        if outcome::of(&job.spec.labels).next().is_none() {
+            return false;
+        }
+        let base = job.array.map(|a| a.base);
+        let meant = |t: &DepJob| t.job == job.id || Some(t.job) == base;
+        let asks = |j: &Job| {
+            j.state == JobState::Pending
+                && j.spec
+                    .dependency
+                    .iter()
+                    .flat_map(|d| &d.terms)
+                    .any(|term| matches!(term, DepTerm::AfterIf(t, _) if meant(t)))
+        };
+        [Some(job.id), base].into_iter().flatten().any(|id| {
+            let waiting = self.dependents.get(&id).into_iter().flatten();
+            waiting
+                .filter_map(|&w| self.st.jobs.get(w))
+                .any(|j| asks(j))
+        })
+    }
+
     fn readiness(&self, job: &Job) -> Ready {
         match job.hold {
-            Some(Hold::User) => return Ready::Wait(Reason::JobHeldUser),
+            Some(Hold::User | Hold::SpecialExit) => return Ready::Wait(Reason::JobHeldUser),
             Some(Hold::Admin) => {
                 let too_often = job.launch_failures > self.cfg.params.max_requeue;
                 return Ready::Wait(if too_often {
@@ -229,6 +307,23 @@ impl Core {
         if !self.has_reservation(job.spec.res.reservation.as_deref()) {
             return Ready::Wait(Reason::ReservationDeleted);
         }
+        // A protected pending job survives a reload. Do not grant it CPUs
+        // while its bound policy is missing, renamed or no longer suitable.
+        if let Some(tag) = job.spec.tenant.as_deref()
+            && !self.partition_of(job).is_some_and(|part| {
+                crate::tenant::selected(&self.cfg.params.node.tenants, &part.name, Some(tag))
+                    .is_ok_and(|policy| {
+                        policy.is_some_and(|p| {
+                            part.exclusive
+                                && !part.sharing.lend
+                                && !part.sharing.spare
+                                && job.limit <= Span::from_secs(i64::from(p.seconds))
+                        })
+                    })
+            })
+        {
+            return Ready::Wait(Reason::PartitionDown);
+        }
         let (uid, scope) = (job.spec.cred.uid, job.spec.scope.as_deref());
         if scope.is_some_and(|path| self.st.scopes.stopped(uid, path).is_some()) {
             return Ready::Wait(Reason::ScopeStopped);
@@ -237,6 +332,11 @@ impl Core {
             return Ready::Wait(Reason::BeginTime);
         }
         Ready::Now
+    }
+
+    /// True if the dependencies of a job can never be met.
+    pub(super) fn is_hopeless(&self, job: &Job) -> bool {
+        matches!(self.readiness(job), Ready::Never)
     }
 
     /// Puts a pending job into the scheduler's queue if nothing but resources stands in its
@@ -249,8 +349,30 @@ impl Core {
             return;
         }
         let was_queued = self.sched.dequeue(id);
+        // Even a held job, a stopped scope or an unresolved dependency
+        // must wake up when the last possible start has passed.
+        let latest = self.arm_deadline(&job);
+        if latest < self.now {
+            return;
+        }
+        if self.parked(&job) {
+            self.set_reason(id, Reason::JobArrayTaskLimit);
+            return;
+        }
         match self.readiness(&job) {
             Ready::Now => {
+                // A partition may become spare on reload. Never let a
+                // component enter the independent guest queue.
+                let group = job.spec.group.filter(|_| job.attempt == 0);
+                if group.is_some()
+                    && (job.parts.len() != 1
+                        || self
+                            .part_config(job.parts[0])
+                            .is_none_or(|p| p.sharing.spare))
+                {
+                    self.set_reason(id, Reason::PartitionDown);
+                    return;
+                }
                 // It could not have started until now if something else was in its way.
                 let waited = matches!(
                     job.reason,
@@ -260,30 +382,59 @@ impl Core {
                         | Reason::ScopeStopped
                         | Reason::ReservationDeleted
                 );
-                if waited
-                    && !was_queued
-                    && let Some(j) = self.st.jobs.get_mut(id)
-                {
-                    j.eligible = self.now;
+                let eligible = crate::accrual::eligible_since(job.submit, job.eligible, self.now);
+                if waited && !was_queued && job.eligible != eligible {
+                    self.emit(crate::event::Event::Eligible {
+                        run: job.run(),
+                        at: eligible,
+                    });
                 }
                 if !job.reason.is_for_nodes() {
                     self.set_reason(id, Reason::None);
                 }
+                let since = self.st.jobs.get(id).map_or(self.now, |j| j.eligible);
+                // Time alone lifts the limit of switches, so there is a pass when it does.
+                if let Some((_, wait)) = job.spec.res.switches() {
+                    let longest = self.cfg.params.max_switch_wait;
+                    let until = since + wait.map_or(longest, |wait| wait.min(longest));
+                    if until > self.now {
+                        self.timer(until, Timer::Switches);
+                    }
+                }
                 let throttle = self.throttle(&job);
                 let profiles = self.profiles(&job.spec, &job.parts);
+                let moving = self.moving_request(&job);
                 let (st, ids) = (&self.st, &self.node_ids);
-                self.sched.enqueue_as(
+                let accepted = self.sched.enqueue_until(
                     id,
                     job.priority,
                     &job.parts,
                     &profiles,
-                    &job.spec.res,
+                    moving.as_ref().unwrap_or(&job.spec.res),
                     job.limit,
                     job.spec.kind == JobKind::Run,
                     throttle,
+                    since,
+                    latest,
+                    self.cfg
+                        .params
+                        .node
+                        .gpu_pairing
+                        .then(|| st.gpu_profiles.prediction(&job.spec, self.now))
+                        .flatten(),
                     &|n| st.gres(n),
                     &|n| ids.get(n).copied(),
                 );
+                if !accepted
+                    && (job.spec.res.socket_placement().is_some()
+                        || job.spec.res.specialization().is_some())
+                {
+                    // The registered layout may have changed while this job waited.
+                    self.set_reason(id, Reason::ReqNodeNotAvail);
+                }
+                if let Some(group) = group {
+                    self.sched.join_group(id, group);
+                }
             }
             Ready::Wait(reason) => {
                 self.set_reason(id, reason);
@@ -297,6 +448,7 @@ impl Core {
                 }
             }
             Ready::Never => {
+                self.trigger_mail(&job, crate::mail::Kind::InvalidDepend);
                 let kill = job.spec.kill_on_invalid_dep;
                 if kill.unwrap_or(self.cfg.params.kill_invalid_dep) {
                     self.finish_pending(&job, None, Reason::DependencyNeverSatisfied);

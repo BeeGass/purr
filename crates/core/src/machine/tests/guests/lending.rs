@@ -53,6 +53,215 @@ impl World {
 }
 
 #[test]
+fn a_nodes_emergency_reclaim_opens_only_the_current_guests_checkpoint_window() {
+    use crate::work::Update;
+    let mut w = inns(2);
+    let id = w.submit(JobSpec {
+        save_and_yield: true,
+        requeue: Some(true),
+        ..job("spare", 2, 68)
+    });
+    let run = w.job(id).run();
+    let node = w.job(id).alloc.as_ref().unwrap().nodes[0].node.0;
+    let reclaim = |w: &mut World, n| {
+        w.input(Input::Node {
+            conn: ConnId(100 + u64::from(n)),
+            node: NodeIdx(n),
+            msg: NodeMsg::Reclaim(run),
+        });
+    };
+    let save = || Request::Work {
+        run,
+        update: Update::Checkpoint("confirmed".into()),
+    };
+    reclaim(&mut w, 1 - node);
+    assert_eq!(failed(&w.ask(USER, save())), Some(ErrorCode::JobState));
+    reclaim(&mut w, node);
+    assert_eq!(w.ends(), [(id, EndCause::Yield)]);
+    reclaim(&mut w, node);
+    assert_eq!(w.ends(), []);
+    assert_eq!(w.ask(USER, save()), OK);
+    w.restart();
+    w.report(node, id, NodeEnd::Yielded, 0, 0);
+    assert_eq!(w.job(id).attempt, 1);
+    reclaim(&mut w, node);
+    assert!(w.job(id).ending.is_none());
+    assert_eq!(failed(&w.ask(USER, save())), Some(ErrorCode::JobState));
+    assert_eq!(
+        w.job(id)
+            .work
+            .as_ref()
+            .unwrap()
+            .checkpoint
+            .as_ref()
+            .unwrap()
+            .id,
+        "confirmed"
+    );
+}
+
+#[test]
+fn reported_freezes_and_operator_suspension_pause_one_clock_through_recovery() {
+    let mut w = inn();
+    let id = w.submit(JobSpec {
+        save_and_yield: true,
+        stall_after: Some(Span::from_secs(10)),
+        ..job("spare", 2, 96)
+    });
+    let run = w.job(id).run();
+    let report = |w: &mut World, frozen| {
+        let use_now = GpuUse {
+            run,
+            memory: vec![],
+            busy: 0,
+            idle: Span(0),
+            frozen,
+        };
+        let report = GpuReport {
+            devices: vec![None],
+            runs: vec![use_now],
+        };
+        w.input(Input::Node {
+            conn: ConnId(100),
+            node: NodeIdx(0),
+            msg: NodeMsg::Gpus(Box::new(report)),
+        });
+    };
+    w.wait(3);
+    report(&mut w, true);
+    w.wait(12);
+    w.restart();
+    w.wait(6);
+    assert_eq!(w.state(id).0, JobState::Running);
+    assert_eq!(
+        w.ask(
+            ROOT,
+            Request::Suspend {
+                jobs: sel(id),
+                on: true
+            }
+        ),
+        OK
+    );
+    w.wait(12);
+    report(&mut w, false);
+    w.wait(12);
+    assert_eq!(
+        w.ask(
+            ROOT,
+            Request::Suspend {
+                jobs: sel(id),
+                on: false
+            }
+        ),
+        OK
+    );
+    // Even a rejected second resume must leave the stall timer armed.
+    assert_eq!(
+        failed(&w.ask(
+            ROOT,
+            Request::Suspend {
+                jobs: sel(id),
+                on: false
+            }
+        )),
+        Some(ErrorCode::JobState)
+    );
+    w.wait(6);
+    assert_eq!(w.state(id).0, JobState::Running);
+    w.wait(1);
+    assert_eq!(w.state(id).0, JobState::Preempted);
+}
+
+#[test]
+fn a_partition_that_requires_exclusive_nodes_never_lends() {
+    let mut cfg = inn().core.config().clone();
+    cfg.partitions[1].exclusive = true;
+    let mut w = World::with(cfg);
+    let owner = w.submit(job("lending", 2, 96));
+    let guest = w.submit(job("spare", 2, 8));
+    w.wait(LONG_ENOUGH);
+    w.measured(0, true, &[(owner, 1, 1)]);
+    assert_eq!(w.state(guest).0, JobState::Pending);
+    w.restart();
+    w.measured(0, true, &[(owner, 1, 1)]);
+    assert_eq!(w.state(guest).0, JobState::Pending);
+    w.done(owner);
+    assert_eq!(w.state(guest).0, JobState::Running);
+}
+
+#[test]
+fn stale_or_duplicate_samples_cannot_inflate_a_loan() {
+    for duplicate in [false, true] {
+        let mut w = inn();
+        let departed = w.submit(job("lending", 2, 96));
+        w.done(departed);
+        let owner = w.submit(job("lending", 2, 96));
+        w.wait(LONG_ENOUGH);
+        let guest = w.submit(job("spare", 2, 70));
+        // 36 GiB used, including 18 GiB not attributable to a current owner.
+        // Mistaking the second entry for another owner makes 74 GiB appear free.
+        let second = if duplicate { owner } else { departed };
+        w.measured(0, true, &[(owner, 18, 18), (second, 18, 18)]);
+        assert_eq!(w.state(guest).0, JobState::Pending);
+        w.measured(0, true, &[(owner, 18, 18)]);
+        assert_eq!(w.state(guest).0, JobState::Running);
+    }
+}
+
+#[test]
+fn a_reconnected_node_has_to_measure_again() {
+    let mut w = inn();
+    let id = w.submit(job("lending", 2, 96));
+    w.wait(LONG_ENOUGH);
+    w.measured(0, true, &[(id, 8, 8)]);
+    let run = w.job(id).run();
+    w.lose(0);
+    w.hello(0, &[run], Vec::new());
+    let guest = w.submit(job("spare", 2, 70));
+    assert_eq!(w.state(guest).0, JobState::Pending);
+    w.measured(0, true, &[(id, 8, 8)]);
+    assert_eq!(w.state(guest).0, JobState::Running);
+}
+
+#[test]
+fn a_fractional_shard_cannot_spend_the_margin() {
+    let mut w = inn();
+    let owner = w.submit(job("lending", 2, 96));
+    w.wait(LONG_ENOUGH);
+    let too_much = w.submit(job("spare", 2, 48));
+    let fits = w.submit(job("spare", 2, 47));
+    // 10,000 MiB split 96 ways, less a 4096 MiB margin and a 912 MiB owner.
+    // The old calculation gave 4992 / 104 = 48, which entitles a guest to 5000 MiB.
+    let report = GpuReport {
+        runs: vec![GpuUse {
+            run: w.job(owner).run(),
+            memory: vec![GpuMem {
+                device: 0,
+                used_mb: 912,
+                peak_mb: 912,
+            }],
+            busy: 0,
+            idle: Span(0),
+            frozen: false,
+        }],
+        devices: vec![Some(GpuState {
+            mem_mb: 10_000,
+            used_mb: 912,
+            quiet: true,
+            ..GpuState::default()
+        })],
+    };
+    w.input(Input::Node {
+        conn: ConnId(100),
+        node: NodeIdx(0),
+        msg: NodeMsg::Gpus(Box::new(report)),
+    });
+    assert_eq!(w.state(too_much).0, JobState::Pending);
+    assert_eq!(w.state(fits).0, JobState::Running);
+}
+
+#[test]
 fn gpu_memory_is_lent_only_with_consent_and_never_twice() {
     // A job holds 90 units and has used up to 20 GB. A display uses 1 GB, and 4 GB are to stay
     // free, which leaves 71.
@@ -240,6 +449,129 @@ fn a_new_owner_that_lends_need_not_wait_for_guests_if_there_is_room_for_all() {
             assert_eq!(w.state(third).0, JobState::Pending);
         }
     }
+}
+
+#[test]
+fn an_idle_cooperative_job_saves_then_releases_its_gpu_until_explicit_resume() {
+    let mut cfg = inn().core.config().clone();
+    cfg.partitions[0].sharing.idle_end = Some(Span::from_mins(60));
+    let mut w = World::with(cfg);
+    let id = w.submit(JobSpec {
+        save_and_yield: true,
+        ..job("main", 2, 96)
+    });
+    let run = w.job(id).run();
+    let next = w.submit(job("main", 2, 96));
+    let report = GpuReport {
+        devices: vec![None],
+        runs: vec![GpuUse {
+            run,
+            memory: vec![],
+            busy: 0,
+            idle: Span::from_mins(61),
+            frozen: false,
+        }],
+    };
+    w.input(Input::Node {
+        conn: ConnId(100),
+        node: NodeIdx(0),
+        msg: NodeMsg::Gpus(Box::new(report)),
+    });
+    assert_eq!(w.ends(), [(id, EndCause::Yield)]);
+    assert_eq!(w.state(next).0, JobState::Pending);
+    assert_eq!(
+        w.ask(
+            USER,
+            Request::Work {
+                run,
+                update: crate::work::Update::Checkpoint("idle-34".into()),
+            }
+        ),
+        OK
+    );
+    w.restart();
+    w.report(0, id, NodeEnd::Yielded, 0, 0);
+    assert_eq!(w.state(next).0, JobState::Running);
+    w.done(next);
+    assert_eq!(w.state(id), (JobState::Pending, Reason::JobHeldUser));
+    assert_eq!(w.ask(USER, Request::Release(sel(id))), OK);
+    assert!(
+        w.said()
+            .iter()
+            .any(|e| matches!(e, Effect::Launch { info,.. }
+        if info.run.job == id && info.resume_from.as_deref() == Some("idle-34")))
+    );
+}
+
+#[test]
+fn an_idle_warning_requires_fresh_unambiguous_reports_and_clears_on_activity() {
+    use crate::work::Notice;
+    let mut cfg = inns(2).core.config().clone();
+    cfg.partitions[0].sharing.idle_warn = Some(Span::from_secs(10));
+    cfg.partitions[0].sharing.idle_end = Some(Span::from_secs(30));
+    let mut w = World::with(cfg);
+    let mut spec = job("main", 1, 50);
+    spec.res.min_nodes = 2;
+    spec.res.max_nodes = Some(2);
+    spec.res.ntasks = Some(2);
+    let id = w.submit(spec);
+    let run = w.job(id).run();
+    let read = |w: &mut World, node: u32, secs, busy, copies| {
+        let item = GpuUse {
+            run,
+            memory: Vec::new(),
+            idle: Span::from_secs(secs),
+            busy,
+            frozen: false,
+        };
+        let report = GpuReport {
+            devices: vec![None],
+            runs: vec![item; copies],
+        };
+        w.input(Input::Node {
+            conn: ConnId(100 + u64::from(node)),
+            node: NodeIdx(node),
+            msg: NodeMsg::Gpus(Box::new(report)),
+        });
+    };
+    let notice = |w: &World| w.job(id).work.as_ref().and_then(|x| x.idle_warning);
+    read(&mut w, 0, 20, 0, 1);
+    assert_eq!(notice(&w), None);
+    read(&mut w, 1, 12, 0, 1);
+    read(&mut w, 1, 13, 0, 1);
+    assert_eq!(notice(&w).unwrap().observed, Span::from_secs(12));
+    assert_eq!(
+        w.log
+            .iter()
+            .filter(|e| matches!(
+                e,
+                Event::Work {
+                    notice: Notice::Idle(_),
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+    w.restart();
+    assert!(notice(&w).is_some());
+    read(&mut w, 1, 0, 91, 1);
+    assert!(
+        notice(&w).is_some(),
+        "a disconnected sender cannot clear the warning"
+    );
+    w.hello(1, &[run], Vec::new());
+    read(&mut w, 1, 0, 91, 1);
+    assert_eq!(notice(&w), None);
+    read(&mut w, 1, 60, 0, 1);
+    w.wait(16);
+    read(&mut w, 0, 60, 0, 1);
+    read(&mut w, 1, 60, 0, 2);
+    read(&mut w, 1, 60, 55, 1);
+    assert_eq!(notice(&w), None);
+    assert!(w.job(id).ending.is_none());
+    read(&mut w, 1, 60, 0, 1);
+    assert_eq!(w.ends(), [(id, EndCause::GpuIdle); 2]);
 }
 
 #[test]

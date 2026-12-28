@@ -16,6 +16,7 @@ fn info(spec: JobSpec, nodes: &[(u32, u32)]) -> RunInfo {
         addr: String::new(),
         port: 0,
         devices: Vec::new(),
+        network: Default::default(),
     };
     let alloc = nodes
         .iter()
@@ -48,6 +49,7 @@ fn info(spec: JobSpec, nodes: &[(u32, u32)]) -> RunInfo {
         limit: Span::from_mins(2),
         mem: None,
         sharing: crate::cluster::Sharing::default(),
+        resume_from: None,
     }
 }
 

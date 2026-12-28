@@ -104,6 +104,10 @@ impl Company {
 }
 
 impl Node {
+    pub(super) fn has_guests(&self) -> bool {
+        !self.company.guests.cores.is_empty()
+    }
+
     /// What these guests leave to an owner in each dimension if `claimed` is what other owners
     /// have got and still have to move into. Less than nothing if guests have more than nobody
     /// holds, because it is lent.

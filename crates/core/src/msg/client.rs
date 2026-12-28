@@ -119,6 +119,16 @@ pub enum JobChange {
     },
     /// `QOS`.
     Qos(String),
+    /// `Licenses`.
+    Licenses(Option<String>),
+    /// `Switches`: the most leaf switches and the longest wait for that, or neither.
+    Switches(Option<(u32, Option<Span>)>),
+    /// `purr outcome`: names with values that the job found; an empty value removes one.
+    Outcome(Vec<(String, String)>),
+    /// `Deadline`; none removes it from a pending job.
+    Deadline(Option<Time>),
+    /// An explicit core or thread reservation on a pending job.
+    Specialization(crate::specialization::Request),
 }
 
 /// What `scontrol update NodeName=... State=...` asks for.
@@ -130,6 +140,10 @@ pub enum NodeTarget {
     Drain,
     /// `DOWN`.
     Down,
+    /// Requalify this node when it is idle.
+    Soak,
+    /// Isolate it until an operator requests a fresh soak.
+    Quarantine,
 }
 
 /// Something a client asks the controller to do.
@@ -229,6 +243,33 @@ pub enum Request {
         /// False only says what would be done.
         commit: bool,
     },
+    /// Take back the cancellation of these jobs, or without any of what the caller cancelled
+    /// last. Answered by [`Reply::Undone`].
+    Undo(Vec<JobSel>),
+    /// Application progress, an explicit yield request or a checkpoint acknowledgement.
+    Work {
+        /// Identifies the exact attempt, including for a task in an array.
+        run: crate::ids::Run,
+        /// What this caller wants to record.
+        update: crate::work::Update,
+    },
+    /// Commit all authenticated batch components in one transaction.
+    Group(Vec<JobSpec>),
+    /// Query a deployment or update its desired size or membership.
+    Service(JobId, crate::service::Command),
+    /// Pull work within a running allocation. The owner and attempt must match.
+    Sweep {
+        /// The exact job attempt.
+        run: crate::ids::Run,
+        /// The requested queue operation.
+        op: crate::sweep::Operation,
+    },
+    /// The authenticated federated queue.
+    Federation(Box<crate::federation::Action>),
+    /// Reorder one owner's pending jobs by nice value, in the supplied order.
+    Top(Vec<JobSel>),
+    /// Request an administrative restart, or cancel one still pending.
+    Reboot(Vec<String>, Option<crate::reboot::Order>),
 }
 
 /// What `scontrol create reservation` and `scontrol update ReservationName=...` say.
@@ -262,6 +303,8 @@ pub struct ReserveSpec {
     pub ignore_jobs: bool,
     /// `OVERLAP`: may overlap other reservations.
     pub overlap: bool,
+    /// `Licenses`: names, and how many of each.
+    pub licenses: Option<Vec<(String, u32)>>,
 }
 
 /// Machine-readable part of an error. The text is what Slurm prints for the same mistake.
@@ -349,6 +392,20 @@ pub enum ErrorCode {
     InvalidQos,
     /// A limit of an association or a QOS would be broken.
     AccountingPolicy,
+    /// There is no such licence, or not so many.
+    License,
+    /// `--prefer` names a feature that no node has.
+    PreferFeature,
+    /// The network cannot hold the job the way it asks for.
+    Topology,
+    /// A plugin of the site refused the request; the detail says why.
+    Rejected,
+    /// A token was not believed.
+    Authentication,
+    /// The requested time limit cannot fit before the deadline.
+    InvalidDeadline,
+    /// The maximum debit exceeds the caller's ceiling or available balance.
+    Credits,
 }
 
 impl ErrorCode {
@@ -396,6 +453,13 @@ impl ErrorCode {
             Self::InvalidAccount => "INVALID_ACCOUNT",
             Self::InvalidQos => "INVALID_QOS",
             Self::AccountingPolicy => "ACCOUNTING_POLICY",
+            Self::License => "LICENSE",
+            Self::PreferFeature => "PREFER_FEATURE",
+            Self::Topology => "TOPOLOGY",
+            Self::Rejected => "REJECTED",
+            Self::Authentication => "AUTHENTICATION",
+            Self::InvalidDeadline => "INVALID_DEADLINE",
+            Self::Credits => "INSUFFICIENT_CREDITS",
         }
     }
 
@@ -427,7 +491,8 @@ impl ErrorCode {
             Self::WrongUser => "Invalid user id",
             Self::Unsupported => "Requested operation not supported on this system",
             Self::Invalid => "Invalid request",
-            Self::Internal => "Unspecified error",
+            // What Slurm says when a plugin refuses without saying why, too.
+            Self::Internal | Self::Rejected => "Unspecified error",
             Self::Feature => "Invalid feature specification",
             Self::ScopeUnknown => "Invalid scope specified",
             Self::ScopeEnded => "The scope is over",
@@ -446,6 +511,12 @@ impl ErrorCode {
                 "Job violates accounting/QOS policy (job submit limit, user's size and/or time \
                  limits)"
             }
+            Self::License => "Invalid license specification",
+            Self::PreferFeature => "Invalid preferred feature specification",
+            Self::Topology => "Requested topology configuration is not available",
+            Self::Authentication => "Protocol authentication error",
+            Self::InvalidDeadline => "Invalid deadline specification",
+            Self::Credits => "Insufficient scheduling credits",
         }
     }
 }
@@ -471,6 +542,10 @@ pub struct ApiError {
     /// What each by itself would help, if anything obvious does.
     pub remedies: Vec<Remedy>,
     /// The limit that a submission would break.
+    #[serde(
+        skip_serializing_if = "crate::format::before_2",
+        deserialize_with = "crate::format::since_2"
+    )]
     pub limit: Option<Reason>,
 }
 
@@ -480,6 +555,15 @@ impl ApiError {
         Self {
             detail: Some(detail.into()),
             ..code.into()
+        }
+    }
+
+    /// What a command says went wrong: Slurm's words, or those of the plugin that refused.
+    pub fn reason(&self) -> &str {
+        let said = self.detail.as_deref().filter(|d| !d.is_empty());
+        match self.code {
+            ErrorCode::Rejected => said.unwrap_or(self.code.text()),
+            _ => self.code.text(),
         }
     }
 
@@ -504,7 +588,7 @@ impl From<ErrorCode> for ApiError {
 
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.code.text())
+        f.write_str(self.reason())
     }
 }
 
@@ -538,6 +622,12 @@ pub enum Reply {
         cost: Cost,
         /// What is left of the budget of its scope, where there is one.
         left: (Option<Span>, Option<Span>),
+        /// Pricing terms at this instant, when the site uses credits.
+        #[serde(
+            skip_serializing_if = "crate::format::before_4",
+            deserialize_with = "crate::format::since_4"
+        )]
+        credits: Option<crate::credits::Quote>,
     },
     /// The reservation of this name was created or changed.
     Reserved(String),
@@ -547,6 +637,49 @@ pub enum Reply {
     Event(JobEvent),
     /// What a change to the accounts did, or would do.
     Accounted(Result<crate::acct::Outcome, String>),
+    /// What `Undo` brought back, and what it could not.
+    Undone {
+        /// The jobs that are back, those asked for before those that waited for them.
+        back: Vec<Restored>,
+        /// The selectors for which nothing came back, and why.
+        failed: Vec<(JobSel, ApiError)>,
+    },
+    /// Deployment state at this request's log position.
+    Service(Box<crate::service::View>),
+    /// A durable answer about an allocation's sweep.
+    Sweep(crate::sweep::Answer),
+    /// A private single-use destination or cancellation authorization.
+    Dispatch(Box<crate::federation::Dispatch>),
+    /// The caller's logical jobs on this site.
+    Federation(Vec<crate::federation::Record>),
+    /// Verified descriptor and, only on download, its bytes.
+    Artifact(Box<crate::artifact::Artifact>, Option<Vec<u8>>),
+}
+
+/// A job whose cancellation was taken back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restored {
+    /// Its id.
+    pub job: JobId,
+    /// Its place in an array.
+    pub array: Option<ArrayTask>,
+    /// Its name.
+    pub name: String,
+    /// How it came back.
+    pub how: Back,
+    /// The job it had waited for, whose cancellation had cancelled it.
+    pub after: Option<JobId>,
+}
+
+/// How a cancelled job came back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Back {
+    /// It had not run, and waits again where it was, with its id, priority and age.
+    Waiting,
+    /// It had run: it is queued again and starts from the beginning.
+    Restarted,
+    /// It still runs: it is queued again, from the beginning, once its processes are gone.
+    Stopping,
 }
 
 /// News about a job for its client.

@@ -61,6 +61,8 @@ fn reservations(second: i64) -> Vec<Holder> {
             period,
             nodes: nodes.iter().copied().map(NodeIdx).collect(),
             maintenance: name == "repair",
+            anywhere: false,
+            licenses: Vec::new(),
         }
     };
     vec![
@@ -258,6 +260,7 @@ fn submit(s: &mut Scheduler, id: u32, res: &Resources, limit: i64, priority: u32
         Span(limit),
         false,
         None,
+        Time(0),
         &gres,
         &node_name,
     );

@@ -140,6 +140,9 @@ pub(super) fn show_check(result: &Result<Option<Reason>, Impossible>) -> String 
                 Impossible::NodeName(_) => "NodeName",
                 Impossible::Feature(_) => "Feature",
                 Impossible::Reservation(_) => "Reservation",
+                Impossible::License(_) => "License",
+                Impossible::Prefer(_) => "Prefer",
+                Impossible::Topology(_) => "Topology",
             };
             format!("check err {kind}")
         }

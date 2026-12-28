@@ -1,8 +1,10 @@
 //! Which of several devices that would all do a job gets: devices close to each other, with
-//! free cores next to them. On which node a job starts, and when, does not depend on this.
+//! free cores next to them. The same measured locality breaks ties among
+//! otherwise equivalent GPU nodes without changing admission.
 
 use std::cmp::Reverse;
 
+use crate::affinity::{Cost, Distance};
 use crate::bits::BitSet;
 
 /// Where a device sits.
@@ -13,7 +15,17 @@ pub struct Spot {
     /// How close each device of the node is, by position: the higher the closer. What is
     /// missing at the end is far away or unknown.
     pub links: Vec<u8>,
+    /// Exact PCI paths, in configured device order.
+    pub routes: Vec<Distance>,
+    /// Route to a usable local RDMA port, when one was identified.
+    pub hca: Option<Distance>,
+    /// Physical core positions local to the selected RDMA port.
+    pub hca_cores: BitSet,
 }
+
+/// Health, local CPU capacity, direct links, PCI and RDMA costs, then
+/// legacy closeness and the connectivity lost to other jobs.
+pub(super) type Quality = (usize, bool, Reverse<u32>, Cost, Cost, Reverse<u32>, u32);
 
 impl Spot {
     fn link(&self, other: usize) -> u32 {
@@ -32,6 +44,34 @@ pub(super) struct Choice<'a> {
 }
 
 impl Choice<'_> {
+    fn direct(&self, from: usize, to: &[usize]) -> u32 {
+        to.iter()
+            .map(|other| self.link(from, *other).saturating_sub(2))
+            .sum()
+    }
+
+    fn pci(&self, from: usize, to: &[usize]) -> Cost {
+        let route = |&other: &usize| {
+            self.spots
+                .get(from)
+                .and_then(|s| s.routes.get(other))
+                .copied()
+                .unwrap_or_default()
+                .cost()
+        };
+        to.iter()
+            .filter(|&&other| other != from)
+            .map(route)
+            .fold(Cost::default(), Cost::plus)
+    }
+
+    fn rdma(&self, index: usize) -> Cost {
+        self.spots
+            .get(index)
+            .and_then(|s| s.hca)
+            .unwrap_or_default()
+            .cost()
+    }
     fn link(&self, a: usize, b: usize) -> u32 {
         self.spots.get(a).map_or(0, |s| s.link(b))
     }
@@ -67,6 +107,9 @@ impl Choice<'_> {
                 let next = rest.min_by_key(|d| {
                     (
                         self.is_slowed(*d),
+                        Reverse(self.direct(*d, &chosen)),
+                        self.pci(*d, &chosen),
+                        self.rdma(*d),
                         Reverse(self.links(*d, &chosen)),
                         self.links(*d, free),
                     )
@@ -82,16 +125,29 @@ impl Choice<'_> {
     }
 
     /// What speaks against choosing some devices, if these are `free`; the smaller the better.
-    pub(super) fn badness(
-        &self,
-        chosen: &[usize],
-        free: &[usize],
-    ) -> (usize, bool, Reverse<u32>, u32) {
+    pub(super) fn badness(&self, chosen: &[usize], free: &[usize]) -> Quality {
         let slowed = chosen.iter().filter(|d| self.is_slowed(**d)).count();
         let within: u32 = chosen.iter().map(|d| self.links(*d, chosen)).sum();
         let to_all: u32 = chosen.iter().map(|d| self.links(*d, free)).sum();
         let left_alone = to_all.saturating_sub(within);
-        (slowed, self.is_crowded(chosen), Reverse(within), left_alone)
+        let direct = chosen.iter().map(|d| self.direct(*d, chosen)).sum();
+        let pci = chosen
+            .iter()
+            .map(|d| self.pci(*d, chosen))
+            .fold(Cost::default(), Cost::plus);
+        let network = chosen
+            .iter()
+            .map(|d| self.rdma(*d))
+            .fold(Cost::default(), Cost::plus);
+        (
+            slowed,
+            self.is_crowded(chosen),
+            Reverse(direct),
+            pci,
+            network,
+            Reverse(within),
+            left_alone,
+        )
     }
 }
 
@@ -110,6 +166,7 @@ mod tests {
         let spot = |d: usize| Spot {
             cores: (d / 4 * 16..(d / 4 + 1) * 16).collect(),
             links: (0..8).map(|o| link(d, o)).collect(),
+            ..Spot::default()
         };
         (0..8).map(spot).collect()
     }

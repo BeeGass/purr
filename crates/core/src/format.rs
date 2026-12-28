@@ -8,11 +8,14 @@ use std::cell::Cell;
 
 use serde::{Deserialize, Deserializer};
 
-/// The version of what is written now. 2 added accounts.
-pub const VERSION: u32 = 2;
+/// Version 2 added accounting. Version 3 added placement and the event journal.
+/// Version 4 added coordinated jobs and resource policies. Version 5
+/// adds machine reservations and shared memory pool bindings.
+pub const VERSION: u32 = 5;
 
 thread_local! {
     static READING: Cell<u32> = const { Cell::new(VERSION) };
+    static REPLY: Cell<u32> = const { Cell::new(VERSION) };
     static STEP_GRANT: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -33,13 +36,32 @@ pub fn read_as<T>(version: u32, decode: impl FnOnce() -> T) -> T {
     READING.with(|cell| scoped(cell, version, decode))
 }
 
-/// Omit accounting fields only in the direct reply to a step request.
+/// Encode one supported job-listing or submission response for an older
+/// local command. Never use this scope for the store, node orders or feeds.
+pub fn reply_as<T>(version: u32, encode: impl FnOnce() -> T) -> T {
+    REPLY.with(|cell| scoped(cell, version, encode))
+}
+
+pub(crate) fn before_2<T>(_: &T) -> bool {
+    STEP_GRANT.get() || REPLY.get() < 2
+}
+pub(crate) fn before_3<T>(_: &T) -> bool {
+    STEP_GRANT.get() || REPLY.get() < 3
+}
+pub(crate) fn before_4<T>(_: &T) -> bool {
+    STEP_GRANT.get() || REPLY.get() < 4
+}
+pub(crate) fn before_5<T>(_: &T) -> bool {
+    STEP_GRANT.get() || REPLY.get() < 5
+}
+
+/// Omit fields added since version 1 only in the direct reply to a step request.
 pub(crate) fn omit_from_grant<T>(_: &T) -> bool {
     STEP_GRANT.get()
 }
 
 /// The direct step protocol has no controller greeting to negotiate a version. Keep the
-/// original layout of both nested records in a grant. The client needs the run and peers.
+/// original layout of nested records in a grant. The client needs the run and peers.
 pub(crate) mod grant {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -66,6 +88,55 @@ where
     D: Deserializer<'de>,
 {
     if READING.get() < 2 {
+        Ok(T::default())
+    } else {
+        T::deserialize(d)
+    }
+}
+
+/// Scopes in versions 1 and 2 have a boolean here. In the current format the
+/// two plain rules use the same bytes. Older files can never select a predicate.
+pub(crate) fn race<'de, D: Deserializer<'de>>(d: D) -> Result<crate::scope::Race, D::Error> {
+    if READING.get() < 3 {
+        bool::deserialize(d).map(Into::into)
+    } else {
+        crate::scope::Race::deserialize(d)
+    }
+}
+
+/// `deserialize_with` for a field added by version 3.
+pub(crate) fn since_3<'de, T, D>(d: D) -> Result<T, D::Error>
+where
+    T: Deserialize<'de> + Default,
+    D: Deserializer<'de>,
+{
+    if READING.get() < 3 {
+        Ok(T::default())
+    } else {
+        T::deserialize(d)
+    }
+}
+
+/// Fields introduced after the v3 integration snapshot.
+pub(crate) fn since_4<'de, T, D>(d: D) -> Result<T, D::Error>
+where
+    T: Deserialize<'de> + Default,
+    D: Deserializer<'de>,
+{
+    if READING.get() < 4 {
+        Ok(T::default())
+    } else {
+        T::deserialize(d)
+    }
+}
+
+/// Fields introduced after the format 4 snapshot.
+pub(crate) fn since_5<'de, T, D>(d: D) -> Result<T, D::Error>
+where
+    T: Deserialize<'de> + Default,
+    D: Deserializer<'de>,
+{
+    if READING.get() < 5 {
         Ok(T::default())
     } else {
         T::deserialize(d)

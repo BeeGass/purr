@@ -144,7 +144,7 @@ pub enum Reason {
     JobArrayTaskLimit,
     /// It was requeued after failing to launch too often.
     JobLaunchFailure,
-    /// It failed to launch, or was lost with its node, too often in a row.
+    /// It reached the limit on automatic retries.
     JobRequeuedHeld,
     /// Exit code other than zero.
     NonZeroExitCode,
@@ -184,13 +184,18 @@ pub enum Reason {
     InvalidAccount,
     /// Its QOS no longer exists.
     InvalidQos,
+    /// Other jobs hold the licences that it needs, or are going to before it could have them.
+    Licenses,
+    /// No time remains to run the job for its requested duration.
+    Deadline,
 }
 
 impl Reason {
-    /// True for what the scheduler says about the jobs in its queue: nothing but room on nodes
-    /// is missing.
+    /// True for what the scheduler says about the jobs in its queue: nothing but room on nodes,
+    /// or licences, is missing.
     pub const fn is_for_nodes(self) -> bool {
-        matches!(self, Self::Priority | Self::Resources) || self.is_for_absent_nodes()
+        matches!(self, Self::Priority | Self::Resources | Self::Licenses)
+            || self.is_for_absent_nodes()
     }
 
     /// How far a job is from its start that waits for this, compared with other reasons. One
@@ -198,7 +203,7 @@ impl Reason {
     pub(crate) const fn distance(self) -> u8 {
         match self {
             Self::Resources => 0,
-            Self::Priority => 1,
+            Self::Priority | Self::Licenses => 1,
             Self::JobArrayTaskLimit | Self::Limit(_) | Self::QosUsageThreshold => 2,
             Self::Reservation => 3,
             Self::NodesReserved => 4,
@@ -252,6 +257,8 @@ impl Reason {
             Self::QosUsageThreshold => "QOSUsageThreshold",
             Self::InvalidAccount => "InvalidAccount",
             Self::InvalidQos => "InvalidQOS",
+            Self::Licenses => "Licenses",
+            Self::Deadline => "DeadLine",
         }
     }
 }
@@ -263,6 +270,8 @@ pub enum Hold {
     User,
     /// An administrator; only an administrator may release it.
     Admin,
+    /// The batch script matched `RequeueExitHold`. Its owner may release it.
+    SpecialExit,
 }
 
 /// How a process ended.
@@ -292,6 +301,10 @@ impl Exit {
     }
 }
 
+mod measurements;
+
+pub use measurements::{Energy, GpuSamples, Measurements, MemorySamples, Oom, Throttling};
+
 /// Resources a job or step actually used.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
@@ -316,6 +329,12 @@ pub struct Usage {
     pub gpu_slowed_us: u64,
     /// The clock of its GPUs in MHz while its kernels ran, on average; zero if unknown.
     pub gpu_mhz: u32,
+    /// Additional measured fields, absent in pre-version-4 records.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub measurements: Option<Measurements>,
 }
 
 impl Usage {
@@ -343,6 +362,11 @@ impl Usage {
             gpu_us: self.gpu_us.saturating_add(o.gpu_us),
             gpu_slowed_us: self.gpu_slowed_us.max(o.gpu_slowed_us),
             gpu_mhz: mhz.map_or(self.gpu_mhz.max(o.gpu_mhz), |mhz| mhz as u32),
+            measurements: measurements::combine(
+                self.measurements,
+                o.measurements,
+                Measurements::plus,
+            ),
         }
     }
 }
@@ -442,6 +466,22 @@ pub struct NodeAlloc {
     pub devices: Vec<DeviceAlloc>,
     /// Counted resources.
     pub counts: Vec<CountAlloc>,
+    /// For a specialized job, the exact application mask in abstract
+    /// logical CPU order. `cores` holds the entire scheduler reservation.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub application: Option<BitSet>,
+}
+
+impl NodeAlloc {
+    /// Processors available to steps. The job's CPU charge can differ.
+    pub fn usable_cpus(&self) -> u32 {
+        self.application
+            .as_ref()
+            .map_or(self.cpus, |set| set.len() as u32)
+    }
 }
 
 /// Everything a job holds, by node.
@@ -457,15 +497,21 @@ pub struct Alloc {
     /// The billing resources it is charged for.
     #[serde(
         deserialize_with = "crate::format::since_2",
-        skip_serializing_if = "crate::format::omit_from_grant"
+        skip_serializing_if = "crate::format::before_2"
     )]
     pub billing: u64,
     /// The association it is charged to in the partition it started in, zero for none.
     #[serde(
         deserialize_with = "crate::format::since_2",
-        skip_serializing_if = "crate::format::omit_from_grant"
+        skip_serializing_if = "crate::format::before_2"
     )]
     pub assoc: u32,
+    /// The licences that the job holds, by name, and how many of each.
+    #[serde(
+        deserialize_with = "crate::format::since_3",
+        skip_serializing_if = "crate::format::before_3"
+    )]
+    pub licenses: Vec<(String, u32)>,
 }
 
 impl Alloc {
@@ -555,6 +601,17 @@ pub enum NodeEnd {
     /// A guest was ended because it had to leave, whether the controller said so or the node
     /// needed back the GPU memory it had borrowed.
     Yielded,
+    /// A payload may already have run. Hardware cleanup could not be
+    /// verified. A launch retry would repeat potentially visible effects.
+    CleanupFailed,
+}
+
+impl NodeEnd {
+    /// The pre-launch exception to --no-requeue must not apply after a
+    /// step ran, even when another node reported a launch failure first.
+    pub fn before_execution(self, steps: &[Step]) -> bool {
+        self == Self::BadNode && steps.is_empty()
+    }
 }
 
 /// A job.
@@ -592,11 +649,11 @@ pub struct Job {
     pub end: Option<Time>,
     /// Time limit.
     pub limit: Span,
-    /// The time limit it asked for, while the one above is shorter because its reservation ends.
+    /// The requested limit when a reservation or `--time-min` shortened this attempt.
     pub uncut: Option<Span>,
     /// Number of times it was requeued.
     pub attempt: u32,
-    /// How often in a row it failed to launch, or was lost with its node.
+    /// Consecutive automatic retries for failed launches, node losses or configured exits.
     pub launch_failures: u32,
     /// What it holds or last held.
     pub alloc: Option<Arc<Alloc>>,
@@ -620,6 +677,24 @@ pub struct Job {
     pub suspended: Option<Time>,
     /// Total time spent suspended.
     pub suspended_for: Span,
+    /// Optional application progress and the last confirmed checkpoint.
+    #[serde(
+        deserialize_with = "crate::format::since_3",
+        skip_serializing_if = "crate::format::before_3"
+    )]
+    pub work: Option<Box<crate::work::Work>>,
+    /// Measured intervals for this attempt, if the site enabled collection.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub trace: Option<Box<crate::trace::Trace>>,
+    /// Banked priority age and the interval in which it accrues.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub accrual: Option<Box<crate::accrual::Clock>>,
 }
 
 impl Job {

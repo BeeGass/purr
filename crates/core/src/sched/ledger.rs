@@ -440,8 +440,6 @@ impl Ledger {
         let tasks = u64::from(shape.tasks);
         let each = u64::from(if shape.one_thread { 1 } else { self.threads });
         let per_task = u64::from(shape.cpus_per_task);
-        let cpus = (tasks * per_task).next_multiple_of(each).max(nodes * each);
-        total[CPU] = cpus;
         total[NODE] = nodes;
         let mut gpus = 0;
         let mut asked: Vec<(String, u64)> = Vec::new();
@@ -461,20 +459,48 @@ impl Ledger {
                 asked.push((format!("gres/{kind}:{model}"), amount));
             }
         }
+        let gpu_cpus = gpus.saturating_mul(u64::from(shape.cpus_per_gpu));
+        let cpus = (tasks * per_task)
+            .max(gpu_cpus)
+            .max(nodes * u64::from(shape.min_cpus))
+            .div_ceil(each)
+            .saturating_mul(each)
+            .max(nodes * each);
+        let billed_cpus = if let Some(request) = shape.specialization {
+            let least = shape
+                .candidates
+                .iter()
+                .filter_map(|i| {
+                    let cfg = self.cfgs.get(i.idx())?.as_ref()?;
+                    crate::specialization::counts(
+                        cfg.cpus(),
+                        u32::from(cfg.threads_per_core),
+                        cfg.specialized.len() as u32,
+                        request,
+                    )
+                    .map(|(_, billed)| u64::from(billed))
+                })
+                .min()
+                .unwrap_or(0);
+            least.saturating_mul(nodes)
+        } else {
+            cpus
+        };
+        total[CPU] = billed_cpus;
         total[MEM] = match shape.mem {
             ShapeMem::PerNode(m) => u64::from(m) * nodes,
-            ShapeMem::PerCpu(m) => u64::from(m) * cpus,
+            ShapeMem::PerCpu(m) => u64::from(m).saturating_mul(cpus),
             ShapeMem::PerGpu(m) => u64::from(m) * gpus,
             ShapeMem::None | ShapeMem::Whole => 0,
         };
         let weight = |name: &str| weights.iter().find(|w| w.0 == name).map_or(0, |w| w.1);
         let billed = if weights.is_empty() {
-            cpus
+            billed_cpus
         } else {
             let others = asked
                 .iter()
                 .map(|(n, a)| u128::from(weight(n)) * u128::from(*a));
-            let sum = u128::from(weight("cpu")) * u128::from(cpus)
+            let sum = u128::from(weight("cpu")) * u128::from(billed_cpus)
                 + u128::from(weight("mem")) * u128::from(total[MEM])
                 + others.sum::<u128>();
             u64::try_from(sum >> 32).unwrap_or(u64::MAX)

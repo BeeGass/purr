@@ -8,15 +8,25 @@
 //! descriptors, in that order. A step with a single task is given them directly. Otherwise,
 //! and always across hosts, output comes back as [`FromStep::Output`].
 
+mod extras;
+mod file;
+mod usage;
+
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{JobId, Run};
-use crate::job::{Exit, NodeEnd};
+use crate::job::{Exit, NodeEnd, StepId};
+use crate::mpi;
 use crate::msg::RunInfo;
 use crate::spec::{GresReq, MemReq, Stdio, TaskOptions};
 use crate::time::Span;
+
+pub use extras::{Extras, NodeChoice, Program};
+pub use file::FileSpec;
+pub use usage::{NodeUsage, StepUsage, TaskUsage};
 
 #[cfg(test)]
 mod tests;
@@ -32,6 +42,164 @@ pub enum Knock {
     Step(Box<StepRequest>),
     /// Start the part of a granted step that belongs to this node.
     Join(Box<StepPart>),
+    /// What the runs of this node use now. The daemon itself answers, with
+    /// [`FromStep::Usage`], and only when somebody asks, so that nobody else pays for it.
+    Usage,
+    /// What the steps of a job use on this node, as measured now. Answered with
+    /// [`FromStep::StepUsage`], and nothing follows.
+    StepUsage {
+        /// The job.
+        job: JobId,
+        /// Also the records of the steps that are over here, which the controller only hears
+        /// of when the job ends.
+        over: bool,
+    },
+    /// Read along with a running step and type into it. Answered with [`FromStep::Watching`],
+    /// then with what the tasks of this node write and how they end.
+    Watch {
+        /// The job.
+        job: JobId,
+        /// The number of the step.
+        step: u32,
+    },
+    /// [`Knock::Attach`] with what else was asked for.
+    AttachWith(Run, Box<Extras>),
+    /// [`Knock::Step`] with what else was asked for.
+    StepWith(Box<StepRequest>, Box<Extras>),
+    /// [`Knock::Join`] with what else was asked for.
+    JoinWith(Box<StepPart>, Box<Extras>),
+    /// A file for a node of a job.
+    File(Box<FileSpec>),
+    /// Which jobs of this user run on this node. Only root may ask, for somebody who logs in
+    /// here. Answered with [`FromStep::Residents`].
+    Residents(u32),
+    /// Which job the process is in that holds the TCP connection from `from` to `to`, if it
+    /// is one of a job here. Only root may ask. Answered with [`FromStep::Holder`].
+    Holder {
+        /// The end of the connection that the process holds.
+        from: SocketAddr,
+        /// The other end.
+        to: SocketAddr,
+    },
+    /// Take a process into a job, as `pam_slurm_adopt` does a login. Only root on this node
+    /// may. Answered with [`FromStep::Adopted`].
+    Adopt {
+        /// The job to take it into.
+        job: JobId,
+        /// The process.
+        pid: u32,
+    },
+    /// Verified content addressed to an exact allocation attempt.
+    Layer {
+        /// Stale relays cannot write to a new attempt.
+        run: Run,
+        /// A private cache entry.
+        file: Box<FileSpec>,
+        /// SHA-256 of the exact transmitted bytes.
+        digest: [u8; 32],
+    },
+    /// Common, script-free bytes of an allocation. Never a launch authorization.
+    Material(Run, Vec<u8>),
+    /// Like `StepUsage` with completed records, including protocol-4 counters.
+    /// Clients can retry the read-only legacy query if an old shepherd hangs up.
+    MeasuredSteps(JobId),
+    /// The directly supervised tasks at a particular rank in this attempt.
+    /// Only the owner may ask or start a shell at one of the returned slots.
+    RankSlots(Run, u32),
+    /// A single overlapping step fenced to a live task. Distinct variants
+    /// ensure older shepherds cannot start this as an ordinary step.
+    RankShell(Box<StepRequest>, Box<Extras>, RankSlot),
+    /// Starts a rank shell on a node other than the job's first.
+    JoinRankShell(Box<StepPart>, Box<Extras>, RankSlot),
+    /// Ask if the named attempt has completed this node's start hooks.
+    Ready(Run),
+    /// An explicit HCA binding cannot silently run without it on an
+    /// older shepherd. The rank policy is in the environment of the step.
+    HcaStep(Box<StepRequest>, Box<Extras>),
+    /// Joins the node to an HCA-bound step.
+    HcaJoin(Box<StepPart>, Box<Extras>),
+    /// Process listing for an exact attempt, answered by StepUsage.
+    Processes(Run),
+    /// Send a bounded line to the running job's diagnostic stream.
+    Notify(Run, String),
+    /// Peer data only. The receiving daemon supplies all authority and routing.
+    CancelRelay(Run, crate::msg::CancelOpening),
+    /// Inspect the runtime of an exact live slot as its owner.
+    DebugPin(RankSlot),
+    /// Exact debugging is a different request. An old supervisor cannot
+    /// silently replace it with an ordinary shell in a different runtime.
+    DebugRank(Box<StepRequest>, Box<Extras>, RankSlot, [u8; 32]),
+    /// Start an exact debugger on the selected allocation node.
+    JoinDebugRank(Box<StepPart>, Box<Extras>, RankSlot, [u8; 32]),
+    /// An explicit OCI step must fail on an older node, never run on the host.
+    OciStep(Box<StepRequest>, Box<Extras>, crate::oci::Bundle),
+    /// Every joining node checks the same bundle independently.
+    OciJoin(Box<StepPart>, Box<Extras>, crate::oci::Bundle),
+}
+
+/// Accept a nonempty message on one line, without terminal controls.
+pub fn valid_notice(text: &str) -> bool {
+    text.len() <= 4096 && !text.trim().is_empty() && !text.chars().any(char::is_control)
+}
+
+/// Admission shared by the initial observation, the allocating node and
+/// the execution node. Neither the request nor its digest confers rights.
+pub fn debug_policy(
+    owner_uid: Option<u32>,
+    system: bool,
+    isolated: bool,
+    hooks: bool,
+) -> Result<(), &'static str> {
+    if !system || matches!(owner_uid, None | Some(0 | u32::MAX)) {
+        return Err("exact debugging requires a non-root owner and a system node daemon");
+    }
+    if isolated {
+        return Err("scoped and tenant jobs do not accept exact debugging");
+    }
+    if hooks {
+        return Err("exact debugging cannot reproduce separately configured task hooks");
+    }
+    Ok(())
+}
+
+/// A supervisor's description of a live task. The client echoes it unchanged
+/// when starting an overlapping shell. This identifies the target, conveys
+/// no authority and never supplies CPU, GPU or namespace configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RankSlot {
+    /// Job and attempt.
+    pub run: Run,
+    /// Index within this job's allocation.
+    pub node: u32,
+    /// Target step and its local supervisor serial.
+    pub step: StepId,
+    /// Serial of the step on the serving shepherd.
+    pub serial: u32,
+    /// Start of the target step on this node.
+    pub started: crate::time::Time,
+    /// Rank within the target step.
+    pub rank: u32,
+    /// The original task leader. Its pidfd stays on the node.
+    pub pid: u32,
+}
+
+impl RankSlot {
+    /// Fence at launch. Authorization and liveness are checked again on the
+    /// owning node, independently of the lookup at the client.
+    pub fn accepts(self, current: Self, owner: bool, live: bool) -> bool {
+        owner && live && self == current
+    }
+}
+
+/// A job that runs on a node, as [`FromStep::Residents`] tells it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resident {
+    /// The job.
+    pub job: JobId,
+    /// When it came to this node, in milliseconds since 1970.
+    pub came: i64,
+    /// The names and addresses of its nodes, this one among them.
+    pub nodes: Vec<(String, String)>,
 }
 
 /// A request to run a step.
@@ -117,6 +285,14 @@ pub enum ToStep {
     Signal(i32),
     /// The client's terminal has a new size (rows, columns).
     Resize(u16, u16),
+    /// For the node's PMI server, see [`crate::mpi`].
+    Mpi(mpi::Down),
+    /// Data for the standard input of one task.
+    StdinFor(u32, Vec<u8>),
+    /// End of the standard input of one task.
+    StdinEndFor(u32),
+    /// Start the tasks of a step that waits with them, see [`Extras::held`].
+    Start,
 }
 
 /// From the shepherd to a client.
@@ -163,4 +339,57 @@ pub enum FromStep {
     },
     /// The step cannot run, and why. Nothing follows.
     Refused(String),
+    /// To [`Knock::Usage`]. Nothing follows.
+    Usage(Vec<RunUsage>),
+    /// From the node's PMI server, see [`crate::mpi`].
+    Mpi(mpi::Up),
+    /// How many bytes of the input that came in messages the tasks of this node have taken,
+    /// told for steps with PMI: what the client says about a fence must not wait behind input
+    /// that nobody takes.
+    Took(u64),
+    /// To [`Knock::StepUsage`]. Nothing follows.
+    StepUsage(#[serde(with = "crate::format::grant")] Box<NodeUsage>),
+    /// To [`Knock::Watch`].
+    Watching(Box<Watched>),
+    /// So many bytes of output were left out: they were not taken in time.
+    Skipped(u64),
+    /// The answer to [`Knock::Residents`].
+    Residents(Vec<Resident>),
+    /// The answer to [`Knock::Holder`].
+    Holder(Option<JobId>),
+    /// The process of [`Knock::Adopt`] is in the job now.
+    Adopted,
+    /// To [`Knock::MeasuredSteps`], with completed step measurements.
+    MeasuredSteps(Box<NodeUsage>),
+    /// Owner-only response to [`Knock::RankSlots`].
+    RankSlots(Vec<RankSlot>),
+    /// To [`Knock::Ready`]. Includes the attempt to exclude stale answers.
+    Ready(Run, bool),
+    /// The supervisor accepted a notice for this live attempt.
+    Notified(Run),
+    /// Identity of the observed runtime. This is a freshness check only.
+    DebugPin(RankSlot, [u8; 32]),
+}
+
+/// A step as whoever reads along finds it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Watched {
+    /// Where its tasks are.
+    pub layout: Vec<StepNode>,
+    /// What is typed reaches the tasks.
+    pub input: bool,
+    /// For tasks that have the streams of their `srun` themselves: what they write to, with
+    /// standard error marked, to be read by whoever can. `None` for all other steps.
+    pub files: Option<Vec<(bool, String)>>,
+}
+
+/// What a run uses on one node, as its control group says it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunUsage {
+    /// Which.
+    pub run: Run,
+    /// CPU time it has used so far, in microseconds. Two answers give how busy it is.
+    pub cpu_us: u64,
+    /// Anonymous and shared memory it holds now, in KB.
+    pub mem_kb: u64,
 }

@@ -61,8 +61,17 @@ pub enum Event {
         eligible: Time,
         /// When it did.
         at: Time,
-        /// Its time limit for this run, if its reservation ends before the one it asked for.
+        /// Its time limit for this run if a reservation or backfill shortened it.
         cut: Option<Span>,
+        /// Device inventory at this exact placement. Earlier logs omit it.
+        #[serde(deserialize_with = "crate::format::since_4")]
+        inventory: Vec<crate::trace::Accelerator>,
+        /// Pooled backing in allocation order, empty for an ordinary grant.
+        #[serde(
+            deserialize_with = "crate::format::since_5",
+            skip_serializing_if = "crate::format::before_5"
+        )]
+        attachments: Vec<crate::equipment::Attachment>,
     },
     /// A run is being ended. Its nodes still hold resources.
     Ending {
@@ -105,7 +114,7 @@ pub enum Event {
         hold: Option<Hold>,
         /// Why it waits.
         reason: Reason,
-        /// Launch failures in a row so far.
+        /// Consecutive automatic retries counted against `MaxBatchRequeue`.
         launch_failures: u32,
         /// When.
         at: Time,
@@ -116,6 +125,9 @@ pub enum Event {
         job: JobId,
         /// The hold, or none.
         hold: Option<Hold>,
+        /// Time of the change. Older logs did not timestamp holds.
+        #[serde(deserialize_with = "crate::format::since_4")]
+        at: Option<Time>,
     },
     /// A job was changed.
     Changed {
@@ -221,4 +233,92 @@ pub enum Event {
     Unreserved(String),
     /// The accounts or what they used changed.
     Accounts(Box<crate::acct::Change>),
+    /// A running job holds other licences from now on.
+    Relicensed {
+        /// Which.
+        job: JobId,
+        /// Their names, and how many of each.
+        licenses: Vec<(String, u32)>,
+    },
+    /// The cancellation of a job was taken back. One that never ran waits again where it was;
+    /// one that ran is queued for another attempt, at once or once its nodes are done with it.
+    Undone {
+        /// The run that was cancelled.
+        run: Run,
+        /// When.
+        at: Time,
+    },
+    /// The latest accepted report for this run. Recovery uses the same clock sample.
+    Work {
+        /// The reporting attempt.
+        run: Run,
+        /// When the controller recorded it.
+        at: Time,
+        /// Full application state after the report.
+        work: Box<crate::work::Work>,
+        /// The public change, independent of later updates in the same commit.
+        notice: crate::work::Notice,
+    },
+    /// A change of service membership or confirmed checkpoint.
+    Service(Box<crate::service::Membership>),
+    /// A durable sweep transition. A grant is not delivered before commit.
+    Sweep {
+        /// The allocation attempt.
+        run: Run,
+        /// The controller's decision time.
+        at: Time,
+        /// The exact transition, including the task fence.
+        change: Box<crate::sweep::Change>,
+    },
+    /// Measured demand of a completed GPU workload.
+    GpuProfile {
+        /// The reporting attempt.
+        run: Run,
+        /// Completion time.
+        at: Time,
+        /// The observed demand across its device samples.
+        load: crate::pairing::Load,
+    },
+    /// Sum of sampled peaks over the exclusive nodes of a successful attempt.
+    PowerProfile {
+        /// The attempt.
+        run: Run,
+        /// Completion time.
+        at: Time,
+        /// Watts across the allocation.
+        watts: u32,
+    },
+    /// Bind a logical job at its home or revoke it at either site.
+    Routed {
+        /// Site-local identity.
+        uid: u32,
+        /// Signed only after this record is durable.
+        route: Box<crate::federation::Route>,
+        /// Future dispatches must be refused.
+        cancel: bool,
+    },
+    /// A verified result committed with its content.
+    Artifact(Box<crate::artifact::Artifact>),
+    /// One measured controller operation for an open attempt.
+    Phase {
+        /// The attempt observed.
+        run: Run,
+        /// The measurement, independent of the recovery clock.
+        interval: crate::trace::Interval,
+    },
+    /// Changed age slots of pending attempts, recorded together for the pass.
+    Accrual(Vec<(Run, crate::accrual::Clock)>),
+    /// A prerequisite has cleared. Switch waits and priority start here.
+    Eligible {
+        /// The exact pending attempt.
+        run: Run,
+        /// Controller time at this transition.
+        at: Time,
+    },
+    /// An extra notification, a durable dispatch claim, or a provider result.
+    Mail(crate::mail::Change),
+    /// New reboot ticket, transition, cancellation or release.
+    Reboot(NodeIdx, Option<crate::reboot::Record>),
+    /// Positive evidence from the original daemon spool.
+    MemoryReleased(NodeIdx, Run),
 }

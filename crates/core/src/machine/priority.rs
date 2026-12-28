@@ -7,7 +7,7 @@ use crate::acct::{Accounts, FairShare, ONE, PER_SECOND, QosFlags, gathered, tres
 use crate::cluster::PartitionConfig;
 use crate::event::Event;
 use crate::ids::{JobId, PartIdx};
-use crate::job::{Job, JobState, Reason};
+use crate::job::{Job, JobState};
 use crate::spec::{JobSpec, MemReq, Per, Resources};
 use crate::time::{Span, Time};
 use crate::view::accounting::{Factors, PrioritiesView, PriorityRow};
@@ -37,7 +37,9 @@ fn relative(weight: u32, value: u32, largest: u32, raw: bool) -> i64 {
 fn asked(res: &Resources, name: &str) -> u64 {
     let nodes = u64::from(res.min_nodes.max(1));
     let tasks = u64::from(res.ntasks.unwrap_or(1).max(res.min_nodes).max(1));
-    let cpus = tasks * u64::from(res.cpus_per_task.unwrap_or(1).max(1));
+    let cpus = (tasks * u64::from(res.cpus_per_task.unwrap_or(1).max(1)))
+        .max(res.gpu_cpus(nodes, tasks))
+        .max(nodes * u64::from(res.min_cpus()));
     match name {
         "cpu" | "billing" => cpus,
         "node" => nodes,
@@ -73,12 +75,7 @@ impl Core {
         if self.cfg.params.accounting.flags.accrue_always {
             return job.submit;
         }
-        let waits = job.hold.is_some()
-            || matches!(
-                job.reason,
-                Reason::Dependency | Reason::DependencyNeverSatisfied | Reason::BeginTime
-            );
-        if waits { self.now } else { job.eligible }
+        self.now - job.accrued(self.now)
     }
 
     /// The priority of a job with a time limit that has been gaining age since `since`.
@@ -322,6 +319,7 @@ impl Core {
 
     /// Brings priorities that depend on time or on what was used up to date.
     pub(super) fn reprioritize(&mut self) {
+        self.sync_accrual();
         let starved = self.starved();
         self.recalculate();
         // Who falls below such a threshold, or comes back above it, changes what may start.
@@ -337,6 +335,11 @@ impl Core {
                 }
             }
         }
+        self.change_priorities(changed);
+    }
+
+    /// Apply one stable order to the journal and the scheduler's queue.
+    pub(super) fn change_priorities(&mut self, changed: Vec<(JobId, u32)>) {
         if changed.is_empty() {
             return;
         }

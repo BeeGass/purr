@@ -20,11 +20,17 @@ use crate::time::{Span, Time};
 use crate::view::accounting::AccountsView;
 
 /// What the core keeps about accounting. All of it can be worked out again.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Accounting {
     /// Accounting is enforced, somebody was added, or a partition says who may use it. Without
     /// that nothing here does anything.
     pub(super) on: bool,
+    /// New attempts need a clock when this policy is active.
+    pub(super) age_policy: bool,
+    /// Keep paused intervals of older attempts even when a cap is removed.
+    pub(super) age_tracking: bool,
+    /// A transition could change the set of accruing jobs.
+    pub(super) age_dirty: bool,
     /// The jobs that are not over, by group, which limits on submitted jobs count.
     submitted: HashMap<Whose, u64>,
     /// The scheduler's numbers of the profiles, by association, QOS, partition and user.
@@ -80,6 +86,7 @@ impl Core {
     /// Forgets the profiles of an earlier scheduler and counts the jobs that are not over.
     pub(super) fn start_accounting(&mut self) {
         self.acct.on = self.accounting_matters();
+        self.reset_accrual();
         self.acct.profiles.clear();
         self.acct.submitted.clear();
         self.timers.retain(|(_, t)| *t != Timer::Usage);
@@ -441,7 +448,7 @@ impl Core {
     }
 
     /// Records changes to the accounts and takes them up.
-    fn change_accounts(&mut self, changes: Vec<Change>) {
+    pub(super) fn change_accounts(&mut self, changes: Vec<Change>) {
         let gone: BTreeSet<u32> = (changes.iter())
             .filter_map(|c| match c {
                 Change::DropAssoc(id) => Some(*id),
@@ -636,6 +643,10 @@ impl Core {
             tres,
             policy: self.cfg.params.accounting.clone(),
             now,
+            reader: None,
+            operator: false,
+            may_coordinate: false,
+            accruing: self.accruing(),
         }
     }
 

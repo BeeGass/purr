@@ -7,7 +7,53 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::ids::{BlobId, JobId};
+use crate::outcome::Condition;
 use crate::time::{Span, Time};
+
+/// Heterogeneous submissions take consecutive job IDs. Only the controller
+/// creates these identities, after authenticating all component requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Group {
+    /// First component's job ID.
+    pub first: JobId,
+    /// Number of components, including the first.
+    pub count: u32,
+}
+
+impl Group {
+    /// Limit the number of components sharing a submission transaction.
+    pub const MAX: usize = 32;
+
+    /// Job identifiers, in the order of the submission.
+    pub fn jobs(self) -> impl Iterator<Item = JobId> {
+        (0..self.count.min(Self::MAX as u32))
+            .filter_map(move |n| self.first.0.checked_add(n).map(JobId))
+    }
+
+    /// The commit must contain every requested ID exactly once. A representable
+    /// successor is required so admission cannot wrap the job counter.
+    pub fn complete(self, chosen: impl IntoIterator<Item = JobId>) -> bool {
+        if !(2..=Self::MAX as u32).contains(&self.count)
+            || self.first.0.checked_add(self.count).is_none()
+        {
+            return false;
+        }
+        let mut missing = u32::MAX >> (32 - self.count);
+        for JobId(id) in chosen {
+            let Some(bit) = id
+                .checked_sub(self.first.0)
+                .and_then(|n| 1u32.checked_shl(n))
+            else {
+                return false;
+            };
+            if missing & bit == 0 {
+                return false;
+            }
+            missing &= !bit;
+        }
+        missing == 0
+    }
+}
 
 /// How a job came to be, which decides what runs where.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +94,25 @@ fn unless_brief<T: Serialize + Default, S: Serializer>(part: &T, s: S) -> Result
     } else {
         part.serialize(s)
     }
+}
+
+/// The label of a job whose script and environment are kept with its record, so that
+/// `purr rerun` can submit it again: `sbatch --bundle` sets it.
+pub const BUNDLE_LABEL: &str = "purr.bundle";
+
+/// Identifies opt-in, immutable inputs to an agent command. The key index is derived
+/// from retained jobs, so the stored job and event formats need no new fields.
+pub const CONTENT_LABEL: &str = "purr.cache.v1";
+
+/// Requested execution identity for a local administrator's batch job.
+/// The controller resolves both selectors and removes this request before
+/// admission. It never accepts a supplied credential as proof of authority.
+#[derive(Clone, Debug, Default, Hash, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchIdentity {
+    /// Numeric UID or a login name.
+    pub user: Option<String>,
+    /// Numeric primary GID or a group name.
+    pub group: Option<String>,
 }
 
 /// Identity of a user as reported by the kernel for a local socket.
@@ -110,6 +175,10 @@ pub enum Constraint {
     Any(#[serde(deserialize_with = "nested")] Vec<Constraint>),
     /// The part does not hold.
     Not(#[serde(deserialize_with = "nested")] Box<Constraint>),
+    /// `feature*count`: at least so many of the nodes match.
+    Count(#[serde(deserialize_with = "nested")] Box<Constraint>, u32),
+    /// `[a|b]`: all nodes match the same one of these.
+    OneOf(#[serde(deserialize_with = "nested")] Vec<Constraint>),
 }
 
 /// How deep a `--constraint` may nest. Decoding recurses, so without a limit one request
@@ -132,39 +201,147 @@ fn nested<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::
 }
 
 impl Constraint {
-    /// Evaluates the expression against a node's features.
+    /// The original step protocol only has the four boolean forms.
+    /// Whether this constraint uses only protocol 1 and 2 variants.
+    pub fn known_to_first_client(&self) -> bool {
+        match self {
+            Self::Has(_) => true,
+            Self::All(parts) | Self::Any(parts) => parts.iter().all(Self::known_to_first_client),
+            Self::Not(inner) => inner.known_to_first_client(),
+            Self::Count(..) | Self::OneOf(_) => false,
+        }
+    }
+
+    /// True if a node with these features may be part of an allocation that satisfies the
+    /// expression. Counts and matching ORs say more about the nodes together: see
+    /// [`Self::parts`].
     pub fn matches(&self, features: &[String]) -> bool {
         match self {
             Self::Has(name) => features.iter().any(|f| f == name),
-            Self::All(parts) => parts.iter().all(|p| p.matches(features)),
             Self::Any(parts) => parts.iter().any(|p| p.matches(features)),
             Self::Not(part) => !part.matches(features),
+            Self::All(_) | Self::Count(..) | Self::OneOf(_) => {
+                let parts = self.parts();
+                let one_of = parts.one_of;
+                parts.each.iter().all(|p| p.matches(features))
+                    && (one_of.is_empty() || one_of.iter().any(|p| p.matches(features)))
+                    // With several counts every node has to have one of what is counted.
+                    && (parts.counts.len() < 2
+                        || parts.counts.iter().any(|(p, _)| p.matches(features)))
+            }
         }
     }
+
+    /// What the expression says about each node, and about the nodes together.
+    pub fn parts(&self) -> Parts<'_> {
+        let mut parts = Parts::default();
+        self.sort_into(&mut parts);
+        parts
+    }
+
+    fn sort_into<'a>(&'a self, parts: &mut Parts<'a>) {
+        match self {
+            Self::All(all) => all.iter().for_each(|p| p.sort_into(parts)),
+            Self::Count(of, n) => parts.counts.push((of, *n)),
+            Self::OneOf(any) => parts.one_of = any,
+            Self::Has(_) | Self::Any(_) | Self::Not(_) => parts.each.push(self),
+        }
+    }
+
+    /// `[a*2&b*4]`: counts that stand together.
+    fn is_counted_list(&self) -> bool {
+        let count = |p: &Self| matches!(p, Self::Count(..));
+        matches!(self, Self::All(parts) if parts.len() > 1 && parts.iter().all(count))
+    }
+}
+
+/// The parts of a [`Constraint`].
+#[derive(Clone, Debug, Default)]
+pub struct Parts<'a> {
+    /// What every node has to match.
+    pub each: Vec<&'a Constraint>,
+    /// `[a|b]`: all nodes match the same one of these.
+    pub one_of: &'a [Constraint],
+    /// `[a*2&b*4]` or `a*2`: at least so many nodes, each counted once, match these.
+    pub counts: Vec<(&'a Constraint, u32)>,
 }
 
 impl fmt::Display for Constraint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A count as it stands within brackets.
+        fn count(f: &mut fmt::Formatter<'_>, of: &Constraint, n: u32) -> fmt::Result {
+            match of {
+                Constraint::All(_) | Constraint::Any(_) => write!(f, "({of})*{n}"),
+                _ => write!(f, "{of}*{n}"),
+            }
+        }
         fn join(f: &mut fmt::Formatter<'_>, parts: &[Constraint], sep: char) -> fmt::Result {
             for (i, part) in parts.iter().enumerate() {
                 if i > 0 {
                     write!(f, "{sep}")?;
                 }
-                if matches!(part, Constraint::All(_) | Constraint::Any(_)) {
-                    write!(f, "({part})")?;
-                } else {
-                    write!(f, "{part}")?;
+                match part {
+                    part if part.is_counted_list() => write!(f, "{part}")?,
+                    Constraint::All(_) | Constraint::Any(_) => write!(f, "({part})")?,
+                    // Joined with others, a count is written in brackets.
+                    Constraint::Count(of, n) => {
+                        f.write_str("[")?;
+                        count(f, of, *n)?;
+                        f.write_str("]")?;
+                    }
+                    part => write!(f, "{part}")?,
                 }
             }
             Ok(())
         }
         match self {
             Self::Has(name) => f.write_str(name),
+            list if list.is_counted_list() => {
+                let Self::All(parts) = list else {
+                    return Ok(());
+                };
+                f.write_str("[")?;
+                for (i, part) in parts.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str("&")?;
+                    }
+                    if let Self::Count(of, n) = part {
+                        count(f, of, *n)?;
+                    }
+                }
+                f.write_str("]")
+            }
             Self::All(parts) => join(f, parts, '&'),
             Self::Any(parts) => join(f, parts, '|'),
             Self::Not(part) => write!(f, "!{part}"),
+            // Without brackets only one feature may be counted.
+            Self::Count(of, n) => {
+                if let Self::Has(_) = **of {
+                    return count(f, of, *n);
+                }
+                f.write_str("[")?;
+                count(f, of, *n)?;
+                f.write_str("]")
+            }
+            Self::OneOf(parts) => {
+                f.write_str("[")?;
+                join(f, parts, '|')?;
+                f.write_str("]")
+            }
         }
     }
+}
+
+/// Selection has already happened by the time the step client hears about it. An older
+/// client must still be able to read the peers and layout after a new kind of constraint.
+fn constraint_for_peer<'a, S: Serializer>(
+    value: impl Into<Option<&'a Constraint>>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    value
+        .into()
+        .filter(|c| !crate::format::omit_from_grant(c) || c.known_to_first_client())
+        .serialize(s)
 }
 
 /// The resources a job needs.
@@ -189,6 +366,7 @@ pub struct Resources {
     /// `--exclusive`: whole nodes.
     pub exclusive: bool,
     /// `--constraint`.
+    #[serde(serialize_with = "constraint_for_peer")]
     pub constraint: Option<Constraint>,
     /// `--nodelist`: nodes that must be part of the allocation.
     pub nodelist: Vec<String>,
@@ -196,6 +374,311 @@ pub struct Resources {
     pub exclude: Vec<String>,
     /// `--reservation`: use the nodes of this reservation while it lasts, and no others.
     pub reservation: Option<String>,
+    /// What was asked for besides.
+    #[serde(
+        deserialize_with = "crate::format::since_3",
+        skip_serializing_if = "crate::format::before_3"
+    )]
+    pub extras: Option<Box<Extras>>,
+}
+
+/// Configured minima applied separately to every node of an allocation.
+/// A dimension of zero does not filter the eligible nodes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NodeMinimum {
+    /// Physical sockets per node.
+    pub sockets: u16,
+    /// Physical cores on each socket.
+    pub cores: u16,
+    /// Hardware threads per core.
+    pub threads: u16,
+    /// Configured temporary disk space in MiB.
+    pub tmp_mb: u64,
+}
+
+impl NodeMinimum {
+    /// A node must meet every requested dimension at the same time.
+    pub fn fits(self, capacity: Self) -> bool {
+        self.sockets <= capacity.sockets
+            && self.cores <= capacity.cores
+            && self.threads <= capacity.threads
+            && self.tmp_mb <= capacity.tmp_mb
+    }
+}
+
+/// Hard constraints on each physical CPU package of a selected node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SocketPlacement {
+    /// Maximum local ranks per package. Zero leaves the count unrestricted.
+    pub tasks: u32,
+    /// Exactly this many packages provide the normalized per-node GPU
+    /// requests in equal groups. Zero keeps ordinary device placement.
+    pub gpu_sockets: u16,
+    /// Each rank asks for distinct physical cores when core binding is explicit.
+    pub bind_cores: bool,
+}
+
+/// What a job asked for besides, which most jobs do not. Kept apart so that those pay nothing
+/// for it, and absent altogether if nothing of it is asked for.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Extras {
+    /// `--licenses`, as written.
+    pub licenses: Option<String>,
+    /// `--prefer`: features that are tried first, in place of the constraint.
+    pub prefer: Option<Constraint>,
+    /// `--contiguous`.
+    pub contiguous: bool,
+    /// `--spread-job`.
+    pub spread: bool,
+    /// `--segment`: so many nodes together in one block.
+    pub segment: Option<u32>,
+    /// `--switches`: the most leaf switches, and the longest wait for that.
+    pub switches: Option<(u32, Option<Span>)>,
+    /// Minimum CPUs for each whole GPU on the node, independent of task count.
+    pub cpus_per_gpu: Option<u32>,
+    /// `--time-min`: lower bound for a shorter backfill grant.
+    pub time_min: Option<Span>,
+    /// Total power and bandwidth claims for this allocation.
+    pub budget: crate::budget::Demand,
+    /// Optional name within the site's hardware profiles.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub hardware_profile: Option<String>,
+    /// Prefer nodes with a verified copy of a named dataset.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub dataset: Option<String>,
+    /// Controller-assigned historical draw. It cannot lower an explicit charge.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub learned_watts: u32,
+    /// Independent bounds on fabric, power and other site-defined layers.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub domains: Vec<crate::domains::Bound>,
+    /// The immutable placement subset approved before submission.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub policy_nodes: Option<Vec<crate::plugin::Permit>>,
+    /// Per-node minima, independent of how many tasks the job will run.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub node_minimum: NodeMinimum,
+    /// Minimum logical CPUs to allocate on each selected node.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub min_cpus: u32,
+    /// Explicit opt-in to a managed GPU pool.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub gpu_sharing: Option<crate::gpu_mode::Consent>,
+    /// Optional physical-package constraints on CPU and device selection.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub socket: Option<SocketPlacement>,
+    /// Caller requirement, independent of the controller's assigned tenant.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub require_tenant: Option<String>,
+    /// Transient request for sbatch --uid and --gid. Removed at the RPC boundary.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub run_as: Option<Box<BatchIdentity>>,
+    /// Explicit allocation-wide operating system CPU reservation per node.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub specialization: Option<crate::specialization::Request>,
+}
+
+impl Resources {
+    /// A job-specific reservation, including an explicit override of zero.
+    pub fn specialization(&self) -> Option<crate::specialization::Request> {
+        self.extras.as_deref()?.specialization
+    }
+
+    /// Task or GPU placement local to a physical package.
+    pub fn socket_placement(&self) -> Option<SocketPlacement> {
+        self.extras.as_deref()?.socket
+    }
+
+    /// GPU counts per requested package, in option syntax.
+    pub fn socket_gpus(&self) -> impl Iterator<Item = String> + '_ {
+        let count = self
+            .socket_placement()
+            .map_or(0, |s| u32::from(s.gpu_sockets));
+        self.gres
+            .iter()
+            .filter(move |g| count != 0 && g.kind == "gpu")
+            .map(move |g| {
+                let model = g
+                    .model
+                    .as_deref()
+                    .map(|m| format!("{m}:"))
+                    .unwrap_or_default();
+                format!("{model}{}", g.count / count)
+            })
+    }
+
+    /// Per-node processor floor, independent of the task count.
+    pub fn min_cpus(&self) -> u32 {
+        self.extras.as_ref().map_or(0, |e| e.min_cpus)
+    }
+
+    /// Hard placement bounds specified by the submitter.
+    pub fn domains(&self) -> &[crate::domains::Bound] {
+        self.extras.as_ref().map_or(&[], |e| e.domains.as_slice())
+    }
+
+    /// A cache preference, independent of hardware constraints.
+    pub fn dataset(&self) -> Option<&str> {
+        self.extras.as_ref()?.dataset.as_deref()
+    }
+
+    /// The hardware profile selected for an exclusive partition.
+    pub fn hardware_profile(&self) -> Option<&str> {
+        self.extras.as_ref()?.hardware_profile.as_deref()
+    }
+
+    /// Fail the job if the partition cannot supply exactly this tenant policy.
+    pub fn required_tenant(&self) -> Option<&str> {
+        self.extras.as_ref()?.require_tenant.as_deref()
+    }
+
+    /// No consent is inferred from a partition, account, name or GPU request.
+    pub fn gpu_consent(&self) -> Option<crate::gpu_mode::Consent> {
+        self.extras.as_deref()?.gpu_sharing
+    }
+
+    /// Stamp the authenticated identity before comparing or scheduling a request.
+    pub fn bind_gpu_owner(&mut self, uid: u32, guarded: bool) {
+        if guarded
+            && self.gpu_consent().is_none()
+            && self.gres.iter().any(|g| g.kind == "gpu" && g.count > 0)
+            && (self.min_nodes > 1
+                || self.nodelist.len() > 1
+                || self.max_nodes != Some(1) && self.ntasks.unwrap_or(1) > 1)
+        {
+            self.exclusive = true;
+        }
+        if let Some(c) = self.extras.as_mut().and_then(|e| e.gpu_sharing.as_mut()) {
+            c.uid = uid;
+        }
+    }
+
+    /// A filter result remains mandatory for every scheduling pass.
+    pub fn policy_nodes(&self) -> Option<&[crate::plugin::Permit]> {
+        self.extras.as_deref()?.policy_nodes.as_deref()
+    }
+
+    /// Per-node requirements, with zeroes for unrestricted dimensions.
+    pub fn node_minimum(&self) -> NodeMinimum {
+        self.extras
+            .as_deref()
+            .map_or_else(NodeMinimum::default, |e| e.node_minimum)
+    }
+
+    /// Requested capacity before site floors.
+    pub fn budget(&self) -> crate::budget::Demand {
+        self.extras.as_ref().map_or_else(Default::default, |e| {
+            let mut demand = e.budget;
+            demand.watts = demand.watts.max(e.learned_watts);
+            demand
+        })
+    }
+
+    /// The shortest duration acceptable to the submitter, if the time is flexible.
+    pub fn time_min(&self) -> Option<Span> {
+        self.extras.as_ref().and_then(|e| e.time_min)
+    }
+
+    /// `--cpus-per-gpu`, or zero if the task count alone decides.
+    pub fn cpus_per_gpu(&self) -> u32 {
+        self.extras
+            .as_ref()
+            .and_then(|e| e.cpus_per_gpu)
+            .unwrap_or(0)
+    }
+
+    /// Total CPUs the GPUs of this request require at least.
+    pub fn gpu_cpus(&self, nodes: u64, tasks: u64) -> u64 {
+        let per = u64::from(self.cpus_per_gpu());
+        if per == 0 {
+            return 0;
+        }
+        self.gres
+            .iter()
+            .filter(|g| g.kind == "gpu")
+            .map(|g| {
+                let times = match g.per {
+                    Per::Job => 1,
+                    Per::Node => nodes,
+                    Per::Task => tasks,
+                };
+                times.saturating_mul(u64::from(g.count)).saturating_mul(per)
+            })
+            .fold(0, u64::saturating_add)
+    }
+
+    /// `--licenses`.
+    pub fn licenses(&self) -> Option<&str> {
+        self.extras.as_ref()?.licenses.as_deref()
+    }
+
+    /// `--prefer`.
+    pub fn prefer(&self) -> Option<&Constraint> {
+        self.extras.as_ref()?.prefer.as_ref()
+    }
+
+    /// `--contiguous`.
+    pub fn contiguous(&self) -> bool {
+        self.extras.as_ref().is_some_and(|e| e.contiguous)
+    }
+
+    /// `--spread-job`.
+    pub fn spread(&self) -> bool {
+        self.extras.as_ref().is_some_and(|e| e.spread)
+    }
+
+    /// `--segment`.
+    pub fn segment(&self) -> Option<u32> {
+        self.extras.as_ref()?.segment
+    }
+
+    /// `--switches`.
+    pub fn switches(&self) -> Option<(u32, Option<Span>)> {
+        self.extras.as_ref()?.switches
+    }
+
+    /// Changes what is asked for besides.
+    pub fn set_extras(&mut self, change: impl FnOnce(&mut Extras)) {
+        let mut extras = self.extras.take().unwrap_or_default();
+        change(&mut extras);
+        self.extras = (*extras != Extras::default()).then_some(extras);
+    }
 }
 
 /// What a dependency refers to: a job, all tasks of an array, or one of them.
@@ -237,6 +720,8 @@ pub enum DepTerm {
     AfterCorr(DepJob),
     /// `singleton`: no older job of this user with this name is active.
     Singleton,
+    /// `afterif:job:name.lt.value`: the job succeeded, and its outcome meets all of these.
+    AfterIf(DepJob, Vec<Condition>),
 }
 
 /// A whole `--dependency` option.
@@ -246,6 +731,11 @@ pub struct Dependency {
     pub all: bool,
     /// The conditions.
     pub terms: Vec<DepTerm>,
+}
+
+impl Dependency {
+    /// Counted after expanding array selectors, before the controller removes duplicates.
+    pub const MAX_TERMS: usize = 10_000;
 }
 
 /// `--signal`.
@@ -288,7 +778,7 @@ impl ArraySpec {
             if r.last < r.first {
                 continue;
             }
-            if out.len() + ((r.last - r.first) / step) as usize >= limit {
+            if ((r.last - r.first) / step) as usize >= limit - out.len() {
                 return None;
             }
             out.extend((r.first..=r.last).step_by(step as usize));
@@ -403,15 +893,106 @@ pub struct JobSpec {
     /// `--qos`; once the job is queued, the one it has.
     #[serde(
         deserialize_with = "crate::format::since_2",
-        skip_serializing_if = "crate::format::omit_from_grant"
+        skip_serializing_if = "crate::format::before_2"
     )]
     pub qos: Option<String>,
     /// The association it is charged to, zero for none. Set by the controller.
     #[serde(
         deserialize_with = "crate::format::since_2",
-        skip_serializing_if = "crate::format::omit_from_grant"
+        skip_serializing_if = "crate::format::before_2"
     )]
     pub assoc: u32,
+    /// Hold a yielded batch job until its current attempt has confirmed a checkpoint.
+    #[serde(
+        deserialize_with = "crate::format::since_3",
+        skip_serializing_if = "crate::format::before_3"
+    )]
+    pub save_and_yield: bool,
+    /// Ask for a checkpoint when the job stops advancing for this much active time.
+    #[serde(
+        deserialize_with = "crate::format::since_3",
+        skip_serializing_if = "crate::format::before_3"
+    )]
+    pub stall_after: Option<Span>,
+    /// `--deadline`: the latest end allowed when deciding whether to start.
+    #[serde(
+        deserialize_with = "crate::format::since_3",
+        skip_serializing_if = "crate::format::before_3"
+    )]
+    pub deadline: Option<Time>,
+    /// Membership of a heterogeneous allocation at its initial admission.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub group: Option<Group>,
+    /// Slot reservations for a supervised service or elastic computation.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub service: Option<crate::service::Plan>,
+    /// Credit ceiling and spot choice, with terms assigned only by the controller.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub pricing: Option<Box<crate::credits::Order>>,
+    /// The job can checkpoint to storage visible on another node.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub movable: bool,
+    /// A single-site dispatch. Authenticator removed before entering durable state.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub dispatch: Option<Box<crate::federation::Dispatch>>,
+    /// Controller-assigned tenant policy name, never a credential.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub tenant: Option<String>,
+    /// Requested notifications. The controller resolves local recipients before admission.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub mail: Option<crate::mail::Plan>,
+    /// Unprivileged OCI bundle, never opened by the scheduler.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub oci: Option<crate::oci::Bundle>,
+    /// Submission-only race assertion. Consumed before recording the job.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub race_join: Option<Box<crate::scope::Join>>,
+}
+
+impl JobSpec {
+    /// Preserve input and hardware evidence for a branch even when
+    /// interval collection is disabled for the rest of the cluster.
+    pub fn audit_inputs(&self) -> bool {
+        self.scope.is_some() || self.tied || self.labels.iter().any(|(k, _)| k == BUNDLE_LABEL)
+    }
+
+    /// Content sharing is a separate namespace from explicit idempotency keys.
+    pub fn content_key(&self) -> Option<&str> {
+        if self.key.is_some() || !self.tied {
+            return None;
+        }
+        self.labels
+            .iter()
+            .find(|(k, _)| k == CONTENT_LABEL)
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 #[cfg(test)]

@@ -48,6 +48,11 @@ pub enum Query {
     Report(accounting::ReportFilter),
     /// Whether accounting makes a difference here.
     Accounting,
+    /// The script and environment of a batch job, which `purr rerun` submits again. Only its
+    /// owner and root may ask: an environment holds secrets.
+    Bundle(JobId),
+    /// Snapshot of the active site configuration for the local daemon owner.
+    ExportConfig,
 }
 
 /// In a question: whoever asks, who may have another number where they are than in the cluster
@@ -144,6 +149,19 @@ pub enum Answer {
     Report(Box<accounting::ReportView>),
     /// To `Accounting`.
     Accounting(bool),
+    /// To `Bundle`.
+    Bundle(Box<Bundle>),
+    /// Source path, whether the file is unified TOML, and the serialized settings.
+    ConfigFile(String, bool, String),
+}
+
+/// What a batch job was made of besides what its record holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bundle {
+    /// The batch script.
+    pub script: Option<Vec<u8>>,
+    /// The environment: NUL-terminated `NAME=value` strings.
+    pub env: Vec<u8>,
 }
 
 /// Names behind the indices in job records.
@@ -226,6 +244,16 @@ pub struct NodeView {
     /// What its GPUs were last measured to do. `None` while the node is away or has never
     /// measured.
     pub gpus: Option<Box<GpuReport>>,
+    /// Latest health sample from this connection, without job details.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    #[serde(skip_serializing_if = "crate::format::before_4")]
+    pub health: Option<crate::soak::Health>,
+    /// Administrative reboot status without the site's executable path.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub reboot: Option<(crate::reboot::After, bool)>,
 }
 
 /// Nodes and partitions.
@@ -241,6 +269,22 @@ pub struct ClusterView {
     pub partitions: Vec<PartitionConfig>,
     /// Reservations by name.
     pub reservations: Vec<Reservation>,
+    /// Licences, in the order of the configuration.
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub licenses: Vec<LicenseView>,
+}
+
+/// How many of a licence there are and who has them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LicenseView {
+    /// Its name.
+    pub name: String,
+    /// How many the cluster has.
+    pub total: u32,
+    /// How many jobs hold.
+    pub used: u32,
+    /// How many reservations that are on keep for their jobs.
+    pub reserved: u32,
 }
 
 /// Counters for `sdiag`.
@@ -272,4 +316,10 @@ pub struct StatsView {
     pub log: [u64; 3],
     /// Resident memory of the controller in KB.
     pub rss_kb: u64,
+    /// Durable job mail totals and the outstanding count, without recipient data.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub mail: crate::mail::Summary,
 }

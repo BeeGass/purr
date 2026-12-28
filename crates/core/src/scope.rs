@@ -12,6 +12,10 @@ use crate::ids::{BlobId, JobId};
 use crate::job::{Exit, Job, JobState};
 use crate::time::{Span, Time};
 
+mod race;
+
+pub use race::Race;
+
 /// How deep scopes can be nested.
 pub const DEEPEST: usize = 8;
 
@@ -53,8 +57,9 @@ pub struct Limits {
     pub failures: Option<u32>,
     /// How long nobody may be there before the scope ends.
     pub lease: Option<Span>,
-    /// The first job of the scope itself that succeeds ends the scope.
-    pub first_wins: bool,
+    /// Which successful jobs of the scope itself can win a race.
+    #[serde(deserialize_with = "crate::format::race")]
+    pub race: Race,
     /// The only partitions that jobs can use. Empty for all.
     pub partitions: Vec<String>,
 }
@@ -66,7 +71,7 @@ pub enum End {
     Stopped(u32),
     /// Nobody was there for longer than its lease.
     LeaseExpired,
-    /// This job was the first to succeed.
+    /// This job was the first to meet the scope's rule.
     Won(JobId),
     /// It had no lease and nothing happened in it for long.
     Unused,
@@ -87,10 +92,16 @@ pub struct Failure {
 }
 
 impl Failure {
+    pub(crate) fn counts(state: JobState) -> bool {
+        matches!(
+            state,
+            JobState::Failed | JobState::Timeout | JobState::OutOfMemory
+        )
+    }
+
     /// The failure of a job that is over, if it is one of its own making.
     fn of(job: &Job) -> Option<Self> {
-        use JobState::{Failed, OutOfMemory, Timeout};
-        matches!(job.state, Failed | Timeout | OutOfMemory).then(|| Self {
+        Self::counts(job.state).then(|| Self {
             job: job.id,
             script: job.spec.script,
             arguments: hash(&job.spec.argv),
@@ -111,6 +122,18 @@ fn hash(argv: &[String]) -> u64 {
     bytes.fold(0xcbf2_9ce4_8422_2325, |hash: u64, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
+}
+
+/// What a submitter observed before electing to join a particular race.
+/// Admission compares the owner, exact path, opening and immutable rule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Join {
+    /// The explicitly selected scope, after applying any enclosing scope.
+    pub path: String,
+    /// Opening of that scope as observed by its owner.
+    pub opened: Time,
+    /// Exact requested winning rule.
+    pub rule: Race,
 }
 
 /// A scope.
@@ -283,6 +306,16 @@ impl Scopes {
         for path in job.spec.scope.iter().flat_map(|p| outwards(p)) {
             if let Some(scope) = self.get_mut(job.spec.cred.uid, path) {
                 scope.note(job);
+            }
+        }
+    }
+
+    /// Takes back what was noted of a job whose cancellation is undone. A cancelled job says
+    /// nothing about what it ran, so only the count of those that failed changes.
+    pub(crate) fn unnote(&mut self, job: &Job) {
+        for path in job.spec.scope.iter().flat_map(|p| outwards(p)) {
+            if let Some(scope) = self.get_mut(job.spec.cred.uid, path) {
+                scope.failed = scope.failed.saturating_sub(1);
             }
         }
     }

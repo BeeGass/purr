@@ -6,6 +6,7 @@
 
 use crate::hostlist;
 use crate::msg::RunInfo;
+use crate::outcome::written;
 use crate::spec::{DepTerm, Dependency, MemReq, Per};
 
 /// What Slurm calls the end of a job without a time limit: a year after its start.
@@ -30,9 +31,9 @@ pub fn run_length(values: impl IntoIterator<Item = u32>) -> String {
     written.join(",")
 }
 
-/// A dependency as it would be typed.
-fn dependency(d: &Dependency) -> String {
-    let term = |t: &DepTerm| match t {
+/// One term as written in `SLURM_JOB_DEPENDENCY`. Range expansion must fit this variable.
+pub fn dependency_term(t: &DepTerm) -> String {
+    match t {
         DepTerm::After(job, delay) if delay.0 > 0 => {
             format!("after:{job}+{}", delay.secs() / 60)
         }
@@ -41,9 +42,14 @@ fn dependency(d: &Dependency) -> String {
         DepTerm::AfterOk(job) => format!("afterok:{job}"),
         DepTerm::AfterNotOk(job) => format!("afternotok:{job}"),
         DepTerm::AfterCorr(job) => format!("aftercorr:{job}"),
+        DepTerm::AfterIf(job, conditions) => format!("afterif:{job}:{}", written(conditions)),
         DepTerm::Singleton => "singleton".to_owned(),
-    };
-    let terms: Vec<String> = d.terms.iter().map(term).collect();
+    }
+}
+
+/// A dependency as it would be typed.
+fn dependency(d: &Dependency) -> String {
+    let terms: Vec<String> = d.terms.iter().map(dependency_term).collect();
     terms.join(if d.all { "," } else { "?" })
 }
 
@@ -59,6 +65,41 @@ pub fn job_env(info: &RunInfo, rank: Option<usize>) -> Vec<(String, String)> {
 
     set("SLURM_JOB_ID", info.run.job.to_string());
     set("SLURM_JOBID", info.run.job.to_string());
+    if let Some(bundle) = &spec.oci {
+        set("SLURM_CONTAINER", bundle.path.clone());
+        if let Some(id) = &bundle.id {
+            set("SLURM_CONTAINER_ID", id.clone());
+        }
+    }
+    if spec.save_and_yield && info.alloc.guest {
+        set("PURR_COOPERATIVE_GUEST", "1".into());
+    }
+    if let Some(plan) = spec.service
+        && let Some(slot) = spec.array.as_ref().and(info.array.as_ref())
+    {
+        set("PURR_SERVICE_ID", slot.base.to_string());
+        set("PURR_SERVICE_SLOT", slot.task.to_string());
+        set("PURR_SERVICE_CAPACITY", plan.capacity.to_string());
+    }
+    if let Some(group) = spec.group {
+        set("SLURM_HET_JOB_ID", group.first.to_string());
+        set("SLURM_HET_SIZE", group.count.to_string());
+        set(
+            "SLURM_HET_GROUP",
+            info.run.job.0.saturating_sub(group.first.0).to_string(),
+        );
+        set(
+            "PURR_GROUP_JOBS",
+            group
+                .jobs()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    if let Some(id) = &info.resume_from {
+        set("PURR_RESUME_FROM", id.clone());
+    }
     set("SLURM_JOB_NAME", spec.name.clone());
     set("SLURM_CLUSTER_NAME", info.cluster.clone());
     // Whoever submitted it: what the job starts in turn belongs to its scope too.
@@ -74,13 +115,27 @@ pub fn job_env(info: &RunInfo, rank: Option<usize>) -> Vec<(String, String)> {
     set("SLURM_NNODES", nodes.len().to_string());
     set(
         "SLURM_JOB_CPUS_PER_NODE",
-        run_length(nodes.iter().map(|n| n.cpus)),
+        run_length(nodes.iter().map(crate::job::NodeAlloc::usable_cpus)),
     );
-    let asked = res.ntasks.is_some() || res.ntasks_per_node.is_some();
+    if let Some(reservation) = res.specialization() {
+        let key = match reservation {
+            crate::specialization::Request::Cores(_) => "SLURM_CORE_SPEC",
+            crate::specialization::Request::Threads(_) => "SLURM_THREAD_SPEC",
+        };
+        set(key, reservation.count().to_string());
+    }
+    let asked = res.ntasks.is_some()
+        || res.ntasks_per_node.is_some()
+        || res.cpus_per_gpu() > 0
+        || res.socket_placement().is_some();
     let per_task = res.cpus_per_task.unwrap_or(1).max(1);
-    let tasks = nodes
-        .iter()
-        .map(|n| if asked { n.tasks } else { n.cpus / per_task });
+    let tasks = nodes.iter().map(|n| {
+        if asked {
+            n.tasks
+        } else {
+            n.usable_cpus() / per_task
+        }
+    });
     set("SLURM_TASKS_PER_NODE", run_length(tasks));
     set("SLURM_SUBMIT_DIR", spec.cwd.clone());
     set("SLURM_SUBMIT_HOST", spec.submit_host.clone());
@@ -93,6 +148,13 @@ pub fn job_env(info: &RunInfo, rank: Option<usize>) -> Vec<(String, String)> {
     if let Some(reservation) = &res.reservation {
         set("SLURM_JOB_RESERVATION", reservation.clone());
     }
+    // As Slurm does, this is what was asked for.
+    if let Some(licenses) = res.licenses() {
+        set("SLURM_JOB_LICENSES", licenses.to_owned());
+    }
+    if let Some(segment) = res.segment() {
+        set("SLURM_JOB_SEGMENT_SIZE", segment.to_string());
+    }
     if let Some(n) = res.ntasks.or_else(|| {
         res.ntasks_per_node
             .map(|per| per.saturating_mul(nodes.len() as u32))
@@ -103,7 +165,21 @@ pub fn job_env(info: &RunInfo, rank: Option<usize>) -> Vec<(String, String)> {
     if let Some(n) = res.ntasks_per_node {
         set("SLURM_NTASKS_PER_NODE", n.to_string());
     }
+    if let Some(socket) = res.socket_placement() {
+        if socket.tasks > 0 {
+            set("SLURM_NTASKS_PER_SOCKET", socket.tasks.to_string());
+        }
+        if socket.gpu_sockets > 0 {
+            set(
+                "SLURM_GPUS_PER_SOCKET",
+                res.socket_gpus().collect::<Vec<_>>().join(","),
+            );
+        }
+    }
     let mut tres = Vec::new();
+    if res.cpus_per_gpu() > 0 {
+        set("SLURM_CPUS_PER_GPU", res.cpus_per_gpu().to_string());
+    }
     if let Some(n) = res.cpus_per_task {
         set("SLURM_CPUS_PER_TASK", n.to_string());
         tres.push(format!("cpu={n}"));
@@ -171,7 +247,7 @@ pub fn job_env(info: &RunInfo, rank: Option<usize>) -> Vec<(String, String)> {
     let Some((alloc, peer)) = rank.and_then(|r| Some((nodes.get(r)?, info.peers.get(r)?))) else {
         return env;
     };
-    set("SLURM_CPUS_ON_NODE", alloc.cpus.to_string());
+    set("SLURM_CPUS_ON_NODE", alloc.usable_cpus().to_string());
     set("SLURM_JOB_UID", spec.cred.uid.to_string());
     set("SLURM_JOB_GID", spec.cred.gid.to_string());
     let start = info.started.secs();
@@ -186,8 +262,9 @@ pub fn job_env(info: &RunInfo, rank: Option<usize>) -> Vec<(String, String)> {
         start.saturating_add(length).to_string(),
     );
     set("SLURMD_NODENAME", peer.name.clone());
-    set("SLURM_TOPOLOGY_ADDR", peer.name.clone());
-    set("SLURM_TOPOLOGY_ADDR_PATTERN", "node".to_owned());
+    let (above, kinds) = &peer.network;
+    set("SLURM_TOPOLOGY_ADDR", format!("{above}{}", peer.name));
+    set("SLURM_TOPOLOGY_ADDR_PATTERN", format!("{kinds}node"));
     env
 }
 

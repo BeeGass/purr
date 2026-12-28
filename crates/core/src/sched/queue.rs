@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use super::Waiting;
 use crate::ids::JobId;
 use crate::job::Reason;
+use crate::time::Time;
 
 /// Sort key: higher tier first, then higher priority, then lower job id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -38,6 +39,8 @@ pub(super) struct Entry {
     pub(super) throttle: Option<JobId>,
     /// The limits that hold for it, zero for none.
     pub(super) profile: u32,
+    /// Last possible start. Kept out of the shared resource shape.
+    pub(super) latest: Time,
     /// Last reason reported for the job.
     pub(super) reason: Reason,
     dead: bool,
@@ -51,6 +54,7 @@ impl Entry {
             shape,
             throttle,
             profile: 0,
+            latest: Time::FAR,
             reason: Reason::None,
             dead: false,
         }
@@ -106,7 +110,7 @@ impl Queue {
 
     /// The positions of the live entries with this rank: a job has one for each partition of
     /// the same tier.
-    fn ranked(&self, rank: Rank) -> impl Iterator<Item = usize> {
+    pub(super) fn ranked(&self, rank: Rank) -> impl Iterator<Item = usize> {
         let first = self.entries.partition_point(|e| e.rank < rank);
         let same = move |i: &usize| self.entries[*i].rank == rank;
         let slots = (first..self.entries.len()).take_while(same);

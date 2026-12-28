@@ -1,17 +1,45 @@
 //! Scenarios played against the state machine with a scripted node on the other side.
 
 mod accounting;
+mod budgets;
 mod clients;
+mod compact;
 mod configure;
+mod constraints;
+mod credits;
+mod deadline;
+mod equipment;
+mod exit_policy;
+mod federation;
+mod flexible;
+mod gpu_mode;
+mod group;
 mod guests;
 mod jobs;
+mod licenses;
+mod mail;
 mod nodes;
+mod oci;
+mod outcomes;
+mod pairing;
+mod phases;
+mod policy;
+mod preempt;
+mod pressure;
 mod queue;
+mod reboot;
 mod requests;
 mod reserve;
 mod reserve_histories;
 mod scope_histories;
 mod scopes;
+mod service;
+mod soak;
+mod sockets;
+mod specialization;
+mod sweep;
+mod undo;
+mod work;
 
 use super::*;
 use crate::cluster::{CountConfig, DeviceConfig, NodeAdmin, PartitionState};
@@ -122,15 +150,25 @@ impl World {
         for (a, b) in st.jobs.iter().zip(live.jobs.iter()) {
             let mut a = Job::clone(a);
             a.reason = b.reason;
-            a.eligible = b.eligible;
             assert_eq!(&a, &**b);
         }
         assert_eq!(st.outcomes, live.outcomes);
+        assert_eq!(st.reboots, live.reboots);
+        assert_eq!(st.backing, live.backing);
+        assert_eq!(st.cancelled_at, live.cancelled_at);
+        assert_eq!(st.sweeps, live.sweeps);
+        assert_eq!(st.sizing, live.sizing);
         assert_eq!(st.nodes, live.nodes);
         assert_eq!((&st.scopes, &st.keys), (&live.scopes, &live.keys));
         assert_eq!(st.reservations, live.reservations);
+        assert_eq!(st.services, live.services);
         assert_eq!(st.accounts, live.accounts);
         assert_eq!(st.usage, live.usage);
+        assert_eq!(st.credits, live.credits);
+        assert_eq!(st.gpu_profiles, live.gpu_profiles);
+        assert_eq!(st.power_profiles, live.power_profiles);
+        assert_eq!(st.federation, live.federation);
+        assert_eq!(st.mail, live.mail);
     }
 
     fn wait(&mut self, secs: i64) {
@@ -300,6 +338,13 @@ fn srun(cpus: u32) -> JobSpec {
     JobSpec {
         kind: JobKind::Run,
         ..batch(cpus)
+    }
+}
+
+fn killed(spec: JobSpec) -> JobSpec {
+    JobSpec {
+        kill_on_invalid_dep: Some(true),
+        ..spec
     }
 }
 

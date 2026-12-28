@@ -1,5 +1,9 @@
 //! Accounts, limits and usage, played against the state machine.
 
+mod accrual;
+mod placement;
+mod top;
+
 use super::*;
 use crate::acct::op::{Entity, Filter, ListOp, Op, Settings};
 use crate::acct::{Amount, Count, Enforce, PER_SECOND};
@@ -103,6 +107,87 @@ fn of_the_group(amount: Amount, tres: &str, max: u64) -> Settings {
     Settings {
         tres: vec![(amount, tres.into(), ListOp::Set, Some(max))],
         ..Settings::default()
+    }
+}
+
+#[test]
+fn qos_preemption_needs_permission_and_honours_the_victims_mode_and_grace() {
+    use crate::acct::{PreemptMode, Preempted};
+    use crate::cluster::{Disposition, PreemptType};
+    for permitted in [false, true] {
+        let mut w = World::accounted();
+        w.administer(Op::AddQos {
+            names: vec!["fast".into()],
+            settings: Settings::default(),
+        });
+        w.modify(
+            Entity::User,
+            "bob",
+            Settings {
+                qos: vec![(ListOp::Add, vec!["fast".into()])],
+                ..Settings::default()
+            },
+        );
+        w.modify(
+            Entity::Qos,
+            "normal",
+            Settings {
+                preempt_mode: Some(Some(PreemptMode {
+                    action: Preempted::Requeue,
+                    ..PreemptMode::default()
+                })),
+                grace_secs: Some(Some(32)),
+                preempt_exempt_secs: Some(Some(7)),
+                ..Settings::default()
+            },
+        );
+        if permitted {
+            w.modify(
+                Entity::Qos,
+                "fast",
+                Settings {
+                    preempt: vec![(ListOp::Set, vec!["normal".into()])],
+                    ..Settings::default()
+                },
+            );
+        }
+        let mut cfg = w.core.config().clone();
+        cfg.params.accounting.enforce.qos = true;
+        cfg.params.preempt_type = PreemptType::Qos;
+        cfg.params.preempt_mode = Disposition::Cancel;
+        cfg.params.requeue = true;
+        w.input(Input::Configured(Box::new(cfg)));
+        let old = w.submit_of(
+            ALICE,
+            JobSpec {
+                qos: Some("normal".into()),
+                nice: 20,
+                ..batch(32)
+            },
+        );
+        let urgent = w.submit_of(
+            BOB,
+            JobSpec {
+                qos: Some("fast".into()),
+                ..batch(32)
+            },
+        );
+        assert_eq!(
+            w.job(old).alloc.as_ref().unwrap().grace,
+            Span::from_secs(32)
+        );
+        w.wait(6);
+        assert_eq!(w.state(old).0, JobState::Running);
+        w.wait(1);
+        if permitted {
+            assert_eq!(w.state(old).0, JobState::Preempted);
+            w.report(0, old, NodeEnd::Yielded, 0, 15);
+            assert_eq!(w.state(urgent).0, JobState::Running);
+            assert_eq!(w.state(old).0, JobState::Pending);
+        } else {
+            assert_eq!(w.state(old).0, JobState::Running);
+            assert_eq!(w.state(urgent).0, JobState::Pending);
+        }
     }
 }
 
@@ -335,6 +420,62 @@ fn with_side_partition() -> World {
         },
     });
     w
+}
+
+#[test]
+fn undo_rechecks_submit_limits_and_restores_the_charge_once() {
+    let mut w = with_side_partition();
+    let side = JobSpec {
+        hold: true,
+        partitions: vec!["side".into()],
+        ..batch(1)
+    };
+    let job = w.submit_of(ALICE, side.clone());
+    w.ask(USER, cancel(job));
+    let next = w.submit_of(BOB, side.clone());
+    let restore = || Request::Undo(sel(job));
+    let Reply::Undone {
+        back,
+        failed: errors,
+    } = w.ask(USER, restore())
+    else {
+        panic!("expected an undo reply");
+    };
+    assert_eq!(back, []);
+    assert_eq!(errors[0].1.code, ErrorCode::AccountingPolicy);
+    w.ask(OTHER, cancel(next));
+    assert!(matches!(w.ask(USER, restore()), Reply::Undone { back, .. } if back.len() == 1));
+    w.restart();
+    let ask = Request::Submit(Box::new(side.clone()));
+    assert_eq!(
+        failed(&w.ask_as(1, named(BOB), ask)),
+        Some(ErrorCode::AccountingPolicy)
+    );
+    w.ask(USER, cancel(job));
+    w.submit_of(BOB, side);
+}
+
+#[test]
+fn undo_cannot_revive_a_deleted_association() {
+    let mut w = World::accounted();
+    let job = w.submit_of(
+        ALICE,
+        JobSpec {
+            hold: true,
+            ..batch(1)
+        },
+    );
+    w.ask(USER, cancel(job));
+    w.administer(Op::Remove {
+        entity: Entity::User,
+        filter: user("alice"),
+    });
+    let Reply::Undone { back, failed } = w.ask(USER, Request::Undo(sel(job))) else {
+        panic!("expected an undo reply");
+    };
+    assert_eq!(back, []);
+    assert_eq!(failed[0].1.code, ErrorCode::InvalidAccount);
+    assert_eq!(w.state(job).0, JobState::Cancelled);
 }
 
 #[test]

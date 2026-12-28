@@ -1,9 +1,12 @@
 //! Scopes: what they allow, and how they end.
 
 mod access;
+mod content;
 mod endings;
 mod keys;
 mod limits;
+mod races;
+mod tenant;
 
 use super::*;
 use crate::msg::{ApiError, Remedy, ReserveSpec};

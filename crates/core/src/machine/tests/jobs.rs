@@ -188,6 +188,27 @@ fn a_cancel_sticks_when_a_guest_on_its_way_out_then_fails_to_launch() {
 }
 
 #[test]
+fn a_failed_prolog_targets_only_its_own_array_task_and_attempt() {
+    let mut w = World::new();
+    let id = w.submit(array(2, None));
+    let sibling = JobId(id.0 + 1);
+    let run = w.job(id).run();
+    w.input(Input::PrologFailed(run));
+    assert_eq!(
+        w.job(id).ending.as_ref().unwrap().cause,
+        EndCause::Requeue { hold: true }
+    );
+    assert_eq!(w.job(sibling).ending, None);
+    w.report(0, id, NodeEnd::Ended, 0, 0);
+    assert_eq!(w.state(id).1, Reason::JobHeldUser);
+    assert_eq!(w.ask(USER, Request::Release(sel(id))), OK);
+    w.input(Input::PrologFailed(run));
+    assert_eq!(w.job(id).attempt, 1);
+    assert_eq!(w.job(id).ending, None);
+    assert_eq!(w.job(sibling).ending, None);
+}
+
+#[test]
 fn begin_time_is_kept_to_the_moment() {
     let mut w = World::new();
     let id = w.submit(JobSpec {
@@ -313,6 +334,71 @@ fn cancelling_a_job_on_its_way_back_to_the_queue_ends_it() {
     w.report(node, id, NodeEnd::Ended, 0, 15);
     assert_eq!(w.state(id).0, JobState::Cancelled);
     assert_eq!(w.launches(), []);
+}
+
+#[test]
+fn a_missing_leader_cannot_be_treated_as_a_peer_that_never_started() {
+    for peer_first in [true, false] {
+        let mut w = World::with(config(3));
+        let mut spec = batch(2);
+        spec.res.min_nodes = 2;
+        spec.res.ntasks = Some(2);
+        spec.requeue = Some(false);
+        let id = w.submit(spec);
+        if peer_first {
+            w.report(1, id, NodeEnd::BadNode, 1, 0);
+            w.restart();
+            w.report(0, id, NodeEnd::Lost, 1, 0);
+        } else {
+            w.report(0, id, NodeEnd::Lost, 1, 0);
+            w.report(1, id, NodeEnd::BadNode, 1, 0);
+        }
+        assert_eq!(w.job(id).attempt, 0);
+        assert_eq!(w.job(id).node_end, NodeEnd::Lost);
+        assert_eq!(w.state(id).0, JobState::NodeFail);
+    }
+}
+
+#[test]
+fn a_peer_launch_failure_cannot_replay_an_executed_no_requeue_script() {
+    for first in [true, false] {
+        let mut w = World::with(config(3));
+        let mut spec = batch(2);
+        spec.res.min_nodes = 2;
+        spec.res.ntasks = Some(2);
+        spec.requeue = Some(false);
+        let id = w.submit(spec);
+        if first {
+            w.report(1, id, NodeEnd::BadNode, 1, 0);
+        }
+        w.input(Input::Node {
+            conn: ConnId(100),
+            node: NodeIdx(0),
+            msg: NodeMsg::Report(Box::new(Report {
+                run: w.job(id).run(),
+                steps: vec![crate::job::Step {
+                    id: crate::job::StepId::Batch,
+                    name: "batch".into(),
+                    start: Time(0),
+                    end: Time(1),
+                    exit: Exit::default(),
+                    state: JobState::Completed,
+                    tasks: 1,
+                    cpus: 1,
+                    nodes: 1,
+                    usage: crate::job::Usage::default(),
+                }],
+                ..Report::default()
+            })),
+        });
+        if !first {
+            w.report(1, id, NodeEnd::BadNode, 1, 0);
+        }
+        w.restart();
+        assert_eq!(w.job(id).attempt, 0);
+        assert!(w.job(id).end.is_some());
+        assert_eq!(w.job(id).steps.len(), 1);
+    }
 }
 
 #[test]

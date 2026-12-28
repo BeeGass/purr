@@ -2,6 +2,7 @@
 //! again.
 
 use super::*;
+use crate::bits::BitSet;
 
 #[test]
 fn a_restarted_controller_carries_on() {
@@ -304,6 +305,138 @@ fn a_job_gets_gpus_that_are_close_to_each_other_and_cores_next_to_them() {
         }
         w = w.reconfigure(cfg.clone(), restart);
     }
+}
+
+#[test]
+fn a_port_below_the_same_switch_wins_even_if_device_order_is_reversed() {
+    use crate::affinity::{Endpoint, Hca, IoTopology, Transport};
+    let file = |card: usize| format!("/dev/nvidia{card}");
+    let mut cfg = config(1);
+    cfg.gres_types = vec!["gpu".into()];
+    cfg.nodes[0].devices = [1, 0]
+        .map(|card| DeviceConfig {
+            kind: "gpu".into(),
+            model: None,
+            file: Some(file(card)),
+            units: 1,
+            shared_as: None,
+        })
+        .to_vec();
+    let mut w = World::with(cfg.clone());
+    w.hardware.gpus = [0, 1]
+        .map(|i| FoundGpu {
+            file: file(i),
+            cores: BitSet::first(16),
+            ..FoundGpu::default()
+        })
+        .to_vec();
+    let location = |path: &[&str], switches: &[&str]| Endpoint {
+        root: Some("pci0000:00".into()),
+        numa: Some(0),
+        path: path.iter().map(|s| (*s).into()).collect(),
+        switches: Some(switches.iter().map(|s| (*s).into()).collect()),
+    };
+    w.hardware.io_topology = Arc::new(IoTopology {
+        gpus: [
+            (file(0), location(&["root", "x", "a", "gpu0"], &["x"])),
+            (
+                file(1),
+                location(&["root", "x", "b", "y", "c", "gpu1"], &["x", "y"]),
+            ),
+        ]
+        .into(),
+        ports: vec![Hca {
+            name: "mlx5_9".into(),
+            port: 1,
+            transport: Transport::InfiniBand,
+            endpoint: location(&["root", "x", "e", "nic"], &["x"]),
+            cores: [6, 7].into_iter().collect(),
+        }],
+    });
+    w.hello(0, &[], Vec::new());
+    for restart in [false, true] {
+        let mut spec = batch(4);
+        spec.res.gres = vec![GresReq {
+            kind: "gpu".into(),
+            model: None,
+            count: 1,
+            per: Per::Node,
+        }];
+        let id = w.submit(spec);
+        let alloc = &w.job(id).alloc.as_ref().unwrap().nodes[0];
+        assert_eq!(alloc.devices[0].device, 1);
+        assert_eq!(alloc.cores.iter().collect::<Vec<_>>(), [6, 7]);
+        w.done(id);
+        w = w.reconfigure(cfg.clone(), restart);
+    }
+}
+
+#[test]
+fn active_local_hcas_break_single_and_multi_node_ties_after_hard_constraints() {
+    use crate::affinity::{Endpoint, Hca, IoTopology, Transport};
+    let mut cfg = config(3);
+    cfg.gres_types = vec!["gpu".into()];
+    for node in &mut cfg.nodes {
+        node.devices = vec![DeviceConfig {
+            kind: "gpu".into(),
+            model: None,
+            file: Some("/dev/gpu".into()),
+            units: 1,
+            shared_as: None,
+        }];
+    }
+    let make = || {
+        let mut w = World::with(cfg.clone());
+        for n in 0..3 {
+            w.hardware.gpus = vec![FoundGpu {
+                file: "/dev/gpu".into(),
+                cores: BitSet::first(8),
+                ..FoundGpu::default()
+            }];
+            let location = |numa| Endpoint {
+                numa: Some(numa),
+                ..Endpoint::default()
+            };
+            w.hardware.io_topology = Arc::new(IoTopology {
+                gpus: [("/dev/gpu".into(), location(0))].into(),
+                ports: vec![Hca {
+                    name: "ib0".into(),
+                    port: 1,
+                    transport: Transport::InfiniBand,
+                    endpoint: location(u32::from(n == 0)),
+                    cores: BitSet::first(8),
+                }],
+            });
+            w.hello(n, &[], Vec::new());
+        }
+        w
+    };
+    let placed = |nodes, required: &[&str]| {
+        let mut w = make();
+        let mut spec = batch(1);
+        spec.res.gres = vec![GresReq {
+            kind: "gpu".into(),
+            model: None,
+            count: 1,
+            per: Per::Node,
+        }];
+        spec.res.min_nodes = nodes;
+        spec.res.max_nodes = Some(nodes);
+        spec.res.ntasks = Some(nodes);
+        spec.res.nodelist = required.iter().map(|s| (*s).into()).collect();
+        let id = w.submit(spec);
+        w.job(id)
+            .alloc
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .map(|n| n.node.0)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(placed(1, &[]), [1]);
+    assert_eq!(placed(2, &[]), [1, 2]);
+    assert_eq!(placed(1, &["n0"]), [0]);
 }
 
 #[test]

@@ -33,6 +33,15 @@ pub struct AccountsView {
     pub policy: Policy,
     /// When this is true.
     pub now: Time,
+    /// Login name resolved by the controller, which may differ from that of a client host.
+    pub reader: Option<String>,
+    /// The controller has granted this reader cluster-wide operator rights.
+    pub operator: bool,
+    /// Local, unconfined readers may exercise their account coordinator rights.
+    pub may_coordinate: bool,
+    /// Pending attempts currently gaining age, by association and job QOS.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    pub accruing: Vec<(Whose, u64)>,
 }
 
 /// The factors of the priority of one waiting job, as they add up.
@@ -59,19 +68,27 @@ pub struct Factors {
 }
 
 impl Factors {
+    /// Unclipped priority before nice. Intermediate weighted sums can exceed i64.
+    pub(crate) fn nominal(&self) -> i128 {
+        let factors = [
+            self.base,
+            self.age,
+            self.assoc,
+            self.fair_share,
+            self.job_size,
+            self.partition,
+            self.qos,
+        ];
+        factors
+            .into_iter()
+            .chain(self.tres.iter().map(|(_, value)| *value))
+            .map(i128::from)
+            .sum()
+    }
+
     /// What they come to: between one, since zero means held, and the largest.
     pub fn total(&self) -> u32 {
-        let resources: i64 = self.tres.iter().map(|(_, v)| v).sum();
-        let sum = self.base
-            + self.age
-            + self.assoc
-            + self.fair_share
-            + self.job_size
-            + self.partition
-            + self.qos
-            + resources
-            - self.nice;
-        u32::try_from(sum.clamp(1, i64::from(u32::MAX) - 1)).unwrap_or(1)
+        (self.nominal() - i128::from(self.nice)).clamp(1, i128::from(u32::MAX) - 1) as u32
     }
 }
 

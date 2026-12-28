@@ -82,6 +82,7 @@ fn submit(s: &mut Scheduler, id: u32, res: &Resources, limit: i64) {
         Span(limit),
         false,
         None,
+        Time(0),
         &gres,
         &node_name,
     );

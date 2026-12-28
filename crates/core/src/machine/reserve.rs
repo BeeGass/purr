@@ -49,10 +49,14 @@ impl Core {
         if new.uids.is_empty() && new.gids.is_empty() {
             return invalid("say whom it is for: Users or Groups");
         }
+        if let Some(licenses) = &spec.licenses {
+            new.licenses.clone_from(licenses);
+        }
+        self.check_licenses(&new)?;
         if let Some(nodes) = self.nodes_for(spec, &new)? {
             new.nodes = nodes;
         }
-        if new.nodes.is_empty() {
+        if new.nodes.is_empty() && new.licenses.is_empty() {
             return invalid("say which nodes: Nodes or NodeCnt");
         }
         let name = new.name.clone();
@@ -60,6 +64,22 @@ impl Core {
         // It may begin right now.
         self.turn_reservations();
         Ok(name)
+    }
+
+    /// Refuses to reserve licences that the cluster does not have, or more of them than it has,
+    /// together with other reservations of the same time.
+    fn check_licenses(&self, new: &Reservation) -> Result<(), ApiError> {
+        for (name, count) in &new.licenses {
+            let total = self.cfg.params.licenses.iter().find(|l| l.0 == *name);
+            let others = self.st.reservations.values();
+            let others = others.filter(|r| r.name != new.name && r.period.meets(&new.period));
+            let taken = others.flat_map(|r| &r.licenses).filter(|l| l.0 == *name);
+            let taken = taken.fold(*count, |sum, l| sum.saturating_add(l.1));
+            if total.is_none_or(|l| taken > l.1) {
+                return Err(ErrorCode::License.into());
+            }
+        }
+        Ok(())
     }
 
     /// A name after the first user, as Slurm makes them up.
@@ -255,6 +275,8 @@ impl Core {
                 period: r.period,
                 nodes: nodes.into(),
                 maintenance: r.maintenance,
+                anywhere: r.nodes.is_empty(),
+                licenses: r.licenses.clone(),
             }
         });
         all.collect()

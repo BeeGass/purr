@@ -7,8 +7,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::acct::Policy;
+use crate::plugin::Plugin;
 use crate::spec::{MemReq, Resources};
 use crate::time::Span;
+use crate::topology::Topology;
 
 /// A complete cluster configuration.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -23,6 +25,9 @@ pub struct ClusterConfig {
     pub gres_types: Vec<String>,
     /// Scheduling and policy settings.
     pub params: Params,
+    /// The network, as `topology.conf` describes it.
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub topology: Topology,
 }
 
 /// One node.
@@ -58,6 +63,28 @@ pub struct NodeConfig {
     pub initial: NodeAdmin,
     /// `Reason`.
     pub reason: Option<String>,
+    /// Physical cores kept for system use, in reservation priority order.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub specialized: Vec<u32>,
+}
+
+/// The allocatable MiB of a node whose complete CPU layout fits the scheduler's
+/// counter, agrees with any declared count and leaves memory after the OS reserve.
+/// The same predicate is checked independently in `UnifiedConfig.lean`.
+pub fn node_capacity(
+    layout: [u16; 3],
+    declared: Option<u32>,
+    memory: u64,
+    reserve: u64,
+) -> Option<u64> {
+    let cpus = layout
+        .into_iter()
+        .map(u32::from)
+        .try_fold(1_u32, u32::checked_mul)?;
+    (cpus > 0 && declared.is_none_or(|n| n == cpus) && memory > reserve).then(|| memory - reserve)
 }
 
 impl NodeConfig {
@@ -79,6 +106,7 @@ impl NodeConfig {
             weight: 1,
             initial: NodeAdmin::Up,
             reason: None,
+            specialized: Vec::new(),
         }
     }
 
@@ -92,6 +120,13 @@ impl NodeConfig {
         self.cores() * u32::from(self.threads_per_core)
     }
 
+    /// Normal schedulable processors, after the site's system reservation.
+    pub fn usable_cpus(&self) -> u32 {
+        self.cores()
+            .saturating_sub(self.specialized.len() as u32)
+            .saturating_mul(u32::from(self.threads_per_core))
+    }
+
     /// Says what the positions in a [`crate::job::NodeAlloc`] mean on this node. An allocation
     /// that was made under another layout makes no sense here.
     pub fn layout(&self, select: SelectBy) -> String {
@@ -101,6 +136,9 @@ impl NodeConfig {
             SelectBy::Cpu => "cpu",
         };
         let mut out = format!("{}x{} by {by}", self.cores(), self.threads_per_core);
+        if !self.specialized.is_empty() {
+            let _ = write!(out, " sys{}:{:?}", self.sockets, self.specialized);
+        }
         let or_none = |s: &Option<String>| s.clone().unwrap_or_default();
         for d in &self.devices {
             let (model, file, shared) =
@@ -151,6 +189,56 @@ pub enum NodeAdmin {
     Drain,
     /// Out of service.
     Down,
+    /// Awaiting successful completion of the entire probe ladder.
+    Soak,
+    /// Failed or administratively isolated. Only an explicit soak may clear it.
+    Quarantine,
+}
+
+/// Which jobs may make room for another job.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PreemptType {
+    /// Ordinary jobs run to completion.
+    #[default]
+    None,
+    /// A strictly higher partition tier can displace a lower tier.
+    Partition,
+    /// A job needs permission from its QOS and higher scheduling priority.
+    Qos,
+}
+
+impl PreemptType {
+    /// The spelling used by the configuration files.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "preempt/none",
+            Self::Partition => "preempt/partition_prio",
+            Self::Qos => "preempt/qos",
+        }
+    }
+}
+
+/// What may happen to a job displaced by policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Disposition {
+    /// The job is protected.
+    #[default]
+    Off,
+    /// Stop without automatic restart.
+    Cancel,
+    /// Return a repeatable batch job to the queue.
+    Requeue,
+}
+
+impl Disposition {
+    /// The spelling used by the configuration files.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Cancel => "CANCEL",
+            Self::Requeue => "REQUEUE",
+        }
+    }
 }
 
 /// One partition.
@@ -178,6 +266,12 @@ pub struct PartitionConfig {
     pub max_nodes: Option<u32>,
     /// `PriorityTier`; higher tiers are always considered first.
     pub priority_tier: u16,
+    /// Resolved partition policy, including the cluster default.
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub preempt: Disposition,
+    /// GraceTime for ordinary policy preemption. Spare jobs use Sharing instead.
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub preempt_grace: Span,
     /// `PriorityJobFactor`, 0 to 65533.
     pub priority_factor: u16,
     /// `OverSubscribe=EXCLUSIVE`: jobs get whole nodes.
@@ -195,19 +289,39 @@ pub struct PartitionConfig {
     /// `ReqResv`: only jobs that name a reservation.
     pub require_reservation: bool,
     /// `AllowAccounts`: only these accounts and those below them; empty means all.
+    #[serde(skip_serializing_if = "crate::format::before_2")]
     pub allow_accounts: Vec<String>,
     /// `DenyAccounts`, which `AllowAccounts` silences.
+    #[serde(skip_serializing_if = "crate::format::before_2")]
     pub deny_accounts: Vec<String>,
     /// `AllowQos`; empty means all.
+    #[serde(skip_serializing_if = "crate::format::before_2")]
     pub allow_qos: Vec<String>,
     /// `DenyQos`, which `AllowQos` silences.
+    #[serde(skip_serializing_if = "crate::format::before_2")]
     pub deny_qos: Vec<String>,
     /// `QOS`, whose limits hold for every job of the partition.
+    #[serde(skip_serializing_if = "crate::format::before_2")]
     pub qos: Option<String>,
     /// `TRESBillingWeights`: what a unit of each resource is billed, in units of 2^-32, so
     /// that the usual weights such as 0.25 for a GiB of memory are exact. Memory is in MB.
     /// If there are none, processors are billed.
+    #[serde(skip_serializing_if = "crate::format::before_2")]
     pub billing_weights: Vec<(String, u64)>,
+    /// `LLN`: the least loaded nodes first.
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub lln: bool,
+    /// Permit opt-in checkpoint moves to coalesce capacity.
+    #[serde(skip_serializing_if = "crate::format::before_4")]
+    pub compact: bool,
+    /// Use measurements to rank feasible shared GPU placements.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    #[serde(skip_serializing_if = "crate::format::before_4")]
+    pub gpu_pairing: bool,
+    /// GPU packing is opt-in and never inferred from a partition name.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    #[serde(skip_serializing_if = "crate::format::before_4")]
+    pub gpu_mode: crate::gpu_mode::Rule,
 }
 
 /// How the jobs of a partition share what is reserved but idle; see
@@ -236,6 +350,11 @@ impl Sharing {
 }
 
 impl PartitionConfig {
+    /// The partition can require exclusivity even if the job did not.
+    pub const fn lends(&self, res: &Resources) -> bool {
+        !self.exclusive && self.sharing.lends(res)
+    }
+
     /// A partition with Slurm's defaults.
     pub fn simple(name: &str, nodes: Vec<String>) -> Self {
         Self {
@@ -250,6 +369,8 @@ impl PartitionConfig {
             min_nodes: 0,
             max_nodes: None,
             priority_tier: 1,
+            preempt: Disposition::Off,
+            preempt_grace: Span(0),
             priority_factor: 1,
             exclusive: false,
             hidden: false,
@@ -264,6 +385,10 @@ impl PartitionConfig {
             deny_qos: Vec::new(),
             qos: None,
             billing_weights: Vec::new(),
+            lln: false,
+            compact: false,
+            gpu_pairing: false,
+            gpu_mode: crate::gpu_mode::Rule::Legacy,
         }
     }
 }
@@ -326,10 +451,13 @@ pub struct PriorityWeights {
     /// `PriorityWeightPartition`.
     pub partition: u32,
     /// `PriorityWeightFairshare`.
+    #[serde(skip_serializing_if = "crate::format::before_2")]
     pub fairshare: u32,
     /// `PriorityWeightQOS`.
+    #[serde(skip_serializing_if = "crate::format::before_2")]
     pub qos: u32,
     /// `PriorityWeightAssoc`.
+    #[serde(skip_serializing_if = "crate::format::before_2")]
     pub assoc: u32,
     /// `PriorityMaxAge`: waiting longer than this earns nothing more.
     pub max_age: Span,
@@ -373,6 +501,12 @@ pub struct Params {
     /// `KeepHistory` in `purr.conf`: for how long the records of finished jobs are kept, for
     /// ever if absent.
     pub keep_history: Option<Span>,
+    /// Retain retired event segments in a separate private replay archive.
+    #[serde(skip_serializing_if = "crate::format::before_4")]
+    pub keep_events: bool,
+    /// Number of children per launch relay, zero for direct delivery.
+    #[serde(skip_serializing_if = "crate::format::before_4")]
+    pub launch_tree: u8,
     /// `KillWait`: time between SIGTERM and SIGKILL.
     pub kill_wait: Span,
     /// `OverTimeLimit`.
@@ -383,8 +517,23 @@ pub struct Params {
     pub return_to_service: u8,
     /// `JobRequeue`.
     pub requeue: bool,
-    /// `MaxBatchRequeue`: failed launches before a job is held.
+    /// Preemption is opt-in, independently of spare partitions.
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub preempt_type: PreemptType,
+    /// Default action for a partition or QOS.
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub preempt_mode: Disposition,
+    /// How long an attempt is protected after launch.
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub preempt_exempt: Span,
+    /// `MaxBatchRequeue`: consecutive automatic retries before an administrator must release it.
     pub max_requeue: u32,
+    /// `RequeueExit`: batch exit codes to try again.
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub requeue_exit: Vec<u8>,
+    /// `RequeueExitHold`: batch exit codes requiring the user's release.
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub requeue_exit_hold: Vec<u8>,
     /// `EnforcePartLimits`.
     pub enforce: EnforceLimits,
     /// `SelectTypeParameters`: cores or threads.
@@ -413,7 +562,94 @@ pub struct Params {
     /// `EpilogSlurmctld`.
     pub ctld_epilog: Vec<String>,
     /// Accounts, priority and fair share.
+    #[serde(skip_serializing_if = "crate::format::before_2")]
     pub accounting: Policy,
+    /// `Licenses`: names and how many of each.
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub licenses: Vec<(String, u32)>,
+    /// `SchedulerParameters=allow_zero_lic`: a job may ask for more licences than there are,
+    /// and waits.
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub allow_zero_lic: bool,
+    /// `SchedulerParameters=max_switch_wait`: the longest a job waits for few switches.
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub max_switch_wait: Span,
+    /// `SelectTypeParameters=CR_LLN`: the least loaded nodes first, in every partition.
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub lln: bool,
+    /// `SelectTypeParameters=CR_Pack_Nodes`: tasks fill one node before the next.
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub pack_nodes: bool,
+    /// `SelectTypeParameters=CR_ONE_TASK_PER_CORE`: a task takes whole cores.
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub one_task_per_core: bool,
+    /// The plugins of the site, in the order in which they are asked.
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub plugins: Vec<Plugin>,
+    /// Shared power, storage and fabric capacity by site domain.
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub budgets: Vec<crate::budget::Domain>,
+    /// Optional internal scheduling credit prices and per-user allowance.
+    #[serde(skip_serializing_if = "crate::format::before_4")]
+    pub market: Option<crate::credits::Market>,
+    /// Optional federated queue membership, never the signing key.
+    #[serde(skip_serializing_if = "crate::format::before_4")]
+    pub federation: Option<crate::federation::Policy>,
+    /// `UndoWindow` in `purr.conf`. Without one, retention alone limits undo.
+    #[serde(deserialize_with = "crate::format::since_3")]
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub undo_window: Option<Span>,
+    /// Allow job owners to reorder their own pending jobs with scontrol top.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub enable_user_top: bool,
+    /// Permit a job to override each allocated node's site reservation.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub allow_spec_resources_usage: bool,
+    /// Pick the lowest numbered cores first when no explicit list applies.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub spec_cores_first: bool,
+    /// Trusted controller-local notification program. Unset disables job mail.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub mail_program: Option<String>,
+    /// Domain appended to local recipients at submission.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub mail_domain: Option<String>,
+}
+
+impl Params {
+    /// Named pools for normal licences and configured admission budgets.
+    pub fn pools(&self) -> Vec<(String, u32)> {
+        let extra = self
+            .budgets
+            .iter()
+            .flat_map(crate::budget::Domain::capacities);
+        let memory = self
+            .node
+            .memory_pools
+            .iter()
+            .map(|p| (p.key(), p.capacity_mib));
+        self.licenses
+            .iter()
+            .cloned()
+            .chain(extra)
+            .chain(memory)
+            .collect()
+    }
 }
 
 impl Default for Params {
@@ -424,17 +660,24 @@ impl Default for Params {
             max_array: 1001,
             min_job_age: Span::from_secs(300),
             keep_history: None,
+            keep_events: false,
+            launch_tree: 0,
             kill_wait: Span::from_secs(30),
             over_time: Span(0),
             node_timeout: Span::from_secs(300),
             return_to_service: 0,
             requeue: true,
             max_requeue: 5,
+            requeue_exit: Vec::new(),
+            requeue_exit_hold: Vec::new(),
             enforce: EnforceLimits::No,
             select: SelectBy::Core,
             select_memory: true,
             def_mem: None,
             max_mem: None,
+            preempt_type: PreemptType::None,
+            preempt_mode: Disposition::Off,
+            preempt_exempt: Span(0),
             reserve_depth: 100,
             weights: PriorityWeights::default(),
             kill_invalid_dep: false,
@@ -444,6 +687,46 @@ impl Default for Params {
             ctld_prolog: Vec::new(),
             ctld_epilog: Vec::new(),
             accounting: Policy::default(),
+            licenses: Vec::new(),
+            allow_zero_lic: false,
+            max_switch_wait: Span::from_secs(300),
+            lln: false,
+            pack_nodes: false,
+            one_task_per_core: false,
+            plugins: Vec::new(),
+            budgets: Vec::new(),
+            market: None,
+            federation: None,
+            undo_window: None,
+            enable_user_top: false,
+            allow_spec_resources_usage: false,
+            spec_cores_first: false,
+            mail_program: None,
+            mail_domain: None,
+        }
+    }
+}
+
+/// Private temporary directories shared by a job's steps on one node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateTmp {
+    /// Where to construct the private tmpfs. Defaults to the run's spool directory.
+    pub base: Option<String>,
+    /// Create a missing configured base directory on the node.
+    pub auto_base: bool,
+    /// Mount a private /dev/shm alongside /tmp.
+    pub shm: bool,
+    /// Also mount a private /var/tmp.
+    pub var_tmp: bool,
+}
+
+impl Default for PrivateTmp {
+    fn default() -> Self {
+        Self {
+            base: None,
+            auto_base: false,
+            shm: true,
+            var_tmp: false,
         }
     }
 }
@@ -493,6 +776,95 @@ pub struct NodeParams {
     pub spare_margin_mb: u64,
     /// `GpuMeter`: a program of the site's own that measures the GPUs instead of ours.
     pub gpu_meter: Option<String>,
+    /// The plugins that are asked on the nodes. Copied from [`Params`] by the configuration.
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub plugins: Vec<Plugin>,
+    /// Job-specific mount namespace, if enabled by the administrator.
+    #[serde(deserialize_with = "crate::format::since_3")]
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub private_tmp: Option<PrivateTmp>,
+    /// Native node qualification and runtime probes.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    #[serde(skip_serializing_if = "crate::format::before_4")]
+    pub soak: Option<Box<crate::soak::Policy>>,
+    /// Send attributable GPU pressure to a controller that uses it.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    #[serde(skip_serializing_if = "crate::format::before_4")]
+    pub gpu_pairing: bool,
+    /// Site-controlled hardware profiles, available only on exclusive partitions.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    #[serde(skip_serializing_if = "crate::format::before_4")]
+    pub hardware: Vec<crate::equipment::Profile>,
+    /// Site-supplied live measurements for placement.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    #[serde(skip_serializing_if = "crate::format::before_4")]
+    pub placement_meter: Option<String>,
+    /// Rank nodes by active link reservations, even without a live meter.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    #[serde(skip_serializing_if = "crate::format::before_4")]
+    pub balance_fabric: bool,
+    /// Fit exclusive requests using completed workloads' peak node power.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    #[serde(skip_serializing_if = "crate::format::before_4")]
+    pub learn_power: bool,
+    /// Opt-in partition confinement. Public views omit local paths.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    #[serde(skip_serializing_if = "crate::format::before_4")]
+    pub tenants: Vec<crate::tenant::Policy>,
+    /// Collect bounded phase measurements for each attempt.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    #[serde(skip_serializing_if = "crate::format::before_4")]
+    pub trace_phases: bool,
+    /// Optional thresholds for live straggler warnings.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    #[serde(skip_serializing_if = "crate::format::before_4")]
+    pub slow: crate::work::Thresholds,
+    /// Managed pools for independent node-side admission.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    #[serde(skip_serializing_if = "crate::format::before_4")]
+    pub gpu_pools: std::collections::BTreeMap<String, crate::gpu_mode::Pool>,
+    /// Every partition requires a protected workload identity.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub require_tenant: bool,
+    /// Memory fabrics shared by exclusive hardware profiles.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub memory_pools: Vec<crate::equipment::MemoryPool>,
+    /// Resolved per-node specialization policy for independent launch checks.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub specialization: Option<crate::specialization::Policy>,
+    /// Explicit operator-installed program on the compute host.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub reboot_program: Option<String>,
+    /// Seconds to allow for a changed boot and its health check.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub resume_timeout: Option<u32>,
+    /// Whole-node cleanup policies indexed by physical node name.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub gpu_scrub: std::collections::BTreeMap<String, crate::gpu_scrub::Policy>,
+    /// Absolute path of the trusted, site-enabled rootless OCI runtime.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub oci_runtime: Option<String>,
 }
 
 impl Default for NodeParams {
@@ -518,6 +890,25 @@ impl Default for NodeParams {
             spare_below: 20,
             spare_margin_mb: 4096,
             gpu_meter: None,
+            plugins: Vec::new(),
+            private_tmp: None,
+            soak: None,
+            gpu_pairing: false,
+            hardware: Vec::new(),
+            placement_meter: None,
+            balance_fabric: false,
+            learn_power: false,
+            tenants: Vec::new(),
+            trace_phases: false,
+            slow: crate::work::Thresholds::default(),
+            gpu_pools: std::collections::BTreeMap::new(),
+            require_tenant: false,
+            memory_pools: Vec::new(),
+            specialization: None,
+            reboot_program: None,
+            resume_timeout: None,
+            gpu_scrub: std::collections::BTreeMap::new(),
+            oci_runtime: None,
         }
     }
 }

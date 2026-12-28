@@ -2,15 +2,50 @@
 
 use std::borrow::Cow;
 
+use super::locality::Quality;
 use super::node::{self, Demand, View};
 use super::shape::Shape;
 use super::sweep::Sweep;
 use super::tops::{Top, Tops};
 use super::{NodeIdx, Scheduler, Time};
 
+/// What speaks against a node for a job that needs one; the smaller the better: its weight,
+/// whether it is slowed down, how much it borrows, how many others its switch or block has
+/// to offer, and how many cores are free there.
+type Score = (u32, bool, u32, u32, u32, u32, u32, Option<Quality>);
+type Earliest = (Time, u32, u32, Option<Quality>);
+
 impl Scheduler {
-    /// Finds nodes on which the shape fits into what is free there.
+    pub(crate) fn set_pressure(
+        &mut self,
+        node: NodeIdx,
+        readings: Vec<Option<crate::pairing::Load>>,
+    ) {
+        if let Some(n) = self.nodes.get_mut(node.idx()) {
+            n.pressure = readings
+                .iter()
+                .any(Option::is_some)
+                .then(|| readings.into_boxed_slice());
+        }
+    }
+
+    /// Preserve the existing fast path for CPU jobs and unknown topologies.
+    fn compare_devices(&self, shape: &Shape, nodes: &[NodeIdx]) -> bool {
+        shape.gres.iter().any(|g| g.is_gpu)
+            && nodes.iter().any(|n| self.nodes[n.idx()].has_routes())
+    }
+
+    /// Finds nodes on which the shape fits into what is free there. Of the alternatives of a
+    /// matching OR, the first that fits is taken.
     pub(super) fn place(&mut self, shape: &Shape, view: View) -> Option<Vec<(NodeIdx, Demand)>> {
+        let Some(alternatives) = shape.alternatives() else {
+            return self.place_among(shape, view);
+        };
+        let mut each = alternatives.iter();
+        each.find_map(|list| self.place_among(&shape.only(list), view))
+    }
+
+    fn place_among(&mut self, shape: &Shape, view: View) -> Option<Vec<(NodeIdx, Demand)>> {
         let single = shape.is_single_node();
         let all = if single {
             shape.single_candidates()
@@ -61,7 +96,17 @@ impl Scheduler {
         nodes: &[NodeIdx],
         low: &mut Vec<u32>,
     ) -> Option<(NodeIdx, Demand)> {
-        let mut best: Option<((u32, bool, u32, u32), NodeIdx)> = None;
+        let mut best: Option<(Score, NodeIdx)> = None;
+        let compare = self.compare_devices(shape, nodes);
+        let mut better = |score: Score, idx: NodeIdx| {
+            if best.is_none_or(|(s, _)| score < s) {
+                best = Some((score, idx));
+            }
+        };
+        // With a network, the switch or block with the fewest nodes to offer is filled first,
+        // which has to be counted before anything is compared.
+        let mut offers = Vec::new();
+        let mut crowd = vec![0_u32; self.fabric.units()];
         for idx in nodes {
             let n = &self.nodes[idx.idx()];
             let Some(own) = n.room(shape, view, low) else {
@@ -70,16 +115,37 @@ impl Scheduler {
             if n.fits(shape, shape.tasks, low) {
                 let hot = n.is_hot(shape, shape.tasks, low);
                 let borrowed = n.borrowed(shape, shape.tasks, own);
-                let mut score = (n.weight, hot, borrowed, low[node::CORES]);
+                let quality = compare.then(|| n.device_quality(shape, shape.tasks, low, own));
+                let mut score = (
+                    n.weight,
+                    hot,
+                    borrowed,
+                    self.route_cost(shape, *idx),
+                    0,
+                    n.interference(shape, low),
+                    low[node::CORES],
+                    quality,
+                );
+                if shape.layout.lln {
+                    score.6 = u32::MAX - score.6;
+                }
                 if matches!(view, View::Guest(_)) {
                     // Where owners go last, it is least in their way.
                     score.0 = u32::MAX - score.0;
-                    score.3 = u32::MAX - score.3;
+                    score.6 = u32::MAX - score.6;
                 }
-                if best.is_none_or(|(s, _)| score < s) {
-                    best = Some((score, *idx));
+                match self.fabric.leaf_for(shape, *idx) {
+                    Some(leaf) if !shape.layout.lln => {
+                        crowd[leaf] += 1;
+                        offers.push((score, *idx, leaf));
+                    }
+                    _ => better(score, *idx),
                 }
             }
+        }
+        for (mut score, idx, leaf) in offers {
+            score.4 = crowd[leaf];
+            better(score, idx);
         }
         let (_, idx) = best?;
         let n = &self.nodes[idx.idx()];
@@ -97,16 +163,34 @@ impl Scheduler {
         let limit = shape.node_tasks.min(shape.tasks);
         let floor = shape.floor();
         let mut room = Vec::new();
+        let compare = self.compare_devices(shape, nodes);
+        let mut qualities = Vec::new();
         for idx in nodes {
             let n = &self.nodes[idx.idx()];
-            if n.room(shape, view, low).is_some() {
+            if let Some(own) = n.room(shape, view, low) {
                 let tasks = n.max_tasks(shape, limit, low);
                 if tasks >= floor {
                     room.push((*idx, tasks));
+                    if compare {
+                        qualities.push((n.device_quality(shape, tasks, low, own), *idx));
+                    }
                 }
             }
         }
-        let chosen = self.choose(shape, &room)?;
+        let chosen = if qualities.is_empty() {
+            self.choose(shape, &room)?
+        } else {
+            // Existing switch/block requirements, node weight and capacity
+            // still come first. Equal quality always keeps node-index order.
+            qualities.sort_unstable();
+            let mut offer = shape.clone();
+            let order = qualities
+                .into_iter()
+                .enumerate()
+                .map(|(rank, (_, node))| (node, rank as u32));
+            offer.device_ranks = Some(std::sync::Arc::new(order.collect()));
+            self.choose(&offer, &room)?
+        };
         let mut out = Vec::with_capacity(chosen.len());
         for (idx, tasks) in chosen {
             let n = &self.nodes[idx.idx()];
@@ -116,28 +200,63 @@ impl Scheduler {
         Some(out)
     }
 
-    /// Chooses nodes and spreads the tasks over them, given how many fit on each.
-    ///
-    /// Required nodes come first, then lighter nodes, then nodes with more room, then
-    /// lower indices. As few nodes as possible are used beyond the minimum.
-    pub(super) fn choose(
+    /// Chooses as [`Self::choose`] does, from the first alternative of a matching OR that
+    /// will do.
+    pub(super) fn choose_any(
         &self,
         shape: &Shape,
         room: &[(NodeIdx, u32)],
     ) -> Option<Vec<(NodeIdx, u32)>> {
+        let Some(alternatives) = shape.alternatives() else {
+            return self.choose(shape, room);
+        };
+        let mut each = alternatives.iter();
+        each.find_map(|list| {
+            let listed = |(i, _): &&(NodeIdx, u32)| list.binary_search(i).is_ok();
+            let room: Vec<_> = room.iter().filter(listed).copied().collect();
+            self.choose(&shape.only(list), &room)
+        })
+    }
+
+    /// Chooses nodes and spreads the tasks over them, given how many fit on each.
+    ///
+    /// Required nodes come first, then lighter nodes, then those of lower rank, then nodes
+    /// with more room, then lower indices; with `LLN` those with more idle cores come before
+    /// the rank. As few nodes as possible are used beyond the minimum.
+    pub(super) fn choose_flat(
+        &self,
+        shape: &Shape,
+        room: &[(NodeIdx, u32)],
+        rank: &dyn Fn(NodeIdx) -> u32,
+    ) -> Option<Vec<(NodeIdx, u32)>> {
+        if let Some(counts) = shape.counted() {
+            return self.choose_counted(shape, counts, room, rank);
+        }
         let is_required = |i: &NodeIdx| shape.required.binary_search(i).is_ok();
         if room.iter().filter(|(i, _)| is_required(i)).count() < shape.required.len() {
             return None;
         }
         let pick = |by_room: bool| -> Option<Vec<(NodeIdx, u32)>> {
             let mut order = room.to_vec();
+            // If the preferences cannot make it, nodes are taken by their room alone.
             order.sort_by_key(|(i, tasks)| {
-                let weight = if by_room {
-                    0
+                let preference = if by_room {
+                    (0, 0, 0, 0)
                 } else {
-                    self.nodes[i.idx()].weight
+                    (
+                        self.nodes[i.idx()].weight,
+                        self.route_cost(shape, *i),
+                        self.busy(shape, *i),
+                        rank(*i),
+                    )
                 };
-                (!is_required(i), weight, u32::MAX - tasks, *i)
+                (
+                    !is_required(i),
+                    preference,
+                    u32::MAX - tasks,
+                    shape.device_rank(*i),
+                    *i,
+                )
             });
             let mut taken = 0;
             let mut total = 0_u32;
@@ -157,11 +276,37 @@ impl Scheduler {
             order.truncate(taken as usize);
             Some(order)
         };
-        let mut chosen = pick(false).or_else(|| pick(true))?;
+        let chosen = pick(false).or_else(|| pick(true))?;
+        Self::deal(shape, chosen)
+    }
+
+    /// How busy a node is, for jobs that go to the least loaded nodes first; 0 for others.
+    pub(super) fn busy(&self, shape: &Shape, node: NodeIdx) -> u32 {
+        if shape.layout.lln {
+            u32::MAX - self.nodes[node.idx()].base.current()[node::CORES]
+        } else {
+            0
+        }
+    }
+
+    /// Spreads the tasks of a shape over the nodes chosen, given how many fit on each.
+    pub(super) fn deal(
+        shape: &Shape,
+        mut chosen: Vec<(NodeIdx, u32)>,
+    ) -> Option<Vec<(NodeIdx, u32)>> {
         chosen.sort_unstable_by_key(|(i, _)| *i);
-        // Deal the tasks out one at a time, so that nodes get equal shares where they can.
+        // Deal the tasks out one at a time, so that nodes get equal shares where they can. With
+        // `CR_Pack_Nodes` each node is filled before the next, which leaves one task for each.
         let mut given = vec![0_u32; chosen.len()];
         let mut left = shape.tasks;
+        if shape.layout.pack {
+            let mut after = u32::try_from(chosen.len()).unwrap_or(u32::MAX);
+            for (g, (_, room)) in given.iter_mut().zip(&chosen) {
+                after -= 1;
+                *g = left.saturating_sub(after).min(*room);
+                left -= *g;
+            }
+        }
         while left > 0 {
             let before = left;
             for (g, (_, room)) in given.iter_mut().zip(&chosen) {
@@ -183,8 +328,32 @@ impl Scheduler {
         )
     }
 
-    /// The earliest start after `now`, and where.
+    /// The earliest start after `now`, and where. With a matching OR, that of the alternative
+    /// that allows it first.
     pub(super) fn earliest(
+        &mut self,
+        shape: &Shape,
+        now: Time,
+    ) -> Option<(Time, Vec<(NodeIdx, Demand)>)> {
+        // Projected aggregate counts alone cannot identify future free
+        // cores on each package. Only reserve a proven empty CPU interval.
+        let mut planned;
+        let shape = if shape.socket.is_some() {
+            planned = shape.clone();
+            planned.socket_plan = true;
+            &planned
+        } else {
+            shape
+        };
+        let Some(alternatives) = shape.alternatives() else {
+            return self.earliest_among(shape, now);
+        };
+        let each = alternatives.iter();
+        let found = each.filter_map(|list| self.earliest_among(&shape.only(list), now));
+        found.min_by_key(|(at, _)| *at)
+    }
+
+    fn earliest_among(
         &mut self,
         shape: &Shape,
         now: Time,
@@ -209,7 +378,8 @@ impl Scheduler {
         looked: &mut usize,
     ) -> Option<(Time, Vec<(NodeIdx, Demand)>)> {
         let least = self.least(shape);
-        let mut best: Option<((Time, u32, u32), NodeIdx)> = None;
+        let mut best: Option<(Earliest, NodeIdx)> = None;
+        let compare = self.compare_devices(shape, shape.single_candidates());
         *looked += Tops::effort(shape.single_candidates());
         for idx in shape.single_candidates() {
             // One that has too little until then cannot be better.
@@ -223,7 +393,9 @@ impl Scheduler {
             }
             *looked += 1;
             if let Some(at) = n.earliest(shape, shape.tasks, now, low) {
-                let score = (at, n.weight, low[node::CORES]);
+                let quality =
+                    compare.then(|| n.device_quality(shape, shape.tasks, low, low[node::CORES]));
+                let score = (at, n.weight, low[node::CORES], quality);
                 if best.is_none_or(|(s, _)| score < s) {
                     best = Some((score, *idx));
                 }

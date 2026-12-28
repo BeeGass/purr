@@ -103,6 +103,102 @@ fn a_budget_counts_what_jobs_may_take_and_then_what_they_took() {
 }
 
 #[test]
+fn an_exit_retry_replaces_the_promise_after_charging_the_last_attempt() {
+    let mut cfg = config(1);
+    cfg.params.select = crate::cluster::SelectBy::Cpu;
+    cfg.params.requeue_exit = vec![42];
+    let mut w = World::with(cfg);
+    w.open(
+        "check",
+        Limits {
+            cpu: Some(Span::from_secs(605)),
+            ..Limits::default()
+        },
+    );
+    let id = w.submit_to("check", batch(1));
+    w.wait(4);
+    w.fail(id, 42);
+    assert_eq!(w.job(id).attempt, 1);
+    assert_eq!(w.state(id).0, JobState::Running);
+    w.wait(2);
+    w.fail(id, 42);
+    assert_eq!(w.job(id).attempt, 1);
+    assert_eq!(w.state(id), (JobState::Failed, Reason::NonZeroExitCode));
+    let view = w.view("check").unwrap();
+    assert_eq!(view.scope.spent.cpu, Span::from_secs(6));
+    assert_eq!(view.promised, Cost::default());
+}
+
+#[test]
+fn every_automatic_retry_has_to_fit_after_charging_the_previous_attempt() {
+    use crate::work::Update;
+    for (end, save) in [
+        (NodeEnd::Yielded, true),
+        (NodeEnd::Yielded, false),
+        (NodeEnd::Lost, true),
+        (NodeEnd::BadNode, false),
+    ] {
+        let mut cfg = config(1);
+        cfg.params.select = crate::cluster::SelectBy::Cpu;
+        let mut w = World::with(cfg);
+        w.open(
+            "a",
+            Limits {
+                cpu: Some(Span::from_secs(605)),
+                ..Limits::default()
+            },
+        );
+        w.open("a/child", Limits::default());
+        let id = w.submit_to(
+            "a/child",
+            JobSpec {
+                save_and_yield: true,
+                ..batch(1)
+            },
+        );
+        let run = w.job(id).run();
+        w.wait(6);
+        if save || end == NodeEnd::Yielded {
+            assert_eq!(
+                w.ask(
+                    USER,
+                    Request::Work {
+                        run,
+                        update: Update::Yield
+                    }
+                ),
+                OK
+            );
+            if save {
+                assert_eq!(
+                    w.ask(
+                        USER,
+                        Request::Work {
+                            run,
+                            update: Update::Checkpoint("saved".into())
+                        }
+                    ),
+                    OK
+                );
+            }
+        }
+        w.restart();
+        w.report(0, id, end, 0, 0);
+        let state = if end == NodeEnd::Yielded {
+            JobState::Preempted
+        } else {
+            JobState::NodeFail
+        };
+        assert_eq!(w.state(id).0, state, "{end:?}, saved {save}");
+        assert!(w.job(id).end.is_some());
+        assert_eq!(w.job(id).attempt, 0);
+        let view = w.view("a").unwrap();
+        assert_eq!(view.scope.spent.cpu, Span::from_secs(6));
+        assert_eq!(view.promised, Cost::default());
+    }
+}
+
+#[test]
 fn a_job_without_a_limit_does_not_fit_into_a_budget() {
     let mut w = World::new();
     w.open(
@@ -287,6 +383,35 @@ fn programs_are_told_what_would_be_accepted() {
         let searched = |r: &Remedy| matches!(r, Remedy::Change(_));
         assert!(!plain.remedies.iter().any(searched));
     }
+}
+
+#[test]
+fn unscoped_detailed_submissions_only_search_the_checked_partition() {
+    let mut cfg = config(2);
+    cfg.nodes[0].mem_mb = 7000;
+    cfg.nodes[1].mem_mb = 3000;
+    cfg.partitions[0].nodes = vec!["n1".into()];
+    let mut other = PartitionConfig::simple("private", vec!["n0".into()]);
+    other.default = false;
+    other.root_only = true;
+    cfg.partitions.push(other);
+    let mut w = World::with(cfg);
+    let mut spec = batch(1);
+    spec.partitions = vec!["private".into(), "main".into()];
+    spec.res.mem = Some(MemReq::PerNode(9000));
+    let details = Caller {
+        detailed: true,
+        ..cred(USER).into()
+    };
+    let Reply::Refused(e) = w.ask_as(1, details, Request::Submit(Box::new(spec.clone()))) else {
+        panic!("impossible request was accepted");
+    };
+    assert_eq!(e.code, ErrorCode::Memory);
+    assert_eq!(
+        e.remedies,
+        [Remedy::Change(Change::Memory(MemReq::PerNode(3000)))]
+    );
+    assert_eq!(w.refusal(spec).remedies, []);
 }
 
 #[test]

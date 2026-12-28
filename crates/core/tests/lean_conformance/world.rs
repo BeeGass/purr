@@ -168,6 +168,7 @@ impl<'a> World<'a> {
             Span(job.limit),
             job.one_client,
             throttle,
+            Time(0),
             &gres_index,
             &node_name,
         );

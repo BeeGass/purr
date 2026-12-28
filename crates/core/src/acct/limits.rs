@@ -52,7 +52,7 @@ kinds! {
     Count {
         /// Running jobs of the group.
         GrpJobs = "GrpJobs",
-        /// Waiting jobs of the group that gain priority with age. Stored, not enforced.
+        /// Waiting jobs of the group that gain priority with age.
         GrpJobsAccrue = "GrpJobsAccrue",
         /// Jobs of the group that are not over.
         GrpSubmit = "GrpSubmitJobs",
@@ -60,7 +60,7 @@ kinds! {
         GrpWall = "GrpWall",
         /// Running jobs of each user.
         MaxJobs = "MaxJobs",
-        /// Stored, not enforced.
+        /// Waiting jobs of each user association that may gain age.
         MaxJobsAccrue = "MaxJobsAccrue",
         /// Jobs of each user that are not over.
         MaxSubmit = "MaxSubmitJobs",
@@ -74,9 +74,9 @@ kinds! {
         MaxSubmitPu = "MaxSubmitJobsPU",
         /// Jobs of each account of a QOS that are not over.
         MaxSubmitPa = "MaxSubmitJobsPA",
-        /// Stored, not enforced.
+        /// Waiting jobs of each user of this QOS that may gain age.
         MaxJobsAccruePu = "MaxJobsAccruePU",
-        /// Stored, not enforced.
+        /// Waiting jobs of each account of this QOS that may gain age.
         MaxJobsAccruePa = "MaxJobsAccruePA",
         /// Jobs with less priority are not planned.
         MinPrioThreshold = "MinPrioThreshold",

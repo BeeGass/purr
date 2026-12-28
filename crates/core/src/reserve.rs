@@ -142,6 +142,10 @@ pub struct Reservation {
     pub gids: Vec<u32>,
     /// The nodes are not to be used but to be worked on.
     pub maintenance: bool,
+    /// Licences that are kept for its jobs, by name, and how many of each.
+    #[serde(deserialize_with = "crate::format::since_3")]
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub licenses: Vec<(String, u32)>,
 }
 
 #[cfg(test)]
