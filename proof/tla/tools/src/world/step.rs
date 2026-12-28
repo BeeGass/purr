@@ -158,7 +158,7 @@ impl World {
                             node.open.insert(r);
                             unwritten.insert(r);
                         }
-                        _ => {}
+                        _ => {} // exhaustive-ok: match over integer rng outcome 0..3/4
                     }
                 }
                 let lost = format!(
@@ -340,8 +340,8 @@ impl World {
                         node.open.remove(&r);
                         let end = match cause {
                             "clientgone" => NodeEnd::ClientGone,
-                            _ if speaks => NodeEnd::Yielded,
-                            _ => NodeEnd::Ended,
+                            _ if speaks => NodeEnd::Yielded, // exhaustive-ok: match over &str cause
+                            _ => NodeEnd::Ended,             // exhaustive-ok: match over &str cause
                         };
                         node.done.insert(r, (end, 0));
                     }

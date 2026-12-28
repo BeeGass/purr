@@ -45,7 +45,7 @@ impl World {
             .iter()
             .filter_map(|e| match e {
                 Event::Finished { run, .. } => Some(R::from(*run)),
-                _ => None,
+                _ => None, // exhaustive-ok: tracegen extracts only Event::Finished runs
             })
             .collect();
         let mut effects = Vec::new();
@@ -202,7 +202,7 @@ impl World {
                 });
             }
             Effect::Log(_) | Effect::Prolog(_) | Effect::Epilog(_) => {}
-            _ => return Err(format!("unexpected effect {f:?}")),
+            _ => return Err(format!("unexpected effect {f:?}")), // exhaustive-ok: tracegen fails closed on unexpected Effect variants
         }
         Ok(())
     }

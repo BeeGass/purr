@@ -181,7 +181,16 @@ impl World {
                 match job.state {
                     JobState::Running => add(Act::Suspend(j, true), 4),
                     JobState::Suspended => add(Act::Suspend(j, false), 8),
-                    _ => {}
+                    JobState::Pending
+                    | JobState::Completed
+                    | JobState::Cancelled
+                    | JobState::Failed
+                    | JobState::Timeout
+                    | JobState::NodeFail
+                    | JobState::Preempted
+                    | JobState::BootFail
+                    | JobState::Deadline
+                    | JobState::OutOfMemory => {}
                 }
             }
             if watched(j) {

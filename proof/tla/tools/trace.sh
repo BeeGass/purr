@@ -107,7 +107,7 @@ wait
 broken cancel_lost machine/requests.rs 's/ || [A-Za-z:.]*requeues(job) {$/ {/' &
 broken orders_not_resent machine/nodes.rs 's/(true, None) => self.tell_again(node, \&job),/(true, None) => {}/' &
 broken late_loss_counts state.rs 's/ == NodeEnd::Ended \&\& !too_late;$/ == NodeEnd::Ended;/' &
-broken sent_away_ends_done machine/runs.rs '/NodeEnd::Yielded => EndCause::Yield,$/d' &
+broken sent_away_ends_done machine/runs.rs 's/NodeEnd::Yielded => EndCause::Yield,$/NodeEnd::Yielded => EndCause::Done,/' &
 wait
 # The rules for jobs whose client has gone, undone part by part.
 broken client_cause_cancels machine/runs.rs 's/^\( *\)(_, NodeEnd::ClientGone) => /\1(Some(EndCause::ClientGone), _) | (_, NodeEnd::ClientGone) => /' &
