@@ -39,6 +39,12 @@ impl Bundles {
     }
 
     /// The content of a blob that was kept; `None` if it was not.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if reading the bundle file fails for a reason other
+    /// than `NotFound`, or `InvalidData` if the file is truncated or fails its
+    /// CRC-32C check.
     pub fn read(&self, id: BlobId) -> io::Result<Option<Vec<u8>>> {
         let path = self.path(id);
         let mut file = match fs::read(&path) {

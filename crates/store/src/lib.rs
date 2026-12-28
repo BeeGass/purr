@@ -50,6 +50,7 @@ use writer::{Batch, Message, PREFIX, Progress, Writer};
 /// Commits that may wait for the writer before [`Store::commit`] blocks.
 const QUEUE: usize = 4096;
 
+// EXHAUSTIVE-CLOSED-DOMAIN: workspace-internal config struct constructed via struct literals
 /// How the store behaves.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -167,6 +168,12 @@ impl Store {
     /// Opens or creates the store in `dir` and recovers the state. `notify` is called from
     /// the writer thread whenever [`Store::durable`] has advanced; it must only wake someone,
     /// not wait for the store.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError` if acquiring the directory lock, verifying mount
+    /// options, recovering the snapshot or log, or spawning the writer thread
+    /// fails.
     pub fn open(
         dir: &Path,
         options: Options,
@@ -233,6 +240,7 @@ impl Store {
 
     /// Resolve an input without pinning or storing it. This lets a dry run
     /// consult the same workload history as the corresponding submission.
+    #[must_use]
     pub fn preview_blob(&self, bytes: &[u8]) -> BlobId {
         let mut attempt = 0;
         loop {
@@ -279,6 +287,11 @@ impl Store {
     }
 
     /// Reads a blob back.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound` if no blob with `id` is stored, or an I/O error if
+    /// reading the backing file fails.
     pub fn blob(&self, id: BlobId) -> io::Result<Vec<u8>> {
         let place = locked(&self.blobs).get(&id).cloned();
         place
@@ -287,6 +300,7 @@ impl Store {
     }
 
     /// The size of a blob, without reading it.
+    #[must_use]
     pub fn blob_len(&self, id: BlobId) -> Option<u64> {
         locked(&self.blobs).get(&id).map(|place| place.len.into())
     }
@@ -297,6 +311,7 @@ impl Store {
     }
 
     /// The scripts and environments kept with records.
+    #[must_use]
     pub fn bundles(&self) -> Bundles {
         self.bundles.clone()
     }
@@ -337,6 +352,7 @@ impl Store {
     }
 
     /// All commits up to this ticket are on disk.
+    #[must_use]
     pub fn durable(&self) -> u64 {
         self.progress.durable.load(Ordering::Acquire)
     }
@@ -371,11 +387,13 @@ impl Store {
     }
 
     /// A handle for queries from another thread.
+    #[must_use]
     pub fn history(&self) -> History {
         self.history.clone()
     }
 
     /// Batches written to the log, bytes written and microseconds spent syncing.
+    #[must_use]
     pub fn stats(&self) -> [u64; 3] {
         let p = &self.progress;
         [&p.batches, &p.bytes, &p.sync_us].map(|c| c.load(Ordering::Relaxed))
@@ -397,6 +415,7 @@ impl Drop for Store {
         // The writer finishes what is queued, then ends.
         self.queue = None;
         if let Some(writer) = self.writer.take() {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=cannot propagate writer thread panic inside Drop
             let _ = writer.join();
         }
     }

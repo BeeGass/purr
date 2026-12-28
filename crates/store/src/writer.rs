@@ -189,6 +189,7 @@ impl Writer {
             }
         }
         if let Some(thread) = snapshot {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=shutdown join of background snapshot thread; fatal I/O errors abort directly
             let _ = thread.join();
         }
     }
@@ -235,6 +236,7 @@ impl Writer {
     fn start_snapshot(&mut self, cut: Cut, running: &mut Option<JoinHandle<()>>) {
         // The previous one is over, or this one would not have been ordered.
         if let Some(done) = running.take() {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=reaping already-finished snapshot handle before spawning the next snapshot
             let _ = done.join();
         }
         let history = self.history.sync();

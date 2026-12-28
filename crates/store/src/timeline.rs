@@ -60,7 +60,7 @@ fn retire(file: &Path, first: u64, dest: &Path, sync: bool) -> io::Result<()> {
                 match tag {
                     EVENT | NEWS => record(&mut filtered, tag, |out| out.extend_from_slice(bytes)),
                     BLOB | HISTORY => {}
-                    _ => return Err(io::Error::other("unrecognized log record")),
+                    _ => return Err(io::Error::other("unrecognized log record")), // exhaustive-ok: wire record tag byte (u8)
                 }
                 rest = more;
             }

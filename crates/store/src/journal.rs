@@ -26,6 +26,7 @@ pub struct Journal {
 
 impl Journal {
     /// Start after an older state that did not persist news.
+    #[must_use]
     pub fn after(position: u64) -> Self {
         Self {
             through: position,
@@ -35,16 +36,19 @@ impl Journal {
     }
 
     /// First cursor from which the full suffix is available.
+    #[must_use]
     pub const fn oldest(&self) -> u64 {
         self.forgotten
     }
 
     /// Last event covered, including internal events.
+    #[must_use]
     pub const fn position(&self) -> u64 {
         self.through
     }
 
     /// Newest entries in chronological order.
+    #[must_use]
     pub const fn entries(&self) -> &VecDeque<Arc<News>> {
         &self.recent
     }
@@ -108,6 +112,7 @@ impl Journal {
 impl Store {
     /// On opening a store this is exactly the committed prefix available for
     /// replay. Subsequent calls include pending commits and must not be served.
+    #[must_use]
     pub fn journal(&self) -> &Journal {
         &self.journal
     }

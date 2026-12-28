@@ -289,6 +289,7 @@ pub(crate) fn create(
         .open(&tmp)?;
     let mut out = BufWriter::new(file);
     if let Err(e) = fill(&mut out) {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort temp-file cleanup while returning the original fill error
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
