@@ -21,8 +21,76 @@ impl Shepherd {
             let why = "there is no such user or group".to_owned();
             return self.fail(NodeEnd::BadJob, why);
         }
-        if let Err(e) = self.make_group() {
+        match crate::equipment::Claim::prepare(&self.dir, &mut self.order, super::now()) {
+            Ok(claim) => self.equipment = claim,
+            Err(e) => {
+                return self.fail(
+                    NodeEnd::BadNode,
+                    format!("hardware preparation failed: {e}"),
+                );
+            }
+        }
+        let setup = self.phases.mark();
+        let group = self.make_group();
+        self.phases
+            .complete(setup, purr_core::trace::Kind::Setup, None, group.is_ok());
+        if let Err(e) = group {
             return self.fail(NodeEnd::BadNode, format!("cannot set up the cgroup: {e}"));
+        }
+        if let Some(claim) = &mut self.equipment
+            && let Err(e) = claim.live(self.group.as_ref().map(|g| g.0.clone()))
+        {
+            return self.fail(
+                NodeEnd::BadNode,
+                format!("cannot record hardware ownership: {e}"),
+            );
+        }
+        if let Some(tag) = self.info.spec.tenant.as_deref() {
+            let Some(group) = &self.group else {
+                return self.fail(
+                    NodeEnd::BadNode,
+                    "tenant isolation requires a job cgroup".into(),
+                );
+            };
+            let policy = purr_core::tenant::selected(
+                &self.order.params.tenants,
+                &self.info.partition,
+                Some(tag),
+            );
+            let Ok(Some(policy)) = policy else {
+                return self.fail(NodeEnd::BadNode, "unavailable tenant policy".into());
+            };
+            match crate::tenant::Lease::begin(
+                &self.dir,
+                &self.order,
+                policy,
+                &group.0,
+                super::now(),
+            ) {
+                Ok((lease, view)) => {
+                    self.tenant = Some(lease);
+                    self.view = Some(view);
+                }
+                Err(e) => return self.fail(NodeEnd::BadNode, format!("tenant setup failed: {e}")),
+            }
+        }
+        let group = self.group.as_ref().map(|g| g.0.as_path());
+        match crate::gpu_scrub::Claim::acquire(&self.dir, &self.order, group) {
+            Ok(claim) => self.scrub = claim,
+            Err(e) => {
+                let why = format!("GPU admission failed: {e}");
+                self.quarantine_gpu(&why);
+                return self.fail(NodeEnd::BadNode, why);
+            }
+        }
+        match crate::gpu_mode::begin(&self.order, group, self.root) {
+            Ok(lease) => self.gpu_lease = lease,
+            Err(e) => {
+                return self.fail(
+                    NodeEnd::BadNode,
+                    format!("managed GPU admission failed: {e}"),
+                );
+            }
         }
         if self.order.params.prolog.is_empty() {
             self.start_job();
@@ -44,14 +112,87 @@ impl Shepherd {
         );
         // A guest runs where nobody else wants to.
         self.niceness = self.info.alloc.guest.then_some(19);
-        let cpus = || {
-            self.order
-                .topology
-                .cpus_of(&alloc.cores, alloc.cpus, self.info.select)
-        };
+        let specialized = self.specialized();
+        let cpus = self.order.topology.application_cpus(
+            &alloc,
+            self.info.select,
+            self.info.spec.res.specialization(),
+            params.specialization.as_ref(),
+        )?;
+        if specialized {
+            if !params.constrain_cores
+                || !self.order.cgroups.as_ref().is_some_and(|tree| tree.cpuset)
+                || alloc.application.is_some()
+                    && (!self.info.spec.res.exclusive
+                        || self.info.alloc.guest
+                        || self.info.spec.tasks.overcommit
+                        || self.info.spec.res.gpu_consent().is_some())
+            {
+                return Err(io::Error::other(
+                    "specialization requires an exclusive override and enforced cpuset",
+                ));
+            }
+            self.affinity.clone_from(&cpus);
+        }
+        if let Some(policy) = self.info.spec.res.socket_placement() {
+            let topology = &self.order.topology;
+            let selected = cpus.clone();
+            if policy.gpu_sockets != 0 {
+                let mut identities = std::collections::BTreeSet::new();
+                for f in &self.order.gpus {
+                    if !crate::gpu::numbers(f).is_some_and(|dev| identities.insert(dev)) {
+                        return Err(io::Error::other("missing or duplicate physical GPU device"));
+                    }
+                }
+            }
+            if !topology.verified_packages
+                || selected.len() != alloc.usable_cpus() as usize
+                || self.info.alloc.guest
+                || self.info.spec.tasks.overcommit
+                || self.info.spec.res.gpu_consent().is_some()
+            {
+                return Err(io::Error::other(
+                    "missing or incompatible CPU package evidence",
+                ));
+            }
+            let free = topology
+                .cores
+                .iter()
+                .map(|list| {
+                    list.iter()
+                        .copied()
+                        .filter(|c| selected.contains(c))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|c| !c.is_empty())
+                .collect::<Vec<_>>();
+            let room = super::bind::Room {
+                tasks: alloc.tasks,
+                per_task: self.info.spec.res.cpus_per_task.unwrap_or(1),
+                cpus: alloc.usable_cpus(),
+                topology,
+                free: &free,
+            };
+            super::bind::socket_masks(
+                &super::bind::Kind::Sockets,
+                &room,
+                policy.tasks,
+                self.info.spec.res.one_thread_per_core,
+            )
+            .map_err(io::Error::other)?;
+            self.gpus
+                .socket_groups(
+                    topology,
+                    &self.info.peers[self.rank].devices,
+                    &self.info.spec.res,
+                    &selected,
+                )
+                .map_err(io::Error::other)?;
+            self.affinity = selected;
+        }
         let Some(tree) = self.order.cgroups.clone() else {
             if params.constrain_cores {
-                self.affinity = cpus();
+                self.affinity = cpus;
             }
             return Ok(());
         };
@@ -68,7 +209,7 @@ impl Shepherd {
             let cpus = self.order.topology.cores.iter().map(Vec::len).sum();
             group.set(
                 "pids.max",
-                &most_tasks(alloc.cpus, cpus, threads).to_string(),
+                &most_tasks(alloc.usable_cpus(), cpus, threads).to_string(),
             )?;
         }
         // The kernel runs an idle group only when nothing else wants a core, which is better
@@ -95,10 +236,17 @@ impl Shepherd {
             }
         }
         if params.constrain_cores {
-            let cpus = cpus();
             let list: Vec<String> = cpus.iter().map(ToString::to_string).collect();
             if tree.cpuset && !list.is_empty() {
                 group.set("cpuset.cpus", &list.join(","))?;
+                if specialized {
+                    let mask = std::fs::read_to_string(group.0.join("cpuset.cpus.effective"))?;
+                    if crate::hardware::cpu_list(mask.trim()) != cpus {
+                        return Err(io::Error::other(
+                            "kernel did not grant the exact specialized CPU set",
+                        ));
+                    }
+                }
             } else {
                 if tree.cpu && alloc.cpus > 0 {
                     let quota = u64::from(alloc.cpus) * 100_000;
@@ -108,6 +256,13 @@ impl Shepherd {
             }
         }
         if params.constrain_devices && self.root {
+            if self
+                .equipment
+                .as_ref()
+                .is_some_and(crate::equipment::Claim::maps_slices)
+            {
+                crate::equipment::mig::fence(group.dir()?.as_fd(), &self.order.slices)?;
+            }
             let denied = self.gpus.denied();
             if !denied.is_empty() {
                 purr_sys::bpf::deny_devices(group.dir()?.as_fd(), &denied)
@@ -117,9 +272,29 @@ impl Shepherd {
         Ok(())
     }
 
+    pub(super) fn specialized(&self) -> bool {
+        self.info.spec.res.specialization().is_some()
+            || self.info.alloc.nodes[self.rank].application.is_some()
+            || self
+                .order
+                .params
+                .specialization
+                .as_ref()
+                .is_some_and(|p| !p.site.is_empty())
+    }
+
     pub(super) fn start_job(&mut self) {
+        if !self.order.params.plugins.is_empty() {
+            match self.site_hooks(purr_core::plugin::Hook::JobStart, None, None) {
+                Ok(changes) => self.plugin_env = changes,
+                Err(why) => return self.fail(NodeEnd::BadJob, why.to_string()),
+            }
+        }
         self.ready = true;
         self.sample_at = self.next_sample();
+        if self.rank == 0 && self.tenant.is_none() {
+            self.make_outcome_file();
+        }
         match self.info.spec.kind {
             JobKind::Batch if self.rank == 0 => self.start_batch(),
             // `srun` may tell the others only once the first node has started. If it never

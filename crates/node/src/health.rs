@@ -32,6 +32,7 @@ struct Running {
     kill_at: Instant,
 }
 
+// GUARDRAIL-ALLOW(DA-SECRET-DEBUG): owner=API-AUDIT reason=token is a u64 poller registration id, not a secret
 #[derive(Debug)]
 pub(crate) struct Health {
     /// The number of its watch in the daemon's poller.
@@ -171,6 +172,7 @@ impl Health {
             umask: 0o022,
             limits: Vec::new(),
             cpus: Vec::new(),
+            memory: None,
             niceness: None,
             cgroup: dir.as_ref().map(std::os::fd::AsFd::as_fd),
             terminal: false,
@@ -181,7 +183,9 @@ impl Health {
             read_back: false,
             view: None,
             prolog: None,
+            user_prolog: None,
             announce: None,
+            keep: None,
         })?;
         Ok(Running {
             pid: child.pid,

@@ -1,23 +1,35 @@
 //! What happens on a node: the daemon that takes the controller's orders, the shepherd that
 //! runs one job, and what both need to know about the machine.
 //!
-//! The daemon starts a shepherd for every run, and a meter while runs hold GPUs, by executing
-//! itself again, so the binary that calls [`run`] must pass `shepherd` commands on to
-//! [`shepherd::main`] and `meter` commands to [`meter::main`].
+//! The daemon starts a shepherd for every run and a meter while runs hold GPUs, and a shepherd
+//! a PMI server for each MPI step, by executing itself again. So the binary that calls [`run`]
+//! must pass `shepherd` commands on to [`shepherd::main`], `meter` commands to [`meter::main`]
+//! and `pmi` commands to [`mpi::main`].
 
+pub mod adopt;
 mod cards;
 mod cgroup;
 mod daemon;
 mod env;
+mod equipment;
+pub use equipment::{cxl, mig};
+pub mod files;
 mod gpu;
+mod gpu_mode;
+mod gpu_scrub;
 pub mod hardware;
 mod health;
 pub mod meter;
+pub mod mpi;
+pub mod mps_broker;
+pub mod oci;
 mod pattern;
 mod procfs;
 mod proto;
 pub mod shepherd;
 mod spool;
+mod tenant;
+pub mod tenant_fabric;
 mod tenants;
 
 use std::io;

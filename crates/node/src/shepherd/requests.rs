@@ -4,10 +4,12 @@
 
 use std::collections::BTreeSet;
 use std::os::fd::OwnedFd;
+use std::sync::Arc;
 
 use purr_core::job::{NodeAlloc, StepId};
+use purr_core::multiprog::Programs;
 use purr_core::spec::{GresReq, JobKind, MemReq, Per};
-use purr_core::step::{FromStep, StepNode, StepPart, StepRequest, StepSpec};
+use purr_core::step::{Extras, FromStep, NodeChoice, StepNode, StepPart, StepRequest, StepSpec};
 
 use super::Shepherd;
 use super::client::Client;
@@ -16,7 +18,7 @@ use super::step::{Plan, Step};
 /// Most tasks of one step on one node, as Slurm's `MaxTasksPerNode`.
 const MAX_TASKS: u32 = 512;
 /// Most steps of a job, as Slurm's `MaxStepCount` has it.
-const MAX_STEPS: usize = 40_000;
+pub(super) const MAX_STEPS: usize = 40_000;
 /// Most steps that wait at a time, and most bytes their commands and environments may take.
 const MAX_WAITING: usize = 4096;
 const MAX_WAITING_BYTES: usize = 128 << 20;
@@ -29,6 +31,8 @@ pub(super) struct Claim {
     /// Zero for no limit of its own.
     pub(super) mem_mb: u64,
     pub(super) gpus: u32,
+    /// Shared units. None inherits all, and zero turns them off.
+    pub(super) shards: Option<u32>,
 }
 
 /// How many GPUs of the `whole` ones the job holds on a node a step wants there.
@@ -36,8 +40,12 @@ fn gpu_demand(gres: Option<&[GresReq]>, tasks: u32, nodes: u32, index: u32, whol
     let Some(list) = gres else {
         return whole;
     };
+    requested(list, "gpu", tasks, nodes, index)
+}
+
+fn requested(list: &[GresReq], kind: &str, tasks: u32, nodes: u32, index: u32) -> u32 {
     list.iter()
-        .filter(|g| g.kind == "gpu")
+        .filter(|g| g.kind == kind)
         .map(|g| match g.per {
             Per::Node => g.count,
             Per::Task => g.count.saturating_mul(tasks),
@@ -46,23 +54,159 @@ fn gpu_demand(gres: Option<&[GresReq]>, tasks: u32, nodes: u32, index: u32, whol
         .fold(0, u32::saturating_add)
 }
 
-/// Places the tasks of a step on the first nodes of the job, in blocks, and says what it takes
-/// there. `gpus` lists the whole GPUs the job holds on each node.
+const NO_NODES: &str = "Requested node configuration is not available";
+const TOO_MANY: &str = "More processors requested than permitted";
+const NO_GPUS: &str = "Requested GPU devices or shards are not available to this step";
+
+/// Compute the grant identically on the first node and each joining node.
+/// The step protocol already carries the specification and per-node layout.
+struct Demand<'a> {
+    spec: &'a StepSpec,
+    count: u32,
+    per_gpu: u32,
+}
+
+impl<'a> Demand<'a> {
+    fn new(spec: &'a StepSpec, count: u32) -> Result<Self, &'static str> {
+        // Older steps have no such variable. The grant already carries the exact CPU
+        // count of each node, including when tasks cannot divide the CPUs equally.
+        let per_gpu = spec
+            .env
+            .split(|&b| b == 0)
+            .filter_map(|entry| entry.strip_prefix(b"SLURM_CPUS_PER_GPU="))
+            .next_back()
+            .map_or(Some(0), |v| {
+                std::str::from_utf8(v)
+                    .ok()?
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&n| n > 0)
+            })
+            .ok_or(TOO_MANY)?;
+        Ok(Self {
+            spec,
+            count,
+            per_gpu,
+        })
+    }
+
+    fn claim(
+        &self,
+        have: &NodeAlloc,
+        rank: u32,
+        index: u32,
+        tasks: u32,
+        whole: u32,
+    ) -> Result<Claim, &'static str> {
+        let (spec, count, per_gpu) = (self.spec, self.count, self.per_gpu);
+        let per_task = spec.cpus_per_task.unwrap_or(1).max(1);
+        let wanted = gpu_demand(spec.gres.as_deref(), tasks, count, index, whole);
+        if wanted > whole || (per_gpu != 0 && wanted == 0) {
+            return Err("Invalid generic resource (gres) specification");
+        }
+        let gpu_cpus = wanted.checked_mul(per_gpu).ok_or(TOO_MANY)?;
+        let need = tasks.saturating_mul(per_task).max(gpu_cpus);
+        let usable = have.usable_cpus();
+        if gpu_cpus > usable
+            || (need > usable && !spec.tasks.overcommit)
+            || (spec.tasks.overcommit && have.application.is_some())
+        {
+            return Err(TOO_MANY);
+        }
+        if tasks > MAX_TASKS {
+            return Err("Task count specification invalid");
+        }
+        // A step has all of the job unless it says how much of it it wants.
+        let cpus = if spec.cpus_per_task.is_some() || per_gpu != 0 {
+            need.min(usable)
+        } else {
+            usable
+        };
+        let mem_mb = match spec.mem {
+            Some(MemReq::PerNode(m)) => m,
+            Some(MemReq::PerCpu(m)) => m.saturating_mul(u64::from(cpus)),
+            Some(MemReq::PerGpu(m)) => m.saturating_mul(u64::from(wanted)),
+            _ => 0,
+        };
+        if mem_mb > have.mem_mb && have.mem_mb > 0 {
+            return Err("Memory required by task is not available");
+        }
+        let shards = spec
+            .gres
+            .as_deref()
+            .map(|list| requested(list, "shard", tasks, count, index));
+        Ok(Claim {
+            rank,
+            cpus,
+            mem_mb,
+            gpus: wanted,
+            shards,
+        })
+    }
+
+    fn joined(
+        &self,
+        have: &NodeAlloc,
+        here: StepNode,
+        index: u32,
+        whole: u32,
+    ) -> Result<Claim, &'static str> {
+        let claim = self.claim(have, here.rank, index, here.tasks, whole)?;
+        if claim.cpus != here.cpus {
+            return Err("Step CPU count does not match its request");
+        }
+        Ok(claim)
+    }
+}
+
+/// The positions in the job of the nodes that a step may use, those first that it has to use,
+/// and how many those are. `names` are the job's nodes.
+fn candidates(choice: &NodeChoice, names: &[&str]) -> Result<(Vec<u32>, usize), &'static str> {
+    let without = |at: u32| {
+        let name = names.get(at as usize).copied();
+        choice.without.iter().any(|w| Some(w.as_str()) == name)
+    };
+    let mut order = Vec::new();
+    for wanted in &choice.only {
+        let at = names.iter().position(|n| n == wanted).ok_or(NO_NODES)? as u32;
+        if without(at) {
+            return Err(NO_NODES);
+        }
+        if !order.contains(&at) {
+            order.push(at);
+        }
+    }
+    order.sort_unstable();
+    let required = order.len();
+    for at in (0..names.len() as u32).skip(choice.relative as usize) {
+        if !without(at) && !order.contains(&at) {
+            order.push(at);
+        }
+    }
+    Ok((order, required))
+}
+
+/// Places the tasks of a step, in blocks, on the first of the `order`ed nodes of the job, of
+/// which it has to use the first `required`, and says what it takes there. `gpus` lists the
+/// whole GPUs the job holds on each node.
 fn place(
     spec: &StepSpec,
     nodes: &[NodeAlloc],
     gpus: &[u32],
+    order: &[u32],
+    required: usize,
+    socket: bool,
 ) -> Result<(Vec<StepNode>, Vec<Claim>), &'static str> {
-    const TOO_MANY: &str = "More processors requested than permitted";
-    const NO_NODES: &str = "Requested node configuration is not available";
-    let total = nodes.len() as u32;
+    let total = order.len() as u32;
+    let most = if required > 0 { required as u32 } else { total };
     let per_node = spec.ntasks_per_node.filter(|&n| n > 0);
     let count = spec.nodes.unwrap_or_else(|| match (spec.ntasks, per_node) {
         (Some(n), Some(per)) => n.div_ceil(per),
-        (Some(n), None) => n.min(total),
-        (None, _) => total,
+        (Some(n), None) => n.min(most),
+        (None, _) => most,
     });
-    if count == 0 || count > total || spec.argv.is_empty() {
+    let too_few = spec.nodes.is_some_and(|n| (n as usize) < required);
+    if count == 0 || count > total || too_few || spec.argv.is_empty() {
         return Err(NO_NODES);
     }
     let ntasks = spec
@@ -72,51 +216,35 @@ fn place(
         return Err("Task count specification invalid");
     }
     let count = count.min(ntasks);
-    let per_task = spec.cpus_per_task.unwrap_or(1).max(1);
+    let demand = Demand::new(spec, count)?;
     let (mut layout, mut claim) = (Vec::new(), Vec::new());
     let mut left = ntasks;
-    for (index, have) in (0..count).zip(nodes) {
+    let mut chosen: Vec<u32> = order.iter().copied().take(count as usize).collect();
+    chosen.sort_unstable();
+    // The controller may have found unequal package capacities on the
+    // selected nodes. A full step must reproduce that feasible split.
+    let inherited = socket
+        && chosen.iter().try_fold(0u32, |total, &rank| {
+            let tasks = nodes.get(rank as usize)?.tasks;
+            (tasks > 0 && per_node.is_none_or(|cap| tasks <= cap)).then_some(())?;
+            total.checked_add(tasks)
+        }) == Some(ntasks);
+    for (index, rank) in (0..count).zip(chosen) {
+        let have = nodes.get(rank as usize).ok_or(NO_NODES)?;
         let tasks = match per_node {
+            _ if inherited => have.tasks,
             Some(per) => left.min(per),
             None => left.div_ceil(count - index),
         };
-        let need = tasks.saturating_mul(per_task);
-        if need > have.cpus && !spec.tasks.overcommit {
-            return Err(TOO_MANY);
-        }
-        if tasks > MAX_TASKS {
-            return Err("Task count specification invalid");
-        }
-        // A step has all of the job unless it says how much of it it wants.
-        let cpus = match spec.cpus_per_task {
-            Some(_) => need.min(have.cpus),
-            None => have.cpus,
-        };
-        let mem_mb = match spec.mem {
-            Some(MemReq::PerNode(m)) => m,
-            Some(MemReq::PerCpu(m)) => m.saturating_mul(u64::from(cpus)),
-            _ => 0,
-        };
-        if mem_mb > have.mem_mb && have.mem_mb > 0 {
-            return Err("Memory required by task is not available");
-        }
-        let whole = gpus.get(index as usize).copied().unwrap_or(0);
-        let wanted = gpu_demand(spec.gres.as_deref(), tasks, count, index, whole);
-        if wanted > whole {
-            return Err("Invalid generic resource (gres) specification");
-        }
+        let whole = gpus.get(rank as usize).copied().unwrap_or(0);
+        let here = demand.claim(have, rank, index, tasks, whole)?;
         layout.push(StepNode {
-            rank: index,
+            rank,
             first_task: ntasks - left,
             tasks,
-            cpus,
+            cpus: here.cpus,
         });
-        claim.push(Claim {
-            rank: index,
-            cpus,
-            mem_mb,
-            gpus: wanted,
-        });
+        claim.push(here);
         left -= tasks;
     }
     if left > 0 {
@@ -126,8 +254,13 @@ fn place(
 }
 
 /// What a waiting step makes us hold.
-fn weight(argv: &[String], env: &[u8]) -> usize {
-    env.len() + argv.iter().map(String::len).sum::<usize>()
+fn weight(argv: &[String], env: &[u8], extras: &Extras) -> usize {
+    let file = extras.multi_prog.as_ref().map_or(0, String::len);
+    let bundle = extras
+        .oci
+        .as_ref()
+        .map_or(0, |b| b.path.len() + b.id.as_ref().map_or(0, String::len));
+    env.len() + argv.iter().map(String::len).sum::<usize>() + file + bundle
 }
 
 /// Refuses what a job may not make us hold: every process of it can ask for steps.
@@ -172,20 +305,50 @@ fn plan_of(spec: &StepSpec, id: StepId, layout: Vec<StepNode>) -> Plan {
         cpus_per_task: spec.cpus_per_task,
         limit: spec.limit,
         overlap: spec.overlap,
+        extras: Arc::default(),
+        programs: None,
     }
+}
+
+/// Puts what else was asked for into a plan, and reads the file of `--multi-prog` for its
+/// tasks.
+fn prepare(plan: &mut Plan, extras: Extras) -> Result<(), &'static str> {
+    let hooks = [&extras.task_prolog, &extras.task_epilog];
+    if hooks.into_iter().flatten().any(|h| !h.starts_with('/')) {
+        return Err("a task prolog or epilog must be a fully qualified pathname");
+    }
+    if let Some(text) = &extras.multi_prog {
+        let read = Programs::parse(text, Some(plan.ntasks()));
+        plan.programs = Some(Arc::new(
+            read.map_err(|_| "the multi_prog file is not valid")?,
+        ));
+    }
+    if extras
+        .program
+        .as_ref()
+        .is_some_and(|p| !p.path.starts_with('/'))
+    {
+        return Err("the program that was sent needs a fully qualified path");
+    }
+    plan.extras = Arc::new(extras);
+    Ok(())
 }
 
 impl Shepherd {
     /// Starts the tasks of this node for the `srun` of an interactive job.
-    pub(super) fn attach(&mut self, serial: u32, client: Client, passed: Vec<OwnedFd>) {
+    pub(super) fn attach(
+        &mut self,
+        serial: u32,
+        client: Client,
+        passed: Vec<OwnedFd>,
+        extras: Extras,
+    ) {
         if self.info.spec.kind != JobKind::Run {
             return self.turn_away(client, "the job was not submitted by srun");
         }
         if self.attached || self.ending.is_some() {
             return self.turn_away(client, "Job/step already completing or completed");
         }
-        self.attached = true;
-        self.attach_by = None;
         let mut first = 0;
         let layout = self
             .info
@@ -198,14 +361,14 @@ impl Shepherd {
                     rank,
                     first_task: first,
                     tasks: node.tasks,
-                    cpus: node.cpus,
+                    cpus: node.usable_cpus(),
                 };
                 first += node.tasks;
                 here
             })
             .collect();
         let spec = &self.info.spec;
-        let plan = Plan {
+        let mut plan = Plan {
             id: StepId::Num(0),
             name: spec.name.clone(),
             argv: spec.argv.clone(),
@@ -218,7 +381,14 @@ impl Shepherd {
             cpus_per_task: spec.res.cpus_per_task,
             limit: None,
             overlap: false,
+            extras: Arc::default(),
+            programs: None,
         };
+        if let Err(why) = prepare(&mut plan, extras).and_then(|()| self.check_oci(&plan)) {
+            return self.turn_away(client, why);
+        }
+        self.attached = true;
+        self.attach_by = None;
         let mut step = Step::new(plan, Some(client), passed);
         step.held = self.gpus.held().to_vec();
         match self.start_step(serial, step) {
@@ -250,6 +420,7 @@ impl Shepherd {
         client: Client,
         passed: Vec<OwnedFd>,
         request: StepRequest,
+        extras: Extras,
     ) {
         if self.rank != 0 {
             return self.turn_away(client, "job steps are created on the first node of the job");
@@ -261,20 +432,35 @@ impl Shepherd {
             .queue
             .iter()
             .filter_map(|s| self.steps.get(s))
-            .map(|s| weight(&s.plan.argv, &s.plan.env))
+            .map(|s| weight(&s.plan.argv, &s.plan.env, &s.plan.extras))
             .collect();
-        let wanted = weight(&request.spec.argv, &request.spec.env);
+        let wanted = weight(&request.spec.argv, &request.spec.env, &extras);
         if let Err(why) = admit(self.next_step as usize, &waiting, wanted) {
             return self.turn_away(client, why);
         }
         let gpus: Vec<u32> = (0..self.info.alloc.nodes.len())
             .map(|rank| self.whole_gpus(rank))
             .collect();
-        let (layout, claim) = match place(&request.spec, &self.info.alloc.nodes, &gpus) {
+        let names: Vec<&str> = self.info.peers.iter().map(|p| p.name.as_str()).collect();
+        let placed = candidates(&extras.nodes, &names).and_then(|(order, required)| {
+            let nodes = &self.info.alloc.nodes;
+            place(
+                &request.spec,
+                nodes,
+                &gpus,
+                &order,
+                required,
+                self.info.spec.res.socket_placement().is_some(),
+            )
+        });
+        let (layout, claim) = match placed {
             Ok(placed) => placed,
             Err(why) => return self.turn_away(client, why),
         };
-        let plan = plan_of(&request.spec, StepId::Num(0), layout);
+        let mut plan = plan_of(&request.spec, StepId::Num(0), layout);
+        if let Err(why) = prepare(&mut plan, extras).and_then(|()| self.check_oci(&plan)) {
+            return self.turn_away(client, why);
+        }
         let mut step = Step::new(plan, Some(client), passed);
         step.claim = claim;
         let wait = !step.plan.overlap && (!self.queue.is_empty() || !self.fits(&step.claim));
@@ -310,8 +496,10 @@ impl Shepherd {
                     cpus: a.cpus.saturating_add(b.cpus),
                     mem_mb: a.mem_mb.saturating_add(b.mem_mb),
                     gpus: a.gpus.saturating_add(b.gpus),
+                    // Shards are shared across steps of the same allocation.
+                    shards: None,
                 });
-            sum.cpus <= node.cpus
+            sum.cpus <= node.usable_cpus()
                 && (node.mem_mb == 0 || sum.mem_mb <= node.mem_mb)
                 && sum.gpus <= self.whole_gpus(wanted.rank as usize)
         })
@@ -328,21 +516,50 @@ impl Shepherd {
         } else {
             self.gpus_in_use()
         };
-        let wanted = step
-            .claim
-            .iter()
-            .find(|c| c.rank == 0)
-            .map_or(0, |c| c.gpus);
-        step.held = self.gpus.pick(wanted as usize, &used);
+        if let Some(claim) = step.claim.iter().find(|c| c.rank == 0) {
+            let Some(held) = self.gpus.pick(claim.gpus as usize, claim.shards, &used) else {
+                if let Some(client) = step.client.take() {
+                    self.turn_away(client, NO_GPUS);
+                }
+                return;
+            };
+            step.held = held;
+        }
+        if let Some(why) = self.refused_mpi(serial, &mut step) {
+            if let Some(client) = step.client.take() {
+                self.turn_away(client, &why);
+            }
+            return;
+        }
         let granted = FromStep::Granted {
             info: std::sync::Arc::clone(&self.info),
             step: number,
             layout: step.plan.layout.clone(),
         };
         step.send(&mut self.watcher, &granted);
+        if step.plan.extras.held {
+            // Until the client says so, it only takes what it asked for.
+            step.holder = true;
+            self.steps.insert(serial, step);
+            return;
+        }
+        self.start_granted(serial, step);
+    }
+
+    fn start_granted(&mut self, serial: u32, step: Step) {
         match self.start_step(serial, step) {
             Ok(()) => self.started_step(serial),
             Err((_, why)) => self.refuse_step(serial, &why),
+        }
+    }
+
+    /// Starts the tasks of a step that waits with them, once what they need is there.
+    pub(super) fn start_held(&mut self, serial: u32) {
+        if self.steps.get(&serial).is_some_and(Step::unstarted)
+            && self.ending.is_none()
+            && let Some(step) = self.steps.remove(&serial)
+        {
+            self.start_granted(serial, step);
         }
     }
 
@@ -353,6 +570,7 @@ impl Shepherd {
         client: Client,
         passed: Vec<OwnedFd>,
         part: StepPart,
+        extras: Extras,
     ) {
         let why = if self.rank == 0 {
             Some("the first node starts its part of a step itself")
@@ -378,29 +596,39 @@ impl Shepherd {
             return self.turn_away(client, "this node has no such part of the step");
         };
         let count = part.layout.len() as u32;
-        let index = part.layout.iter().position(|n| n.rank == here.rank);
+        let index = part
+            .layout
+            .iter()
+            .position(|n| n.rank == here.rank)
+            .unwrap_or(0) as u32;
         let whole = self.whole_gpus(self.rank);
-        let wanted = gpu_demand(
-            part.spec.gres.as_deref(),
-            here.tasks,
-            count,
-            index.unwrap_or(0) as u32,
-            whole,
-        );
-        let plan = plan_of(&part.spec, StepId::Num(part.step), part.layout.clone());
-        let mut step = Step::new(plan, Some(client), passed);
-        step.claim = vec![Claim {
-            rank: here.rank,
-            cpus: here.cpus,
-            mem_mb: 0,
-            gpus: wanted.min(whole),
-        }];
-        let used = if step.plan.overlap {
+        let Some(have) = self.info.alloc.nodes.get(self.rank) else {
+            return self.turn_away(client, NO_NODES);
+        };
+        let requested =
+            Demand::new(&part.spec, count).and_then(|d| d.joined(have, here, index, whole));
+        let claim = match requested {
+            Ok(claim) => claim,
+            Err(why) => return self.turn_away(client, why),
+        };
+        if !part.spec.overlap && !self.fits(&[claim]) {
+            return self.turn_away(client, "Requested nodes are busy");
+        }
+        let mut plan = plan_of(&part.spec, StepId::Num(part.step), part.layout.clone());
+        if let Err(why) = prepare(&mut plan, extras).and_then(|()| self.check_oci(&plan)) {
+            return self.turn_away(client, why);
+        }
+        let used = if plan.overlap {
             BTreeSet::new()
         } else {
             self.gpus_in_use()
         };
-        step.held = self.gpus.pick(wanted as usize, &used);
+        let Some(held) = self.gpus.pick(claim.gpus as usize, claim.shards, &used) else {
+            return self.turn_away(client, NO_GPUS);
+        };
+        let mut step = Step::new(plan, Some(client), passed);
+        step.claim = vec![claim];
+        step.held = held;
         self.next_step = self.next_step.max(part.step.saturating_add(1));
         match self.start_step(serial, step) {
             Ok(()) => self.started_step(serial),
@@ -430,7 +658,7 @@ impl Shepherd {
         };
         step.send(&mut self.watcher, &FromStep::Refused(why.to_owned()));
         let client = step.client.take();
-        if step.waiting {
+        if step.waiting || step.holder {
             self.steps.remove(&serial);
         }
         if let Some(client) = client {

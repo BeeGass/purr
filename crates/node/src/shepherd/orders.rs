@@ -80,6 +80,7 @@ impl Shepherd {
             pid: std::process::id(),
             group: self.group.as_ref().map(|g| g.0.clone()),
             ending: self.ending.is_some(),
+            measured: true,
         };
         let path = self.dir.join(spool::SHEPHERD);
         if let Err(e) = spool::write(&path, watching.write().as_bytes()) {
@@ -120,11 +121,12 @@ impl Shepherd {
             let fds: Vec<OwnedFd> = self.passed.drain(..count).collect();
             match envelope.open() {
                 Some(ToShepherd::Control(order)) => self.control(order),
-                Some(client @ ToShepherd::Client { .. }) if self.ready => {
+                Some(client @ ToShepherd::Client { .. }) if self.ready || client.before_start() => {
                     self.client_arrived(client, fds);
                 }
                 Some(client @ ToShepherd::Client { .. }) => self.early.push((client, fds)),
                 Some(ToShepherd::GpuUse(cards)) => self.measure(&cards),
+                Some(ToShepherd::Measurements { steps, energy }) => self.account(steps, energy),
                 Some(ToShepherd::Pause(on)) => {
                     self.paused = on && self.ending.is_none();
                     self.stop_or_go();
@@ -180,7 +182,15 @@ impl Shepherd {
             CtlMsg::Welcome { .. }
             | CtlMsg::Refused(_)
             | CtlMsg::Launch(_)
-            | CtlMsg::Confirm(_) => {}
+            | CtlMsg::Seed(..)
+            | CtlMsg::Invite { .. }
+            | CtlMsg::ArmCancel(..)
+            | CtlMsg::SpreadCancel(..)
+            | CtlMsg::Reboot(_)
+            | CtlMsg::CheckMemory(_)
+            | CtlMsg::Confirm(_)
+            | CtlMsg::Probe(_)
+            | CtlMsg::AbortProbe(_) => {}
         }
     }
 
@@ -239,6 +249,7 @@ impl Shepherd {
             // No time passes for a job that does not run.
             Some(since) => {
                 let pause = since.elapsed();
+                self.phases.resume(pause);
                 self.started += pause;
                 for step in self.steps.values_mut() {
                     if let Some(deadline) = &mut step.deadline {

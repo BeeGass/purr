@@ -12,6 +12,7 @@ use purr_sys::spawn::{self, Command, Identity, Stream};
 
 use super::{Step, c_string};
 use crate::cgroup::Group;
+use crate::shepherd::client::PATIENCE;
 use crate::shepherd::{AGAIN, Kill, Shepherd, Source, log, now, shorten};
 
 /// How long output is still collected once the processes of a step are gone.
@@ -39,7 +40,7 @@ impl Shepherd {
         let Some(step) = self.steps.get_mut(&serial) else {
             return;
         };
-        if step.recorded {
+        if step.recorded || step.holder {
             return;
         }
         step.cause.get_or_insert(cause);
@@ -54,19 +55,28 @@ impl Shepherd {
     }
 
     pub(in crate::shepherd) fn check_steps(&mut self, now: Instant) {
+        let parents = self.fence_rank_shells();
         let serials: Vec<u32> = self.steps.keys().copied().collect();
         for serial in serials {
-            self.check_step(serial, now);
+            self.check_step(serial, now, parents.contains(&serial));
         }
     }
 
-    fn check_step(&mut self, serial: u32, now: Instant) {
+    fn check_step(&mut self, serial: u32, now: Instant, has_shell: bool) {
         let frozen = self.frozen.is_some();
+        // Retain the parent's cgroup until children have completed cleanup,
+        // including their own epilogs. No descendant can hold a shell alive
+        // after the target task has gone.
         let Some(step) = self.steps.get_mut(&serial) else {
             return;
         };
-        if step.waiting || step.recorded {
+        if step.waiting || step.recorded || step.holder {
             return;
+        }
+        if step.pmi.is_some() && step.all_exited() {
+            // The PMI server served the tasks, which are over.
+            self.end_pmi(serial);
+            return self.check_step(serial, now, has_shell);
         }
         if step.kill.is_none() && !frozen && step.deadline.is_some_and(|d| d <= now) {
             let id = step.plan.id;
@@ -95,8 +105,13 @@ impl Shepherd {
             }
             let late = step.drain_until.is_some_and(|d| d <= now);
             let alive = step.alive();
-            if !alive && (!step.output_open() || late) {
-                return match self.order.params.task_epilog.clone() {
+            if !alive && !has_shell && (!step.output_open() || late) {
+                // That of `--task-epilog` runs first.
+                let own = step.plan.extras.task_epilog.clone();
+                let all = self.order.params.task_epilog.clone();
+                step.own_epilog = own.is_some();
+                step.next_epilog = all.clone().filter(|_| step.own_epilog);
+                return match own.or(all) {
                     Some(epilog) => self.start_epilogs(serial, &epilog, now),
                     None => self.record(serial),
                 };
@@ -137,6 +152,7 @@ impl Shepherd {
         let here = step.plan.here(self.rank).ok_or_else(none)?;
         let task = step.tasks.get(index).ok_or_else(none)?;
         let mut env = self.step_env(&step.plan, &step.held, here);
+        self.apply_site_env(step, &mut env);
         if step.plan.id != StepId::Batch {
             env.set("SLURM_PROCID", task.rank.to_string());
             env.set("SLURM_LOCALID", index.to_string());
@@ -166,6 +182,7 @@ impl Shepherd {
             umask: step.plan.umask,
             limits: self.info.spec.rlimits.clone(),
             cpus: self.affinity.clone(),
+            memory: None,
             niceness: self.niceness,
             cgroup: group.as_ref().map(AsFd::as_fd),
             terminal: false,
@@ -176,7 +193,9 @@ impl Shepherd {
             read_back: false,
             view: self.view.as_ref(),
             prolog: None,
+            user_prolog: None,
             announce: None,
+            keep: None,
         })
     }
 
@@ -189,7 +208,11 @@ impl Shepherd {
         if step.epilogs.is_empty() {
             step.signal(libc::SIGKILL);
             if !step.alive() {
-                return self.record(serial);
+                step.own_epilog = false;
+                return match step.next_epilog.take() {
+                    Some(epilog) => self.start_epilogs(serial, &epilog, now),
+                    None => self.record(serial),
+                };
             }
             step.epilog_until = Some(now + Duration::from_millis(5));
         } else if until <= now {
@@ -207,6 +230,15 @@ impl Shepherd {
             return;
         };
         for task in 0..step.tasks.len() {
+            if step.plan.oci(&self.info.spec).is_some() {
+                // Only these fixed names under the protected run directory.
+                // Never follow user-controlled entries out of the work area.
+                let rank = step.tasks[task].rank;
+                let work = self.dir.join(format!("oci-{serial}-{rank}"));
+                let _ = std::fs::remove_file(work.join("config.json"));
+                let _ = std::fs::remove_dir(work.join("state"));
+                let _ = std::fs::remove_dir(work);
+            }
             for stream in 0..2 {
                 while step.read_output(&mut self.watcher, task, stream) {}
                 step.close_output(&mut self.watcher, task, stream);
@@ -223,13 +255,15 @@ impl Shepherd {
         step.close_feed(&mut self.watcher);
 
         let mut usage = step.used;
-        usage.max_rss_kb = usage.max_rss_kb.max(step.sampled_kb);
-        let mut oom = 0;
-        if let Some(group) = &step.group {
-            (usage.user_us, usage.sys_us) = group.cpu_us();
-            usage.mem_peak_kb = group.peak_kb();
-            oom = group.oom_kills();
+        usage.measurements.get_or_insert_default();
+        if let Some(measured) = &step.measured {
+            measured.save(&mut usage);
         }
+        usage.max_rss_kb = usage.max_rss_kb.max(step.sampled_kb);
+        let oom = step
+            .group
+            .as_ref()
+            .map_or(0, |group| group.finish_usage(&mut usage));
         let job = self.info.run.job;
         let id = step.plan.id;
         if oom > 0 {
@@ -244,6 +278,19 @@ impl Shepherd {
             );
             step.tell(&mut self.watcher, self.rank, &text);
         }
+        if !self.order.params.plugins.is_empty()
+            && let Err(why) = self.site_hooks(
+                purr_core::plugin::Hook::StepEnd,
+                Some(&step),
+                Some(step.exit),
+            )
+        {
+            log(&why);
+            self.note.get_or_insert_with(|| shorten(why.to_string()));
+            if step.exit.success() {
+                step.exit.code = 1;
+            }
+        }
         let state = if oom > 0 {
             JobState::OutOfMemory
         } else if let Some(cause) = step.cause {
@@ -254,6 +301,7 @@ impl Shepherd {
             JobState::Failed
         };
         let here = step.plan.here(self.rank);
+        self.phases.finished(serial, state == JobState::Completed);
         self.records.push(Record {
             id,
             // Slurm limits neither, but the report has to fit in a message.
@@ -294,6 +342,9 @@ impl Shepherd {
             note: self.note.clone(),
         };
         step.send(&mut self.watcher, &ended);
+        for (serial, client) in step.audience.leave() {
+            self.dismiss(serial, client, PATIENCE);
+        }
         if let Some(group) = step.group.take()
             && let Err(e) = group.remove()
         {

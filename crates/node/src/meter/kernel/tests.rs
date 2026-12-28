@@ -96,6 +96,7 @@ fn an_amd_card_is_read_from_the_kernel() {
         busy: Some(35),
         temp: 54,
         clock: 2304,
+        energy_mj: None,
         slowed: false,
         blind: false,
     };

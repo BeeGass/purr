@@ -7,36 +7,50 @@ use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
 
 use purr_sys::spawn::Identity;
-use purr_sys::view::{self, Step, View};
+use purr_sys::view::{self, Step, Temporary, View};
 
 /// Makes the view of `cwd`, in which what is written takes at most `bytes` of memory, with its
 /// layers on `scratch`; `owner` if the daemon is root.
 pub(super) fn make(
-    cwd: &str,
+    cwd: Option<&str>,
     scratch: &Path,
     bytes: u64,
     owner: Option<&Identity>,
+    tmp: Option<Temporary<'_>>,
 ) -> io::Result<View> {
-    let cannot = |why: String| io::Error::other(format!("no throwaway view of {cwd}: {why}"));
+    let cannot = |why: String| match cwd {
+        Some(dir) => io::Error::other(format!("no throwaway view of {dir}: {why}")),
+        None => io::Error::other(format!("cannot provide private temporary storage: {why}")),
+    };
     match std::fs::create_dir(scratch) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(cannot(e.to_string())),
         _ => {}
     }
-    let name = super::step::c_string(cwd)?;
-    let made = view::make(&name, scratch, bytes, owner).map_err(|(step, e)| {
-        let denied = e.kind() == io::ErrorKind::PermissionDenied;
-        let why = match step {
-            // Only asked for without root. Ubuntu forbids it to most programs.
-            Step::Namespaces if denied => "user namespaces are not allowed to this program \
+    let name = cwd.map(super::step::c_string).transpose()?;
+    let made =
+        view::make_job(name.as_deref(), scratch, bytes, owner, tmp).map_err(|(step, e)| {
+            let denied = e.kind() == io::ErrorKind::PermissionDenied;
+            let why = match step {
+                // Only asked for without root. Ubuntu forbids it to most programs.
+                Step::Namespaces if owner.is_none() && denied => {
+                    "user namespaces are not allowed to this program \
                 (kernel.apparmor_restrict_unprivileged_userns); a daemon run by root needs none"
-                .to_owned(),
-            Step::Namespaces => format!("cannot make the namespaces: {}", super::reason(&e)),
-            Step::Scratch => format!("cannot mount the memory for it: {}", super::reason(&e)),
-            Step::Directory => format!("cannot enter it: {}", super::reason(&e)),
-            Step::Overlay => format!("cannot mount an overlay on it: {}", super::reason(&e)),
-        };
-        cannot(why)
-    })?;
+                        .to_owned()
+                }
+                Step::Namespaces => format!("cannot make the namespaces: {}", super::reason(&e)),
+                Step::Scratch => format!("cannot mount the memory for it: {}", super::reason(&e)),
+                Step::Directory => format!("cannot enter it: {}", super::reason(&e)),
+                Step::Overlay => format!("cannot mount an overlay on it: {}", super::reason(&e)),
+                Step::Temporary => format!(
+                    "cannot mount private temporary directories: {}",
+                    super::reason(&e)
+                ),
+            };
+            cannot(why)
+        })?;
+    if cwd.is_none() {
+        return Ok(made);
+    }
     if made.dir == Path::new("/") {
         return Err(cannot("it is the whole machine".to_owned()));
     }

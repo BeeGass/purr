@@ -24,7 +24,7 @@ use crate::spool;
 const LARGEST_ORDER: usize = 32 << 20;
 
 /// What of an allocation this machine does not have.
-fn lacking(launch: &Launch, topology: &Topology, gpus: &[PathBuf]) -> Option<String> {
+fn lacking(launch: &Launch, topology: &Topology, gpus: &[PathBuf], remap: bool) -> Option<String> {
     let info = &launch.info;
     let rank = launch.rank as usize;
     let (Some(alloc), Some(peer)) = (info.alloc.nodes.get(rank), info.peers.get(rank)) else {
@@ -42,7 +42,7 @@ fn lacking(launch: &Launch, topology: &Topology, gpus: &[PathBuf]) -> Option<Str
         let Some(device) = peer.devices.get(usize::from(held.device)) else {
             return Some(format!("there is no device {} on this node", held.device));
         };
-        if device.kind != "gpu" {
+        if device.kind != "gpu" || remap {
             continue;
         }
         let ordinal = peer.devices[..usize::from(held.device)]
@@ -68,6 +68,9 @@ impl Daemon {
         }
         let dir = self.options.spool_dir.join(spool::run_name(run));
         let mut record = Record {
+            managed: false,
+            scrub: false,
+            tenant: false,
             facts: self.facts(&launch),
             enforce: None,
             shepherd: None,
@@ -77,6 +80,14 @@ impl Daemon {
         };
         if let Err((end, why)) = self.start_run(run, launch, &mut record) {
             log(format!("job {}: {why}", run.job));
+            let end = if record.managed
+                && !record.scrub
+                && !crate::equipment::clearance::before_payload(&self.options.spool_dir, run)
+            {
+                NodeEnd::CleanupFailed
+            } else {
+                end
+            };
             let report = Report {
                 run,
                 end,
@@ -85,10 +96,24 @@ impl Daemon {
                 ..Report::default()
             };
             keep(&record.dir, &report);
+            if record.managed {
+                // The supervisor could have started before its control
+                // connection failed. Settle its cgroup and durable intent
+                // through the same recovery gate as a later crash.
+                self.hardware_owner = Some(run);
+                self.runs.insert(run, record);
+                return self.abandon(run);
+            }
             record.report = Some(report.clone());
             self.send(&NodeMsg::Report(Box::new(report)));
         }
         if record.report.is_none() {
+            if record.managed {
+                self.hardware_owner = Some(run);
+            }
+            if record.tenant {
+                self.tenant_owner = Some(run);
+            }
             self.tenants.join(run, &record.facts, &record.dir);
         }
         self.runs.insert(run, record);
@@ -106,10 +131,28 @@ impl Daemon {
         let rank = launch.rank as usize;
         let mut facts = Facts {
             owner: info.spec.cred.uid,
+            gpu_policy: crate::gpu_mode::stamp(self.params.gpu_pools.get(&info.partition)),
             guest: info.alloc.guest,
+            cooperative: info.spec.save_and_yield,
             came: info.started.0,
             cards: Vec::new(),
+            nodes: info
+                .peers
+                .iter()
+                .map(|p| (p.name.clone(), p.addr.clone()))
+                .collect(),
         };
+        // A pre-layout ordinal cannot identify a remapped slice. Disable
+        // stale per-device accounting until a fresh meter can attest to it.
+        if purr_core::equipment::select(
+            &self.params.hardware,
+            &info.partition,
+            info.spec.res.hardware_profile(),
+        )
+        .is_ok_and(|p| p.is_some_and(|p| p.layout.is_some()))
+        {
+            return facts;
+        }
         if let (Some(alloc), Some(peer)) = (info.alloc.nodes.get(rank), info.peers.get(rank)) {
             let held = &alloc.devices;
             let (files, slices) = (&self.gpus, &self.slices);
@@ -129,16 +172,210 @@ impl Daemon {
         record: &mut Record,
     ) -> Result<(), (NodeEnd, String)> {
         let dir = &record.dir;
+        if self.restart.is_some()
+            || (self
+                .options
+                .spool_dir
+                .join("restart-active-v1")
+                .try_exists()
+                .unwrap_or(true)
+                && self.restart_lock().is_err())
+        {
+            return Err((
+                NodeEnd::BadNode,
+                "restart program still active or unverified".into(),
+            ));
+        }
         spool::make_dir(dir, 0o711).map_err(|e| {
             let why = format!("cannot create {}: {e}", dir.display());
             (NodeEnd::BadNode, why)
+        })?;
+        crate::equipment::clearance::available(&self.options.spool_dir, run).map_err(|e| {
+            (
+                NodeEnd::BadNode,
+                format!("unresolved or retired hardware admission: {e}"),
+            )
         })?;
         if self.uid != 0 && record.facts.owner != self.uid {
             let why = "a node daemon without root can only run jobs of its own user";
             return Err((NodeEnd::BadJob, why.to_owned()));
         }
-        if let Some(why) = lacking(&launch, &self.topology, &self.gpus) {
+        if (!self.params.gpu_pools.is_empty()
+            || !self.params.gpu_scrub.is_empty()
+            || self.scrub_enrolled)
+            && launch
+                .info
+                .peers
+                .get(launch.rank as usize)
+                .is_none_or(|p| p.name != self.options.name)
+        {
+            return Err((NodeEnd::BadNode, "managed launch names another node".into()));
+        }
+        if self.runs.values().any(|r| {
+            r.report.is_none()
+                && (r.facts.gpu_policy != record.facts.gpu_policy
+                    || record.facts.gpu_policy.is_some() && r.facts.owner == u32::MAX)
+        }) {
+            return Err((
+                NodeEnd::BadNode,
+                "running jobs have a different managed GPU policy".into(),
+            ));
+        }
+        let profile = purr_core::equipment::select(
+            &self.params.hardware,
+            &launch.info.partition,
+            launch.info.spec.res.hardware_profile(),
+        )
+        .map_err(|why| (NodeEnd::BadJob, why.to_owned()))?;
+        if let Some(why) = &self.hardware_fault {
+            return Err((NodeEnd::BadNode, why.clone()));
+        }
+        let scrub = crate::gpu_scrub::selected(
+            &self.options.spool_dir,
+            &self.options.name,
+            &launch.info.partition,
+            &self.params,
+            self.scrub_enrolled,
+        )
+        .map_err(|e| (NodeEnd::BadNode, e.to_string()))?;
+        if scrub
+            && (profile.is_some()
+                || self.uid != 0
+                || launch.info.alloc.guest
+                || launch.info.spec.tenant.is_some()
+                || launch.info.spec.res.gpu_consent().is_some()
+                || matches!(record.facts.owner, 0 | u32::MAX))
+        {
+            return Err((
+                NodeEnd::BadJob,
+                "GpuScrub requires an unprivileged whole-device job on a system node".into(),
+            ));
+        }
+        if self.hardware_owner.is_some()
+            || ((profile.is_some() || scrub)
+                && self.runs.values().any(|other| other.report.is_none()))
+        {
+            return Err((
+                NodeEnd::BadNode,
+                "hardware transition requires an idle node".into(),
+            ));
+        }
+        if profile.is_some() && launch.info.alloc.guest {
+            return Err((
+                NodeEnd::BadJob,
+                "a guest cannot reconfigure hardware".into(),
+            ));
+        }
+        let managed = profile.is_some();
+        if let Some(bundle) = &launch.info.spec.oci {
+            bundle
+                .admit(&launch.info.spec, &self.params)
+                .map_err(|why| (NodeEnd::BadJob, why.to_owned()))?;
+            if self.uid != 0
+                || managed
+                || self
+                    .cgroups
+                    .as_ref()
+                    .is_none_or(|g| !g.tree.cpuset || !g.tree.memory)
+                || launch
+                    .info
+                    .alloc
+                    .nodes
+                    .iter()
+                    .any(|n| !n.devices.is_empty() || n.mem_mb == 0)
+            {
+                return Err((NodeEnd::BadJob, "OCI requires a system daemon with enforced CPU and memory cgroups, without assigned devices".into()));
+            }
+        }
+        let remap = profile.is_some_and(|p| p.layout.is_some());
+        let info = &launch.info;
+        let policy = purr_core::tenant::selected(
+            &self.params.tenants,
+            &info.partition,
+            info.spec.tenant.as_deref(),
+        )
+        .map_err(|e| (NodeEnd::BadJob, e.to_owned()))?;
+        if let Some(why) = &self.tenant_fault {
+            return Err((NodeEnd::BadNode, why.clone()));
+        }
+        if self.params.require_tenant && policy.is_none()
+            || info
+                .spec
+                .res
+                .required_tenant()
+                .is_some_and(|required| policy.is_none_or(|p| p.name != required))
+        {
+            return Err((
+                NodeEnd::BadJob,
+                "this cluster requires a tenant identity".into(),
+            ));
+        }
+        if self.tenant_owner.is_some()
+            || policy.is_some() && self.runs.values().any(|r| r.report.is_none())
+        {
+            return Err((
+                NodeEnd::BadNode,
+                "tenant isolation requires an idle node".into(),
+            ));
+        }
+        if let Some(p) = policy {
+            if managed
+                || info.alloc.guest
+                || info.limit > purr_core::time::Span::from_secs(i64::from(p.seconds))
+                || info.spec.kind == purr_core::spec::JobKind::Alloc
+                || info.spec.throwaway
+                || !info.spec.res.gres.is_empty()
+            {
+                return Err((NodeEnd::BadJob, "incompatible tenant request".into()));
+            }
+            if self.uid != 0 {
+                return Err((
+                    NodeEnd::BadNode,
+                    "tenant isolation needs a privileged node daemon".into(),
+                ));
+            }
+        }
+        let isolated = policy.is_some();
+        if !purr_core::gpu_mode::compatible(&info.spec)
+            || (managed || isolated) && info.spec.res.gpu_consent().is_some()
+        {
+            return Err((NodeEnd::BadJob, "incompatible managed GPU workload".into()));
+        }
+        if let Some(why) = lacking(&launch, &self.topology, &self.gpus, remap) {
             return Err((NodeEnd::BadNode, why));
+        }
+        if let Err(fault) = self.check_health(purr_core::soak::Trigger::Launch(run)) {
+            return Err((
+                NodeEnd::BadNode,
+                format!("pre-launch health check failed: {fault:?}"),
+            ));
+        }
+        if isolated {
+            spool::write(&dir.join(crate::tenant::MARKER), b"1")
+                .map_err(|e| (NodeEnd::BadNode, format!("cannot record tenant lease: {e}")))?;
+            record.tenant = true;
+        }
+        if scrub {
+            spool::write(&dir.join(crate::gpu_scrub::MARKER), b"1")
+                .map_err(|e| (NodeEnd::BadNode, format!("cannot record GPU cleanup: {e}")))?;
+            self.scrub_enrolled = true;
+            record.managed = true;
+            record.scrub = true;
+        }
+        if managed {
+            crate::equipment::clearance::offer(&self.options.spool_dir, run).map_err(|e| {
+                (
+                    NodeEnd::BadNode,
+                    format!("cannot admit hardware owner: {e}"),
+                )
+            })?;
+            record.managed = true;
+            spool::write(&dir.join(crate::equipment::MANAGED), b"1").map_err(|e| {
+                (
+                    NodeEnd::BadNode,
+                    format!("cannot fence hardware owner: {e}"),
+                )
+            })?;
         }
         // A scope whose keeper was killed goes with its last job: make another for new ones.
         if self.cgroups.as_ref().is_some_and(Delegation::gone) {
@@ -187,6 +424,11 @@ impl Daemon {
             Err(e) => {
                 let _ = child.kill();
                 let status = child.wait();
+                // A final report may have won the race between the failed
+                // connection and the kill. Never replace it with a retry.
+                if stored_report(&dir).is_some_and(|r| r.run == run) {
+                    return Ok(());
+                }
                 let how = status.map_or_else(|e| e.to_string(), |s| s.to_string());
                 let why = format!("{e}; it ended with {how}{}", said(&dir));
                 return Err(io::Error::new(e.kind(), why));

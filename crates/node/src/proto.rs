@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use purr_core::cluster::NodeParams;
 use purr_core::ids::{JobId, Run};
-use purr_core::job::{Exit, NodeEnd};
+use purr_core::job::{Energy, Exit, NodeEnd, StepId};
 use purr_core::msg::{CtlMsg, GpuUse, Launch, Report};
 use purr_core::spec::Cred;
 use purr_core::step::Knock;
@@ -91,9 +91,20 @@ pub(crate) enum ToShepherd {
     Pause(bool),
     /// The node needs back what the job borrowed: it has to leave.
     Leave,
+    /// Extra counters for a shepherd which advertised support. The original
+    /// GpuUse bytes and the guest-enforcement path remain unchanged.
+    Measurements {
+        steps: Vec<(StepId, Vec<CardUse>)>,
+        energy: Vec<(Option<StepId>, Energy)>,
+    },
 }
 
 impl ToShepherd {
+    /// Adoption and a readiness probe can be answered during the prolog.
+    pub(crate) fn before_start(&self) -> bool {
+        matches!(self, Self::Client { knock, .. } if matches!(**knock, Knock::Adopt { .. } | Knock::Ready(_)))
+    }
+
     pub(crate) fn envelope(&self, fds: usize) -> Envelope {
         Envelope {
             fds: fds as u8,
@@ -118,14 +129,20 @@ pub(crate) enum FromShepherd {
     Unkillable,
     /// The totals of the run's GPUs.
     Gpus(GpuUse),
+    /// A task exited unsuccessfully, possibly inside a still-running batch.
+    TaskFailed,
+    /// A measured slow operation while the job is still active.
+    Delayed(purr_core::work::Symptom),
 }
 
 // --- the report -------------------------------------------------------------------------
 //
-// magic "purr" | format 1 | job u32 | attempt u32 | end u8 | code u8 | signal u8 | Report
+// magic "purr" | format | job u32 | attempt u32 | end u8 | code u8 | signal u8 | Report
+// Format 1 comes from shepherds through protocol 3. Format 2 carries protocol 4
+// reports, including their extended accounting. The header never changes.
 
 const MAGIC: [u8; 4] = *b"purr";
-const FORMAT: u8 = 1;
+const FORMAT: u8 = 2;
 
 fn end_code(end: NodeEnd) -> u8 {
     match end {
@@ -138,6 +155,7 @@ fn end_code(end: NodeEnd) -> u8 {
         NodeEnd::ClientGone => 6,
         NodeEnd::ShardLimit => 7,
         NodeEnd::Yielded => 8,
+        NodeEnd::CleanupFailed => 9,
     }
 }
 
@@ -152,6 +170,7 @@ fn end_of(code: u8) -> NodeEnd {
         NodeEnd::ClientGone,
         NodeEnd::ShardLimit,
         NodeEnd::Yielded,
+        NodeEnd::CleanupFailed,
     ]
     .into_iter()
     .find(|&e| end_code(e) == code)
@@ -172,7 +191,7 @@ pub(crate) fn encode_report(report: &Report) -> Vec<u8> {
 /// Reads a `report` file, at least as far as how the run ended. `None` if it is no report.
 pub(crate) fn decode_report(bytes: &[u8]) -> Option<Report> {
     let rest = bytes.strip_prefix(&MAGIC)?;
-    let (_format, rest) = rest.split_first()?;
+    let (&format, rest) = rest.split_first()?;
     let (job, rest) = rest.split_first_chunk::<4>()?;
     let (attempt, rest) = rest.split_first_chunk::<4>()?;
     let ([end, code, signal], body) = rest.split_first_chunk::<3>().map(|(h, b)| (*h, b))?;
@@ -180,8 +199,22 @@ pub(crate) fn decode_report(bytes: &[u8]) -> Option<Report> {
         job: JobId(u32::from_le_bytes(*job)),
         attempt: u32::from_le_bytes(*attempt),
     };
-    match postcard::from_bytes::<Report>(body) {
-        Ok(report) if report.run == run => Some(report),
+    let version = match format {
+        1 => Some(3),
+        FORMAT => Some(4),
+        _ => None,
+    };
+    let decoded = version.and_then(|v| {
+        purr_core::format::read_as(v, || postcard::take_from_bytes::<Report>(body).ok())
+    });
+    match decoded {
+        Some((report, []))
+            if report.run == run
+                && end_code(report.end) == end
+                && report.exit == (Exit { code, signal }) =>
+        {
+            Some(report)
+        }
         _ => Some(Report {
             run,
             end: end_of(end),
@@ -213,11 +246,17 @@ pub(crate) struct HeldCard {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Facts {
     pub(crate) owner: u32,
+    /// The managed device policy in force at launch. Old records have none.
+    pub(crate) gpu_policy: Option<String>,
     /// The job uses what nobody else does, and leaves when it is needed.
     pub(crate) guest: bool,
+    /// The controller should open a checkpoint window on local eviction.
+    pub(crate) cooperative: bool,
     /// When it started, in milliseconds since 1970.
     pub(crate) came: i64,
     pub(crate) cards: Vec<HeldCard>,
+    /// The names and addresses of its nodes, for who logs in to one of them.
+    pub(crate) nodes: Vec<(String, String)>,
 }
 
 impl Facts {
@@ -225,6 +264,18 @@ impl Facts {
         let mut text = format!("owner {}\ncame {}\n", self.owner, self.came);
         if self.guest {
             text.push_str("guest\n");
+        }
+        if self.cooperative {
+            text.push_str("cooperative\n");
+        }
+        if let Some(stamp) = &self.gpu_policy {
+            text.push_str("gpu-policy ");
+            text.push_str(stamp);
+            text.push('\n');
+        }
+        for (name, address) in &self.nodes {
+            let line = format!("peer {name} {address}\n");
+            text.push_str(&line);
         }
         for card in &self.cards {
             let file = card.file.display();
@@ -242,8 +293,15 @@ impl Facts {
             let (key, value) = line.split_once(' ').unwrap_or((line, ""));
             match key {
                 "owner" => owner = value.parse().ok(),
+                "gpu-policy" => facts.gpu_policy = Some(value.into()),
                 "came" => facts.came = value.parse().unwrap_or(0),
                 "guest" => facts.guest = true,
+                "cooperative" => facts.cooperative = true,
+                "peer" => {
+                    if let Some((name, address)) = value.split_once(' ') {
+                        facts.nodes.push((name.to_owned(), address.to_owned()));
+                    }
+                }
                 "gpu" => {
                     let mut words = value.splitn(4, ' ');
                     let mut number = || words.next()?.parse::<u32>().ok();
@@ -275,16 +333,23 @@ pub(crate) struct Watching {
     pub(crate) group: Option<PathBuf>,
     /// It is ending the run, so no one else needs to.
     pub(crate) ending: bool,
+    /// Understands the extended step query and GPU measurements.
+    pub(crate) measured: bool,
 }
 
 impl Watching {
     pub(crate) fn write(&self) -> String {
         let group = self.group.as_deref().map(Path::display);
         format!(
-            "pid {}\ngroup {}\n{}",
+            "pid {}\ngroup {}\n{}{}",
             self.pid,
             group.map(|g| g.to_string()).unwrap_or_default(),
-            if self.ending { "ending\n" } else { "" }
+            if self.ending { "ending\n" } else { "" },
+            if self.measured {
+                "measurements 1\n"
+            } else {
+                ""
+            }
         )
     }
 
@@ -299,6 +364,7 @@ impl Watching {
             pid: value("pid").parse().unwrap_or(0),
             group: (!group.is_empty()).then(|| PathBuf::from(group)),
             ending: text.lines().any(|l| l == "ending"),
+            measured: value("measurements") == "1",
         }
     }
 }

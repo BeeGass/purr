@@ -30,6 +30,9 @@ impl MeterSample {
             }
             figure(out, "temp", c.temp.into());
             figure(out, "clock", c.clock.into());
+            if let Some(mj) = c.energy_mj {
+                let _ = write!(out, " energy_mj {mj}");
+            }
             for (word, said) in [(" slowed", c.slowed), (" blind", c.blind)] {
                 if said {
                     out.push_str(word);
@@ -42,6 +45,17 @@ impl MeterSample {
             figure(out, "used", u.used_mb);
             if let Some(busy) = u.busy {
                 let _ = write!(out, " busy {busy}");
+            }
+            for (key, value) in [
+                ("sm", u.sm),
+                ("hbm", u.memory),
+                ("tensor", u.tensor),
+                ("pcie", u.pcie),
+                ("nvlink", u.nvlink),
+            ] {
+                if let Some(value) = value {
+                    let _ = write!(out, " {key} {value}");
+                }
             }
             out.push('\n');
         }
@@ -79,6 +93,7 @@ fn parse(line: &str) -> Option<Line> {
                     "busy" => card.busy = number(words.next(), 100).map(|n| n as u8),
                     "temp" => card.temp = number(words.next(), 255).unwrap_or(0) as u8,
                     "clock" => card.clock = number(words.next(), MOST_MHZ).unwrap_or(0) as u32,
+                    "energy_mj" => card.energy_mj = number(words.next(), u64::MAX),
                     "slowed" => card.slowed = true,
                     "blind" => card.blind = true,
                     _ => {}
@@ -87,6 +102,7 @@ fn parse(line: &str) -> Option<Line> {
             Some(Line::Card(card))
         }
         "use" => {
+            let percent = |word: Option<&str>| word?.parse::<u8>().ok().filter(|&n| n <= 100);
             let mut found = MeterUse {
                 file: words.next()?.into(),
                 ..MeterUse::default()
@@ -96,6 +112,11 @@ fn parse(line: &str) -> Option<Line> {
                     "pid" => found.pid = words.next().and_then(|w| w.parse().ok()).unwrap_or(0),
                     "used" => found.used_mb = number(words.next(), MOST_MB).unwrap_or(0),
                     "busy" => found.busy = number(words.next(), 100).map(|n| n as u8),
+                    "sm" => found.sm = percent(words.next()),
+                    "hbm" => found.memory = percent(words.next()),
+                    "tensor" => found.tensor = percent(words.next()),
+                    "pcie" => found.pcie = percent(words.next()),
+                    "nvlink" => found.nvlink = percent(words.next()),
                     _ => {}
                 }
             }

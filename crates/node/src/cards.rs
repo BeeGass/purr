@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use purr_core::cluster::NodeParams;
 use purr_core::ids::Run;
+use purr_core::job::StepId;
 use purr_core::msg::GpuState;
 
 /// How long owners have to be quiet before guests go on.
@@ -32,6 +33,8 @@ pub(crate) struct Card {
     pub(crate) temp: u8,
     /// Core clock in MHz; zero if unknown.
     pub(crate) clock: u32,
+    /// Cumulative whole-device energy. A slice has none of its own.
+    pub(crate) energy_mj: Option<u64>,
     pub(crate) slowed: bool,
     /// The driver can tell how much each process computes.
     pub(crate) by_process: bool,
@@ -44,9 +47,11 @@ pub(crate) struct Use {
     pub(crate) card: u16,
     /// The run it belongs to, if any.
     pub(crate) run: Option<Run>,
+    /// Only set if the PID was in this run's matching step cgroup.
+    pub(crate) step: Option<StepId>,
     pub(crate) used_mb: u64,
     /// Percentage of the time in which its kernels ran.
-    pub(crate) busy: u8,
+    pub(crate) busy: Option<u8>,
 }
 
 /// One measurement.
@@ -196,7 +201,7 @@ impl Cards {
         let on_card = |u: &&Use| usize::from(u.card) == card;
         let (mut of_owners, mut of_strangers, mut of_guests, mut turns) = (0, 0, 0, 1);
         for u in self.last.uses.iter().filter(on_card) {
-            let busy = u32::from(u.busy);
+            let busy = u32::from(u.busy.unwrap_or(0));
             match u.run {
                 Some(run) if guests.contains(&run) => {
                     of_guests += busy;
@@ -306,6 +311,7 @@ impl Cards {
                 quiet: self.moods.get(&i).is_none_or(|m| m.quiet),
                 temp: card.temp,
                 slowed: card.slowed,
+                clock_mhz: card.clock,
             })
         };
         Some(averages.into_iter().enumerate().map(state).collect())

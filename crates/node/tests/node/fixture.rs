@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use purr_core::cluster::{DeviceConfig, NodeParams, SelectBy, Sharing};
 use purr_core::ids::{JobId, NodeIdx, Run};
 use purr_core::job::{Alloc, Exit, NodeAlloc, NodeEnd};
+use purr_core::mpi::{Hub, Up};
 use purr_core::msg::{CtlMsg, GpuReport, Launch, NodeHello, NodeMsg, Peer, Report, RunInfo};
 use purr_core::spec::{Cred, JobKind, JobSpec, MemReq};
 use purr_core::step::{FromStep, Knock, StepNode, StepRequest, StepSpec, ToStep};
@@ -137,8 +138,17 @@ pub struct Ctl {
 
 impl Ctl {
     pub fn new() -> Self {
+        Self::in_dir(&std::env::temp_dir())
+    }
+
+    /// Private /tmp tests keep the controller, spool, and working directory
+    /// outside the job's temporary mounts.
+    pub fn in_dir(parent: &Path) -> Self {
         // Short: a client of `node.sock` has to fit its path into 107 bytes.
-        let dir = tempfile::Builder::new().prefix("purr").tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("purr")
+            .tempdir_in(parent)
+            .unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let listener = UnixListener::bind(dir.path().join("ctl.sock")).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -214,6 +224,15 @@ pub fn spawn_daemon(name: &str, dir: &Path, ctl: &Path, setup: &Setup) -> Child 
         .arg(dir.join("run"))
         .arg(dir.join("spool"))
         .arg("stop");
+    if crate::gpu_mode::emulated()
+        && setup
+            .params
+            .gpu_pools
+            .values()
+            .any(|p| matches!(p.backend, purr_core::gpu_mode::Backend::Mig))
+    {
+        command.env("PURR_EMULATE_MIG", "1");
+    }
     for (name, _) in std::env::vars_os() {
         let text = name.to_string_lossy();
         if text.starts_with("SLURM_") || text == paths::RUN_DIR_VAR {
@@ -464,11 +483,13 @@ pub fn peer(node: &Node, index: u32) -> Peer {
         addr: "127.0.0.1".into(),
         port: 0,
         devices: Vec::new(),
+        network: Default::default(),
     }
 }
 
 pub fn share(node: &Node, index: u32) -> NodeAlloc {
     NodeAlloc {
+        application: None,
         node: NodeIdx(index),
         cores: [0].into_iter().collect(),
         cpus: core_cpus(node),
@@ -511,6 +532,7 @@ impl Job {
             limit: Span::from_mins(5),
             mem: Some(MemReq::PerNode(200)),
             sharing: Sharing::default(),
+            resume_from: None,
         };
         let env = format!("PATH=/usr/local/bin:/usr/bin:/bin\0MARK={MARK}\0").into_bytes();
         Self {
@@ -614,6 +636,10 @@ pub struct Outcome {
     pub refused: Option<String>,
     pub granted: Option<(u32, Vec<StepNode>)>,
     pub waited: bool,
+    /// What the PMI server of the step said.
+    pub mpi: Vec<Up>,
+    /// The last word of how much input the tasks have taken.
+    pub took: Option<u64>,
 }
 
 impl Outcome {
@@ -627,6 +653,8 @@ impl Outcome {
 pub struct Client {
     pub conn: Conn,
     pub outcome: Outcome,
+    /// As `srun` keeps one for a step.
+    hub: Hub,
 }
 
 impl Client {
@@ -636,6 +664,7 @@ impl Client {
         Self {
             conn,
             outcome: Outcome::default(),
+            hub: Hub::default(),
         }
     }
 
@@ -666,7 +695,26 @@ impl Client {
             }
             FromStep::Ended { exit, end, .. } => self.outcome.ended = Some((*exit, *end)),
             FromStep::Refused(why) => self.outcome.refused = Some(why.clone()),
-            FromStep::Started => {}
+            FromStep::Took(taken) => self.outcome.took = Some(*taken),
+            FromStep::Mpi(up) => {
+                self.outcome.mpi.push(up.clone());
+                for (_, down) in self.hub.hear(0, up.clone()) {
+                    self.send(&ToStep::Mpi(down));
+                }
+            }
+            FromStep::Started
+            | FromStep::Ready(..)
+            | FromStep::Notified(_)
+            | FromStep::Residents(_)
+            | FromStep::Holder(_)
+            | FromStep::Adopted
+            | FromStep::Usage(_)
+            | FromStep::StepUsage(_)
+            | FromStep::MeasuredSteps(_)
+            | FromStep::RankSlots(_)
+            | FromStep::DebugPin(..)
+            | FromStep::Watching(_)
+            | FromStep::Skipped(_) => {}
         }
         Some(message)
     }

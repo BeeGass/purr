@@ -28,16 +28,18 @@ fn card() -> impl Strategy<Value = MeterCard> {
         share(),
         any::<u8>(),
         0..=MOST_MHZ as u32,
+        proptest::option::of(any::<u64>()),
         any::<[bool; 2]>(),
     );
     fields.prop_map(
-        |(file, mem_mb, used_mb, busy, temp, clock, [slowed, blind])| MeterCard {
+        |(file, mem_mb, used_mb, busy, temp, clock, energy_mj, [slowed, blind])| MeterCard {
             file,
             mem_mb,
             used_mb,
             busy,
             temp,
             clock,
+            energy_mj,
             slowed,
             blind,
         },
@@ -45,13 +47,30 @@ fn card() -> impl Strategy<Value = MeterCard> {
 }
 
 fn process() -> impl Strategy<Value = MeterUse> {
-    let fields = (file(), 1_u32.., figure(), share());
-    fields.prop_map(|(file, pid, used_mb, busy)| MeterUse {
-        file,
-        pid,
-        used_mb,
-        busy,
-    })
+    let fields = (
+        file(),
+        1_u32..,
+        figure(),
+        share(),
+        share(),
+        share(),
+        share(),
+        share(),
+        share(),
+    );
+    fields.prop_map(
+        |(file, pid, used_mb, busy, sm, memory, tensor, pcie, nvlink)| MeterUse {
+            file,
+            pid,
+            used_mb,
+            busy,
+            sm,
+            memory,
+            tensor,
+            pcie,
+            nvlink,
+        },
+    )
 }
 
 fn sample() -> impl Strategy<Value = MeterSample> {
@@ -138,6 +157,19 @@ proptest! {
 }
 
 #[test]
+fn extra_activity_must_be_a_percentage() {
+    let sample = parsed(
+        b"use /dev/null pid 12 hbm 102 sm 99 tensor -1 pcie invalid nvlink 100\nend\n",
+        1,
+    );
+    let seen = &sample[0].uses[0];
+    assert_eq!(
+        (seen.sm, seen.memory, seen.tensor, seen.pcie, seen.nvlink),
+        (Some(99), None, None, None, Some(100))
+    );
+}
+
+#[test]
 fn the_lines_of_the_design_are_understood() {
     let text = "gpu /dev/nvidia0 memory 97887 used 2338 busy 37 temp 65 clock 2100\n\
                 use /dev/nvidia0 pid 12345 used 1800 busy 30\n\
@@ -149,6 +181,7 @@ fn the_lines_of_the_design_are_understood() {
         busy: Some(37),
         temp: 65,
         clock: 2100,
+        energy_mj: None,
         slowed: false,
         blind: false,
     };
@@ -157,6 +190,7 @@ fn the_lines_of_the_design_are_understood() {
         pid: 12345,
         used_mb: 1800,
         busy: Some(30),
+        ..MeterUse::default()
     };
     let sample = MeterSample {
         cards: vec![card.clone()],

@@ -233,6 +233,7 @@ impl Kernel {
                 busy,
                 temp: temperature(&card.device),
                 clock: clock(&card.device),
+                energy_mj: None,
                 slowed: false,
                 blind,
             });
@@ -242,6 +243,7 @@ impl Kernel {
                     pid,
                     used_mb: bytes >> 20,
                     busy: share(ns),
+                    ..MeterUse::default()
                 });
             }
         }

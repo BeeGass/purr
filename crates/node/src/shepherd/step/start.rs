@@ -1,8 +1,9 @@
 //! Starting a step on this node: the batch script of a run, the environment its tasks see and
 //! the CPUs each of them is bound to.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::io::{self, Write};
+use std::os::fd::AsFd;
 use std::path::Path;
 use std::time::Instant;
 
@@ -12,24 +13,29 @@ use purr_core::spec::{JobKind, TaskOptions};
 use purr_core::step::StepNode;
 use purr_net::paths;
 use purr_sys::spawn::Identity;
+use std::sync::Arc;
 
 use super::stdio::open_terminal;
-use super::{Failed, Feed, Placed, Plan, Step, Terminal, node_trouble};
+use super::{Failed, Feed, Plan, Step, Terminal, node_trouble};
 use crate::env::Env;
 use crate::gpu::Held;
-use crate::shepherd::{Shepherd, Source, bind, input, now, reason, span, throwaway};
+use crate::shepherd::{Shepherd, Source, input, now, reason, span, temporary, throwaway};
 use crate::spool;
 
 impl Shepherd {
     pub(in crate::shepherd) fn start_batch(&mut self) {
         let spec = std::sync::Arc::clone(&self.info.spec);
         let path = self.dir.join(spool::SCRIPT);
-        let written = self.write_script(&path).and_then(|()| {
-            let text = path.to_str().map(str::to_owned);
-            text.ok_or_else(|| io::Error::other("the spool directory is not valid UTF-8"))
-        });
-        let script = match written {
-            Ok(script) => script,
+        let written = if self.tenant.is_some() {
+            Ok(std::iter::once("/run/batch".to_owned())
+                .chain(spec.argv.clone())
+                .collect())
+        } else {
+            self.write_script(&path)
+                .and_then(|()| self.batch_argv(&path))
+        };
+        let argv = match written {
+            Ok(argv) => argv,
             Err(e) => {
                 // The script becomes its owner's, whose quota may not allow it.
                 let end = match e.kind() {
@@ -43,7 +49,7 @@ impl Shepherd {
         let plan = Plan {
             id: StepId::Batch,
             name: "batch".to_owned(),
-            argv: std::iter::once(script).chain(spec.argv.clone()).collect(),
+            argv,
             cwd: spec.cwd.clone(),
             env: self.order.launch.env.clone(),
             umask: spec.umask,
@@ -53,11 +59,13 @@ impl Shepherd {
                 rank: self.rank as u32,
                 first_task: 0,
                 tasks: 1,
-                cpus: alloc.cpus,
+                cpus: alloc.usable_cpus(),
             }],
             cpus_per_task: spec.res.cpus_per_task,
             limit: None,
             overlap: false,
+            extras: Arc::default(),
+            programs: None,
         };
         let mut step = Step::new(plan, None, Vec::new());
         step.held = self.gpus.held().to_vec();
@@ -65,6 +73,39 @@ impl Shepherd {
         if let Err((end, why)) = self.start_step(self.serial, step) {
             self.fail(end, why);
         }
+    }
+
+    /// Prepare an empty directory only. The unprivileged helper reads and
+    /// materializes the user's paths after identity and limits are in force.
+    fn batch_argv(&self, path: &Path) -> io::Result<Vec<String>> {
+        use std::os::unix::fs::DirBuilderExt;
+        let spec = &self.info.spec;
+        let text = |p: &Path| {
+            p.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| io::Error::other("a batch launch path is not valid UTF-8"))
+        };
+        let mut args = Vec::new();
+        if let Some((_, pin)) = spec.labels.iter().find(|l| l.0 == purr_net::bundle::LABEL) {
+            let dir = self.dir.join("inputs");
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            let fd = std::fs::File::open(&dir)?;
+            rustix::fs::fchmod(&fd, rustix::fs::Mode::RWXU)?;
+            if self.root {
+                let uid = rustix::process::Uid::from_raw(spec.cred.uid);
+                let gid = rustix::process::Gid::from_raw(spec.cred.gid);
+                rustix::fs::fchown(&fd, Some(uid), Some(gid))?;
+            }
+            args.extend([
+                text(&std::env::current_exe()?)?,
+                "bundle-exec".into(),
+                pin.clone(),
+                text(&dir)?,
+            ]);
+        }
+        args.push(text(path)?);
+        args.extend(spec.argv.clone());
+        Ok(args)
     }
 
     fn write_script(&self, path: &Path) -> io::Result<()> {
@@ -89,17 +130,45 @@ impl Shepherd {
         let own_job = batch || (info.spec.kind == JobKind::Run && plan.id == StepId::Num(0));
         let mut env = Env::from_block(&plan.env);
         env.forget_step();
+        // The libraries of a program that was sent here are beside it.
+        let node = &self.info.peers[self.rank].name;
+        if plan.extras.program.as_ref().is_some_and(|p| p.libraries)
+            && let Some(program) = plan.sent_program(node)
+        {
+            let mut path = format!("{program}_libs").into_bytes();
+            if let Some(old) = env.get("LD_LIBRARY_PATH").filter(|o| !o.is_empty()) {
+                path.push(b':');
+                path.extend_from_slice(old);
+            }
+            env.set("LD_LIBRARY_PATH", path);
+        }
         if own_job {
             env.forget_job();
         }
         // Where the job was submitted from is known to sbatch alone; `-D` does not change it.
         let submitted = ["SLURM_SUBMIT_DIR", "SLURM_SUBMIT_HOST"]
             .map(|name| env.get(name).map(|value| (name, value.to_vec())));
+        let per_gpu = env.get("SLURM_CPUS_PER_GPU").map(<[u8]>::to_vec);
+        env.unset("SLURM_CORE_SPEC");
+        env.unset("SLURM_THREAD_SPEC");
         env.extend(job_env(info, Some(self.rank)));
+        if !own_job {
+            if let Some(value) = per_gpu {
+                env.set("SLURM_CPUS_PER_GPU", value);
+                env.unset("SLURM_CPUS_PER_TASK");
+            } else if plan.cpus_per_task.is_some() {
+                env.unset("SLURM_CPUS_PER_GPU");
+            }
+        }
         for (name, value) in submitted.into_iter().flatten() {
             env.set(name, value);
         }
         env.set("SLURM_JOB_USER", &self.user);
+        // Only the first node has the file that the report takes along.
+        match &self.outcome_file {
+            Some(path) => env.set("PURR_OUTCOME", path.as_os_str().as_encoded_bytes()),
+            None => env.unset("PURR_OUTCOME"),
+        }
         if self.order.run_dir != Path::new(paths::SYSTEM_RUN_DIR) {
             env.set(
                 paths::RUN_DIR_VAR,
@@ -175,6 +244,32 @@ impl Shepherd {
             }
             self.gpus.variables(&mut env, None);
         }
+        if self.order.params.private_tmp.is_some() {
+            for name in ["TMPDIR", "TMP", "TEMP"] {
+                env.set(name, "/tmp");
+            }
+        }
+        for key in [
+            "PURR_HARDWARE_PROFILE",
+            "PURR_HARDWARE_LAYOUT",
+            "PURR_ATTACHED_MIB",
+            "PURR_CPU_LIMIT_UW",
+            "PURR_GPU_LIMIT_UW",
+        ] {
+            env.unset(key);
+        }
+        if let Some(claim) = &self.equipment {
+            claim.environment(&mut env);
+        }
+        if let Some(tenant) = &self.tenant {
+            tenant.environment(&mut env);
+        }
+        if self.order.params.trace_phases {
+            env.set(
+                "TRACEPARENT",
+                purr_core::trace::traceparent(&info.cluster, info.run, info.started),
+            );
+        }
         env
     }
 
@@ -186,15 +281,39 @@ impl Shepherd {
         mut step: Step,
     ) -> Result<(), (NodeEnd, String)> {
         step.start = now();
+        self.check_oci(&step.plan)
+            .map_err(|why| (NodeEnd::BadJob, why.to_owned()))?;
+        if self.info.spec.tenant.is_some() && self.tenant.is_none() {
+            return Err((NodeEnd::BadNode, "missing tenant lease".into()));
+        }
+        if let Some(tenant) = &mut self.tenant {
+            tenant
+                .check(step.start)
+                .map_err(|e| (NodeEnd::TimeLimit, e.to_string()))?;
+            step.plan.cwd = "/work".into();
+        }
+        let here = step.plan.here(self.rank);
+        step.holder = here.is_none();
         step.deadline = step
             .plan
             .limit
-            .filter(|l| !l.is_unlimited())
+            .filter(|l| !l.is_unlimited() && !step.holder)
             .map(|l| Instant::now() + span(l));
-        let started = match step.plan.here(self.rank) {
+        let mark = self.phases.mark();
+        let started = match here {
             Some(here) => self.start_tasks(serial, &mut step, here),
             None => Ok(()),
         };
+        if here.is_some() {
+            self.phases
+                .launched(serial, step.plan.id, mark, started.is_ok());
+            if let Some(mark) = mark {
+                let lag = purr_core::work::Symptom::Launch(step.plan.id, mark.elapsed_ms());
+                if lag.exceeds(self.order.params.slow) {
+                    self.tell_daemon(crate::proto::FromShepherd::Delayed(lag));
+                }
+            }
+        }
         self.steps.insert(serial, step);
         if let Err(e) = started {
             // The tasks that did start are stopped again.
@@ -209,7 +328,12 @@ impl Shepherd {
     }
 
     fn start_tasks(&mut self, serial: u32, step: &mut Step, here: StepNode) -> Result<(), Failed> {
-        if let Some(job) = &self.group {
+        let binding = if let Some(slot) = step.plan.extras.rank_slot {
+            Some(self.prepare_rank_shell(slot, step, serial)?)
+        } else {
+            None
+        };
+        if let Some(job) = self.group.as_ref().filter(|_| binding.is_none()) {
             let name = match step.plan.id {
                 StepId::Batch => "step_batch".to_owned(),
                 StepId::Num(n) => format!("step_{n}"),
@@ -228,7 +352,14 @@ impl Shepherd {
             step.group = Some(group);
         }
         // Made for the first task of the job on this node; all of them see the same one.
-        if self.info.spec.throwaway && self.view.is_none() {
+        let private = self.order.params.private_tmp.as_ref();
+        if self.info.spec.kind == JobKind::Run
+            && self.info.spec.throwaway
+            && (!self.root || self.group.is_none() || !private.is_some_and(|tmp| tmp.shm))
+        {
+            return Err(io::Error::other("a pool sandbox needs a privileged node, a job cgroup and private temporary storage").into());
+        }
+        if (self.info.spec.throwaway || private.is_some()) && self.view.is_none() {
             let spec = &self.info.spec;
             let owner = self.root.then(|| Identity {
                 uid: spec.cred.uid,
@@ -239,7 +370,33 @@ impl Shepherd {
                 .mem_mb
                 .saturating_mul(1 << 20);
             let scratch = self.dir.join("view");
-            self.view = Some(throwaway::make(&spec.cwd, &scratch, bytes, owner.as_ref())?);
+            let base = private
+                .map(|policy| temporary::base(policy, &self.dir, &self.order.run_dir))
+                .transpose()
+                .map_err(|e| {
+                    io::Error::other(format!("cannot provide private temporary storage: {e}"))
+                })?;
+            let tmp =
+                private
+                    .zip(base.as_deref())
+                    .map(|(policy, base)| purr_sys::view::Temporary {
+                        base,
+                        shm: policy.shm,
+                        var_tmp: policy.var_tmp,
+                    });
+            let overlay = spec.throwaway.then_some(spec.cwd.as_str());
+            let mounted = self.phases.mark();
+            let view = throwaway::make(overlay, &scratch, bytes, owner.as_ref(), tmp);
+            self.phases.complete(
+                mounted,
+                purr_core::trace::Kind::Mount,
+                Some(step.plan.id),
+                view.is_ok(),
+            );
+            self.view = Some(view?);
+        }
+        if binding.is_none() {
+            self.prepare_mpi(serial, step, here)?;
         }
         let terminal = match step.plan.tasks.pty {
             // Only the node of task zero has one.
@@ -254,8 +411,21 @@ impl Shepherd {
             && step.plan.ntasks() == 1
             && !step.plan.tasks.label
             && terminal.is_none();
-        let env = self.step_env(&step.plan, &step.held, here);
-        let placed = self.place(step, here);
+        step.audience.direct = direct;
+        let mut env = self.step_env(&step.plan, &step.held, here);
+        if !self.order.params.plugins.is_empty() {
+            step.plugin_env =
+                self.site_hooks(purr_core::plugin::Hook::StepStart, Some(step), None)?;
+            self.apply_site_env(step, &mut env);
+        }
+        let placed = if let Some(binding) = &binding {
+            vec![binding.placement()]
+        } else {
+            self.place(step, here, &mut env)?
+        };
+        if let Some(lease) = self.gpu_lease.as_mut() {
+            lease.check(true).map_err(node_trouble)?;
+        }
         let mut shared = [None, None, None];
         let slave = terminal.as_ref().map(|(_, slave)| slave);
         for (index, placed) in (0..here.tasks).zip(placed) {
@@ -264,7 +434,46 @@ impl Shepherd {
             if step.plan.id != StepId::Batch {
                 env.set("SLURM_PROCID", rank.to_string());
                 env.set("SLURM_LOCALID", index.to_string());
+                if let Some(visible) = &placed.visible {
+                    visible.apply(&mut env);
+                }
             }
+            // Plugins get no PMI sockets. Only the actual task may speak for this rank.
+            if let Some(hca) = &placed.hca {
+                hca.apply(&mut env);
+            }
+            if !self.order.params.plugins.is_empty() {
+                self.task_hooks(step, rank, &placed.cpus, &mut env)?;
+            }
+            if let (Some(binding), Some(slot)) = (&binding, step.plan.extras.rank_slot) {
+                binding.apply(&mut env, slot, step.plan.extras.debug_pin.is_some());
+            }
+            if let Some(consent) = self.info.spec.res.gpu_consent() {
+                env.set("PURR_GPU_WORKLOAD", consent.class.name());
+                if let Some(lease) = self.gpu_lease.as_mut() {
+                    lease.check(false).map_err(node_trouble)?;
+                    env.set("PURR_GPU_MODE", "mps");
+                    lease.environment(&mut env, !step.held.is_empty());
+                } else {
+                    env.set("PURR_GPU_MODE", "mig");
+                    for key in [
+                        "CUDA_MPS_PIPE_DIRECTORY",
+                        "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE",
+                        "CUDA_MPS_LOG_DIRECTORY",
+                        "CUDA_MPS_PINNED_DEVICE_MEM_LIMIT",
+                    ] {
+                        env.unset(key);
+                    }
+                }
+            }
+            // Its own end of the socket to the PMI server is the task's alone.
+            let socket = step.pmi.as_mut().and_then(|pmi| {
+                let (socket, variables) = pmi.task(index);
+                for (name, value) in variables {
+                    env.set(name, value);
+                }
+                socket
+            });
             let share = index == 0 && here.tasks > 1;
             self.start_task(
                 serial,
@@ -277,6 +486,7 @@ impl Shepherd {
                 &mut shared,
                 share,
                 placed,
+                socket.as_ref().map(AsFd::as_fd),
             )?;
         }
         if let Some((master, _)) = terminal {
@@ -303,71 +513,5 @@ impl Shepherd {
         // when the tasks do.
         step.passed.clear();
         Ok(())
-    }
-
-    /// Where each task of a step runs on this node, as `--cpu-bind` says. The batch script has
-    /// the job's CPUs.
-    fn place(&mut self, step: &mut Step, here: StepNode) -> Vec<Placed> {
-        let unbound = || Placed {
-            cpus: self.affinity.clone(),
-            announce: None,
-        };
-        let tasks = 0..here.tasks;
-        if step.plan.id == StepId::Batch {
-            return tasks.map(|_| unbound()).collect();
-        }
-        let env = Env::from_block(&step.plan.env);
-        let value = env.get("SLURM_CPU_BIND").unwrap_or_default();
-        let binding = bind::parse(&String::from_utf8_lossy(value));
-        let alloc = &self.info.alloc.nodes[self.rank];
-        let topology = &self.order.topology;
-        let job = topology.cpus_of(&alloc.cores, alloc.cpus, self.info.select);
-        // Steps that hold their share keep others off their CPUs.
-        let taken: BTreeSet<usize> = self
-            .steps
-            .values()
-            .filter(|s| !s.recorded && !s.plan.overlap && !step.plan.overlap)
-            .flat_map(|s| s.bound.iter().copied())
-            .collect();
-        let free: Vec<Vec<usize>> = topology
-            .cores
-            .iter()
-            .map(|core| {
-                let usable = |c: &usize| job.contains(c) && !taken.contains(c);
-                core.iter().copied().filter(usable).collect::<Vec<_>>()
-            })
-            .filter(|core| !core.is_empty())
-            .collect();
-        let room = bind::Room {
-            tasks: here.tasks,
-            per_task: step.plan.cpus_per_task.unwrap_or(1),
-            cpus: here.cpus,
-            threads: u32::from(topology.threads),
-            free: &free,
-            job: &job,
-        };
-        // Unlike Slurm we run what cannot be bound unbound and say so: the variable may come
-        // from around the job, and nothing is lost on the job's CPUs.
-        let sets = bind::assign(&binding.kind, &room).unwrap_or_else(|why| {
-            let line = format!("slurmstepd: warning: {why}: the tasks are not bound\n");
-            step.tell(&mut self.watcher, self.rank, &line);
-            None
-        });
-        step.bound = sets.iter().flatten().flatten().copied().collect();
-        let node = &self.info.peers[self.rank].name;
-        let placed = tasks.map(|index| {
-            let bound = sets.as_ref().and_then(|s| s.get(index as usize));
-            let cpus = bound.map_or_else(|| self.affinity.clone(), Vec::clone);
-            let announce = binding.verbose.then(|| {
-                let rank = here.first_task + index;
-                let shown = if cpus.is_empty() { &job } else { &cpus };
-                [
-                    format!("cpu-bind=MASK - {node}, task {rank:2} {index:2} [").into_bytes(),
-                    format!("]: mask {} set\n", bind::mask(shown)).into_bytes(),
-                ]
-            });
-            Placed { cpus, announce }
-        });
-        placed.collect()
     }
 }

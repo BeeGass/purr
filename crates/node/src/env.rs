@@ -6,6 +6,8 @@ use std::ffi::CString;
 /// Variables that describe some job. A new job must not inherit them from the one it was
 /// submitted from.
 const OF_A_JOB: &[&str] = &[
+    "SLURM_CONTAINER",
+    "SLURM_CONTAINER_ID",
     "SLURM_ARRAY_JOB_ID",
     "SLURM_ARRAY_TASK_COUNT",
     "SLURM_ARRAY_TASK_ID",
@@ -18,6 +20,7 @@ const OF_A_JOB: &[&str] = &[
     "SLURM_JOB_ACCOUNT",
     "SLURM_JOB_DEPENDENCY",
     "SLURM_JOB_GPUS",
+    "SLURM_JOB_LICENSES",
     "SLURM_JOB_QOS",
     "SLURM_MEM_PER_CPU",
     "SLURM_MEM_PER_GPU",
@@ -28,6 +31,8 @@ const OF_A_JOB: &[&str] = &[
     "SLURM_OPEN_MODE",
     "SLURM_OVERCOMMIT",
     "SLURM_RESTART_COUNT",
+    "PURR_RESUME_FROM",
+    "PURR_COOPERATIVE_GUEST",
     "SLURM_SHARDS_ON_NODE",
     "SLURM_THREADS_PER_CORE",
     "SLURM_TRES_PER_TASK",

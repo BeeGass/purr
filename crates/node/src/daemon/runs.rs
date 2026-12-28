@@ -20,6 +20,14 @@ use crate::tenants::Word;
 /// How long processes that were just killed are waited for before their run is reported.
 const LINGER: Duration = Duration::from_secs(1);
 
+/// A lost supervisor can leave one transaction. Keep the node responsive
+/// to the controller, but hold both the report and the hardware gate.
+pub(super) struct Recovery {
+    run: Run,
+    report: Report,
+    worker: std::thread::JoinHandle<io::Result<()>>,
+}
+
 /// The last things a shepherd wrote to its log, for a message about its end.
 pub(super) fn said(dir: &Path) -> String {
     let text = std::fs::read_to_string(dir.join(spool::LOG)).unwrap_or_default();
@@ -68,7 +76,7 @@ pub(super) fn stored_report(dir: &Path) -> Option<Report> {
     proto::decode_report(&std::fs::read(dir.join(spool::REPORT)).ok()?)
 }
 
-fn watching(dir: &Path) -> Watching {
+pub(super) fn watching(dir: &Path) -> Watching {
     Watching::read(&std::fs::read_to_string(dir.join(spool::SHEPHERD)).unwrap_or_default())
 }
 
@@ -111,12 +119,16 @@ impl Daemon {
         for word in words {
             match word {
                 Word::Report(report) => self.send(&NodeMsg::Gpus(Box::new(report))),
+                Word::Profiles(profiles) => self.send(&NodeMsg::GpuProfiles(profiles)),
                 Word::Tell(run, message) => {
                     // A shepherd that cannot be told to leave must not keep what it borrowed.
                     if message == ToShepherd::Leave
                         && let Some(record) = self.runs.get_mut(&run)
                     {
                         record.enforce.get_or_insert((Instant::now() + HEEDLESS, 0));
+                        if record.facts.guest && record.facts.cooperative {
+                            self.send(&NodeMsg::Reclaim(run));
+                        }
                     }
                     self.tell(run, &message);
                 }
@@ -169,11 +181,19 @@ impl Daemon {
         };
         let open = matches!(end.fill(), Ok(true));
         let mut unkillable = false;
+        let mut task_failed = false;
+        let mut delays = Vec::new();
         // What a newer shepherd says that we do not understand stays unread.
         let mut totals = None;
         while let Ok(Some(message)) = end.take() {
             match message {
                 FromShepherd::Unkillable => unkillable = true,
+                FromShepherd::TaskFailed => task_failed = true,
+                FromShepherd::Delayed(symptom) => {
+                    if delays.len() < 64 {
+                        delays.push(symptom);
+                    }
+                }
                 FromShepherd::Gpus(said) => totals = Some(said),
             }
         }
@@ -181,6 +201,12 @@ impl Daemon {
             self.tenants.totals(run, totals);
         }
         let flushed = push(&self.poller, end, token).is_ok();
+        for delay in delays {
+            self.send(&NodeMsg::Delayed(run, delay));
+        }
+        if task_failed {
+            let _ = self.check_health(purr_core::soak::Trigger::Failure(run));
+        }
         if unkillable {
             self.send(&NodeMsg::Unkillable(run));
         }
@@ -239,13 +265,137 @@ impl Daemon {
     }
 
     fn conclude(&mut self, run: Run, report: Report) {
+        if let Some(record) = self.runs.get(&run).filter(|r| r.scrub) {
+            let spool = self.options.spool_dir.clone();
+            let node = self.options.name.clone();
+            let recovery = || -> io::Result<Option<std::thread::JoinHandle<io::Result<()>>>> {
+                if record.dir.join(crate::gpu_scrub::FAILED).try_exists()? {
+                    return Err(io::Error::other("scrub or independent verification failed"));
+                }
+                if let Some(owner) = crate::gpu_scrub::pending(&spool)? {
+                    if owner != run
+                        || self.scrub_recovery.is_some()
+                        || self.hardware_owner != Some(run)
+                    {
+                        return Err(io::Error::other("ambiguous owner at GPU recovery"));
+                    }
+                    let worker = std::thread::Builder::new()
+                        .name("gpu-cleanup".into())
+                        .spawn(move || crate::gpu_scrub::recover(&spool, &node, run))?;
+                    return Ok(Some(worker));
+                }
+                Ok(None)
+            };
+            return match recovery() {
+                Ok(Some(worker)) => {
+                    self.scrub_recovery = Some(Recovery {
+                        run,
+                        report,
+                        worker,
+                    });
+                }
+                Ok(None) => self.publish(run, report, None),
+                Err(e) => self.publish(run, report, Some(e)),
+            };
+        }
+        self.publish(run, report, None);
+    }
+
+    pub(super) fn poll_scrub(&mut self) {
+        if self
+            .scrub_recovery
+            .as_ref()
+            .is_some_and(|r| r.worker.is_finished())
+            && let Some(Recovery {
+                run,
+                report,
+                worker,
+            }) = self.scrub_recovery.take()
+        {
+            let result = worker
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("GPU recovery worker failed")));
+            self.publish(run, report, result.err());
+        }
+    }
+
+    fn publish(&mut self, run: Run, mut report: Report, failure: Option<io::Error>) {
         let Some(record) = self.runs.get_mut(&run) else {
             return;
         };
+        let mut unfit = unfit(&record.dir);
+        if record.scrub {
+            let failed = failure.or_else(|| {
+                crate::gpu_scrub::confirmed(
+                    &self.options.spool_dir,
+                    &record.dir,
+                    run,
+                    report.exit.success(),
+                )
+                .err()
+            });
+            if let Some(e) = failed {
+                let why = format!("GPU quarantine pending verified clearance: {e}");
+                self.hardware_fault = Some(why.clone());
+                unfit = Some(why.clone());
+                // Missing, legacy or inconsistent evidence must not turn
+                // a completed job into a retryable launch failure.
+                if report.end != NodeEnd::BadNode
+                    || report.run != run
+                    || !report.steps.is_empty()
+                    || !crate::gpu_scrub::never_started(&record.dir, run)
+                {
+                    report.end = NodeEnd::CleanupFailed;
+                }
+                report.exit.code = 1;
+                report.note = Some(why.clone());
+                let _ = spool::write(&record.dir.join(spool::UNFIT), why.as_bytes());
+                keep(&record.dir, &report);
+            }
+        }
+        if record.managed && self.hardware_owner == Some(run) {
+            self.hardware_owner = None;
+        }
+        if record.managed && !record.scrub {
+            let dir = &self.options.spool_dir;
+            let cleanup = crate::equipment::pending(dir).and_then(|owner| {
+                if owner.is_some() {
+                    crate::equipment::recover(dir, run)?;
+                }
+                crate::equipment::clearance::confirmed(dir, run, report.end == NodeEnd::Ended)
+            });
+            if let Err(error) = cleanup {
+                let why = format!("hardware recovery required: {error}");
+                self.hardware_fault = Some(why.clone());
+                unfit = Some(why.clone());
+                report.end = NodeEnd::CleanupFailed;
+                report.exit.code = 1;
+                report.note = Some(why.clone());
+                let _ = spool::write(&record.dir.join(spool::UNFIT), why.as_bytes());
+                keep(&record.dir, &report);
+            }
+        }
+        if record.tenant {
+            if self.tenant_owner == Some(run) {
+                self.tenant_owner = None;
+            }
+            if let Err(e) = crate::tenant::recover(&self.options.spool_dir, run) {
+                let why = format!("tenant recovery required: {e}");
+                self.tenant_fault = Some(why.clone());
+                report.end = NodeEnd::CleanupFailed;
+                report.exit.code = 1;
+                report.note = Some(why.clone());
+                let _ = spool::write(&record.dir.join(spool::UNFIT), why.as_bytes());
+                keep(&record.dir, &report);
+                unfit = Some(why);
+            }
+        }
         record.report = Some(report.clone());
-        let unfit = unfit(&record.dir);
         self.tenants.gone(run);
         // Before the report, which frees the node for the next job.
+        if !report.exit.success() || report.end != NodeEnd::Ended {
+            let _ = self.check_health(purr_core::soak::Trigger::Failure(run));
+        }
         if let Some(why) = unfit {
             self.send(&NodeMsg::Unfit(why));
         }

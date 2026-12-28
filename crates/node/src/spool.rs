@@ -23,6 +23,8 @@ pub(crate) const REPORT: &str = "report";
 pub(crate) const SOCKET: &str = "sock";
 /// The batch script.
 pub(crate) const SCRIPT: &str = "slurm_script";
+/// What the job records about its results, on its first node.
+pub(crate) const OUTCOME: &str = "outcome";
 /// What the shepherd had to say about itself.
 pub(crate) const LOG: &str = "shepherd.log";
 /// What a daemon needs to know about the run, in text.

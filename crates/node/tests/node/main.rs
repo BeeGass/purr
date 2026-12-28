@@ -1,8 +1,8 @@
 //! The node daemon against a scripted controller, with clients that speak as `srun` does.
 //!
 //! This binary is also what the daemon executes for its shepherds (`shepherd ...`), a node
-//! daemon of its own that a test can stop and start (`noded ...`), and two programs that
-//! jobs run (`stamp` prints when it started, `hog MB` uses memory). `measure` prints how long
+//! daemon of its own that a test can stop and start (`noded ...`), and programs that jobs
+//! run (`stamp` prints when it started, `hog MB` uses memory, `pmi-client` speaks PMI). `measure` prints how long
 //! launches and reports take.
 //!
 //! `PURR_SLOW_TESTS=1` adds the tests that wait for a minute or so.
@@ -22,15 +22,23 @@ macro_rules! tests {
 
 mod batch;
 mod cluster;
+mod equipment;
 mod fixture;
+mod gpu_mode;
 mod hooks;
 mod hostile;
 mod interactive;
 mod measure;
+mod mpi;
+mod mps_broker;
+mod phases;
+mod pmiclient;
 mod root;
+mod soak;
 mod spare;
 mod steps;
 mod system;
+mod tenant;
 mod throwaway;
 
 use std::collections::VecDeque;
@@ -46,11 +54,25 @@ pub type Test = (&'static str, fn());
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if mps_broker::fixture_command(&args) {
+        return;
+    }
     match args.first().map(String::as_str) {
+        Some("mps-broker") => {
+            if let Err(e) = purr_node::mps_broker::run(&args[1..]) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
         Some("shepherd") => std::process::exit(purr_node::shepherd::main(args)),
         Some("noded") => noded(&args[1..]),
         // The daemon asks its meter about the GPUs; it must never start the tests again.
+        Some("meter") if gpu_mode::emulated() => gpu_mode::meter(&args[1..]),
         Some("meter") => std::process::exit(purr_node::meter::main(args[1..].to_vec())),
+        // The shepherds of MPI steps ask for the PMI server.
+        Some("pmi") => std::process::exit(purr_node::mpi::main(args[1..].to_vec())),
+        Some("pmi-client") => pmiclient::main(&args[1..]),
+        Some("adopt") => std::process::exit(purr_node::adopt::main(args[1..].to_vec())),
         Some("stamp") => stamp(),
         Some("measure") => measure::main(),
         Some("hog") => hog(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(0)),
@@ -118,12 +140,19 @@ fn run(args: &[String]) {
         interactive::TESTS,
         steps::TESTS,
         cluster::TESTS,
+        equipment::TESTS,
         system::TESTS,
+        tenant::TESTS,
         hostile::TESTS,
         spare::TESTS,
         root::TESTS,
+        soak::TESTS,
         hooks::TESTS,
+        gpu_mode::TESTS,
+        mps_broker::TESTS,
         throwaway::TESTS,
+        mpi::TESTS,
+        phases::TESTS,
     ];
     let chosen: VecDeque<Test> = all
         .concat()

@@ -3,8 +3,11 @@
 
 use std::collections::BTreeSet;
 
-/// Most tasks a repetition such as `0x3*4` can stand for.
-const REPEATED: usize = 1 << 16;
+use crate::hardware::{Domains, Topology};
+use purr_core::binding::List;
+
+mod sockets;
+pub(super) use sockets::socket_masks;
 
 /// How the tasks of a step are bound.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,10 +18,12 @@ pub(super) enum Kind {
     None,
     Cores,
     Threads,
-    /// To a CPU each, listed for the tasks of the node in turn.
-    Map(Vec<usize>),
-    /// The same with sets of CPUs.
-    Mask(Vec<Vec<usize>>),
+    Sockets,
+    Domains,
+    /// CPU maps and masks.
+    Listed(List),
+    /// NUMA domain maps and masks.
+    DomainList(List),
 }
 
 /// What `SLURM_CPU_BIND` asks for.
@@ -28,41 +33,6 @@ pub(super) struct Binding {
     pub(super) verbose: bool,
 }
 
-/// Each element of a list with its repetitions, such as `3*2`.
-fn repeated(list: &str) -> impl Iterator<Item = &str> {
-    let items = list.split(',').flat_map(|item| {
-        let (value, times) = match item.split_once('*') {
-            Some((value, times)) => (value, times.parse().unwrap_or(1)),
-            None => (item, 1),
-        };
-        std::iter::repeat_n(value, times.min(REPEATED))
-    });
-    items.take(REPEATED)
-}
-
-/// A CPU number, decimal or with `0x`.
-fn number(text: &str) -> Option<usize> {
-    match text.strip_prefix("0x") {
-        Some(hex) => usize::from_str_radix(hex, 16).ok(),
-        None => text.parse().ok(),
-    }
-}
-
-/// The CPUs of a hexadecimal mask, with or without `0x`.
-fn cpus_of(mask: &str) -> Option<Vec<usize>> {
-    let digits = mask.strip_prefix("0x").unwrap_or(mask);
-    let mut cpus = Vec::new();
-    for (place, digit) in digits.chars().rev().enumerate().take(REPEATED / 4) {
-        let value = digit.to_digit(16)?;
-        cpus.extend(
-            (0..4)
-                .filter(|bit| value >> bit & 1 != 0)
-                .map(|bit| place * 4 + bit),
-        );
-    }
-    (!cpus.is_empty()).then_some(cpus)
-}
-
 /// Reads a value of `SLURM_CPU_BIND`, such as `verbose,cores` or `mask_cpu:0x3,0xc`. What is
 /// not known is left to happen as by itself.
 pub(super) fn parse(value: &str) -> Binding {
@@ -70,27 +40,32 @@ pub(super) fn parse(value: &str) -> Binding {
         kind: Kind::Auto,
         verbose: false,
     };
-    let mut rest = value;
+    let value = value.to_ascii_lowercase();
+    let mut rest = value.as_str();
     while !rest.is_empty() {
-        // A list takes all that follows it.
-        if let Some(list) = rest.strip_prefix("map_cpu:") {
-            let cpus: Option<Vec<usize>> = repeated(list).map(number).collect();
-            binding.kind = cpus.map_or(Kind::Auto, Kind::Map);
-            break;
-        }
-        if let Some(list) = rest.strip_prefix("mask_cpu:") {
-            let masks: Option<Vec<Vec<usize>>> = repeated(list).map(cpus_of).collect();
-            binding.kind = masks.map_or(Kind::Auto, Kind::Mask);
+        // A list takes all that follows it, and starts over on every node.
+        if let Some((kind, list)) = rest.split_once(':')
+            && matches!(kind, "map_cpu" | "mask_cpu" | "map_ldom" | "mask_ldom")
+        {
+            let requested = List::parse(list, kind.starts_with("mask"));
+            let form = if kind.ends_with("ldom") {
+                Kind::DomainList
+            } else {
+                Kind::Listed
+            };
+            binding.kind = requested.map_or(Kind::Auto, form);
             break;
         }
         let (word, after) = rest.split_once(',').unwrap_or((rest, ""));
         rest = after;
-        match word.to_ascii_lowercase().as_str() {
+        match word {
             "v" | "verbose" => binding.verbose = true,
             "q" | "quiet" => binding.verbose = false,
             "no" | "none" => binding.kind = Kind::None,
             "core" | "cores" => binding.kind = Kind::Cores,
             "thread" | "threads" => binding.kind = Kind::Threads,
+            "sockets" => binding.kind = Kind::Sockets,
+            "ldoms" | "rank_ldom" => binding.kind = Kind::Domains,
             _ => {}
         }
     }
@@ -104,12 +79,67 @@ pub(super) struct Room<'a> {
     pub(super) per_task: u32,
     /// The CPUs the step holds here.
     pub(super) cpus: u32,
-    /// Threads per core of the node.
-    pub(super) threads: u32,
+    /// The CPU topology as the node sees it, including sparse socket and domain IDs.
+    pub(super) topology: &'a Topology,
     /// The cores of the job that no other step is bound to, each with its CPUs.
     pub(super) free: &'a [Vec<usize>],
-    /// Every CPU of the job.
-    pub(super) job: &'a [usize],
+}
+
+/// Keep only free CPUs of this allocation, with the step's own CPU count as a ceiling.
+/// Missing domains and occupied CPUs must never widen a binding to the whole machine.
+fn domain_sets(
+    domains: &Domains,
+    room: &Room<'_>,
+    list: Option<&List>,
+) -> Result<Vec<Vec<usize>>, String> {
+    let free: BTreeSet<_> = room.free.iter().flatten().copied().collect();
+    let mut available = Domains::new();
+    for (id, cpus) in domains {
+        let selected: Vec<_> = cpus.iter().copied().filter(|c| free.contains(c)).collect();
+        if !selected.is_empty() {
+            available.insert(*id, selected);
+        }
+    }
+    let limit = room.cpus as usize;
+    let ids: Vec<_> = available.keys().copied().take(limit).collect();
+    if ids.is_empty() {
+        return Err("no CPUs of the requested domain are free".to_owned());
+    }
+    let selected = |rank: u32| match list {
+        Some(list) => list.at(rank),
+        None => std::slice::from_ref(&ids[rank as usize % ids.len()]),
+    };
+    let needed: BTreeSet<_> = (0..room.tasks).flat_map(selected).copied().collect();
+    if needed.len() > limit {
+        return Err("CPU domain binding exceeds the step's CPU count".to_owned());
+    }
+    // Divide a smaller step fairly over all requested domains. Take the
+    // smallest domains first so that the rest can absorb the excess.
+    let mut sizes = Vec::new();
+    for id in needed {
+        let Some(domain) = available.get(&id) else {
+            return Err(format!(
+                "CPU domain {id} is outside of the step's allocation"
+            ));
+        };
+        sizes.push((domain.len(), id));
+    }
+    sizes.sort_unstable();
+    let mut remaining = limit;
+    for (index, &(size, id)) in sizes.iter().enumerate() {
+        let count = size.min(remaining.div_ceil(sizes.len() - index));
+        if let Some(cpus) = available.get_mut(&id) {
+            cpus.truncate(count);
+        }
+        remaining -= count;
+    }
+    let cpus = |rank| {
+        selected(rank)
+            .iter()
+            .flat_map(|id| available[id].iter().copied())
+            .collect()
+    };
+    Ok((0..room.tasks).map(cpus).collect())
 }
 
 /// The CPUs of each task, none where they are not bound. An error says that the job cannot
@@ -121,20 +151,31 @@ pub(super) fn assign(kind: &Kind, room: &Room<'_>) -> Result<Option<Vec<Vec<usiz
     let cores = || room.free.to_vec();
     let threads = || room.free.iter().flatten().map(|&c| vec![c]).collect();
     // Task by task the next `each` units, around the list if there are too few.
-    let dealt = |units: Vec<Vec<usize>>| {
+    let dealt = |mut units: Vec<Vec<usize>>| {
+        // A core can have multiple SMT siblings. Reserve one CPU in every
+        // selected unit before filling any unit with additional siblings.
+        let limit = room.cpus as usize;
+        units.truncate(wanted.min(limit));
+        let mut spare = limit - units.len();
+        for unit in &mut units {
+            unit.truncate(1 + spare);
+            spare -= unit.len().saturating_sub(1);
+        }
         (!units.is_empty()).then(|| {
             let task = |i: usize| {
-                let mine = (0..each).flat_map(|k| units[(i * each + k) % units.len()].clone());
+                let mine = (0..each.min(units.len()))
+                    .flat_map(|k| units[(i * each + k) % units.len()].clone());
                 mine.collect::<BTreeSet<usize>>().into_iter().collect()
             };
             (0..tasks).map(task).collect()
         })
     };
-    let in_job = |cpus: &[usize]| {
+    let free = || room.free.iter().flatten().copied().collect::<BTreeSet<_>>();
+    let in_job = |cpus: &[usize], allowed: &BTreeSet<usize>| {
         let found: Vec<usize> = cpus
             .iter()
             .copied()
-            .filter(|c| room.job.contains(c))
+            .filter(|c| allowed.contains(c))
             .collect();
         if found.is_empty() {
             Err("CPU binding outside of the job's allocation".to_owned())
@@ -142,18 +183,44 @@ pub(super) fn assign(kind: &Kind, room: &Room<'_>) -> Result<Option<Vec<Vec<usiz
             Ok(found)
         }
     };
-    let listed = |sets: &[Vec<usize>]| {
-        let each_task = (0..tasks).map(|i| in_job(&sets[i % sets.len()]));
-        each_task.collect::<Result<Vec<_>, _>>().map(Some)
-    };
     match kind {
         Kind::None => Ok(None),
         Kind::Cores => Ok(dealt(cores())),
         Kind::Threads => Ok(dealt(threads())),
-        Kind::Map(cpus) => listed(&cpus.iter().map(|&c| vec![c]).collect::<Vec<_>>()),
-        Kind::Mask(masks) => listed(masks),
+        Kind::Listed(sets) => {
+            let allowed = free();
+            let each_task = (0..room.tasks).map(|i| in_job(sets.at(i), &allowed));
+            let mut masks = each_task.collect::<Result<Vec<_>, _>>()?;
+            let limit = room.cpus as usize;
+            // Preserve named CPUs first. Limit extra bits in a wide mask
+            // without letting the first rank consume the others' entire share.
+            let mut selected = BTreeSet::new();
+            let mut narrowest: Vec<_> = masks.iter().collect();
+            narrowest.sort_by_key(|m| m.len());
+            for mask in narrowest {
+                if !mask.iter().any(|c| selected.contains(c)) {
+                    selected.insert(mask[0]);
+                }
+            }
+            if selected.len() > limit {
+                return Err("CPU binding exceeds the step's CPU count".to_owned());
+            }
+            for &cpu in masks.iter().flatten() {
+                if selected.len() == limit {
+                    break;
+                }
+                selected.insert(cpu);
+            }
+            for mask in &mut masks {
+                mask.retain(|c| selected.contains(c));
+            }
+            Ok(Some(masks))
+        }
+        Kind::Sockets => domain_sets(&room.topology.packages, room, None).map(Some),
+        Kind::Domains => domain_sets(&room.topology.domains, room, None).map(Some),
+        Kind::DomainList(list) => domain_sets(&room.topology.domains, room, Some(list)).map(Some),
         Kind::Auto => {
-            let held = room.cpus.div_ceil(room.threads.max(1)) as usize;
+            let held = room.cpus.div_ceil(u32::from(room.topology.threads.max(1))) as usize;
             let units: Vec<Vec<usize>> = if wanted == held {
                 cores()
             } else if wanted == room.cpus as usize {
@@ -199,12 +266,17 @@ mod tests {
         );
         assert!(!parse("v,q,none").verbose);
         assert_eq!((kind("no"), kind("THREADS")), (Kind::None, Kind::Threads));
-        assert_eq!(kind("quiet,map_cpu:0,2,0x1f"), Kind::Map(vec![0, 2, 31]));
         assert_eq!(
-            kind("mask_cpu:0x3*2,c,100000000000000000"),
-            Kind::Mask(vec![vec![0, 1], vec![0, 1], vec![2, 3], vec![68]])
+            kind("quiet,map_cpu:0,2,0x1f"),
+            Kind::Listed(List::parse("0,2,31", false).unwrap())
         );
-        for unknown in ["sockets", "rank_ldom", "map_cpu:x", "mask_cpu:0x0"] {
+        assert_eq!(kind("sockets"), Kind::Sockets);
+        assert_eq!(kind("rank_ldom"), Kind::Domains);
+        assert_eq!(
+            kind("mask_ldom:3*2,c"),
+            Kind::DomainList(List::parse("3*2,c", true).unwrap())
+        );
+        for unknown in ["unknown", "map_cpu:x", "mask_cpu:0x0", "map_cpu:1*0"] {
             assert_eq!(kind(unknown), Kind::Auto, "{unknown}");
         }
     }
@@ -212,14 +284,15 @@ mod tests {
     /// A job of four cores with two threads each, as the kernel numbers them on many machines.
     fn assign_with(kind: Kind, tasks: u32, per_task: u32, cpus: u32) -> Option<Vec<Vec<usize>>> {
         let free = [vec![0, 4], vec![1, 5], vec![2, 6], vec![3, 7]];
-        let job: Vec<usize> = (0..8).collect();
         let room = Room {
             tasks,
             per_task,
             cpus,
-            threads: 2,
+            topology: &Topology {
+                threads: 2,
+                ..Topology::default()
+            },
             free: &free,
-            job: &job,
         };
         assign(&kind, &room).unwrap()
     }
@@ -248,10 +321,49 @@ mod tests {
         assert_eq!(cores[3..], [vec![3, 7], vec![0, 4], vec![1, 5]]);
         let threads = assign_with(Kind::Threads, 2, 3, 8).unwrap();
         assert_eq!(threads, [vec![0, 1, 4], vec![2, 5, 6]]);
-        let map = assign_with(Kind::Map(vec![5, 1]), 3, 1, 8).unwrap();
+        let map = assign_with(kind("map_cpu:5,1"), 3, 1, 8).unwrap();
         assert_eq!(map, [vec![5], vec![1], vec![5]]);
-        let masks = assign_with(Kind::Mask(vec![vec![1, 9]]), 1, 1, 8).unwrap();
+        let masks = assign_with(kind("mask_cpu:202"), 1, 1, 8).unwrap();
         assert_eq!(masks, [vec![1]], "only what the job has");
+    }
+
+    #[test]
+    fn single_cpu_steps_take_distinct_siblings_of_one_smt_core() {
+        let topology = Topology {
+            threads: 2,
+            ..Topology::default()
+        };
+        let free = [vec![3, 11]];
+        let room = Room {
+            tasks: 1,
+            per_task: 1,
+            cpus: 1,
+            topology: &topology,
+            free: &free,
+        };
+        for mode in ["", "cores", "threads", "mask_cpu:808"] {
+            let first = assign(&kind(mode), &room).unwrap().unwrap();
+            assert_eq!(first, [vec![3]], "{mode}");
+            let next = Room {
+                free: &[vec![11]],
+                ..room
+            };
+            let second = assign(&kind(mode), &next).unwrap().unwrap();
+            assert_eq!(second, [vec![11]], "{mode}");
+        }
+        let both = Room {
+            tasks: 2,
+            cpus: 2,
+            ..room
+        };
+        assert_eq!(
+            assign(&kind("mask_cpu:808,800"), &both).unwrap().unwrap(),
+            [vec![3, 11], vec![11]]
+        );
+        assert_eq!(
+            assign_with(kind("cores"), 2, 1, 3),
+            Some(vec![vec![0, 4], vec![1]])
+        );
     }
 
     #[test]
@@ -261,14 +373,49 @@ mod tests {
             tasks: 1,
             per_task: 1,
             cpus: 1,
-            threads: 1,
+            topology: &Topology::default(),
             free: &free,
-            job: &[0],
         };
-        assert!(assign(&Kind::Map(vec![3]), &room).is_err());
+        assert!(assign(&kind("map_cpu:3"), &room).is_err());
         let none = Room { free: &[], ..room };
         assert_eq!(assign(&Kind::Cores, &none), Ok(None));
         assert_eq!(assign(&Kind::Auto, &none), Ok(None));
+    }
+
+    #[test]
+    fn sockets_and_domains_keep_sparse_ids_and_share_only_the_step_cpus() {
+        let topology = Topology {
+            packages: [(1, vec![0, 1, 8, 9]), (5, vec![3, 7, 11, 15])].into(),
+            domains: [(2, vec![0, 8]), (4, vec![1, 9]), (8, vec![3, 7, 11, 15])].into(),
+            ..Topology::default()
+        };
+        let free = [vec![1, 9], vec![3, 11], vec![7]];
+        let room = Room {
+            tasks: 3,
+            per_task: 1,
+            cpus: 5,
+            topology: &topology,
+            free: &free,
+        };
+        let resolve = |name| assign(&kind(name), &room).unwrap().unwrap();
+        for name in ["sockets", "ldoms", "rank_ldom"] {
+            assert_eq!(resolve(name), [vec![1, 9], vec![3, 7, 11], vec![1, 9]]);
+        }
+        assert_eq!(
+            resolve("map_ldom:8*2,4"),
+            [vec![3, 7, 11], vec![3, 7, 11], vec![1, 9]]
+        );
+        assert_eq!(resolve("mask_ldom:110")[0], [1, 9, 3, 7, 11]);
+        assert!(assign(&kind("map_ldom:2"), &room).is_err());
+        let smaller = Room {
+            cpus: 2,
+            tasks: 2,
+            ..room
+        };
+        assert_eq!(
+            assign(&Kind::Sockets, &smaller).unwrap().unwrap(),
+            [vec![1], vec![3]]
+        );
     }
 
     #[test]

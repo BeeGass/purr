@@ -26,6 +26,8 @@ tests!(
     a_pipe_nobody_empties_does_not_hold_the_shepherd,
     a_long_step_name_does_not_swell_the_report,
     one_user_cannot_fill_the_waiting_room,
+    who_is_not_root_learns_nothing_about_logins,
+    a_mistake_in_the_arguments_keeps_all_but_root_out,
 );
 
 type Change = Box<dyn Fn(&mut Job)>;
@@ -229,30 +231,47 @@ fn signals_that_come_before_the_job_has_started_are_not_lost() {
     assert_eq!(node.report(run).exit.signal, 12);
 }
 
-fn resident_mb(pid: u32) -> u64 {
+fn resident_kib(pid: u32) -> (u64, u64, u64) {
     let status = read(Path::new(&format!("/proc/{pid}/status")));
-    let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:"));
-    let kb: u64 = line
-        .unwrap()
-        .trim()
-        .trim_end_matches(" kB")
-        .parse()
-        .unwrap();
-    kb >> 10
+    let read = |name: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(name))
+            .unwrap()
+            .trim()
+            .trim_end_matches(" kB")
+            .parse::<u64>()
+            .unwrap()
+    };
+    (read("VmRSS:"), read("RssAnon:"), read("RssFile:"))
 }
 
 fn a_terminal_nobody_reads_holds_the_task_back() {
     let ctl = Ctl::new();
     let mut node = ctl.node("n1");
-    let mut job = Job::srun(&node, "exec yes");
+    let mut job = Job::srun(
+        &node,
+        "while [ ! -f produce ]; do sleep 0.02; done; echo $$ > producing; exec yes",
+    );
+    let trigger = job.work().join("produce");
+    let producer = job.work().join("producing");
     job.spec().tasks.pty = Some((24, 80));
     let run = job.launch(&mut node);
     let (mut client, _streams) = Streams::attach(&node, &Knock::Attach(run));
     client.wait_for(|m| *m == FromStep::Started);
+    let pid = node.shepherd(run);
+    let before = resident_kib(pid);
+    std::fs::write(trigger, "").unwrap();
+    wait_until("the producer to start", || producer.exists());
     // Unchecked it grows by tens of megabytes a second.
     std::thread::sleep(Duration::from_secs(2));
-    let held = resident_mb(node.shepherd(run));
-    assert!(held < 16, "{held} MB");
+    let after = resident_kib(pid);
+    eprintln!("unread terminal RSS, anonymous, file KiB: before {before:?}, after {after:?}");
+    assert!(after.0 < 16 * 1024, "{after:?} KiB");
+    assert!(
+        after.1.saturating_sub(before.1) < 2048,
+        "unread output retained: {before:?} to {after:?}"
+    );
     drop(client);
     node.report(run);
 }
@@ -338,4 +357,50 @@ fn one_user_cannot_fill_the_waiting_room() {
         })
         .count();
     assert_eq!(turned_away, 80 - 64);
+}
+
+/// What `purr adopt` asks is for root: who else asks learns nothing and takes nothing in.
+fn who_is_not_root_learns_nothing_about_logins() {
+    if rustix::process::geteuid().is_root() {
+        return println!("skipped: root is told");
+    }
+    let ctl = Ctl::new();
+    let mut node = ctl.node("n1");
+    let job = Job::batch(&node, "#!/bin/sh\nsleep 30\n");
+    let run = job.launch(&mut node);
+    let end = "127.0.0.1:1".parse().unwrap();
+    for knock in [
+        Knock::Residents(rustix::process::geteuid().as_raw()),
+        Knock::Holder { from: end, to: end },
+        Knock::Adopt {
+            job: run.job,
+            pid: std::process::id(),
+        },
+    ] {
+        let answer = Client::knock(&node, &knock, &[]).next();
+        assert!(
+            matches!(&answer, Some(FromStep::Refused(why)) if why.contains("denied")),
+            "{knock:?}: {answer:?}"
+        );
+    }
+    node.send(&CtlMsg::End {
+        run,
+        cause: EndCause::Cancelled(0),
+    });
+    node.report(run);
+}
+
+/// A mistake in the PAM configuration keeps everyone out, but never root.
+fn a_mistake_in_the_arguments_keeps_all_but_root_out() {
+    let let_in = |user: &str| {
+        let adopt = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["adopt", "frob=1"])
+            .env_clear()
+            .env("PAM_USER", user)
+            .stdin(std::process::Stdio::null())
+            .output();
+        adopt.unwrap().status.success()
+    };
+    assert!(let_in("root"));
+    assert!(!let_in("nobody"));
 }

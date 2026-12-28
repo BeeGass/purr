@@ -17,10 +17,16 @@ use crate::shepherd::{Shepherd, Watcher, reason};
 const LINE: usize = 64 << 10;
 /// Output and input are not read while this much waits to go on.
 const BACKLOG: usize = 1 << 20;
+/// Interactive writers can outrun a stopped terminal. Two maximum-size
+/// lines are enough for a local terminal. Bulk pipes keep the larger window.
+const TERMINAL_BACKLOG: usize = 2 * LINE;
 
 impl Step {
     /// Queues a message for the client and sends what the socket takes.
     pub(in crate::shepherd) fn send(&mut self, watcher: &mut Watcher, message: &FromStep) {
+        if matches!(message, FromStep::TaskExit { .. } | FromStep::Ended { .. }) {
+            self.audience.tell(watcher, message);
+        }
         let Some(client) = &mut self.client else {
             return;
         };
@@ -28,7 +34,12 @@ impl Step {
         // A client that is gone is noticed when its end of the stream is read.
         let _ = client.end.flush();
         client.watch(watcher);
-        if client.end.backlog() > BACKLOG && !self.paused {
+        let high = if self.terminal.is_some() {
+            TERMINAL_BACKLOG
+        } else {
+            BACKLOG
+        };
+        if client.end.backlog() > high && !self.paused {
             self.paused = true;
             for output in self.tasks.iter().flat_map(|t| t.output.iter().flatten()) {
                 let _ = watcher.poller.remove(&output.pipe);
@@ -42,10 +53,15 @@ impl Step {
 
     /// Reads output again once the client has caught up.
     pub(in crate::shepherd) fn resume(&mut self, watcher: &mut Watcher) {
+        let high = if self.terminal.is_some() {
+            TERMINAL_BACKLOG
+        } else {
+            BACKLOG
+        };
         let behind = self
             .client
             .as_ref()
-            .is_some_and(|c| c.end.backlog() > BACKLOG / 2);
+            .is_some_and(|c| c.end.backlog() > high / 2);
         if !self.paused || behind {
             return;
         }
@@ -93,6 +109,9 @@ impl Step {
             return;
         }
         let mut chunk: Vec<u8> = output.partial.drain(..ready).collect();
+        if matches!(output.sink, Sink::Client) {
+            self.audience.show(watcher, stream == 1, rank, &chunk);
+        }
         if label {
             let mut labelled = Vec::with_capacity(chunk.len() + 16);
             for line in chunk.split_inclusive(|&b| b == b'\n') {
@@ -237,10 +256,16 @@ impl Step {
         }
     }
 
-    /// Takes input from the client for every task, and stops reading from it while the tasks
-    /// do not keep up.
-    pub(in crate::shepherd) fn input(&mut self, watcher: &mut Watcher, data: Option<&[u8]>) {
-        for task in &mut self.tasks {
+    /// Takes input from a client for every task, or for one, and stops reading from clients
+    /// while the tasks do not keep up.
+    pub(in crate::shepherd) fn input(
+        &mut self,
+        watcher: &mut Watcher,
+        only: Option<u32>,
+        data: Option<&[u8]>,
+    ) {
+        let wanted = |rank: u32| only.is_none_or(|one| one == rank);
+        for task in self.tasks.iter_mut().filter(|t| wanted(t.rank)) {
             if let Some(input) = &mut task.input {
                 match data {
                     Some(data) => input.queue.extend(data),
@@ -249,25 +274,38 @@ impl Step {
                 Self::pump(watcher, &mut task.input);
             }
         }
-        if let (Some(terminal), Some(data)) = (&mut self.terminal, data) {
+        // The terminal is that of task zero.
+        if let (Some(terminal), Some(data)) = (&mut self.terminal, data)
+            && wanted(0)
+        {
             terminal.queue.extend(data);
         }
         self.pump_terminal(watcher);
         self.input_pressure(watcher);
     }
 
+    /// True if what a client sends is read by some task.
+    pub(in crate::shepherd) fn takes_input(&self) -> bool {
+        self.terminal.is_some() || self.tasks.iter().any(|t| t.input.is_some())
+    }
+
     /// True while the tasks have more input waiting than they should.
     fn input_full(&self) -> bool {
+        // With PMI the client bounds what is on its way, and has more to say than input.
+        let most = if self.pmi.is_some() {
+            16 * BACKLOG
+        } else {
+            BACKLOG
+        };
         let queued = self.tasks.iter().filter_map(|t| t.input.as_ref());
-        queued.map(|i| i.queue.len()).max().unwrap_or(0) > BACKLOG
-            || self
-                .terminal
-                .as_ref()
-                .is_some_and(|t| t.queue.len() > BACKLOG)
+        queued.map(|i| i.queue.len()).max().unwrap_or(0) > most
+            || self.terminal.as_ref().is_some_and(|t| t.queue.len() > most)
     }
 
     fn input_pressure(&mut self, watcher: &mut Watcher) {
+        self.tell_taken(watcher);
         let full = self.input_full();
+        self.audience.hold_input(watcher, full);
         match &mut self.feed {
             Some(feed) if feed.watched == full => {
                 let changed = if full {
@@ -294,13 +332,13 @@ impl Step {
             return;
         };
         let mut chunk = [0; 16 * 1024];
-        let taken = self.terminal.is_some() || self.tasks.iter().any(|t| t.input.is_some());
+        let taken = self.takes_input();
         match rustix::io::read(&feed.pipe, &mut chunk) {
-            Ok(n) if n > 0 && taken => self.input(watcher, Some(&chunk[..n])),
+            Ok(n) if n > 0 && taken => self.input(watcher, None, Some(&chunk[..n])),
             Err(Errno::INTR | Errno::AGAIN) => {}
             _ => {
                 self.close_feed(watcher);
-                self.input(watcher, None);
+                self.input(watcher, None, None);
             }
         }
     }
@@ -346,6 +384,7 @@ impl Step {
         let mut buffer = vec![0; LINE];
         match rustix::io::read(&terminal.master, &mut buffer[..]) {
             Ok(n) if n > 0 => {
+                self.audience.show(watcher, false, rank, &buffer[..n]);
                 let message = FromStep::Output {
                     err: false,
                     task: rank,
@@ -380,9 +419,11 @@ impl Step {
             let _ = file.write_all(text.as_bytes());
             return;
         }
+        let task = self.first_rank(rank);
+        self.audience.show(watcher, true, task, text.as_bytes());
         let message = FromStep::Output {
             err: true,
-            task: self.first_rank(rank),
+            task,
             data: text.as_bytes().to_vec(),
         };
         self.send(watcher, &message);

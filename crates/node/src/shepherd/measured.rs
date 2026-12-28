@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
-use purr_core::job::{NodeEnd, StepId};
+use purr_core::job::{Energy, GpuSamples, NodeEnd, StepId, Usage};
 use purr_core::msg::{GpuMem, GpuUse};
 use purr_core::time::Span;
 
@@ -19,6 +19,10 @@ const GAP: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default)]
 pub(super) struct Measured {
+    /// On each device, the last observation with a known utilization.
+    observed: BTreeMap<u16, Instant>,
+    samples: GpuSamples,
+    energy: Option<Energy>,
     /// By position of the GPU.
     memory: BTreeMap<u16, GpuMem>,
     /// The most memory the job has held on all of them at once, in MB.
@@ -33,7 +37,7 @@ pub(super) struct Measured {
     pub(super) slowed_us: u64,
     /// The clock of each GPU on which kernels ran, in MHz, times for how long, and how long
     /// that was, in microseconds.
-    clocked: (u64, u64),
+    clocked: (u128, u128),
     last: Option<Instant>,
     /// The job has been told that its GPUs are idle, and they still are.
     warned: bool,
@@ -49,6 +53,22 @@ impl Measured {
         let mut total = 0;
         let mut busy = 0;
         for card in cards {
+            if card.mem_mb > 0 || card.used_mb > 0 || card.busy.is_some() {
+                // Account only contiguous intervals with known samples at
+                // both ends. Newly visible devices start with a zero interval.
+                let previous = self.observed.get(&card.device).copied();
+                let covers = before.is_some()
+                    && previous == before
+                    && !stopped
+                    && before.is_some_and(|at| now.saturating_duration_since(at) <= GAP);
+                let known_us = if covers { us } else { 0 };
+                self.samples.observe(card.busy, known_us);
+                if card.busy.is_some() && !stopped {
+                    self.observed.insert(card.device, now);
+                } else {
+                    self.observed.remove(&card.device);
+                }
+            }
             let fresh = GpuMem {
                 device: card.device,
                 ..GpuMem::default()
@@ -60,14 +80,14 @@ impl Measured {
             total += card.used_mb;
             let percent = u64::from(card.busy.unwrap_or(0));
             busy += percent;
-            self.gpu_us += us * percent / 100;
+            self.gpu_us = self.gpu_us.saturating_add(us * percent / 100);
             if percent > 0 && card.clock > 0 {
-                self.clocked.0 += u64::from(card.clock) * us;
-                self.clocked.1 += us;
+                self.clocked.0 += u128::from(card.clock) * u128::from(us);
+                self.clocked.1 += u128::from(us);
             }
         }
         if !stopped && cards.iter().any(|c| c.slowed) {
-            self.slowed_us += us;
+            self.slowed_us = self.slowed_us.saturating_add(us);
         }
         self.peak_mb = self.peak_mb.max(total);
         self.busy = (busy / (cards.len() as u64).max(1)) as u8;
@@ -84,6 +104,21 @@ impl Measured {
     pub(super) fn mhz(&self) -> u32 {
         let (sum, time) = self.clocked;
         ((sum + time / 2).checked_div(time)).map_or(0, |mhz| mhz as u32)
+    }
+
+    fn add_energy(&mut self, delta: Energy) {
+        self.energy = Some(self.energy.unwrap_or_default().plus(delta));
+    }
+
+    /// Save direct observations independently for this job or step.
+    pub(super) fn save(&self, usage: &mut Usage) {
+        usage.gpu_us = self.gpu_us;
+        usage.gpu_mem_mb = self.peak_mb;
+        usage.gpu_slowed_us = self.slowed_us;
+        usage.gpu_mhz = self.mhz();
+        let detail = usage.measurements.get_or_insert_default();
+        detail.gpu = (self.samples.samples > 0).then_some(self.samples);
+        detail.energy = self.energy;
     }
 
     /// Memory now and at most, on each GPU.
@@ -103,7 +138,7 @@ impl Measured {
         gpus.held().iter().filter(|h| h.shard).find_map(|held| {
             let card = cards.iter().find(|c| c.device == held.position)?;
             let (index, of) = gpus.shares_of(held.position)?;
-            let limit = card.mem_mb * u64::from(held.units.min(of)) / u64::from(of);
+            let limit = purr_core::shares::allowance(card.mem_mb, of, held.units);
             (held.units < of && card.used_mb > limit).then(|| {
                 format!(
                     "used {} MB of memory on GPU {index}, but {} of its {of} shards allow {limit} MB",
@@ -115,6 +150,42 @@ impl Measured {
 }
 
 impl Shepherd {
+    /// Job-wide counters are independent of any step. A step receives
+    /// only measurements whose processes belonged to that step's cgroup.
+    pub(super) fn account(
+        &mut self,
+        steps: Vec<(StepId, Vec<CardUse>)>,
+        energy: Vec<(Option<StepId>, Energy)>,
+    ) {
+        let mut samples: BTreeMap<_, _> = steps.into_iter().collect();
+        let mut per_step: BTreeMap<_, Energy> = BTreeMap::new();
+        for (id, delta) in energy {
+            self.measured.add_energy(delta);
+            if let Some(id) = id {
+                let total = per_step.entry(id).or_default();
+                *total = total.plus(delta);
+            }
+        }
+        let now = Instant::now();
+        for step in self
+            .steps
+            .values_mut()
+            .filter(|s| !s.recorded && !s.waiting)
+        {
+            let id = step.plan.id;
+            if let Some(cards) = samples.remove(&id) {
+                let measured = step.measured.get_or_insert_default();
+                measured.take(&cards, now, self.frozen.is_some());
+                if let Some(delta) = per_step.remove(&id) {
+                    measured.add_energy(delta);
+                }
+            } else if let Some(m) = &mut step.measured {
+                m.last = None;
+                m.observed.clear();
+            }
+        }
+    }
+
     /// Takes in what the daemon measured on the run's GPUs, acts on it and says how things
     /// stand.
     pub(super) fn measure(&mut self, cards: &[CardUse]) {
@@ -145,10 +216,15 @@ impl Shepherd {
                 clock(span(after))
             );
             if let Some(end) = sharing.idle_end {
+                let action = if self.info.spec.save_and_yield {
+                    "asked to checkpoint and yield"
+                } else {
+                    "cancelled"
+                };
                 // Writing into a string cannot fail.
                 let _ = write!(
                     text,
-                    "; it is cancelled when that reaches {}",
+                    "; it is {action} when that reaches {}",
                     clock(span(end))
                 );
             }
@@ -165,7 +241,7 @@ impl Shepherd {
     }
 
     /// Writes into the output of the batch script, or else of every step.
-    fn tell_job(&mut self, text: &str) {
+    pub(super) fn tell_job(&mut self, text: &str) {
         let batch = self
             .running_steps()
             .find(|(_, s)| s.plan.id == StepId::Batch)
