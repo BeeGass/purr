@@ -66,14 +66,49 @@ impl Field<'_> {
         }
     }
 
-    pub(crate) fn preempt_mode(&self) -> Result<Disposition, ConfError> {
-        match self.text.to_ascii_lowercase().as_str() {
-            "off" => Ok(Disposition::Off),
-            "cancel" => Ok(Disposition::Cancel),
-            "requeue" => Ok(Disposition::Requeue),
-            _ => Err(self
+    pub(crate) fn preempt_mode(&self) -> Result<(Disposition, bool), ConfError> {
+        let mut mode = None;
+        let mut gang = false;
+        let items = list(self.text);
+        if items.is_empty() {
+            return Err(self
                 .place
-                .error("PreemptMode must be OFF, CANCEL or REQUEUE")),
+                .error("PreemptMode must be OFF, CANCEL, REQUEUE, SUSPEND or GANG"));
+        }
+        for item in items {
+            let next = match item.to_ascii_lowercase().as_str() {
+                "off" => Disposition::Off,
+                "cancel" => Disposition::Cancel,
+                "requeue" => Disposition::Requeue,
+                "suspend" => Disposition::Suspend,
+                "gang" => {
+                    gang = true;
+                    continue;
+                }
+                _ => {
+                    return Err(self
+                        .place
+                        .error("PreemptMode must be OFF, CANCEL, REQUEUE, SUSPEND or GANG"));
+                }
+            };
+            if mode.replace(next).is_some() {
+                return Err(self
+                    .place
+                    .error("PreemptMode may specify at most one disposition"));
+            }
+        }
+        Ok((mode.unwrap_or(Disposition::Off), gang))
+    }
+
+    /// `OverTimeLimit` in minutes, or `UNLIMITED`.
+    pub(crate) fn over_time(self) -> Result<Span, ConfError> {
+        if self.text.eq_ignore_ascii_case("unlimited") {
+            Ok(Span::UNLIMITED)
+        } else {
+            let minutes = grammar::minute_count(self.text)
+                .and_then(|m| u16::try_from(m).ok())
+                .ok_or_else(|| self.wrong())?;
+            Ok(Span::from_mins(minutes.into()))
         }
     }
 
@@ -261,15 +296,10 @@ impl Builder {
             "maxarraysize" => params.max_array = f.number()?,
             "minjobage" => params.min_job_age = f.seconds()?,
             "killwait" => params.kill_wait = f.seconds()?,
-            "overtimelimit" => {
-                params.over_time = if f.text.eq_ignore_ascii_case("unlimited") {
-                    Span::UNLIMITED
-                } else {
-                    let minutes = grammar::minute_count(f.text)
-                        .and_then(|m| u16::try_from(m).ok())
-                        .ok_or_else(|| f.wrong())?;
-                    Span::from_mins(minutes.into())
-                }
+            "overtimelimit" => params.over_time = f.over_time()?,
+            "defcpupergpu" => {
+                let n: u32 = f.number()?;
+                params.def_cpu_per_gpu = (n > 0).then_some(n);
             }
             "slurmdtimeout" => {
                 // With zero a silent node is waited for as long as it takes.
@@ -323,7 +353,29 @@ impl Builder {
                     _ => return Err(f.wrong()),
                 }
             }
-            "preemptmode" => params.preempt_mode = f.preempt_mode()?,
+            "preemptmode" => {
+                let (mode, gang) = f.preempt_mode()?;
+                params.preempt_mode = mode;
+                params.preempt_gang = gang;
+            }
+            "schedulertimeslice" => {
+                let span = f.seconds()?;
+                if span == Span(0) {
+                    return Err(f.wrong());
+                }
+                params.scheduler_time_slice = span;
+            }
+            "scronparameters" => {
+                for option in list(f.text) {
+                    if option.eq_ignore_ascii_case("enable") {
+                        params.scron_enabled = true;
+                    } else {
+                        return Err(f
+                            .place
+                            .error(format!("invalid value for ScronParameters: {option}")));
+                    }
+                }
+            }
             "preemptexempttime" => params.preempt_exempt = f.duration()?,
             "maxbatchrequeue" => params.max_requeue = f.number()?,
             "requeueexit" => params.requeue_exit = f.exit_codes()?,
@@ -347,6 +399,15 @@ impl Builder {
                 for option in list(f.text) {
                     if option.eq_ignore_ascii_case("kill_invalid_depend") {
                         self.cluster.params.kill_invalid_dep = true;
+                    } else {
+                        self.notice(f.place, &option, false, "has no effect in purr");
+                    }
+                }
+            }
+            "preemptparameters" => {
+                for option in list(f.text) {
+                    if option.eq_ignore_ascii_case("reclaim_licenses") {
+                        self.cluster.params.reclaim_licenses = true;
                     } else {
                         self.notice(f.place, &option, false, "has no effect in purr");
                     }
@@ -1144,6 +1205,16 @@ pub fn load(path: &Path) -> Result<Loaded, ConfError> {
     }
     params.node.kill_wait = params.kill_wait;
     params.node.over_time = params.over_time;
+    params.node.part_over_time = b
+        .cluster
+        .partitions
+        .iter()
+        .filter_map(|p| p.over_time.map(|ot| (p.name.clone(), ot)))
+        .collect();
+    let any_gang = params.preempt_gang || b.cluster.partitions.iter().any(|p| p.preempt_gang);
+    if any_gang && params.scheduler_time_slice == Span(0) {
+        params.scheduler_time_slice = Span::from_secs(30);
+    }
     if b.first_come {
         params.weights = purr_core::cluster::PriorityWeights::default();
         params.accounting.tres_weights.clear();

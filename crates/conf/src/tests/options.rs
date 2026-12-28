@@ -257,9 +257,83 @@ fn ordinary_preemption_and_spare_grace_are_independent() {
     assert_eq!(parts[1].preempt, Disposition::Off);
     assert_eq!(parts[0].preempt_grace, Span::from_secs(45));
     assert_eq!(parts[0].sharing.grace, Span::from_secs(15));
-    for bad in ["SUSPEND", "REQUEUE,GANG", "random"] {
-        assert!(from(&[("slurm.conf", &format!("PreemptMode={bad}"))]).is_err());
+    let suspend = minimal("PreemptMode=SUSPEND\nNodeName=n");
+    assert_eq!(suspend.cluster.params.preempt_mode, Disposition::Suspend);
+    assert!(!suspend.cluster.params.preempt_gang);
+    let gang = minimal(
+        "PreemptType=preempt/partition_prio\nPreemptMode=REQUEUE,GANG\n\
+         NodeName=n\nPartitionName=a Nodes=n\nPartitionName=b Nodes=n PreemptMode=GANG,SUSPEND",
+    );
+    assert_eq!(gang.cluster.params.preempt_mode, Disposition::Requeue);
+    assert!(gang.cluster.params.preempt_gang);
+    assert_eq!(
+        gang.cluster.params.scheduler_time_slice,
+        Span::from_secs(30)
+    );
+    assert!(gang.cluster.partitions[0].preempt_gang);
+    assert_eq!(gang.cluster.partitions[1].preempt, Disposition::Suspend);
+    assert!(gang.cluster.partitions[1].preempt_gang);
+    let described = describe(&gang.cluster, None);
+    assert!(described.contains(&("PreemptMode".into(), "REQUEUE,GANG".into())));
+    assert!(described.contains(&("SchedulerTimeSlice".into(), "30 sec".into())));
+    let sliced = minimal("PreemptMode=GANG\nSchedulerTimeSlice=45\nNodeName=n");
+    assert_eq!(
+        sliced.cluster.params.scheduler_time_slice,
+        Span::from_secs(45)
+    );
+    for bad in [
+        "PreemptMode=random",
+        "PreemptMode=CANCEL,REQUEUE",
+        "SchedulerTimeSlice=0",
+    ] {
+        assert!(from(&[("slurm.conf", bad)]).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn format_six_settings_parse_and_describe() {
+    let loaded = minimal(
+        "DefCpuPerGPU=4\nOverTimeLimit=5\nScronParameters=enable\n\
+         PreemptParameters=reclaim_licenses\nNodeName=n\n\
+         PartitionName=a Nodes=n DefCpuPerGPU=8 OverTimeLimit=10\n\
+         PartitionName=b Nodes=n OverTimeLimit=UNLIMITED\n\
+         PartitionName=c Nodes=n DefCpuPerGPU=0",
+    );
+    let p = &loaded.cluster.params;
+    assert_eq!(p.def_cpu_per_gpu, Some(4));
+    assert!(p.scron_enabled);
+    assert!(p.reclaim_licenses);
+    assert_eq!(loaded.cluster.partitions[0].def_cpu_per_gpu, Some(8));
+    assert_eq!(
+        loaded.cluster.partitions[0].over_time,
+        Some(Span::from_mins(10))
+    );
+    assert_eq!(
+        loaded.cluster.partitions[1].over_time,
+        Some(Span::UNLIMITED)
+    );
+    assert_eq!(loaded.cluster.partitions[2].def_cpu_per_gpu, None);
+    assert_eq!(
+        p.node.part_over_time.get("a").copied(),
+        Some(Span::from_mins(10))
+    );
+    assert_eq!(
+        p.node.part_over_time.get("b").copied(),
+        Some(Span::UNLIMITED)
+    );
+    assert!(!p.node.part_over_time.contains_key("c"));
+    let described = describe(&loaded.cluster, None);
+    assert!(described.contains(&("DefCpuPerGPU".into(), "4".into())));
+    assert!(described.contains(&("ScronParameters".into(), "enable".into())));
+    assert!(described.contains(&("PreemptParameters".into(), "reclaim_licenses".into())));
+    assert!(from(&[("slurm.conf", "ScronParameters=bogus\nNodeName=n")]).is_err());
+    let old_reclaim = minimal("SchedulerParameters=reclaim_licenses\nNodeName=n");
+    assert!(
+        old_reclaim
+            .notices
+            .iter()
+            .any(|n| { n.severe && n.text.contains("PreemptParameters=reclaim_licenses") })
+    );
 }
 
 #[test]

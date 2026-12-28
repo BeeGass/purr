@@ -41,7 +41,6 @@ const MISSED: &[(&str, &str)] = &[
     ("BackupAddr", "there is no backup controller"),
     ("BackupController", "there is no backup controller"),
     ("BurstBufferType", "there are no burst buffers"),
-    ("DefCpuPerGPU", "GPU jobs get only the CPUs they ask for"),
     ("NodeFeaturesPlugins", "node features cannot be changed"),
     ("ResvEpilog", "does not run"),
     ("ResvProlog", "does not run"),
@@ -64,11 +63,11 @@ const IRRELEVANT: &str = "
     JobAcctGatherParams JobCompHost JobCompLoc JobCompParams JobCompPass JobCompPassScript
     JobCompPort JobCompUser LaunchParameters LogTimeFormat MCSParameters
     MaxDBDMsgs MaxJobId MaxNodeCount MaxStepCount MaxTasksPerNode MessageTimeout MetricsType
-    PluginDir PrEpParameters PrEpPlugins PreemptParameters
+    PluginDir PrEpParameters PrEpPlugins
     PriorityParameters PrioritySiteFactorParameters PrioritySiteFactorPlugin
     PrologEpilogTimeout PrologTimeout PropagatePrioProcess PropagateResourceLimitsExcept
     ReconfigFlags ResumeFailProgram ResumeProgram ResumeRate
-    SchedulerTimeSlice ScronParameters SlurmSchedLogFile
+    SlurmSchedLogFile
     SlurmSchedLogLevel SlurmctldDebug SlurmctldParameters SlurmctldPidFile
     SlurmctldPrimaryOffProg SlurmctldPrimaryOnProg SlurmctldSyslogDebug SlurmctldTimeout
     SlurmdDebug SlurmdParameters SlurmdPidFile SlurmdSyslogDebug SlurmdUser SrunPortRange
@@ -126,11 +125,13 @@ pub(crate) fn scheduler_parameter(name: &str) -> Verdict {
     const OTHER: &str = "
         bf_hetjob_immediate bf_hetjob_prio bf_job_part_count_reserve
         extra_constraints no_env_cache nohold_on_prolog_fail pack_serial_at_end
-        preempt_strict_order preempt_youngest_first reclaim_licenses reduce_completing_frag
+        preempt_strict_order preempt_youngest_first reduce_completing_frag
         requeue_delay salloc_wait_nodes sbatch_wait_nodes step_retry_count
         step_retry_time";
     if name == "max_array_tasks" {
         (true, "arrays are limited by MaxArraySize only")
+    } else if name == "reclaim_licenses" {
+        (true, "use PreemptParameters=reclaim_licenses instead")
     } else if named(TIMING, name) {
         POLLING
     } else if named(OTHER, name) {
@@ -163,7 +164,7 @@ pub(crate) fn partition(key: &str, value: &str) -> Option<Verdict> {
         ("MaxCPUsPerSocket", "unlimited", "jobs may use all CPUs of a socket"),
 
     ];
-    const LOST: &str = "DefCpuPerGPU OverTimeLimit SelectTypeParameters";
+    const LOST: &str = "SelectTypeParameters";
     const MINOR: &str = "Alternate CpuBind JobDefaults PowerDownOnIdle
         ResumeTimeout SuspendTime SuspendTimeout Topology";
     if let Some((_, allowed, why)) = KEPT.iter().find(|k| k.0.eq_ignore_ascii_case(key)) {

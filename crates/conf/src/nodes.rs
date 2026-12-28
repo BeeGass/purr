@@ -482,6 +482,7 @@ fn partition(
 ) -> Result<PartitionConfig, ConfError> {
     let mut p = PartitionConfig::simple(name, Vec::new());
     p.preempt = b.cluster.params.preempt_mode;
+    p.preempt_gang = b.cluster.params.preempt_gang;
     p.default = false;
     for (key, f) in s.fields() {
         let unlimited =
@@ -505,6 +506,11 @@ fn partition(
             "defmempercpu" => Builder::mem(&mut p.def_mem, f, MemReq::PerCpu)?,
             "defmempernode" => Builder::mem(&mut p.def_mem, f, MemReq::PerNode)?,
             "defmempergpu" => Builder::mem(&mut p.def_mem, f, MemReq::PerGpu)?,
+            "defcpupergpu" => {
+                let n: u32 = f.number()?;
+                p.def_cpu_per_gpu = (n > 0).then_some(n);
+            }
+            "overtimelimit" => p.over_time = Some(f.over_time()?),
             "maxmempercpu" => Builder::mem(&mut p.max_mem, f, MemReq::PerCpu)?,
             "maxmempernode" => Builder::mem(&mut p.max_mem, f, MemReq::PerNode)?,
             "minnodes" => p.min_nodes = f.number()?,
@@ -513,7 +519,11 @@ fn partition(
             // The setting the next two replaced.
             "priority" => (p.priority_tier, p.priority_factor) = (f.number()?, f.number()?),
             "prioritytier" => p.priority_tier = f.number()?,
-            "preemptmode" => p.preempt = f.preempt_mode()?,
+            "preemptmode" => {
+                let (mode, gang) = f.preempt_mode()?;
+                p.preempt = mode;
+                p.preempt_gang = gang;
+            }
             "gracetime" => p.preempt_grace = f.seconds()?,
             "priorityjobfactor" => p.priority_factor = f.number()?,
             "oversubscribe" | "shared" => {

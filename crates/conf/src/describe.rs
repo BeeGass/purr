@@ -255,9 +255,23 @@ pub fn describe(cluster: &ClusterConfig, daemon: Option<&DaemonConfig>) -> Vec<(
         format!("{} min", p.over_time.secs() / 60)
     };
     set("OverTimeLimit", over);
-    set("PreemptMode", p.preempt_mode.name().into());
+    let preempt_mode = if p.preempt_gang {
+        format!("{},GANG", p.preempt_mode.name())
+    } else {
+        p.preempt_mode.name().into()
+    };
+    set("PreemptMode", preempt_mode);
+    if p.reclaim_licenses {
+        set("PreemptParameters", "reclaim_licenses".into());
+    }
     set("PreemptType", p.preempt_type.name().into());
     set("PreemptExemptTime", days(p.preempt_exempt));
+    if p.preempt_gang || p.scheduler_time_slice != Span(0) {
+        set("SchedulerTimeSlice", seconds(p.scheduler_time_slice));
+    }
+    if p.scron_enabled {
+        set("ScronParameters", "enable".into());
+    }
     set("PriorityFavorSmall", yes(w.favor_small));
     set("PriorityMaxAge", days(w.max_age));
     for (name, value) in accounting_settings(cluster) {
@@ -312,6 +326,9 @@ pub fn describe(cluster: &ClusterConfig, daemon: Option<&DaemonConfig>) -> Vec<(
         set("UndoWindow", seconds(window));
     }
     set("UnkillableStepTimeout", seconds(n.unkillable_after));
+    if let Some(cpus) = p.def_cpu_per_gpu {
+        set("DefCpuPerGPU", cpus.to_string());
+    }
     for (name, value) in [memory("Def", p.def_mem), memory("Max", p.max_mem)] {
         set(&name, value);
     }
