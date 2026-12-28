@@ -106,7 +106,7 @@ wait
 # The faults the specification found, put back.
 broken cancel_lost machine/requests.rs 's/ || [A-Za-z:.]*requeues(job) {$/ {/' &
 broken orders_not_resent machine/nodes.rs 's/(true, None) => self.tell_again(node, \&job),/(true, None) => {}/' &
-broken late_loss_counts state.rs 's/ == NodeEnd::Ended \&\& !too_late {$/ == NodeEnd::Ended {/' &
+broken late_loss_counts state.rs 's/ == NodeEnd::Ended \&\& !too_late;$/ == NodeEnd::Ended;/' &
 broken sent_away_ends_done machine/runs.rs '/NodeEnd::Yielded => EndCause::Yield,$/d' &
 wait
 # The rules for jobs whose client has gone, undone part by part.

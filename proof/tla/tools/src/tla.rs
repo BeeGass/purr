@@ -54,6 +54,7 @@ fn end_name(end: NodeEnd) -> Res<&'static str> {
         NodeEnd::BadNode => "badnode",
         NodeEnd::ClientGone => "clientgone",
         NodeEnd::Yielded => "yielded",
+        NodeEnd::CleanupFailed => "cleanup-failed",
         other => return Err(format!("unexpected node end {other:?}")),
     })
 }

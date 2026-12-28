@@ -170,7 +170,9 @@ Apply(st, e) ==
                                /\ ~Mut("client-end-drops-exit")
                 \* for a batch job the first node speaks, where the script runs
                 counts == e.j \in Interactive \/ e.n = Min(J.alloc)
-                nend == IF J.nend = "ended" /\ (Mut("late-loss-counts") \/ ~late)
+                leaderLost == /\ Batch(e.j) /\ e.n = Min(J.alloc)
+                              /\ J.nend = "badnode" /\ x = "lost"
+                nend == IF leaderLost \/ (J.nend = "ended" /\ (Mut("late-loss-counts") \/ ~late))
                         THEN (IF x = "failed" THEN "ended" ELSE x) ELSE J.nend
                 \* a script that ended by itself leaves nothing to take up again,
                 \* whatever another node has answered or still will

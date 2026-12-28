@@ -26,7 +26,7 @@ trap 'rm -rf "$work"' EXIT
 # The verdict a TLC log stands for.
 verdict() {
     local log=$1 cfg=$2 name
-    if name=$(grep -m1 -oE 'Error: (Invariant|Temporal property) [A-Za-z]+ (is|was) violated' "$log"); then
+    if name=$(grep -m1 -oE 'Error: (Invariant|Temporal property|Action property) [A-Za-z]+ (is|was) violated' "$log"); then
         echo "violates $(awk '{print $(NF-2)}' <<<"$name")"
     elif grep -q 'Error: Temporal properties were violated' "$log"; then
         echo "violates $(sed -n '/^PROPERTIES/{n;s/^ *//p;}' "$cfg")"
@@ -77,7 +77,7 @@ control() {
     else
         sed 's/^  Mutations = .*/  Mutations = {}/' "$cfg"
     fi >"$work/$name.control.cfg"
-    run_tlc "$name" Purr "$work/$name.control.cfg" "$work/$name.control" "$work/$name.control.log"
+    run_tlc "$name" "${name%%_*}" "$work/$name.control.cfg" "$work/$name.control" "$work/$name.control.log"
     verdict "$work/$name.control.log" "$cfg"
 }
 
@@ -85,7 +85,7 @@ one() {
     local name=$1 cfg=$here/$1.cfg log=$here/logs/$1.log expect start actual without=
     expect=$(sed -n '1s/^\\\* expect: //p' "$cfg")
     start=$SECONDS
-    run_tlc "$name" Purr "$cfg" "$work/$name" "$log"
+    run_tlc "$name" "${name%%_*}" "$cfg" "$work/$name" "$log"
     actual=$(verdict "$log" "$cfg")
     [[ $name != *_mutant_* ]] || without=$(control "$name" "$cfg")
     report "$name" "$expect" "$actual" "$log" $((SECONDS - start)) "$without"
@@ -96,7 +96,9 @@ configs=("$@")
 all=
 if [[ $# -eq 0 || $* == quick ]]; then
     all=yes configs=()
-    for f in "$here"/Purr*.cfg; do
+    for f in "$here"/*.cfg; do
+        # A model must not disappear from the suite when a new module is added.
+        [[ -f $f ]] || exit 1
         [[ $* == quick && $(sed -n 2p "$f") == '\* slow' ]] || configs+=("$(basename "$f" .cfg)")
     done
 fi

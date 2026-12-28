@@ -120,6 +120,9 @@ impl World {
                     NodeAdmin::Up => "up",
                     NodeAdmin::Drain => "drain",
                     NodeAdmin::Down => "down",
+                    NodeAdmin::Soak | NodeAdmin::Quarantine => {
+                        return Err("qualification states belong to the Soak model".into());
+                    }
                 };
                 let silent = status.reason.as_ref().is_some_and(|r| r.silent);
                 format!(
