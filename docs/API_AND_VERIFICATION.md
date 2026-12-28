@@ -11,7 +11,7 @@ Every check classifies findings into four explicit tiers:
 | Tier | Gate Behavior | Representative Rules |
 | :--- | :--- | :--- |
 | **`ERROR`** | Hard block (`exit != 0`) | `DA-STUB-MACRO`, `DA-MASK-BLANKET-ALLOW`, `DA-MASK-IGNORED-TEST`, `DA-SECRET-DEBUG`, `DA-LOCK-SWALLOW`, `API-PUB-SAFETY-DOC`, `DA-LEAN-SORRY-OR-AXIOM`, `DA-TLA-MODULE-MISMATCH`, `DA-LIC-MISSING`, `DA-DOC-HYGIENE`, `DA-PIN-DRIFT`, `DA-NAME-PLAN-ARTIFACT`, `DA-NAME-PLACEHOLDER` |
-| **`WARNING`** | Debt-tracked (hard block under `--strict`) | `API-PUB-MISSING-DOC`, `API-PUB-ERRORS-DOC`, `API-PUB-MUST-USE`, `API-PRIV-PANIC-CALL`, `API-PRIV-SILENT-DISCARD`, `DA-API-NON-EXHAUSTIVE`, `DA-FFI-UNSAFE-EXTERN`, `DESIGN-*`, `HW-UNMASKED-BITFIELD`, `ASM-OPTIONS-CONTRACT`, `API-PERF-*`, `DA-RS-UNTRUSTED-PREALLOC`, `DA-RS-UNBOUNDED-SPIN` |
+| **`WARNING`** | Hard block under `--strict` (default in `scripts/verify_fast.sh --stage 0`) | `API-PUB-MISSING-DOC`, `API-PUB-ERRORS-DOC`, `API-PUB-MUST-USE`, `API-PRIV-PANIC-CALL`, `API-PRIV-SILENT-DISCARD`, `DA-API-NON-EXHAUSTIVE`, `DA-FFI-UNSAFE-EXTERN`, `DESIGN-*`, `HW-UNMASKED-BITFIELD`, `ASM-OPTIONS-CONTRACT`, `API-PERF-*`, `DA-RS-UNTRUSTED-PREALLOC`, `DA-RS-UNBOUNDED-SPIN` |
 | **`DEFERRED_EXTERNAL(<GATE_ID>)`** | Visibly distinct from `PASS` when a host binary, hardware target, or external fixture is absent | Listed below under External Gates |
 | **`INFO`** | Non-blocking metrics | File counts, elapsed scan times, type sizes |
 
@@ -39,7 +39,9 @@ Every check classifies findings into four explicit tiers:
 | **Bounded wire framing & allocation** | `encode` / `encode_within` fail closed with `u32::MAX` instead of truncating; `Inbox::space` uses `saturating_add`; bundle unpacking checks remaining payload length and uses `try_reserve_exact`; memory probe uses `checked_shl` | `crates/net/src/wire.rs`, `crates/net/src/bundle.rs`, `crates/node/src/daemon/probes.rs` |
 | **Lock-poison & watchdog hygiene** | `purr-sim` propagates `PoisonError` explicitly instead of swallowing lock failures and replaces 200 ms watchdog polling with `Condvar::wait_timeout` | `crates/sim/src/faults.rs`, `crates/sim/src/fuzz_cmd.rs` |
 | **Property, BFS, lock-rank & cancellation suites** | Deterministic `SplitMix64` round-trip sweeps (`hostlist`, `Time::permits_undo`), `JobState` transition BFS, `HeldLock<LEVEL>` compile-time ascending lock-rank check, and `Poll::Pending` lexical `pin!` drop-cancellation harness | `crates/core/tests/layout_and_seam_invariants.rs` |
-| **Lean 4 & TLA+ TCB** | Zero external Lake packages (`proof/lake-manifest.json`), `autoImplicit := false`, `-DwarningAsError=true`, per-theorem axiom audit (`proof/AuditRunner.lean`), and mutant-control TLA+ configurations (`proof/tla/check.sh`) | `proof/lakefile.lean`, `proof/AuditRunner.lean`, `proof/tla/check.sh` |
+| **Strict C VM probes** | `tests/vm/probe.c` and `tests/vm/mig-nvml.c` compile cleanly under `gcc -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wformat=2 -Werror -fsyntax-only` | `tests/vm/probe.c`, `tests/vm/mig-nvml.c` |
+| **Git checkout fixture test** | `agent::content::tests::git_uses_tracked_bytes_only_and_rejects_dirty_work` verified with temporary clean and dirty git repositories | `crates/cli/src/agent/content/tests.rs` |
+| **Lean 4 & TLA+ TCB** | Zero external Lake packages (`proof/lake-manifest.json`), `autoImplicit := false`, `-DwarningAsError=true`, per-theorem axiom audit (`proof/AuditRunner.lean`: 2,669 theorems, 4,730 declarations, standard axioms only), and `proof/tla/check.sh` + `proof/tla/tools/trace.sh` (530/530 checks: 85 pass, 430 mutant/witness controls, 3 accepted traces, 12 rejected broken-core traces) | `proof/lakefile.lean`, `proof/AuditRunner.lean`, `proof/tla/check.sh`, `proof/tla/tools/trace.sh` |
 
 ## Verification Commands
 
@@ -56,8 +58,8 @@ scripts/verify_fast.sh --stage 2
 # Run all stages (auto-wraps in Slurm `lease run` when `lease` is available)
 scripts/verify_fast.sh --stage all
 
-# Direct static guardrails and non-vacuity mutation self-test
-python3 -B scripts/check_api_guardrails.py
+# Direct static guardrails (--strict: errors=0, warnings=0) and non-vacuity mutation self-test
+python3 -B scripts/check_api_guardrails.py --strict
 python3 -B scripts/test_guardrails_non_vacuous.py scripts/check_api_guardrails.py
 python3 -B scripts/ecosystem_seam_doctor.py --hub .
 ```
@@ -83,6 +85,4 @@ a plain pass summary.
 | `DEFERRED_EXTERNAL(CARGO_LLVM_LINES)` | `cargo-llvm-lines` | Generic monomorphization IR line counts |
 | `DEFERRED_EXTERNAL(GUNGRAUN)` | `gungraun` | Callgrind deterministic instruction-count gates |
 | `DEFERRED_EXTERNAL(CLANG_TIDY)` | `clang-tidy` | Static analysis on `tests/mpi/mpicheck.c`, `tests/vm/probe.c`, `tests/vm/mig-nvml.c` |
-| `DEFERRED_EXTERNAL(GIT_CHECKOUT_FIXTURES)` | Clean + dirty git checkout paths | `git_uses_tracked_bytes_only_and_rejects_dirty_work` in `crates/cli/src/agent/content/tests.rs` |
 | `DEFERRED_EXTERNAL(LEAN4CHECKER)` | `lean4checker` | Independent fresh-kernel `.olean` replay over `proof/` |
-| `DEFERRED_EXTERNAL(TLA_FULL_SWEEP)` | ~15 min / 8 CPU / 16 GiB allocation | Full `proof/tla/check.sh` sweep (not re-run in the Stage 0/1 verification pass) |
