@@ -22,7 +22,7 @@ int nvmlDeviceGetMemoryInfo(void *d, struct memory *out) {
     return 0;
 }
 int nvmlDeviceGetComputeRunningProcesses_v3(void *d, unsigned *n, void *p) {
-    (void)d; (void)p; *n = present("/root/fixture/busy"); return 0;
+    (void)d; (void)p; *n = (unsigned)present("/root/fixture/busy"); return 0;
 }
 int nvmlDeviceGetGraphicsRunningProcesses_v3(void *d, unsigned *n, void *p) {
     (void)d; (void)p; *n = 0; return 0;
