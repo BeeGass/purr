@@ -525,6 +525,7 @@ fn a_scope_token_gets_no_catalog_even_if_its_owner_is_an_operator() {
     assert_eq!(data.status, 200, "{data:?}");
     assert_eq!(text(&data.json(), "accounts.0.name"), "private");
     assert_eq!(server.with_token("invalid", "GET", path, "").status, 401);
+    let user_route = format!("user/{}", me());
     for route in [
         "accounts",
         "account/private",
@@ -534,6 +535,11 @@ fn a_scope_token_gets_no_catalog_even_if_its_owner_is_an_operator() {
         "qos",
         "qos/normal",
         "tres",
+        "clusters",
+        "cluster/e2e",
+        "users",
+        user_route.as_str(),
+        "config",
     ] {
         let path = format!("/slurmdb/v0.0.44/{route}");
         let response = server.with_token(&child, "GET", &path, "");
@@ -769,6 +775,268 @@ fn the_cluster_is_described_and_reserved_over_http() {
     assert!(format!("{node:?}").contains("DRAIN"));
     served.ok("POST", &path, r#"{"state": ["RESUME"]}"#);
     served.ok("GET", "/slurm/v0.0.44/reconfigure", "");
+    served.ok("POST", "/slurm/v0.0.44/reconfigure", "");
+}
+
+#[test]
+fn topology_reconfigure_and_partition_state_work_over_http() {
+    let host = common::hostname();
+    let site = Site::one_node("TopologyPlugin=topology/tree");
+    std::fs::write(
+        site.path("topology.conf"),
+        format!("SwitchName=s0 Nodes={host}\n"),
+    )
+    .unwrap();
+    let server = serve_site(site, &[]);
+
+    // Topology reports configured tree switches.
+    let topo = server.ok("GET", "/slurm/v0.0.44/topology", "");
+    assert_eq!(text(&topo, "topology.0.SwitchName"), "s0");
+    assert_eq!(number(&topo, "topology.0.Level"), 0);
+    assert_eq!(text(&topo, "topology.0.Nodes.0"), host);
+
+    // Reconfigure accepts both GET and POST; PUT reports both.
+    server.ok("POST", "/slurm/v0.0.44/reconfigure", "");
+    server.ok("POST", "/slurm/v0.0.44/reconfigure", "{}");
+    let put_reconf = server.call("PUT", "/slurm/v0.0.44/reconfigure", "");
+    assert_eq!(put_reconf.status, 405, "{put_reconf:?}");
+    assert!(
+        put_reconf.head.contains("Allow: GET, POST"),
+        "{put_reconf:?}"
+    );
+
+    // Partition state transitions, validation, wildcard refusal, and scoped-token denial.
+    let part = "/slurm/v0.0.44/partition/main";
+    for state in ["DRAIN", "DOWN", "INACTIVE", "UP"] {
+        let body = format!(r#"{{"state":["{state}"]}}"#);
+        server.ok("POST", part, &body);
+        let got = server.ok("GET", part, "");
+        assert_eq!(text(&got, "partitions.0.partition.state.0"), state);
+    }
+    for (path, body) in [
+        ("/slurm/v0.0.44/partition/ma*", r#"{"state":["DRAIN"]}"#),
+        (part, "{}"),
+        (part, r#"{"state":["BOGUS"]}"#),
+        (part, r#"{"state":["UP","DOWN"]}"#),
+        (part, r#"{"max_time":10}"#),
+    ] {
+        let bad = server.call("POST", path, body);
+        assert_eq!(bad.status, 400, "{path} {body}: {bad:?}");
+    }
+    let put_part = server.call("PUT", part, "");
+    assert_eq!(put_part.status, 405, "{put_part:?}");
+    assert!(put_part.head.contains("Allow: GET, POST"), "{put_part:?}");
+
+    server.site.text("purr", &["agent", "start", "ops"]);
+    let narrow = server.token(&["scope=ops"]);
+    assert_eq!(
+        server
+            .with_token(&narrow, "POST", "/slurm/v0.0.44/reconfigure", "")
+            .status,
+        403
+    );
+    assert_eq!(
+        server
+            .with_token(&narrow, "POST", part, r#"{"state":["DRAIN"]}"#)
+            .status,
+        403
+    );
+}
+
+#[test]
+fn extended_job_updates_catalog_and_openapi_work_over_http() {
+    let host = common::hostname();
+    let server = serve_site(Site::one_node("Licenses=solver:3"), &[]);
+    let user = me();
+
+    // Extended job updates backed by JobChange.
+    let held = server.submit(
+        "upd",
+        "#!/bin/sh\nsleep 60\n",
+        r#", "hold":true, "time_limit":20"#,
+    );
+    let job_path = format!("/slurm/v0.0.44/job/{held}");
+    server.ok("POST", &job_path, r#"{"time_limit":"+15"}"#);
+    assert_eq!(
+        number(&server.ok("GET", &job_path, ""), "jobs.0.time_limit.number"),
+        35
+    );
+    server.ok("POST", &job_path, r#"{"time_limit":"-5"}"#);
+    assert_eq!(
+        number(&server.ok("GET", &job_path, ""), "jobs.0.time_limit.number"),
+        30
+    );
+    let now_secs = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap();
+    let deadline = now_secs + 7200;
+    server.ok(
+        "POST",
+        &job_path,
+        &format!(r#"{{"deadline":{deadline},"licenses":"solver:2","switches":"1@10:00"}}"#),
+    );
+    let view = server.ok("GET", &job_path, "");
+    assert_eq!(number(&view, "jobs.0.deadline.number"), deadline);
+    assert_eq!(text(&view, "jobs.0.licenses"), "solver:2");
+    server.ok(
+        "POST",
+        &job_path,
+        r#"{"deadline":0,"licenses":"","switches":0}"#,
+    );
+    let cleared = server.ok("GET", &job_path, "");
+    assert_eq!(number(&cleared, "jobs.0.deadline.number"), 0);
+    assert_eq!(text(&cleared, "jobs.0.licenses"), "");
+    for bad in [
+        r#"{"core_specification":-1}"#,
+        r#"{"thread_specification":-1}"#,
+        r#"{"switches":"bad"}"#,
+    ] {
+        assert_eq!(server.call("POST", &job_path, bad).status, 400, "{bad}");
+    }
+    server.ok("DELETE", &job_path, "");
+
+    let array = server.submit(
+        "arr",
+        "#!/bin/sh\nsleep 60\n",
+        r#", "hold":true, "array":"1-3""#,
+    );
+    let arr_path = format!("/slurm/v0.0.44/job/{array}");
+    server.ok("POST", &arr_path, r#"{"array_task_throttle":2}"#);
+    assert_eq!(
+        number(
+            &server.ok("GET", &arr_path, ""),
+            "jobs.0.array_max_tasks.number"
+        ),
+        2
+    );
+    server.ok("POST", &arr_path, r#"{"array_task_throttle":0}"#);
+    assert_eq!(
+        number(
+            &server.ok("GET", &arr_path, ""),
+            "jobs.0.array_max_tasks.number"
+        ),
+        0
+    );
+    server.ok("DELETE", &arr_path, "");
+
+    // Read-only slurmdb clusters, users, and config endpoints.
+    server
+        .site
+        .text("sacctmgr", &["-i", "add", "account", "lab"]);
+    server
+        .site
+        .text("sacctmgr", &["-i", "add", "user", &user, "account=lab"]);
+    let clusters = server.ok("GET", "/slurmdb/v0.0.44/clusters?with_assocs=true", "");
+    assert_eq!(text(&clusters, "clusters.0.name"), "e2e");
+    assert_eq!(text(&clusters, "clusters.0.nodes"), host);
+    assert_eq!(number(&clusters, "clusters.0.node_count"), 1);
+    assert_eq!(text(&clusters, "clusters.0.tres.list.0.type"), "cpu");
+    assert!(
+        at(&clusters, "clusters.0.associations")
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+    let one_cluster = server.ok("GET", "/slurmdb/v0.0.44/cluster/e2e", "");
+    assert_eq!(text(&one_cluster, "clusters.0.name"), "e2e");
+    assert_eq!(server.get("/slurmdb/v0.0.44/cluster/missing").status, 404);
+
+    let users = server.ok(
+        "GET",
+        &format!("/slurmdb/v0.0.44/users?name={user}&with_assocs=true&with_coords=true"),
+        "",
+    );
+    assert_eq!(text(&users, "users.0.name"), user);
+    assert!(
+        at(&users, "users.0.associations")
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+    let one_user = server.ok("GET", &format!("/slurmdb/v0.0.44/user/{user}"), "");
+    assert_eq!(text(&one_user, "users.0.name"), user);
+    assert_eq!(server.get("/slurmdb/v0.0.44/user/missing").status, 404);
+
+    let config = server.ok("GET", "/slurmdb/v0.0.44/config", "");
+    for key in [
+        "clusters",
+        "tres",
+        "accounts",
+        "users",
+        "qos",
+        "associations",
+    ] {
+        assert!(at(&config, key).as_array().is_some(), "{key}");
+    }
+    assert_eq!(server.get("/slurmdb/v0.0.44/config?typo=1").status, 400);
+    for version in 41..=46 {
+        let path = format!("/slurmdb/v0.0.{version}/config");
+        assert_eq!(text(&server.ok("GET", &path, ""), "clusters.0.name"), "e2e");
+    }
+    for path in [
+        "clusters",
+        "cluster/e2e",
+        "users",
+        &format!("user/{user}"),
+        "config",
+    ] {
+        for method in ["POST", "DELETE", "PATCH"] {
+            let answer = server.call(method, &format!("/slurmdb/v0.0.44/{path}"), "");
+            assert_eq!(answer.status, 405, "{method} {path}: {answer:?}");
+        }
+    }
+
+    // OpenAPI advertises the added paths and reservation schema fields.
+    let spec = server.ok("GET", "/openapi/v3", "");
+    let paths = at(&spec, "paths");
+    assert!(
+        paths
+            .get("/slurm/v0.0.44/topology")
+            .and_then(|v| v.get("get"))
+            .is_some()
+    );
+    assert!(
+        paths
+            .get("/slurm/v0.0.44/reconfigure")
+            .and_then(|v| v.get("post"))
+            .is_some()
+    );
+    assert!(
+        paths
+            .get("/slurm/v0.0.44/partition/{partition_name}")
+            .and_then(|v| v.get("post"))
+            .is_some()
+    );
+    for path in [
+        "/slurmdb/v0.0.44/clusters",
+        "/slurmdb/v0.0.44/cluster/{cluster_name}",
+        "/slurmdb/v0.0.44/users",
+        "/slurmdb/v0.0.44/user/{user_name}",
+        "/slurmdb/v0.0.44/config",
+    ] {
+        assert!(
+            paths.get(path).and_then(|v| v.get("get")).is_some(),
+            "{path}"
+        );
+    }
+    let res_props = at(&spec, "components.schemas")
+        .get("v0.0.44_reservation_desc_msg")
+        .and_then(|v| v.get("properties"))
+        .unwrap();
+    for field in [
+        "accounts",
+        "burst_buffer",
+        "comment",
+        "core_count",
+        "features",
+        "licenses",
+        "max_start_delay",
+        "tres",
+    ] {
+        assert!(res_props.get(field).is_some(), "{field}");
+    }
 }
 
 #[test]

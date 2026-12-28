@@ -68,6 +68,14 @@ fn a_backend_process_is_reused_only_after_it_resets() {
     assert_eq!(results.len(), 3, "{output}");
     assert_eq!(field(results[0], "job"), field(results[1], "job"));
     assert_ne!(field(results[0], "job"), field(results[2], "job"));
+    assert_eq!(field(results[0], "slot_kind"), "cold", "{output}");
+    assert_eq!(field(results[1], "slot_kind"), "warm", "{output}");
+    assert_eq!(field(results[2], "slot_kind"), "replacement", "{output}");
+    for line in &results {
+        for key in ["launch_us", "call_us", "reset_us", "shutdown_us"] {
+            assert!(field(line, key).parse::<u64>().is_ok(), "{key}: {line}");
+        }
+    }
     assert_eq!(field(results[1], "data"), "second value");
     assert_eq!(field(results[2], "data"), "third");
 }
@@ -93,7 +101,9 @@ fn a_failed_or_corrupt_worker_never_serves_the_next_call() {
         let events: Vec<_> = reply.out.lines().collect();
         assert_eq!(events.len(), 3, "{fault}: {reply:?}");
         assert_eq!(field(events[1], "event"), "failed", "{fault}");
+        assert_eq!(field(events[1], "slot_kind"), "cold", "{fault}");
         assert!(!events[1].contains("\"data\""));
+        assert_eq!(field(events[2], "slot_kind"), "replacement", "{fault}");
         assert_eq!(field(events[2], "data"), "next");
         assert_ne!(field(events[1], "job"), field(events[2], "job"));
     }
@@ -129,6 +139,67 @@ fn two_slots_run_simultaneously_and_stay_in_their_scope() {
     assert_eq!(jobs.len(), 2, "{output}");
     let scope = c.run("purr", &["agent", "show", "team"]).ok();
     assert_eq!(field(&scope, "succeeded"), "2", "{scope}");
+}
+
+#[test]
+fn a_failed_idle_replacement_emits_a_replacement_failed_event() {
+    if !can_run() {
+        return;
+    }
+    let c = Cluster::single();
+    let script = format!(
+        "#!/usr/bin/env bash\nset -eu\nflag=\"{}\"\n\
+         if [ -e \"$flag\" ]; then exit 7; fi\n\
+         touch \"$flag\"\n\
+         printf 'READY 1\\n'\n\
+         read -r what id n\n\
+         [ \"$what\" = CALL ]\n\
+         payload=\n\
+         if [ \"$n\" -gt 0 ]; then IFS= read -rN \"$n\" payload; fi\n\
+         printf 'RESULT %s 0 %s\\n%s' \"$id\" \"${{#payload}}\" \"$payload\"\n",
+        c.path("launched").display()
+    );
+    fs::write(c.path("once"), script).unwrap();
+    let args = [
+        "pool",
+        "--backend",
+        "--reuse=1",
+        "--startup=5",
+        "--timeout=5",
+        "--",
+        "bash",
+        "once",
+    ];
+    let mut child = c
+        .command("purr", &args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(field(&line, "event"), "ready", "{line}");
+    writeln!(input, "first").unwrap();
+    input.flush().unwrap();
+    line.clear();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(field(&line, "event"), "result", "{line}");
+    assert_eq!(field(&line, "slot_kind"), "cold", "{line}");
+    line.clear();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(field(&line, "event"), "replacement_failed", "{line}");
+    assert_eq!(field(&line, "slot_kind"), "replacement", "{line}");
+    assert_eq!(field(&line, "replacement_failures"), "1", "{line}");
+    assert!(line.contains("\"error\":"), "{line}");
+    drop(input);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{status:?}");
+    let mut err_text = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut err_text).unwrap();
+    assert!(err_text.contains("replacement failed"), "{err_text}");
 }
 
 #[test]

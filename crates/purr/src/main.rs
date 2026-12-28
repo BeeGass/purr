@@ -18,7 +18,7 @@ use purr_cli::plain;
 
 type Command = fn(Vec<String>) -> i32;
 
-const COMMANDS: [(&str, Command); 17] = [
+const COMMANDS: [(&str, Command); 19] = [
     ("sacct", purr_cli::sacct::run),
     ("sacctmgr", purr_cli::sacctmgr::run),
     ("salloc", purr_cli::salloc::run),
@@ -27,6 +27,7 @@ const COMMANDS: [(&str, Command); 17] = [
     ("sbcast", purr_cli::sbcast::run),
     ("scancel", purr_cli::scancel::run),
     ("scontrol", purr_cli::scontrol::run),
+    ("scrontab", purr_cli::scrontab::run),
     ("sdebug", purr_cli::srun::sdebug),
     ("sdiag", purr_cli::sdiag::run),
     ("sinfo", purr_cli::sinfo::run),
@@ -36,6 +37,7 @@ const COMMANDS: [(&str, Command); 17] = [
     ("sshare", purr_cli::sshare::run),
     ("srun", purr_cli::srun::run),
     ("sstat", purr_cli::sstat::run),
+    ("strigger", purr_cli::strigger::run),
 ];
 
 const USAGE: &str = "\
@@ -98,8 +100,8 @@ For whoever looks after the machine
   links DIR   create links named after the Slurm commands in DIR
   version     print the version
 The commands of Slurm
-  sacct sacctmgr salloc sattach sbatch sbcast scancel scontrol sdiag sinfo sprio
-  squeue sreport sshare srun sstat
+  sacct sacctmgr salloc sattach sbatch sbcast scancel scontrol scrontab sdiag
+  sinfo sprio squeue sreport sshare srun sstat strigger
 
 Each of them explains its options with --help.
 ";

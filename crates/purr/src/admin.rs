@@ -22,6 +22,7 @@ const LINKS: &[&str] = &[
     "sbcast",
     "scancel",
     "scontrol",
+    "scrontab",
     "sdebug",
     "sdiag",
     "sinfo",
@@ -36,6 +37,7 @@ const LINKS: &[&str] = &[
     "sshare",
     "srun",
     "sstat",
+    "strigger",
 ];
 
 /// Creates links to this binary in `dir`, one for each command. Files that are not links are
