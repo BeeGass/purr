@@ -13,6 +13,7 @@ purr-cli.workspace = true
 purr-conf.workspace = true
 purr-core.workspace = true
 purr-net.workspace = true
+purr-plugin.workspace = true
 purr-sim.workspace = true
 purr-sys.workspace = true
 rustix.workspace = true

@@ -22,6 +22,8 @@ pub(crate) const PURR: &str = env!("CARGO_BIN_EXE_purr");
 pub(crate) struct Site {
     pub(crate) dir: tempfile::TempDir,
     daemons: Vec<Child>,
+    /// Keep separately prepared sites from being assigned the same port.
+    reservations: Vec<TcpListener>,
 }
 
 pub(crate) fn hostname() -> String {
@@ -73,7 +75,12 @@ impl Site {
         Self {
             dir,
             daemons: Vec::new(),
+            reservations: Vec::new(),
         }
+    }
+
+    pub(crate) fn reserve(&mut self, listener: TcpListener) {
+        self.reservations.push(listener);
     }
 
     /// A one-node cluster of this host.
@@ -103,6 +110,16 @@ impl Site {
     /// Starts `purr ROLE` with run and state directories under `host`, and waits for its
     /// socket. Returns its position.
     pub(crate) fn start(&mut self, role: &str, host: &str, extra: &[&str]) -> usize {
+        self.start_with(Path::new(PURR), role, host, extra)
+    }
+
+    pub(crate) fn start_with(
+        &mut self,
+        binary: &Path,
+        role: &str,
+        host: &str,
+        extra: &[&str],
+    ) -> usize {
         let dir = self.path(host);
         std::fs::create_dir_all(&dir).unwrap();
         let log = std::fs::File::options()
@@ -110,8 +127,9 @@ impl Site {
             .append(true)
             .open(dir.join(format!("{role}.log")))
             .unwrap();
+        self.reservations.clear();
         let child = self
-            .environment(Command::new(PURR), host)
+            .environment(Command::new(binary), host)
             .arg(role)
             .arg("--config")
             .arg(self.conf())

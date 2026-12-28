@@ -21,6 +21,47 @@ fn set(names: &[&str]) -> BTreeSet<String> {
 }
 
 #[test]
+fn an_authorized_tree_relays_launch_data_and_recovers_a_missing_forwarder() {
+    if !can_run() {
+        return;
+    }
+    let c = Cluster::new(Plan {
+        nodes: vec![2; 3],
+        own: "LaunchTree=1\n".into(),
+        ..Plan::default()
+    });
+    let execute = || {
+        let names = c
+            .run("srun", &["-N3", "-n3", "sh", "-c", "echo $SLURMD_NODENAME"])
+            .ok();
+        assert_eq!(lines(&names), set(&["n0", "n1", "n2"]));
+    };
+    execute();
+    c.wait("second relay delivered the launch", |c| {
+        c.nodes[2]
+            .as_ref()
+            .unwrap()
+            .log()
+            .contains("from a relay for rank 2")
+    });
+    // Break just the middle forwarder's outbound link in this private
+    // cluster. Its controller connection and the other nodes stay up.
+    let gate = c.path("n1/gate.sock");
+    let away = c.path("n1/offline.sock");
+    std::fs::rename(&gate, &away).unwrap();
+    execute();
+    std::fs::rename(&away, &gate).unwrap();
+    c.wait("direct retry", |c| {
+        c.nodes[2]
+            .as_ref()
+            .unwrap()
+            .log()
+            .contains("requesting a direct launch")
+    });
+    execute();
+}
+
+#[test]
 fn jobs_span_nodes() {
     if !can_run() {
         return;

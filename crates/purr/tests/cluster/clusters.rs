@@ -1,30 +1,30 @@
 //! Several clusters that know each other.
 
-use crate::harness::{Cluster, Plan, can_run, free_port, keygen};
+use crate::harness::{Cluster, Plan, can_run, keygen, reserve_port};
 
 /// Two clusters that let each other in, with one and with two nodes.
 fn neighbours() -> (Cluster, Cluster) {
     let shared = tempfile::tempdir().unwrap();
     let key = shared.keep().join("pair.key");
     keygen(&key);
-    let ports = [free_port(), free_port()];
+    let (alpha_port, beta_port) = (reserve_port(), reserve_port());
     let peer = |name: &str, port: u16| {
         let key = key.display();
         format!("PeerCluster={name} Controller=127.0.0.1:{port} KeyFile={key}\n")
     };
     let alpha = Plan {
-        own: peer("beta", ports[1]),
+        own: peer("beta", beta_port.local_addr().unwrap().port()),
         ..Plan::default()
     };
     let beta = Plan {
         name: "beta".into(),
         nodes: vec![2, 2],
-        own: peer("alpha", ports[0]),
+        own: peer("alpha", alpha_port.local_addr().unwrap().port()),
         conf: "FirstJobId=500\n".into(),
         ..Plan::default()
     };
-    let alpha = Cluster::prepared(alpha, ports[0]).started();
-    (alpha, Cluster::prepared(beta, ports[1]).started())
+    let alpha = Cluster::prepared(alpha, alpha_port).started();
+    (alpha, Cluster::prepared(beta, beta_port).started())
 }
 
 #[test]
@@ -102,13 +102,14 @@ fn a_laptop_needs_only_a_purr_conf() {
     let laptop = tempfile::tempdir().unwrap();
     let at = |name: &str| laptop.path().join(name);
     keygen(&at("lab.key"));
-    let port = free_port();
+    let listener = reserve_port();
+    let port = listener.local_addr().unwrap().port();
     let lab = Plan {
         name: "lab".into(),
         own: format!("PeerCluster=laptop KeyFile={}\n", at("lab.key").display()),
         ..Plan::default()
     };
-    let mut lab = Cluster::prepared(lab, port).started();
+    let mut lab = Cluster::prepared(lab, listener).started();
     let line = format!("PeerCluster=lab Controller=127.0.0.1:{port} KeyFile=lab.key\n");
     std::fs::write(at("purr.conf"), line).unwrap();
     // From here on the commands are typed on the laptop.

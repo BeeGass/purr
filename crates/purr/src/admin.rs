@@ -17,19 +17,25 @@ const LINKS: &[&str] = &[
     "sacct",
     "sacctmgr",
     "salloc",
+    "sattach",
     "sbatch",
+    "sbcast",
     "scancel",
     "scontrol",
+    "sdebug",
     "sdiag",
     "sinfo",
     // For `slurmd -C` and `-G`, which say what a machine that runs jobs has.
     #[cfg(target_os = "linux")]
     "slurmd",
+    #[cfg(target_os = "linux")]
+    "slurmrestd",
     "sprio",
     "squeue",
     "sreport",
     "sshare",
     "srun",
+    "sstat",
 ];
 
 /// Creates links to this binary in `dir`, one for each command. Files that are not links are
@@ -58,8 +64,8 @@ pub(crate) fn link(dir: &Path) -> io::Result<()> {
 
 pub(crate) const LINKS_HELP: &str = "\
 usage: purr links DIR
-Creates links to this binary in DIR, named purr and after the commands of Slurm: put DIR first in PATH
-to use them. Links that are there are replaced, other files are not.
+Creates links to this binary in DIR for purr, sdebug and the Slurm commands.
+Put DIR first in PATH to use them. Existing links are replaced. Other files stay in place.
 ";
 
 pub(crate) fn links(args: &[String]) -> Result<(), String> {
@@ -74,8 +80,8 @@ pub(crate) fn links(args: &[String]) -> Result<(), String> {
 
 pub(crate) const CHECK_HELP: &str = "\
 usage: purr check [--config FILE]
-Reads slurm.conf and the files beside it, or a purr.conf that stands alone, and says which
-settings purr does not honour and what that means. Without FILE it takes that of $SLURM_CONF, or
+Reads a unified .toml document, slurm.conf and its companions, or a purr.conf that
+stands alone. Reports unsupported settings. Without FILE it takes that of $SLURM_CONF, or
 /etc/slurm/slurm.conf, and on a Mac also the purr.conf that `purr login` would take. Ends with 1
 if one of them was to keep jobs or the machine from harm.
 ";
@@ -94,7 +100,7 @@ pub(crate) fn check(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let loaded = match daemons::load(path.as_deref()) {
+    let mut loaded = match daemons::load(path.as_deref()) {
         Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("purr: error: {e}");
@@ -102,6 +108,7 @@ pub(crate) fn check(args: &[String]) -> i32 {
         }
     };
     let mut text = String::new();
+    crate::plugin::check(&mut loaded, &mut text);
     for notice in &loaded.notices {
         let weight = if notice.severe { "severe" } else { "note" };
         let _ = writeln!(text, "{weight}: {notice}");
@@ -109,6 +116,17 @@ pub(crate) fn check(args: &[String]) -> i32 {
     let severe = loaded.notices.iter().filter(|n| n.severe).count();
     let cluster = &loaded.cluster;
     let notices = loaded.notices.len();
+    if purr_cli::agent::structured::enabled() {
+        say(&purr_cli::json::Json::compact(|j| {
+            j.str("cluster", &cluster.name);
+            j.raw("nodes", cluster.nodes.len());
+            j.strs("partitions", cluster.partitions.iter().map(|p| &p.name));
+            j.raw("severe", severe);
+            j.raw("notices", notices);
+            j.str("diagnostics", &text);
+        }));
+        return i32::from(severe > 0);
+    }
     if cluster.nodes.is_empty() {
         let peers = loaded.daemon.peers.iter().map(|peer| {
             let controller = peer.controller.as_deref();

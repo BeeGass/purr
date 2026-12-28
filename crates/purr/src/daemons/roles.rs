@@ -2,14 +2,13 @@
 
 use std::io;
 use std::net::TcpListener;
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use purr_conf::{DaemonConfig, Loaded, Notice};
+use purr_conf::{DaemonConfig, Loaded};
 use purr_core::cluster::NodeConfig;
 use purr_ctld::Settings;
 use purr_net::paths;
@@ -19,7 +18,10 @@ use purr_net::tunnel::Tunnel;
 use super::tunnels::{
     Keys, Trust, once_free, open_gate, read_again, tunnel, ways_out, ways_to_peers,
 };
-use super::{Args, load, parse, run_directory, signal_waker, wait_for_end};
+use super::{
+    Args, list_plugins, load_for, parse, run_directory, signal_waker, slurm_user, wait_for_end,
+    warn,
+};
 use purr_node as node;
 
 /// How long the controller of a single machine waits for its node before it starts without it.
@@ -53,71 +55,40 @@ pub(super) fn this_machine() -> Loaded {
     )
 }
 
-/// Reads the configuration for a daemon run by `me`.
-///
-/// An ordinary user who tries purr beside an installed Slurm does so with the site's file. The
-/// programs in it are not for them: an epilog may end every process of the user whose job is
-/// over, or tell others about it. They run if the daemon belongs to root or the file's
-/// `SlurmUser`, or if the file is the user's own. Nor are the site's log and directories.
-pub(super) fn load_for(me: u32, path: Option<&Path>) -> Result<Loaded, String> {
-    let mut loaded = load(path)?;
-    let owner = |path: &Path| std::fs::metadata(path).map(|m| m.uid());
-    let of_site = me == 0 || slurm_user(&loaded.daemon).is_some_and(|(uid, _)| uid == me);
-    let foreign = |path: &&Path| !of_site && owner(path).is_ok_and(|uid| uid != me);
-    let Some(path) = path.filter(foreign) else {
-        return Ok(loaded);
-    };
-    let usual = DaemonConfig::default();
-    loaded.daemon.ctld_log = None;
-    loaded.daemon.state_dir = usual.state_dir;
-    loaded.daemon.spool_dir = usual.spool_dir;
-    let params = &mut loaded.cluster.params;
-    let mut left_out = Vec::new();
-    for (key, programs) in [
-        ("PrologSlurmctld", &mut params.ctld_prolog),
-        ("EpilogSlurmctld", &mut params.ctld_epilog),
-        ("Prolog", &mut params.node.prolog),
-        ("Epilog", &mut params.node.epilog),
-    ] {
-        if !std::mem::take(programs).is_empty() {
-            left_out.push(key);
-        }
-    }
-    if params.node.health_check.take().is_some() {
-        left_out.push("HealthCheckProgram");
-    }
-    if !left_out.is_empty() {
-        loaded.notices.push(Notice {
-            place: path.display().to_string(),
-            key: left_out.join(", "),
-            text: "not run, since the file belongs to somebody else; start the daemon with a copy \
-                   of your own (--config) if you want that"
-                .into(),
-            severe: false,
-        });
-    }
-    Ok(loaded)
-}
-
-/// `SlurmUser` and their group, if the file names one who exists here.
-fn slurm_user(daemon: &DaemonConfig) -> Option<(u32, u32)> {
-    let name = daemon.slurm_user.as_deref()?;
-    let user = purr_sys::user::by_name(name);
-    let user = user.or_else(|| purr_sys::user::by_uid(name.parse().ok()?));
-    user.map(|u| (u.uid, u.gid))
-}
-
 fn settings(loaded: &Loaded) -> Settings {
+    let mut notices: Vec<String> = loaded.notices.iter().map(ToString::to_string).collect();
+    let tokens = loaded.daemon.jwt.as_ref().and_then(|jwt| {
+        let usual = || loaded.daemon.state_dir.join("jwt_hs256.key");
+        let key_file = jwt.key_file.clone().unwrap_or_else(usual);
+        // A site that had only `jwks` here was served without tokens so far, and is not to be
+        // kept from starting.
+        if jwt.key_file.is_none() && matches!(key_file.try_exists(), Ok(false)) {
+            notices.push(format!(
+                "warning: AuthAltTypes=auth/jwt is set, but there is no jwt_key and no {}: \
+                 tokens are not used until there is one",
+                key_file.display()
+            ));
+            return None;
+        }
+        Some(purr_ctld::TokenSettings {
+            key_file,
+            only_operators_mint: jwt.only_operators_mint,
+            max_lifespan: jwt.max_lifespan,
+        })
+    });
     Settings {
         cluster: loaded.cluster.clone(),
+        source: loaded.source.clone(),
         log_file: loaded.daemon.ctld_log.clone(),
         slurm_user: slurm_user(&loaded.daemon),
-        notices: loaded.notices.iter().map(ToString::to_string).collect(),
+        notices,
         keep_history: loaded
             .cluster
             .params
             .keep_history
             .map(|kept| Duration::from_millis(kept.0.unsigned_abs())),
+        tokens,
+        federation_key: loaded.daemon.federation_key.clone(),
     }
 }
 
@@ -230,8 +201,14 @@ pub(crate) fn run(roles: Roles, args: &[String]) -> Result<(), String> {
     let ways = ways.transpose()?.unwrap_or_default();
 
     let ran = if let (Roles::Node, Some(node)) = (roles, &node) {
+        warn(list_plugins(&run_dir, &loaded));
         purr_sys::os::sd_notify("READY=1");
-        let reload = || read_again(path.as_deref(), ways.gate.as_deref(), &trust);
+        let reload = || {
+            read_again(path.as_deref(), ways.gate.as_deref(), &trust);
+            if let Ok(loaded) = load_for(me, path.as_deref()) {
+                warn(list_plugins(&run_dir, &loaded));
+            }
+        };
         wait_for_end(&signals, || node.is_finished(), reload)
     } else {
         let defaults = DaemonConfig::default();
@@ -245,6 +222,7 @@ pub(crate) fn run(roles: Roles, args: &[String]) -> Result<(), String> {
         let commands = run_dir.join("bin");
         crate::admin::link(&commands).map_err(|e| format!("{}: {e}", commands.display()))?;
         let (tunnel, port) = ways.controller.unzip();
+        let listed_in = run_dir.clone();
         let options = purr_ctld::Options {
             run_dir,
             state_dir,
@@ -258,6 +236,9 @@ pub(crate) fn run(roles: Roles, args: &[String]) -> Result<(), String> {
             let mut settings = settings(&loaded);
             let changed = trust.changed(&loaded.daemon);
             settings.notices.extend(changed.map(str::to_owned));
+            settings
+                .notices
+                .extend(list_plugins(&listed_in, &loaded).err());
             Ok(settings)
         };
         purr_ctld::run(load, options, ctl_stop, Some(signals)).map_err(|e| e.to_string())

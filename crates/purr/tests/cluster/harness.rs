@@ -37,10 +37,31 @@ pub(crate) fn can_run() -> bool {
     there
 }
 
-/// A port that was free a moment ago.
-pub(crate) fn free_port() -> u16 {
-    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-    probe.local_addr().unwrap().port()
+/// Keep each port until its daemon starts. Dropping the socket here lets the kernel give
+/// several nodes the same port, even while preparing just one cluster.
+pub(crate) fn reserve_port() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").unwrap()
+}
+
+#[test]
+fn the_ports_of_a_prepared_cluster_are_taken() {
+    let plan = Plan {
+        nodes: vec![1; 64],
+        ..Plan::default()
+    };
+    let c = Cluster::prepared(plan, reserve_port());
+    let conf = c.read("slurm.conf");
+    let mut ports = std::collections::BTreeSet::new();
+    for word in conf.split_whitespace() {
+        let node = word.strip_prefix("Port=");
+        if let Some(port) = node.or_else(|| word.strip_prefix("SlurmctldPort=")) {
+            let port = port.parse::<u16>().unwrap();
+            assert!(ports.insert(port), "port {port} was assigned twice");
+            let error = TcpListener::bind(("127.0.0.1", port)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+        }
+    }
+    assert_eq!(ports.len(), c.nodes.len() + 1);
 }
 
 /// A daemon in a transient service. Everything in it is killed when this is dropped.
@@ -160,7 +181,10 @@ pub(crate) struct Cluster {
     pub(crate) nodes: Vec<Option<Service>>,
     /// The directory whose sockets the commands use.
     pub(crate) from: PathBuf,
+    pub(crate) config: PathBuf,
     dir: TempDir,
+    controller_port: Option<TcpListener>,
+    node_ports: Vec<Option<TcpListener>>,
 }
 
 impl Drop for Cluster {
@@ -183,12 +207,13 @@ impl Cluster {
     }
 
     pub(crate) fn new(plan: Plan) -> Self {
-        let c = Self::prepared(plan, free_port());
+        let c = Self::prepared(plan, reserve_port());
         c.started()
     }
 
     /// Writes the files but starts nothing yet.
-    pub(crate) fn prepared(plan: Plan, port: u16) -> Self {
+    pub(crate) fn prepared(plan: Plan, controller: TcpListener) -> Self {
+        let port = controller.local_addr().unwrap().port();
         let dir = tempfile::Builder::new()
             .prefix("purr")
             .tempdir_in(std::env::temp_dir())
@@ -202,8 +227,11 @@ impl Cluster {
              SelectTypeParameters=CR_CPU_Memory\nDefMemPerCPU=50\nKillWait=1\n{}\n",
             plan.name, plan.conf
         );
+        let mut node_ports = Vec::with_capacity(plan.nodes.len());
         for (i, cpus) in plan.nodes.iter().enumerate() {
-            let (port, mem) = (free_port(), plan.mem_mb);
+            let listener = reserve_port();
+            let (port, mem) = (listener.local_addr().unwrap().port(), plan.mem_mb);
+            node_ports.push(Some(listener));
             let _ = writeln!(
                 conf,
                 "NodeName=n{i} NodeAddr=127.0.0.1 Port={port} CPUs={cpus} RealMemory={mem}"
@@ -227,9 +255,12 @@ impl Cluster {
         }
         std::fs::write(dir.path().join("purr.conf"), own).unwrap();
         Self {
+            controller_port: Some(controller),
+            node_ports,
             controller: None,
             nodes: plan.nodes.iter().map(|_| None).collect(),
             from: dir.path().join("ctl"),
+            config: dir.path().join("slurm.conf"),
             dir,
             plan,
         }
@@ -248,9 +279,11 @@ impl Cluster {
     pub(crate) fn launched(mut self) -> Self {
         self.install_commands(&self.plan.binary);
         let several = self.nodes.len() > 1;
+        self.controller_port = None;
         self.controller = Some(if several {
             self.daemon("ctld", "ctl", None)
         } else {
+            self.node_ports.clear();
             self.daemon("daemon", "ctl", Some("n0"))
         });
         if several {
@@ -263,6 +296,7 @@ impl Cluster {
 
     pub(crate) fn start_node(&mut self, i: usize) {
         let name = format!("n{i}");
+        self.node_ports[i] = None;
         self.nodes[i] = Some(self.daemon("noded", &name, Some(&name)));
     }
 
@@ -298,7 +332,7 @@ impl Cluster {
     fn daemon(&self, role: &str, run_dir: &str, name: Option<&str>) -> Service {
         let mut args = vec![
             role.to_owned(),
-            format!("--config={}", self.path("slurm.conf").display()),
+            format!("--config={}", self.config.display()),
             format!("--run-dir={}", self.path(run_dir).display()),
         ];
         args.extend(name.map(|n| format!("--name={n}")));
@@ -349,7 +383,7 @@ impl Cluster {
         cmd.args(args)
             .current_dir(self.dir.path())
             .env("PURR_RUN_DIR", &self.from)
-            .env("SLURM_CONF", self.path("slurm.conf"))
+            .env("SLURM_CONF", &self.config)
             .env("XDG_STATE_HOME", self.path("home"))
             .env("PATH", format!("{}:{path}", self.bin().display()))
             .stdin(Stdio::null())

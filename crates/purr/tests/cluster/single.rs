@@ -3,7 +3,69 @@
 use std::os::unix::process::ExitStatusExt;
 use std::time::{Duration, Instant};
 
-use crate::harness::{Cluster, Plan, can_run, free_port, is_running};
+use crate::harness::{Cluster, Plan, can_run, is_running, reserve_port};
+
+#[test]
+fn live_process_listing_and_notices_follow_the_running_attempt() {
+    if !can_run() {
+        return;
+    }
+    let c = Cluster::single();
+    let id = c
+        .sbatch(
+            &["-e", "errors", "-o", "out"],
+            r#"
+echo "$$" > batch
+sleep 90 &
+echo "$!" > child
+wait"#,
+        )
+        .to_string();
+    c.wait("the script and child", |c| {
+        c.read("child").trim().parse::<u32>().is_ok()
+    });
+    let leader = c.read("batch");
+    let child = c.read("child");
+    let selection = format!("{id}.batch");
+    for args in [
+        vec!["listpids"],
+        vec!["listpids", &selection],
+        vec!["listpids", "*", "n0"],
+    ] {
+        let rows = c.run("scontrol", &args).ok();
+        assert!(
+            rows.starts_with("PID JOBID STEPID LOCALID GLOBALID"),
+            "{rows}"
+        );
+        for pid in [leader.trim(), child.trim()] {
+            assert!(
+                rows.lines().any(|s| s == format!("{pid} {id} batch 0 0")),
+                "{rows}"
+            );
+        }
+    }
+    let json = c.run("scontrol", &["--json", "listpids", &id]).ok();
+    assert!(
+        json.contains(child.trim()) && json.contains("global_id"),
+        "{json}"
+    );
+    let result = c.run("scontrol", &["pidinfo", child.trim()]).ok();
+    assert!(result.contains(&format!("JobId={id} EndTime=")));
+    assert_ne!(c.run("scontrol", &["notify", &id, "bad\nline"]).code, 0);
+    c.run("scontrol", &["notify", &id, "finish", "this", "pass"])
+        .ok();
+    c.wait_file("errors", "finish this pass");
+    assert!(!c.read("out").contains("finish this pass"));
+    c.run("scancel", &[&id]).ok();
+    c.wait_state(id.parse().unwrap(), &["CANCELLED"]);
+    for args in [
+        vec!["notify", &id, "late"],
+        vec!["pidinfo", child.trim()],
+        vec!["listpids", &id],
+    ] {
+        assert_ne!(c.run("scontrol", &args).code, 0, "{args:?}");
+    }
+}
 
 #[test]
 fn the_first_command_finds_everything_ready() {
@@ -11,7 +73,7 @@ fn the_first_command_finds_everything_ready() {
         return;
     }
     // Typed right after the daemon was started, which knows of no node before.
-    let c = Cluster::prepared(Plan::default(), free_port()).launched();
+    let c = Cluster::prepared(Plan::default(), reserve_port()).launched();
     let said = c.run("srun", &["echo", "ready"]);
     let said = (said.code, said.out.as_str(), said.err.as_str());
     assert_eq!(said, (0, "ready\n", ""));
@@ -341,4 +403,97 @@ fn one_can_look_at_a_running_job_from_inside() {
     c.run("scontrol", &["release", &waiting.to_string()]).ok();
     c.wait_state(waiting, &["COMPLETED"]);
     assert_eq!(c.read("again"), "again\n");
+}
+
+#[test]
+fn a_hundred_array_elements_and_their_followers_survive_a_controller_restart() {
+    if !can_run() {
+        return;
+    }
+    let c = Cluster::new(Plan {
+        nodes: vec![16],
+        mem_mb: 4096,
+        ..Plan::default()
+    });
+    let array = c.sbatch(&[], r#"#SBATCH --array=1-100%10
+#SBATCH --job-name=analysis
+#SBATCH --output=task-%a
+#SBATCH --ntasks=1
+set -eu
+test "$SLURM_ARRAY_TASK_COUNT" = 100
+test "$SLURM_NODELIST" = "$SLURM_JOB_NODELIST"
+mkdir "started-$SLURM_ARRAY_TASK_ID"
+printf '%s %s %s %s %s\n' "$SLURM_JOB_ID" "$SLURM_ARRAY_JOB_ID" "$SLURM_ARRAY_TASK_ID" "$SLURM_NTASKS" "$SLURM_NODELIST"
+while ! test -e proceed; do sleep .05; done
+touch "ended-$SLURM_ARRAY_TASK_ID""#);
+    let count = |prefix: &str| {
+        std::fs::read_dir(c.path(""))
+            .unwrap()
+            .flatten()
+            .filter(|f| f.file_name().to_string_lossy().starts_with(prefix))
+            .count()
+    };
+    c.wait("ten tasks reached the array throttle", |_| {
+        count("started-") >= 10
+    });
+    let unique = c.sbatch(
+        &["--job-name=analysis", "--dependency=singleton"],
+        "test \"$(ls ended-* | wc -l)\" = 100 && touch unique",
+    );
+    let follow = c.sbatch(&["-n2", &format!("--dependency=afterok:{array}"), "-o", "ranks"],
+        r#"srun -n2 sh -c 'echo "$SLURM_JOB_ID $SLURM_PROCID $SLURM_LOCALID $SLURM_NTASKS $SLURM_NODELIST"'"#);
+    let any = c.sbatch(
+        &[&format!("--dependency=afterany:{unique}:{follow}")],
+        "touch both",
+    );
+    c.controller.as_ref().unwrap().restart();
+    c.wait("the original array returns", |c| {
+        c.run("squeue", &["-h", "-j", &array.to_string()])
+            .out
+            .contains(&array.to_string())
+    });
+    assert_eq!(count("started-"), 10);
+    for id in [unique, follow, any] {
+        assert_eq!(c.shown(id, "JobState"), "PENDING");
+    }
+    std::fs::write(c.path("proceed"), "").unwrap();
+    c.wait_state(any, &["COMPLETED"]);
+    assert_eq!(count("ended-"), 100);
+    assert!(c.path("unique").exists() && c.path("both").exists());
+    let mut job_ids = std::collections::BTreeSet::new();
+    for task in 1..=100 {
+        let output = c.read(&format!("task-{task}"));
+        let (job, rest) = output.trim().split_once(' ').unwrap();
+        assert!(job_ids.insert(job.parse::<u32>().unwrap()));
+        assert_eq!(rest, format!("{array} {task} 1 n0"));
+    }
+    let ranks = c.read("ranks");
+    let mut lines: Vec<_> = ranks.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [format!("{follow} 0 0 2 n0"), format!("{follow} 1 1 2 n0")]
+    );
+    let states = c.sacct(array, "State");
+    assert_eq!(states, "COMPLETED");
+    let rows = c
+        .run(
+            "sacct",
+            &[
+                "-X",
+                "-n",
+                "-P",
+                "-j",
+                &array.to_string(),
+                "-o",
+                "JobID,State",
+            ],
+        )
+        .ok();
+    assert_eq!(
+        rows.lines()
+            .filter(|line| line.ends_with("|COMPLETED"))
+            .count(),
+        100
+    );
 }
