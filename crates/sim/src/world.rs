@@ -194,6 +194,11 @@ impl<'a> World<'a> {
         if setup.accounting {
             accounting::configure(&mut config, &mut books);
         }
+        // Leave the other histories, including their stream of random numbers, untouched.
+        let mut budgets = Rng::new(seed ^ 0x6275_6467_6574);
+        if budgets.percent(20) {
+            setup::budgets(&mut config, &mut budgets);
+        }
         Self {
             rng,
             now: START,
@@ -461,6 +466,16 @@ impl<'a> World<'a> {
                 }
             }
             _ if !welcomed => self.fail(format!("n{n} got an order before its welcome")),
+            CtlMsg::Seed(..)
+            | CtlMsg::Invite { .. }
+            | CtlMsg::ArmCancel(..)
+            | CtlMsg::SpreadCancel(..)
+            | CtlMsg::Reboot(_) => {
+                self.fail("relay transport is outside the pure controller");
+            }
+            CtlMsg::Probe(_) | CtlMsg::AbortProbe(_) => {
+                self.fail("node qualification needs a probe fixture");
+            }
             CtlMsg::Launch(l) => {
                 self.nodes[n].launch(&l, self.now, &mut self.rng, odds, &mut out);
             }
@@ -472,6 +487,13 @@ impl<'a> World<'a> {
             }
             CtlMsg::Limit { run, limit } => self.nodes[n].set_limit(run, limit, &mut out),
             CtlMsg::Freeze { run, on } => self.nodes[n].freeze(run, on, self.now, &mut out),
+            CtlMsg::CheckMemory(run) => {
+                if !self.nodes[n].procs.contains_key(&run) {
+                    out.push(node::Out::Send(purr_core::msg::NodeMsg::MemoryReleased(
+                        run,
+                    )));
+                }
+            }
             CtlMsg::Confirm(run) => {
                 if !self.nodes[n].confirm(run) {
                     self.fail(format!(
@@ -554,10 +576,15 @@ mod tests {
     /// A sample of the histories that `purr-sim faults` plays by the million.
     #[test]
     fn histories_keep_their_promises() {
+        let mut covered = BTreeSet::new();
         for seed in 0..200 {
             // Shown if the state machine panics, which carries no seed of its own.
             println!("purr-sim faults --seed {seed}");
-            assert_eq!(play(seed, None).failure, None, "seed {seed}");
+            let report = play(seed, None);
+            assert_eq!(report.failure, None, "seed {seed}");
+            covered.extend(report.counts.into_keys());
         }
+        assert!(covered.contains("budgeted starts"));
+        assert!(covered.contains("budget rebindings"));
     }
 }

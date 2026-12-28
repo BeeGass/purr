@@ -8,6 +8,7 @@
 //!   configurations.
 
 pub mod fuzz;
+mod network;
 pub mod replay;
 pub mod rng;
 pub mod whatif;

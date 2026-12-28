@@ -17,7 +17,7 @@ use purr_core::job::{Job, NodeEnd, Reason};
 use purr_core::machine::{Caller, Core, Effect, Input, Output};
 use purr_core::msg::{CtlMsg, ErrorCode, GpuReport, JobChange, Launch, NodeMsg, Reply, Request};
 use purr_core::scope::End;
-use purr_core::spec::Cred;
+use purr_core::spec::{Cred, DepTerm};
 use purr_core::state::State;
 use purr_core::time::{Span, Time};
 
@@ -44,6 +44,7 @@ struct Batch {
 #[derive(Debug)]
 pub(super) struct Ctl {
     pub(super) core: Core,
+    grants: check::Grants,
     pub(super) conns: BTreeMap<ConnId, Side>,
     pub(super) link: BTreeMap<NodeIdx, ConnId>,
     /// The connections that have gone into a scope.
@@ -241,9 +242,10 @@ impl World<'_> {
             input,
             Input::Request { .. } | Input::Closed(_) | Input::Entered { .. }
         );
+        let reload = matches!(input, Input::Configured(_));
         ctl.core.handle(now, input);
         let out = ctl.core.take();
-        self.absorb(out);
+        self.absorb(out, reload);
         let delay = Span(self.rng.range(0, 3));
         let life = self.life;
         if let Some(ctl) = &mut self.ctl
@@ -255,7 +257,7 @@ impl World<'_> {
     }
 
     /// Takes over what the core just produced, holding every event to the promises.
-    fn absorb(&mut self, out: Output) {
+    fn absorb(&mut self, out: Output, reload: bool) {
         if let Some(why) = out.fatal {
             return self.fail(format!("the core gave up: {why}"));
         }
@@ -274,8 +276,17 @@ impl World<'_> {
                     .map(|j| j.submit),
                 _ => None,
             };
+            let prior = match event {
+                Event::Relicensed { job, .. } if reload => {
+                    ctl.replay.jobs.get(*job).and_then(|j| j.alloc.clone())
+                }
+                _ => None,
+            };
             if let Err(e) = ctl.replay.apply(event) {
                 return self.fail(e.to_string());
+            }
+            if let Err(e) = ctl.grants.published(event) {
+                return self.fail(e);
             }
             let now = self.now;
             if let Err(e) = check::decision(&ctl.core, &ctl.replay, &self.facts, now, event) {
@@ -284,6 +295,13 @@ impl World<'_> {
             if self.setup.accounting
                 && let Some(ctl) = &self.ctl
                 && let Err(e) = check::within_limits(&ctl.core, &ctl.replay, event)
+            {
+                self.fail(e);
+            }
+            let Some(ctl) = &self.ctl else {
+                return;
+            };
+            if let Err(e) = check::handed_out(&ctl.core, &ctl.replay, now, event, prior.as_deref())
             {
                 self.fail(e);
             }
@@ -328,6 +346,9 @@ impl World<'_> {
             self.check_abandoned(event);
             self.check_silenced(event);
             self.tally(event);
+            if prior.is_some() {
+                self.count("budget rebindings");
+            }
             // Time that a run is given while it is on, no reservation was told of.
             if let Event::Changed { job, change, .. } = event
                 && matches!(change, JobChange::Limit(_))
@@ -337,14 +358,37 @@ impl World<'_> {
                 self.stretched.insert(job.run());
             }
         }
+        if reload
+            && let Some(ctl) = &self.ctl
+            && let Err(e) = check::budgets::rebound(&ctl.core, &ctl.replay)
+        {
+            self.fail(e);
+        }
         if let Some(ctl) = &mut self.ctl {
             ctl.batch.events.extend(out.events);
             ctl.batch.effects.extend(out.effects);
         }
     }
 
+    fn asks_for_outcome(&self, job: JobId) -> bool {
+        let ctl = self.ctl.as_ref();
+        let job = ctl.and_then(|c| c.replay.jobs.get(job));
+        let terms = job
+            .into_iter()
+            .flat_map(|j| j.spec.dependency.iter().flat_map(|d| &d.terms));
+        terms.into_iter().any(|t| matches!(t, DepTerm::AfterIf(..)))
+    }
+
     /// Counts what a history did with scopes, keys and tied jobs.
     fn tally(&mut self, event: &Event) {
+        if let Event::Started { alloc, .. } = event
+            && alloc
+                .licenses
+                .iter()
+                .any(|(name, _)| name.starts_with(purr_core::budget::PREFIX))
+        {
+            self.count("budgeted starts");
+        }
         let what = match event {
             Event::ScopeOpened { .. } => "scopes opened",
             Event::ScopeEnded { why, .. } => match why {
@@ -353,6 +397,14 @@ impl World<'_> {
                 End::Stopped(_) | End::Unused => "scopes ended by hand",
             },
             Event::ScopeResumed { .. } => "scopes resumed",
+            Event::Undone { .. } => "cancellations taken back",
+            Event::Changed {
+                change: JobChange::Outcome(_),
+                ..
+            } => "outcomes recorded",
+            Event::Started { run, .. } if self.asks_for_outcome(run.job) => {
+                "jobs started on what another found"
+            }
             Event::Submitted { spec, .. } if spec.tied => "tied jobs",
             Event::Submitted { spec, .. } if spec.scope.is_some() => "jobs of scopes",
             Event::Finished {
@@ -412,9 +464,27 @@ impl World<'_> {
         }
         self.settled_at = now;
         ctl.settle_due = false;
-        ctl.core.settle(now);
+        let mut checked = Ok(());
+        ctl.core.settle_observed(now, |core, prior, order, starts| {
+            if checked.is_ok() {
+                checked = ctl.grants.pass(core, prior, order, starts);
+            }
+        });
         let out = ctl.core.take();
-        self.absorb(out);
+        if let Err(e) = checked {
+            return self.fail(e);
+        }
+        self.absorb(out, false);
+        if let Some(ctl) = &self.ctl
+            && let Err(e) = ctl.grants.complete()
+        {
+            self.fail(e);
+        }
+        if let Some(ctl) = &self.ctl
+            && let Err(e) = check::budgets::arriving(&ctl.core)
+        {
+            self.fail(e);
+        }
         if self.setup.accounting
             && let Some(ctl) = &self.ctl
             && let Err(e) = check::counts_right(&ctl.core)
@@ -423,6 +493,7 @@ impl World<'_> {
         }
         self.check_promise();
         self.check_owners();
+        self.check_licensed();
         if let Some(ctl) = &self.ctl
             && let Err(e) = self.books.settled(&ctl.replay, now)
         {
@@ -507,6 +578,10 @@ impl World<'_> {
                 return self.fail(e.to_string());
             }
             self.facts.durable(event);
+            if let Event::Undone { run, .. } = event {
+                self.facts
+                    .took_back(*run, self.disk.state.jobs.get(run.job).map(|j| &**j));
+            }
             let kept = self.config.params.keep_history;
             let is_over = |job: &Job| self.facts.is_over(job);
             let disk = &mut self.disk;
@@ -637,6 +712,7 @@ impl World<'_> {
         let out = core.take();
         self.ctl = Some(Ctl {
             core,
+            grants: check::Grants::default(),
             conns: BTreeMap::new(),
             link: BTreeMap::new(),
             confined: BTreeMap::new(),
@@ -648,7 +724,7 @@ impl World<'_> {
             replay: state,
         });
         self.note(|| "ctl: starts".into());
-        self.absorb(out);
+        self.absorb(out, true);
         self.settle();
         self.check_told();
     }

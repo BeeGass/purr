@@ -310,7 +310,15 @@ impl World<'_> {
                 if let Some(c) = cfg.nodes[at].counts.first_mut() {
                     c.count = 1 + self.rng.below(2) as u32;
                 }
+                let licenses = cfg.params.licenses.len() as u64;
+                if licenses > 0 && self.rng.percent(60) {
+                    let at = self.rng.below(licenses) as usize;
+                    cfg.params.licenses[at].1 = 1 + self.rng.below(3) as u32;
+                }
             }
+        }
+        if !cfg.params.budgets.is_empty() && (what == 6 || self.rng.percent(35)) {
+            super::setup::budgets(cfg, &mut self.rng);
         }
         let cfg = self.config.clone();
         self.note(|| {
@@ -390,6 +398,7 @@ impl World<'_> {
                 && (job.reason == Reason::DependencyNeverSatisfied
                     // Its association is gone, and another of that name is not the same.
                     || job.reason == Reason::InvalidAccount
+                    || super::check::licenses::never_licensed(core, job)
                     || !job.parts.iter().any(|p| {
                         let res = &job.spec.res;
                         let one = job.spec.kind == JobKind::Run;

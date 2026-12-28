@@ -12,7 +12,7 @@ use purr_core::ids::{BlobId, ConnId, JobId};
 use purr_core::job::{EndCause, Exit, Job, JobState};
 use purr_core::machine::Core;
 use purr_core::msg::{JobChange, JobEvent, Reply, Request};
-use purr_core::scope::{Cost, End, Limits, is_within, outwards};
+use purr_core::scope::{Cost, End, Limits, Race, is_within, outwards};
 use purr_core::spec::Per;
 use purr_core::state::State;
 use purr_core::time::{Span, Time};
@@ -308,8 +308,43 @@ impl Books {
             Event::Finished {
                 run, state, exit, ..
             } => self.noted(st, run.job, *state, *exit),
+            Event::Undone { run, at } => self.taken_back(st, run.job, kept.map(|kept| *at + kept)),
             _ => {}
         }
+    }
+
+    /// A cancellation was taken back: the job has its key again, unless somebody submitted
+    /// with it meanwhile. `until` is how long a key that was given up lasts from now.
+    fn taken_back(&mut self, st: &State, id: JobId, until: Option<Time>) {
+        let Some(job) = st.jobs.get(id) else {
+            return;
+        };
+        let Some(key) = &job.spec.key else {
+            return;
+        };
+        let name = (job.spec.cred.uid, key.clone());
+        if let Some(holder) = self.keys.get_mut(&name) {
+            let given_up = holder.jobs.iter().all(|j| holder.void.contains(j));
+            if holder.jobs.contains(&id) {
+                holder.void.remove(&id);
+                if given_up {
+                    holder.until = until;
+                }
+                return;
+            }
+            if !given_up {
+                return;
+            }
+        }
+        let first = job.array.map_or(job.id, |a| a.base);
+        let jobs: Vec<JobId> = st
+            .array_ids(first)
+            .unwrap_or(first.0..first.0 + 1)
+            .map(JobId)
+            .collect();
+        let others = jobs.iter().copied().filter(|j| *j != id);
+        let void = others.filter(|j| is_void(st, *j)).collect();
+        self.keys.insert(name, Holder { jobs, void, until });
     }
 
     /// A job is over: its key, and what its scopes make of it.
@@ -350,10 +385,18 @@ impl Books {
         let open = !over(&self.scopes, uid, path);
         if let Some(book) = self.scopes.get_mut(&own)
             && state == JobState::Completed
-            && book.limits.first_wins
             && open
         {
-            book.winner = book.winner.or(Some(id));
+            // Simulated measurements are small integers or absent. Check them
+            // here independently of the controller's decision to close a race.
+            let wins = match &book.limits.race {
+                Race::None => false,
+                Race::FirstSuccess => true,
+                Race::FirstMatch(tests) => tests.iter().all(|c| c.holds(&job.spec.labels)),
+            };
+            if wins {
+                book.winner = book.winner.or(Some(id));
+            }
         }
     }
 

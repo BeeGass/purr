@@ -5,7 +5,7 @@
 use purr_core::ids::JobId;
 use purr_core::job::JobState;
 use purr_core::msg::{JobSel, Reply, Request, SignalScope};
-use purr_core::scope::Limits;
+use purr_core::scope::{Limits, Race};
 use purr_core::spec::{JobKind, JobSpec};
 use purr_core::time::Span;
 
@@ -82,7 +82,11 @@ impl World<'_> {
             rate: (self.rng.percent(20)).then(|| 1 + self.rng.below(5) as u32),
             failures: (self.rng.percent(30)).then(|| 1 + self.rng.below(2) as u32),
             lease: (self.rng.percent(40)).then(|| Span(self.rng.range(1_000, 90_000))),
-            first_wins: self.rng.percent(15),
+            race: match self.rng.below(100) {
+                0..5 => Race::FirstMatch(vec![self.condition()]),
+                5..15 => Race::FirstSuccess,
+                _ => Race::None,
+            },
             partitions,
         }
     }

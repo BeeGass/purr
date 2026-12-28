@@ -19,6 +19,7 @@ use purr_core::job::{EndCause, Exit, NodeAlloc, NodeEnd};
 use purr_core::msg::{
     Enforcement, GpuMem, GpuReport, GpuState, GpuUse, Hardware, Launch, NodeHello, NodeMsg, Report,
 };
+use purr_core::outcome;
 use purr_core::spec::JobKind;
 use purr_core::time::{Span, Time};
 
@@ -240,7 +241,11 @@ impl Node {
                 cpu: String::new(),
                 gpu_driver: String::new(),
                 booted: START + Span(i64::from(self.boots) * 1000),
+                boot_id: format!("synthetic-{}", self.boots),
                 enforcement: Enforcement::default(),
+                io_topology: std::sync::Arc::default(),
+                device_drivers: std::collections::BTreeMap::new(),
+                socket_topology: false,
             },
             running: running.collect(),
             finished,
@@ -567,10 +572,15 @@ impl Node {
             end,
             ordered,
         });
+        // Some jobs have written what they found to their file.
+        let value = (run.job.0 % 3).to_string();
+        let found = [("loss".to_owned(), value)];
+        let first = run.job.0.wrapping_add(run.attempt).is_multiple_of(3);
         let report = Report {
             run,
             end,
             exit,
+            note: first.then(|| outcome::attach(None, &found)).flatten(),
             ..Report::default()
         };
         self.report(report, out);

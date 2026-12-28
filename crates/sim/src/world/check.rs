@@ -1,6 +1,9 @@
 //! The promises, and the facts needed to hold the controller to them.
 
+pub(super) mod budgets;
+pub(super) mod licenses;
 mod limits;
+mod network;
 mod records;
 mod starts;
 mod waiting;
@@ -19,7 +22,8 @@ use purr_core::time::Time;
 
 use super::{World, client, ids};
 
-pub(super) use limits::{decision as within_limits, settled as counts_right};
+pub(super) use licenses::handed_out;
+pub(super) use limits::{Grants, decision as within_limits, settled as counts_right};
 pub(super) use starts::decision;
 pub(super) use waiting::disturbs;
 
@@ -61,6 +65,10 @@ pub(super) struct Facts {
     pub(super) losing: BTreeMap<NodeIdx, Time>,
     /// Owners that should not have to wait much longer for guests, and since when.
     pub(super) held_up: BTreeMap<JobId, Time>,
+    /// Runs whose cancellation was taken back, whose result may be another one now, and how
+    /// many more records than one each of them may have.
+    undone: BTreeSet<Run>,
+    superseded: BTreeMap<Run, u32>,
 }
 
 /// A planned start and when it was given.
@@ -112,6 +120,21 @@ impl Facts {
         }
     }
 
+    /// What a cancellation that was taken back changes, seen in the state after it: a job
+    /// that had run has another attempt, one that was still ending goes back to the queue.
+    pub(super) fn took_back(&mut self, run: Run, job: Option<&Job>) {
+        let Some(job) = job else {
+            return;
+        };
+        if job.attempt > run.attempt {
+            self.attempts.insert(run.job, job.attempt);
+        }
+        if job.ending.is_some() && job.run() == run {
+            let again = EndCause::Requeue { hold: false };
+            self.causes.insert(run, again);
+        }
+    }
+
     /// True if a job has ended by itself, whether its nodes have been able to tell or not.
     pub(super) fn is_over(&self, job: &Job) -> bool {
         let natural = self.natural.get(&job.run());
@@ -149,7 +172,7 @@ fn lends(core: &Core, job: &Job) -> bool {
     part.is_some_and(|p| p.sharing.lends(&job.spec.res))
 }
 
-/// How two states differ, leaving out what is derived: reasons and eligible times.
+/// How two states differ, leaving out derived waiting reasons.
 pub(super) fn difference(a: &State, b: &State) -> Option<String> {
     let names = |s: &State| {
         (
@@ -189,8 +212,17 @@ pub(super) fn difference(a: &State, b: &State) -> Option<String> {
     if a.accounts != b.accounts {
         return Some("accounts".into());
     }
+    if a.sizing != b.sizing {
+        return Some("sizing measurements".into());
+    }
     if a.usage != b.usage {
         return Some(format!("usage {:?} and {:?}", a.usage, b.usage));
+    }
+    if a.gpu_profiles != b.gpu_profiles {
+        return Some("learned GPU workload profiles".into());
+    }
+    if a.federation != b.federation {
+        return Some("federation records".into());
     }
     if a.jobs.len() != b.jobs.len() {
         return Some(format!("{} and {} jobs", a.jobs.len(), b.jobs.len()));
@@ -198,7 +230,6 @@ pub(super) fn difference(a: &State, b: &State) -> Option<String> {
     a.jobs.iter().zip(b.jobs.iter()).find_map(|(x, y)| {
         let mut x = Job::clone(x);
         x.reason = y.reason;
-        x.eligible = y.eligible;
         (x != **y).then(|| format!("job {}: {x:?} and {y:?}", x.id))
     })
 }

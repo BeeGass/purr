@@ -7,10 +7,11 @@ use std::sync::Arc;
 use purr_core::event::Event;
 use purr_core::ids::{JobId, NodeIdx};
 use purr_core::job::{EndCause, Job, NodeEnd, Reason};
+use purr_core::license;
 use purr_core::machine::Core;
 use purr_core::time::{Span, Time};
 
-use super::{Promise, World};
+use super::{Promise, World, budgets};
 use crate::world::ctl::Ctl;
 
 /// Whether an event may rightly move a promised start: resources go away, or someone
@@ -26,6 +27,7 @@ pub(in crate::world) fn disturbs(event: &Event) -> bool {
             | Event::Changed { .. }
             | Event::Held { .. }
             | Event::Requeued { .. }
+            | Event::Undone { .. }
             | Event::PartitionSet { .. }
             | Event::Reprioritized(_)
             | Event::Reserved(_)
@@ -46,7 +48,7 @@ fn outranks(core: &Core, a: &Job, b: &Job) -> bool {
 
 /// The first of the owners that wait for room. One whose nodes are out of service is in nobody's
 /// way.
-fn head_of_queue(core: &Core) -> Option<JobId> {
+pub(super) fn head_of_queue(core: &Core) -> Option<JobId> {
     let sched = core.scheduler();
     let owner = |j: &&Arc<Job>| {
         let mut parts = j.parts.iter().filter_map(|p| core.part_config(*p));
@@ -75,17 +77,25 @@ fn excused(core: &Core, promise: &Promise, now: Time, patience: Span) -> bool {
         .flat_map(|p| p.nodes.iter().filter_map(|n| st.node(n)))
         .collect();
     let grace = core.config().params.over_time;
+    // Licences are the whole cluster's, so whoever holds one that it wants is in its way.
+    let wanted: BTreeSet<&str> = (job.spec.res.licenses().and_then(license::parse).iter())
+        .flat_map(|l| l.items.iter().map(|i| i.0))
+        .collect();
     st.jobs.iter().filter(|j| j.holds_resources()).any(|j| {
         let there = (j.alloc.iter().flat_map(|a| &a.nodes)).any(|n| nodes.contains(&n.node));
-        // A guest moves the start of an owner only if it takes longer to leave than it may.
-        if j.alloc.as_ref().is_some_and(|a| a.guest) {
-            return there && j.ending.as_ref().is_some_and(|e| now - e.since > patience);
-        }
+        let shares = (j.alloc.iter().flat_map(|a| &a.licenses))
+            .any(|l| wanted.contains(l.0.as_str()) || budgets::takes(core, job, |key| key == l.0));
         let late = j
             .start
             .is_some_and(|s| s + j.suspended_for + j.limit + grace < now);
+        // A guest moves the start of an owner only if it takes longer to leave than it may, or
+        // holds licences past its time, which nobody takes from it.
+        if j.alloc.as_ref().is_some_and(|a| a.guest) {
+            let slow = there && j.ending.as_ref().is_some_and(|e| now - e.since > patience);
+            return slow || shares && (j.ending.is_some() || late);
+        }
         let got_in = j.start.is_some_and(|s| s >= promise.made) && outranks(core, j, job);
-        there && (j.ending.is_some() || j.suspended.is_some() || late || got_in)
+        (there || shares) && (j.ending.is_some() || j.suspended.is_some() || late || got_in)
     })
 }
 
@@ -254,9 +264,24 @@ impl World<'_> {
             let several = job.is_some_and(|j| j.parts.len() > 1);
             several && sched.planned().iter().any(|(job, _)| *job == id)
         };
+        // Licences are not taken back from guests, so one who wants some of theirs may wait
+        // for them to end.
+        let lent: BTreeSet<&str> = (guests.iter())
+            .flat_map(|j| j.alloc.iter().flat_map(|a| &a.licenses))
+            .map(|l| l.0.as_str())
+            .collect();
+        let wants_theirs = |id: JobId| {
+            let job = ctl.core.state().jobs.get(id);
+            let asked = job
+                .and_then(|j| j.spec.res.licenses())
+                .and_then(license::parse);
+            asked.is_some_and(|l| l.items.iter().any(|i| lent.contains(i.0)))
+                || job.is_some_and(|j| budgets::takes(&ctl.core, j, |key| lent.contains(key)))
+        };
         (starts.into_iter())
             .filter(|s| !s.alloc.guest && own(s.job))
             .map(|s| s.job)
+            .filter(|id| !wants_theirs(*id))
             .filter(|id| sched.is_arriving(*id) || Some(*id) == head && !in_its_own_way(*id))
             .collect()
     }

@@ -3,6 +3,10 @@
 //! limit on submission, waits for a limit only while it would break it, and what the
 //! controller counts of each group is what its jobs come to.
 
+mod grants;
+
+pub(in crate::world) use grants::Grants;
+
 use std::collections::BTreeMap;
 
 use purr_core::acct::{Accounts, Amount, Bound, Count, Limits, QosFlags, TresClass, Whose};
@@ -31,7 +35,13 @@ fn holding(core: &Core, db: &Accounts, job: &Job) -> Option<(Vec<Whose>, u64)> {
         let start = core.scheduler().arrival(job.id)?;
         (start.part, &start.alloc)
     };
-    let groups = groups_in(core, db, job, assoc_of(job), Some(part));
+    let groups = groups_in(
+        core,
+        db,
+        job,
+        association(core, db, job, Some(part)),
+        Some(part),
+    );
     let cpus = alloc.nodes.iter().map(|n| u64::from(n.cpus)).sum();
     Some((groups, cpus))
 }
@@ -40,7 +50,16 @@ fn holding(core: &Core, db: &Accounts, job: &Job) -> Option<(Vec<Whose>, u64)> {
 /// it asks for. None for a job that takes whole nodes.
 fn at_most(job: &Job) -> Option<u64> {
     let res = &job.spec.res;
-    let tasks = u64::from(res.ntasks.unwrap_or(res.min_nodes).max(res.min_nodes));
+    // A count in the constraint can require more nodes than -N. Each has at
+    // least one task, even when -n is smaller than that number.
+    let counted = res
+        .constraint
+        .iter()
+        .flat_map(|c| c.parts().counts)
+        .map(|(_, n)| u64::from(n))
+        .sum::<u64>();
+    let requested = u64::from(res.ntasks.unwrap_or(res.min_nodes).max(res.min_nodes));
+    let tasks = requested.max(counted).max(res.nodelist.len() as u64);
     (!res.exclusive).then(|| 2 * tasks * u64::from(res.cpus_per_task.unwrap_or(1)))
 }
 
@@ -55,6 +74,21 @@ struct Takes {
 fn assoc_of(job: &Job) -> u32 {
     let held = job.alloc.as_ref().map_or(0, |a| a.assoc);
     if held == 0 { job.spec.assoc } else { held }
+}
+
+/// Before an allocation is recorded, resolve its user association for the
+/// partition of this grant, which need not be the first one requested.
+fn association(core: &Core, db: &Accounts, job: &Job, part: Option<PartIdx>) -> u32 {
+    if job.holds_resources() {
+        return assoc_of(job);
+    }
+    let assoc = job.spec.assoc;
+    let selected = part.and_then(|p| core.part_config(p));
+    let specific = selected.and_then(|p| {
+        let a = db.assoc(assoc)?;
+        db.assoc_for(&a.account, a.user.as_deref()?, &p.name)
+    });
+    specific.unwrap_or(assoc)
 }
 
 /// The QOS a job is under in a partition, in order of precedence.
@@ -100,7 +134,7 @@ fn groups_in(
 /// The limits on a job in a partition by Slurm's precedence: of each kind what the first QOS
 /// says that has one, and else what the associations say.
 fn limits_on(core: &Core, db: &Accounts, job: &Job, part: Option<PartIdx>) -> Vec<Limit> {
-    let assoc = assoc_of(job);
+    let assoc = association(core, db, job, part);
     let account = db.assoc(assoc).map_or(0, |a| a.parent);
     let uid = job.spec.cred.uid;
     let order = qos_of(core, db, job, part);
@@ -210,54 +244,39 @@ fn breaks(
     limit: Limit,
     takes: Takes,
 ) -> bool {
-    let running = || {
+    let usage = |group| {
         let others = state.jobs.iter().filter(|j| j.id != job.id);
-        others.filter_map(|j| {
+        let running = others.filter_map(|j| {
             let (groups, cpus) = holding(core, db, j)?;
-            groups.contains(&limit.group?).then_some(cpus)
-        })
+            groups.contains(&group).then_some(cpus)
+        });
+        running.fold((0, 0), |(jobs, cpus), n| (jobs + 1, cpus + n))
     };
+    over(limit, takes, job.limit, usage)
+}
+
+fn over(limit: Limit, takes: Takes, wall: Span, usage: impl FnOnce(Whose) -> (u64, u64)) -> bool {
+    let (jobs, cpus) = limit.group.map(usage).unwrap_or_default();
     match limit.bound {
-        Bound::GrpJobs | Bound::MaxJobs | Bound::MaxJobsPu | Bound::MaxJobsPa => {
-            running().count() as u64 >= limit.max
-        }
+        Bound::GrpJobs | Bound::MaxJobs | Bound::MaxJobsPu | Bound::MaxJobsPa => jobs >= limit.max,
         Bound::GrpTres | Bound::MaxTresPu | Bound::MaxTresPa => {
-            let held = running().sum::<u64>();
-            takes.all > 0 && held + takes.all > limit.max
+            takes.all > 0 && cpus + takes.all > limit.max
         }
         Bound::MaxTresPj => takes.all > limit.max,
         Bound::MaxTresPn => takes.most > limit.max,
-        Bound::MaxWall => job.limit > Span::from_mins(limit.max as i64),
+        Bound::MaxWall => wall > Span::from_mins(limit.max as i64),
         _ => false,
     }
 }
 
-/// A job that starts is within every limit on it, and one that is queued within every limit on
-/// submission.
+/// Submission limits apply when queued. The grant observer separately checks
+/// the running limits in placement order, before the launch events.
 pub(in crate::world) fn decision(core: &Core, state: &State, event: &Event) -> Result<(), String> {
     if !core.accounting_active() || !core.config().params.accounting.enforce.limits {
         return Ok(());
     }
     let db = &state.accounts;
     match event {
-        Event::Started {
-            run, part, alloc, ..
-        } => {
-            let Some(job) = state.jobs.get(run.job) else {
-                return Ok(());
-            };
-            let each = alloc.nodes.iter().map(|n| u64::from(n.cpus));
-            let takes = Takes {
-                all: each.clone().sum(),
-                most: each.max().unwrap_or(0),
-            };
-            let limits = limits_on(core, db, job, Some(*part));
-            let mut each = limits.iter().filter(|l| !of_submission(l.bound));
-            match each.find(|&&l| breaks(core, db, state, job, l, takes)) {
-                Some(l) => Err(format!("job {} started over {l:?}", job.id)),
-                None => Ok(()),
-            }
-        }
         Event::Submitted { first, .. } => {
             let Some(job) = state.jobs.get(*first) else {
                 return Ok(());
@@ -369,8 +388,8 @@ fn waiting(core: &Core) -> Result<(), String> {
         if !held {
             let limits = limits_on(core, db, job, job.parts.first().copied());
             return Err(format!(
-                "job {} waits for {:?}, which it does not break: {limits:?}",
-                job.id, said.bound
+                "job {} waits for {:?}, which it does not break: CPU bound {most}, request {:?}, limits {limits:?}",
+                job.id, said.bound, job.spec.res
             ));
         }
     }

@@ -20,6 +20,7 @@ use purr_core::msg::{
 use purr_core::spec::{Cred, MemReq};
 use purr_core::state::State;
 use purr_core::time::{Span, Time};
+use purr_core::topology::Topology;
 use purr_core::view::ScopeFilter;
 
 use crate::rng::Rng;
@@ -138,6 +139,11 @@ fn config(rng: &mut Rng) -> ClusterConfig {
         max_requeue: rng.below(4) as u32,
         kill_invalid_dep: rng.percent(30),
         max_jobs: *rng.pick(&[50, 2000, 10_000]).unwrap_or(&2000),
+        licenses: vec![
+            ("tool".into(), 4),
+            ("disk".into(), *rng.pick(&[0, 1, u32::MAX]).unwrap_or(&1)),
+        ],
+        allow_zero_lic: rng.percent(20),
         weights: PriorityWeights {
             age: weight(rng),
             job_size: weight(rng),
@@ -154,6 +160,7 @@ fn config(rng: &mut Rng) -> ClusterConfig {
         partitions: vec![main, debug, spare, lend, agents, small, kept],
         gres_types: vec!["gpu".into(), "shard".into(), "lic".into()],
         params,
+        topology: Topology::default(),
     }
 }
 
@@ -480,7 +487,6 @@ impl Fuzz {
         for (a, b) in replay.jobs.iter().zip(live.jobs.iter()) {
             let mut a = Job::clone(a);
             a.reason = b.reason;
-            a.eligible = b.eligible;
             if a != **b {
                 return Err(format!("the events give {a:?}, the controller has {b:?}"));
             }

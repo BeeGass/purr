@@ -32,6 +32,11 @@ impl World<'_> {
     /// A job reported finished stays finished, unless someone asked to run it again.
     pub(in crate::world) fn check_reopened(&mut self, event: &Event) {
         let (run, again) = match event {
+            Event::Undone { run, .. } => {
+                self.facts.undone.insert(*run);
+                *self.facts.superseded.entry(*run).or_default() += 1;
+                return;
+            }
             Event::Requeued { run, .. } => {
                 if self.script_was_over(*run) {
                     let job = run.job;
@@ -51,7 +56,8 @@ impl World<'_> {
             _ => return,
         };
         let reported = self.facts.reported.get(&run.job);
-        if again && reported.is_some_and(|r| r.0 == run.attempt) {
+        let stands = !self.facts.undone.contains(run);
+        if again && stands && reported.is_some_and(|r| r.0 == run.attempt) {
             let why = format!(
                 "job {} was reported finished, then: {}",
                 run.job,
@@ -75,9 +81,12 @@ impl World<'_> {
                         job.id, job.state
                     ));
                 }
+                // What was said before a cancellation was taken back need not stand.
+                let undone = self.facts.undone.contains(&job.run());
                 if let Some(was) = self.facts.reported.insert(job.id, now)
                     && was.0 == now.0
                     && was != now
+                    && !undone
                 {
                     self.fail(format!(
                         "job {} was reported as {was:?}, then as {now:?}",
@@ -85,7 +94,7 @@ impl World<'_> {
                     ));
                 }
                 match self.facts.records.get(&job.run()) {
-                    Some(r) if *r == (job.state, job.exit) => {}
+                    Some(r) if *r == (job.state, job.exit) || undone => {}
                     other => {
                         let why = format!(
                             "job {} was reported as {now:?}, its record is {other:?}",
@@ -106,11 +115,17 @@ impl World<'_> {
             return self.fail(format!("the record of run {run} says {:?}", job.state));
         }
         if let Some(was) = self.facts.records.insert(run, (job.state, job.exit)) {
-            let why = format!(
-                "run {run} has two history records: {was:?}, then {:?}",
-                job.state
-            );
-            return self.fail(why);
+            // A cancellation that was taken back is followed by another end.
+            match self.facts.superseded.get_mut(&run) {
+                Some(more) if *more > 0 => *more -= 1,
+                _ => {
+                    let why = format!(
+                        "run {run} has two history records: {was:?}, then {:?}",
+                        job.state
+                    );
+                    return self.fail(why);
+                }
+            }
         }
         if let Err(e) = self.judge(job) {
             self.fail(e);

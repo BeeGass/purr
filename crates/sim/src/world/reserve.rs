@@ -24,7 +24,7 @@ const LEAST: Span = Span::from_secs(60);
 const MOMENT: Span = Span::from_secs(1);
 
 /// The occurrence that is not over at a time: from when until when.
-fn occurrence(p: &Period, at: Time) -> Option<(Time, Time)> {
+pub(super) fn occurrence(p: &Period, at: Time) -> Option<(Time, Time)> {
     if at < p.until {
         return Some((p.from, p.until));
     }
@@ -44,7 +44,7 @@ fn touches(p: &Period, from: Time, until: Time) -> bool {
 }
 
 /// When it next begins or ends after a time.
-fn turn(p: &Period, at: Time) -> Option<Time> {
+pub(super) fn turn(p: &Period, at: Time) -> Option<Time> {
     let (from, until) = occurrence(p, at)?;
     Some(if at < from { from } else { until })
 }
@@ -119,7 +119,9 @@ pub(super) fn may_start(
         else {
             return Err(format!("job {id} started in {name} while it is not on"));
         };
-        if let Some(node) = names.iter().find(|n| !has(r, n)) {
+        if !r.nodes.is_empty()
+            && let Some(node) = names.iter().find(|n| !has(r, n))
+        {
             return Err(format!(
                 "job {id} of {name} started on {node}, which it has not"
             ));
@@ -211,9 +213,16 @@ impl World<'_> {
         };
         let uids = (!update || self.rng.percent(30)).then(|| some_users(self));
         let gids = self.rng.percent(10).then(|| some_users(self));
+        let licenses = self.reserved_licenses();
+        // Sometimes of licences alone.
+        let (names, count) = match &licenses {
+            Some(_) if !update && self.rng.percent(40) => (None, None),
+            _ => (names, count),
+        };
         ReserveSpec {
             name,
             update,
+            licenses,
             start,
             end,
             duration,
@@ -227,6 +236,19 @@ impl World<'_> {
             ignore_jobs: self.rng.percent(25),
             overlap: self.rng.percent(20),
         }
+    }
+
+    fn reserved_licenses(&mut self) -> Option<Vec<(String, u32)>> {
+        if self.setup.licenses.is_empty() || !self.rng.percent(30) {
+            return None;
+        }
+        let mut kept = Vec::new();
+        for (name, total) in self.setup.licenses.clone() {
+            if self.rng.percent(60) {
+                kept.push((name, 1 + self.rng.below(total.into()) as u32));
+            }
+        }
+        Some(kept)
     }
 
     fn reservation_name(&mut self) -> String {

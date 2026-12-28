@@ -23,6 +23,8 @@ use purr_core::time::{Span, Time};
 use crate::replay::sacct::{self, NO_LIMIT};
 use crate::replay::{Job, Workload};
 
+mod timeline;
+
 /// How the history is played.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Options {
@@ -499,6 +501,10 @@ fn short(paths: &[String]) -> Vec<String> {
 
 /// What `--help` prints after the first line.
 const HELP: &str = "
+  --events DIR CONFIG [CONFIG]   compare dispatches from archived controller events
+  --events DIR --continuous CONFIG [CONFIG]
+                      replay admitted jobs through the retained interval with fixed runtimes
+
 What another configuration would have done with the jobs of the past: each is submitted when it
 became eligible and runs as long as it really did. HISTORY is what sacct prints, or - for
 standard input. It may come from Slurm:
@@ -523,6 +529,11 @@ without them.
 /// # Errors
 /// If the arguments or a file cannot be read, or the controller contradicts itself.
 pub fn command(program: &str, args: &[String]) -> Result<String, String> {
+    if let Some((first, args)) = args.split_first()
+        && first == "--events"
+    {
+        return timeline::command(args);
+    }
     let (mut files, mut columns) = (Vec::new(), None);
     let mut options = Options {
         movers: 10,

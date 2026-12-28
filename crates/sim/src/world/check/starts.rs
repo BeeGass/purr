@@ -6,13 +6,15 @@ use std::sync::Arc;
 
 use purr_core::cluster::NodeAdmin;
 use purr_core::event::Event;
-use purr_core::ids::NodeIdx;
-use purr_core::job::Job;
+use purr_core::ids::{JobId, NodeIdx};
+use purr_core::job::{Job, JobState};
 use purr_core::machine::Core;
+use purr_core::spec::Constraint;
+use purr_core::spec::DepTerm;
 use purr_core::state::State;
 use purr_core::time::{Span, Time};
 
-use super::{Facts, lends};
+use super::{Facts, lends, network};
 
 /// A node that has lost a run although it answers is probably going down. It gets nothing new for
 /// this long.
@@ -81,6 +83,63 @@ fn measured_room(
     Ok(())
 }
 
+/// A job that waits for what others find starts only once they have found it.
+fn found_first(replay: &State, job: &Job) -> Result<(), String> {
+    let all = job.spec.dependency.iter().filter(|d| d.all);
+    for term in all.flat_map(|d| &d.terms) {
+        let DepTerm::AfterIf(t, conditions) = term else {
+            continue;
+        };
+        let targets = match t.task {
+            None => replay.array_ids(t.job).unwrap_or(t.job.0..t.job.0 + 1),
+            Some(task) => {
+                let meta = replay.arrays.get(&t.job);
+                let id = meta.and_then(|m| replay.array_task(t.job, m, task));
+                id.map_or(0..0, |id| id.0..id.0 + 1)
+            }
+        };
+        for target in targets.map(JobId) {
+            // One that has been forgotten was looked at when this job ran before. One that has
+            // been queued again may have been looked at before that: a job that is queued keeps
+            // what it was queued for, as with every dependency.
+            let met = replay.jobs.get(target).map_or(job.attempt > 0, |o| {
+                let succeeded = o.end.is_some() && o.state == JobState::Completed;
+                o.attempt > 0 || succeeded && conditions.iter().all(|c| c.holds(&o.spec.labels))
+            });
+            if !met {
+                let id = job.id;
+                return Err(format!(
+                    "job {id} started although job {target} did not find what {term:?} asks"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// True if nodes with these features satisfy a constraint together, counted the simple way:
+/// each node on its own, all on one side of a matching OR, and every set of counts with as many
+/// nodes as its counts add up to.
+fn satisfies(wanted: &Constraint, nodes: &[&[String]]) -> bool {
+    let parts = wanted.parts();
+    let each = nodes.iter().all(|features| wanted.matches(features));
+    let one_of = parts.one_of;
+    let side = one_of.is_empty()
+        || (one_of.iter()).any(|side| nodes.iter().all(|features| side.matches(features)));
+    let counts = &parts.counts;
+    let counted = (1..1_u32 << counts.len()).all(|set| {
+        let chosen = |i: usize| set & (1 << i) != 0;
+        let wanted = counts.iter().enumerate().filter(|(i, _)| chosen(*i));
+        let wanted: u32 = wanted.map(|(_, (_, n))| *n).sum();
+        let there = nodes.iter().filter(|features| {
+            let mut each = counts.iter().enumerate();
+            each.any(|(i, (of, _))| chosen(i) && of.matches(features))
+        });
+        there.count() >= wanted as usize
+    });
+    each && side && counted
+}
+
 /// A start must respect the partition, the node's state and what is left of the node.
 pub(in crate::world) fn decision(
     core: &Core,
@@ -111,21 +170,23 @@ pub(in crate::world) fn decision(
     if job.hold.is_some() {
         return Err(format!("job {id} started while held"));
     }
-    if let Some(wanted) = &job.spec.res.constraint {
+    found_first(replay, job)?;
+    network::placed(core, job, alloc, now)?;
+    let res = &job.spec.res;
+    if let Some(wanted) = &res.constraint {
         let features = |node: NodeIdx| {
             let name = core.state().node_names.get(node.idx());
             let mut nodes = core.config().nodes.iter();
             let config = name.and_then(|name| nodes.find(|c| c.name == *name));
             config.map_or(&[][..], |c| &c.features)
         };
-        if let Some(a) = alloc
-            .nodes
-            .iter()
-            .find(|a| !wanted.matches(features(a.node)))
-        {
-            let node = a.node;
+        let nodes: Vec<&[String]> = alloc.nodes.iter().map(|a| features(a.node)).collect();
+        // What it prefers stands in place of the constraint.
+        let preferred = res.prefer().is_some_and(|prefer| satisfies(prefer, &nodes));
+        if !preferred && !satisfies(wanted, &nodes) {
             return Err(format!(
-                "job {id} started on {node}, which lacks what it asks for"
+                "job {id} asks for {wanted} and started on {:?}",
+                alloc.nodes.iter().map(|a| a.node.0).collect::<Vec<_>>()
             ));
         }
     }
@@ -151,6 +212,21 @@ pub(in crate::world) fn decision(
                 "job {id} started on {name}, which is not configured"
             ));
         };
+        // Inspect the actual configured node independently of the scheduler's
+        // candidate list, including placements reached through preferences.
+        let minimum = res.node_minimum();
+        if a.cpus < res.min_cpus() {
+            return Err(format!(
+                "job {id} started on {name} below its processor floor"
+            ));
+        }
+        if cfg.sockets < minimum.sockets
+            || cfg.cores_per_socket < minimum.cores
+            || cfg.threads_per_core < minimum.threads
+            || cfg.tmp_mb < minimum.tmp_mb
+        {
+            return Err(format!("job {id} started on {name} below {minimum:?}"));
+        }
         // Also drains a node whose jobs do not fit its new configuration.
         let admin = core.node_status(a.node).admin;
         if admin != NodeAdmin::Up {
@@ -200,7 +276,14 @@ pub(in crate::world) fn decision(
         if let Some(c) = a.cores.iter().find(|c| *c >= cfg.cores() as usize) {
             return Err(format!("job {id} got core {c}, which {name} does not have"));
         }
-        if a.mem_mb > 0 && mem > cfg.mem_mb {
+        let attached = alloc
+            .licenses
+            .iter()
+            .find(|(key, _)| key.starts_with("purr.budget.cxl.") && key.ends_with(".attached_mib"))
+            .map_or(0, |(_, amount)| {
+                u64::from(*amount) / alloc.nodes.len() as u64
+            });
+        if a.mem_mb > 0 && mem > cfg.mem_mb.saturating_add(attached) {
             return Err(format!(
                 "job {id} brings the memory held on {name} to {mem} of {} MB",
                 cfg.mem_mb

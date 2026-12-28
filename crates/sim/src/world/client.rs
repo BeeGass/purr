@@ -228,7 +228,15 @@ impl World<'_> {
             (Role::Session(_), Reply::Failed(list)) => !list.is_empty(),
             (
                 Role::Session(_),
-                Reply::Reserved(_) | Reply::Estimate { .. } | Reply::Accounted(_),
+                Reply::Reserved(_)
+                | Reply::Service(_)
+                | Reply::Estimate { .. }
+                | Reply::Accounted(_)
+                | Reply::Sweep(_)
+                | Reply::Artifact(..)
+                | Reply::Undone { .. }
+                | Reply::Federation(_)
+                | Reply::Dispatch(_),
             )
             | (Role::Agent(_), _) => false,
         };

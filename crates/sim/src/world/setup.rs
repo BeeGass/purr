@@ -2,12 +2,15 @@
 //! kinds of trouble this history gets. Each seed leaves some kinds out, so that the others
 //! happen often enough to meet each other.
 
+use purr_core::budget::{Demand, Domain};
 use purr_core::cluster::{
     ClusterConfig, CountConfig, DeviceConfig, NodeConfig, Params, PartitionConfig, PriorityWeights,
 };
 use purr_core::spec::MemReq;
 use purr_core::time::{Span, Time};
+use purr_core::topology::Topology;
 
+use crate::network;
 use crate::rng::Rng;
 
 /// Shards of one GPU.
@@ -86,6 +89,10 @@ pub(super) struct Setup {
     pub(super) reservations: bool,
     /// The cluster keeps accounts, with limits that change.
     pub(super) accounting: bool,
+    /// Licences of the whole cluster, if this history has any.
+    pub(super) licenses: Vec<(String, u32)>,
+    /// The nodes are on switches or in blocks.
+    pub(super) networked: bool,
 }
 
 fn shape(rng: &mut Rng) -> Shape {
@@ -105,7 +112,12 @@ impl Setup {
                 *w = weight;
             }
         }
-        let count = 1 + rng.weighted(&[3, 4, 2]);
+        let networked = rng.percent(30);
+        let count = if networked {
+            2 + rng.below(4) as usize
+        } else {
+            1 + rng.weighted(&[3, 4, 2])
+        };
         let first = shape(rng);
         let mixed = rng.percent(30);
         let nodes = (0..count)
@@ -124,6 +136,14 @@ impl Setup {
             reservations: rng.percent(45),
             // Decided apart, so that histories without it stay what they were.
             accounting: false,
+            licenses: if rng.percent(40) {
+                let tools = 1 + rng.below(3) as u32;
+                let disks = 1 + rng.below(2) as u32;
+                vec![("tool".into(), tools), ("disk".into(), disks)]
+            } else {
+                Vec::new()
+            },
+            networked,
         }
     }
 }
@@ -164,6 +184,7 @@ pub(super) fn config(setup: &Setup, rng: &mut Rng) -> ClusterConfig {
         .collect();
     let names: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
     let mut main = PartitionConfig::simple("main", names.clone());
+    main.lln = rng.percent(5);
     main.max_time = Span::from_mins(24 * 60);
     main.default_time = Some(Span::from_mins(2));
     main.def_mem = rng.percent(80).then_some(MemReq::PerCpu(1536));
@@ -185,6 +206,9 @@ pub(super) fn config(setup: &Setup, rng: &mut Rng) -> ClusterConfig {
         over_time: Span::from_secs(*rng.pick(&[0, 0, 0, 20]).unwrap_or(&0)),
         ..Params::default()
     };
+    params.lln = rng.percent(5);
+    params.pack_nodes = rng.percent(10);
+    params.one_task_per_core = rng.percent(5);
     params.node.kill_wait = params.kill_wait;
     params.node.over_time = params.over_time;
     if rng.percent(20) {
@@ -217,13 +241,62 @@ pub(super) fn config(setup: &Setup, rng: &mut Rng) -> ClusterConfig {
         partitions.push(kept);
     }
 
+    params.licenses.clone_from(&setup.licenses);
+    params.allow_zero_lic = !setup.licenses.is_empty() && rng.percent(10);
+
+    let topology = if setup.networked {
+        network::topology(rng, &names)
+    } else {
+        Topology::default()
+    };
     ClusterConfig {
         name: "sim".into(),
         nodes,
         partitions,
         gres_types: vec!["gpu".into(), "shard".into(), "lic".into()],
         params,
+        topology,
     }
+}
+
+/// A facility shared by all partitions and an overlapping, narrower budget.
+/// On reload the name, membership, capacity and minimum per job can all change.
+pub(super) fn budgets(config: &mut ClusterConfig, rng: &mut Rng) {
+    let all = config.partitions.iter().map(|p| p.name.clone()).collect();
+    let part = rng.pick(&config.partitions).map_or("main", |p| &p.name);
+    config.params.budgets = vec![
+        Domain {
+            name: if rng.percent(50) { "site" } else { "room" }.to_owned(),
+            partitions: all,
+            limit: Demand {
+                watts: 400 + 100 * rng.below(7) as u32,
+                io_mibps: 100,
+                network_mbps: 500,
+                metadata_ops: 600,
+                nvme_mib: 4096,
+            },
+            floor: Demand {
+                watts: 50 * rng.below(3) as u32,
+                io_mibps: 5 * rng.below(3) as u32,
+                network_mbps: 0,
+                ..Demand::default()
+            },
+        },
+        Domain {
+            name: "rack".to_owned(),
+            partitions: vec![part.to_owned()],
+            limit: Demand {
+                watts: 350,
+                network_mbps: 250,
+                ..Demand::default()
+            },
+            floor: Demand {
+                watts: 75,
+                network_mbps: 25,
+                ..Demand::default()
+            },
+        },
+    ];
 }
 
 /// Adds a partition whose jobs lend what they do not use and one whose jobs are guests.
