@@ -688,6 +688,26 @@ def _is_standalone_test_file(rel: str) -> bool:
     return name == "tests.rs" or name.endswith(("_tests.rs", "_test.rs")) or name == "tests_fixture.rs"
 
 
+def _collect_cfg_test_modules(root: Path, files: list[Path]) -> set[str]:
+    """Collect relative paths of Rust files declared as `#[cfg(test)] mod <name>;`."""
+    test_mods: set[str] = set()
+    cfg_test_mod_re = re.compile(
+        r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;"
+    )
+    for fpath in files:
+        if fpath.suffix != ".rs":
+            continue
+        text = fpath.read_text(encoding="utf-8", errors="replace")
+        for m in cfg_test_mod_re.finditer(text):
+            mod_name = m.group(1)
+            stem = fpath.stem
+            base_dir = fpath.parent if stem in {"lib", "main", "mod"} else fpath.parent / stem
+            cand = base_dir / f"{mod_name}.rs"
+            if cand.exists():
+                test_mods.add(cand.relative_to(root).as_posix())
+    return test_mods
+
+
 def scan_rust_asm_contracts(rel: str, raw_lines: list[str], code_lines: list[str]) -> list[Finding]:
     """Audit inline `asm!` blocks for `nomem`, `clobber_abi`, and `options(...)` contracts."""
     findings: list[Finding] = []
@@ -742,11 +762,11 @@ def scan_rust_asm_contracts(rel: str, raw_lines: list[str], code_lines: list[str
     return findings
 
 
-def scan_rust_file(rel: str, text: str) -> list[Finding]:
+def scan_rust_file(rel: str, text: str, *, cfg_test_module: bool = False) -> list[Finding]:
     """Scan a Rust source file for API, safety, design, hardware, perf, and seam diagnostics."""
     findings: list[Finding] = []
     all_lines = text.splitlines()
-    is_test_file = _is_standalone_test_file(rel)
+    is_test_file = cfg_test_module or _is_standalone_test_file(rel)
     for idx, raw in enumerate(all_lines, start=1):
         code_l = strip_c_like_line_code(raw)
         if re.match(r"^\s*#\[\s*ignore(?:\s*\]|\s*=)", raw):
@@ -778,7 +798,18 @@ def scan_rust_file(rel: str, text: str) -> list[Finding]:
     code_lines = [strip_c_like_line_code(l) for l in lines]
     has_size_of_assert = "size_of::<" in "\n".join(code_lines)
 
+    test_fn_depth = 0
+    saw_test_attr = False
     for idx, (raw, code_part) in enumerate(zip(lines, code_lines), start=1):
+        if re.match(r"^\s*#\[\s*(?:core::prelude::v\d+::)?test\s*\]", raw):
+            saw_test_attr = True
+        elif saw_test_attr and test_fn_depth == 0:
+            if "{" in code_part:
+                test_fn_depth = code_part.count("{") - code_part.count("}")
+                saw_test_attr = False
+        elif test_fn_depth > 0:
+            test_fn_depth += code_part.count("{") - code_part.count("}")
+        in_test_fn = saw_test_attr or test_fn_depth > 0
         ctx_prev = "\n".join(lines[max(0, idx - 5) : idx])
         if STUB_MACRO_RE.search(code_part) and not is_allowed("DA-STUB-MACRO", ctx_prev):
             findings.append(
@@ -802,7 +833,12 @@ def scan_rust_file(rel: str, text: str) -> list[Finding]:
                     "Swallowed lock PoisonError via `.lock().ok()` or `if let Ok(..) = mu.lock()`.",
                 )
             )
-        if not is_test_file and PANIC_CALL_RE.search(code_part) and not is_allowed("API-PRIV-PANIC-CALL", ctx_prev):
+        if (
+            not is_test_file
+            and not in_test_fn
+            and PANIC_CALL_RE.search(code_part)
+            and not is_allowed("API-PRIV-PANIC-CALL", ctx_prev)
+        ):
             findings.append(
                 Finding(
                     "WARNING",
@@ -1153,6 +1189,7 @@ def scan_rust_file(rel: str, text: str) -> list[Finding]:
             and "->" in sig
             and RUST_NON_UNIT_RETURN_RE.search(sig)
             and "impl Future" not in sig
+            and "impl Iterator" not in sig
             and "&mut self" not in sig
             and "must_use" not in attr_blob
             and len(m_pub.group("indent")) <= 4
@@ -1241,7 +1278,13 @@ def scan_rust_file(rel: str, text: str) -> list[Finding]:
             )
             if has_enum_arm:
                 for off, (wc, wr) in enumerate(zip(window_code, window_raw)):
-                    if re.match(r"^\s*_\s*=>", wc) and "exhaustive-ok:" not in wr and not is_allowed("DESIGN-WILDCARD-ENUM", wr):
+                    next_raw = window_raw[off + 1] if off + 1 < len(window_raw) else ""
+                    if (
+                        re.match(r"^\s*_\s*=>", wc)
+                        and "exhaustive-ok:" not in wr
+                        and "exhaustive-ok:" not in next_raw
+                        and not is_allowed("DESIGN-WILDCARD-ENUM", wr)
+                    ):
                         findings.append(
                             Finding(
                                 "WARNING",
@@ -2047,11 +2090,12 @@ def main() -> int:
     findings: list[Finding] = []
 
     exempt_paths = load_exempt_naming_paths(root)
+    cfg_test_modules = _collect_cfg_test_modules(root, files)
     for fpath in files:
         rel = fpath.relative_to(root).as_posix()
         text = fpath.read_text(encoding="utf-8", errors="replace")
         if fpath.suffix == ".rs":
-            findings.extend(scan_rust_file(rel, text))
+            findings.extend(scan_rust_file(rel, text, cfg_test_module=(rel in cfg_test_modules)))
         elif fpath.suffix == ".py":
             findings.extend(scan_python_file(rel, text))
         elif fpath.suffix in {".ts", ".tsx", ".mjs", ".js"}:

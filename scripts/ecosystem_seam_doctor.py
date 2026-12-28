@@ -155,7 +155,18 @@ def audit_repo(hub: Path, rel_pkg: str) -> dict:
                 info["broken_path_deps"].append(f"{rel_c} -> {pm.group(1)}")
 
         if has_workspace_lints and ctoml != root_ctoml and "[package]" in txt:
-            if not re.search(r"^\s*\[lints\]", txt, flags=re.MULTILINE):
+            # Skip standalone sub-workspaces (`[workspace]`) and crates that declare explicit
+            # `[lints.rust]` + `[lints.clippy]` tables (e.g., an `unsafe`-leaf FFI crate).
+            is_standalone_ws = bool(re.search(r"^\s*\[workspace\]", txt, flags=re.MULTILINE))
+            has_explicit_tables = bool(
+                re.search(r"^\s*\[lints\.rust\]", txt, flags=re.MULTILINE)
+                and re.search(r"^\s*\[lints\.clippy\]", txt, flags=re.MULTILINE)
+            )
+            if (
+                not is_standalone_ws
+                and not has_explicit_tables
+                and not re.search(r"^\s*\[lints\]", txt, flags=re.MULTILINE)
+            ):
                 info["missing_lints_inheritance"].append(rel_c)
 
         if re.search(r"^\s*autotests\s*=\s*false\b", txt, flags=re.MULTILINE):

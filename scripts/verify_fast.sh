@@ -76,7 +76,7 @@ export PYTHONDONTWRITEBYTECODE=1
 
 run_stage0() {
   echo "=== [Stage 0] Polyglot AST Guardrails, Non-Vacuity Self-Test, Seam Doctor & Strict Lints ==="
-  python3 -B scripts/check_api_guardrails.py
+  python3 -B scripts/check_api_guardrails.py --strict
   if [[ -f scripts/test_guardrails_non_vacuous.py ]]; then
     python3 -B scripts/test_guardrails_non_vacuous.py scripts/check_api_guardrails.py
   fi
