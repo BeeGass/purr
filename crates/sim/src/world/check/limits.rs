@@ -265,7 +265,17 @@ fn over(limit: Limit, takes: Takes, wall: Span, usage: impl FnOnce(Whose) -> (u6
         Bound::MaxTresPj => takes.all > limit.max,
         Bound::MaxTresPn => takes.most > limit.max,
         Bound::MaxWall => wall > Span::from_mins(limit.max as i64),
-        _ => false,
+        Bound::GrpSubmit
+        | Bound::GrpWall
+        | Bound::GrpTresMins
+        | Bound::GrpTresRunMins
+        | Bound::MaxSubmit
+        | Bound::MaxTresMinsPj
+        | Bound::MaxSubmitPu
+        | Bound::MaxSubmitPa
+        | Bound::MaxTresRunMinsPu
+        | Bound::MaxTresRunMinsPa
+        | Bound::MinTresPj => false,
     }
 }
 
@@ -302,7 +312,45 @@ pub(in crate::world) fn decision(core: &Core, state: &State, event: &Event) -> R
                 None => Ok(()),
             }
         }
-        _ => Ok(()),
+        Event::Named(_, _)
+        | Event::Started { .. }
+        | Event::Ending { .. }
+        | Event::NodeDone { .. }
+        | Event::Finished { .. }
+        | Event::Requeued { .. }
+        | Event::Held { .. }
+        | Event::Changed { .. }
+        | Event::Suspended { .. }
+        | Event::Resumed { .. }
+        | Event::Purged(_)
+        | Event::NodeSet { .. }
+        | Event::NodeSeen { .. }
+        | Event::PartitionSet { .. }
+        | Event::Reprioritized(_)
+        | Event::Layouts(_)
+        | Event::ScopeOpened { .. }
+        | Event::ScopeEnded { .. }
+        | Event::ScopeResumed { .. }
+        | Event::ScopeSpent { .. }
+        | Event::ScopesForgotten { .. }
+        | Event::Reserved(_)
+        | Event::Unreserved(_)
+        | Event::Accounts(_)
+        | Event::Relicensed { .. }
+        | Event::Undone { .. }
+        | Event::Work { .. }
+        | Event::Service(_)
+        | Event::Sweep { .. }
+        | Event::GpuProfile { .. }
+        | Event::PowerProfile { .. }
+        | Event::Routed { .. }
+        | Event::Artifact(_)
+        | Event::Phase { .. }
+        | Event::Accrual(_)
+        | Event::Eligible { .. }
+        | Event::Mail(_)
+        | Event::Reboot(_, _)
+        | Event::MemoryReleased(_, _) => Ok(()),
     }
 }
 

@@ -65,6 +65,7 @@ pub(super) const TROUBLES: [(Trouble, u32); 13] = [
 
 /// See the module documentation.
 #[derive(Clone, Debug)]
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (guests, scopes, reservations, accounting, networked)
 pub(super) struct Setup {
     pub(super) nodes: Vec<Shape>,
     /// Weight of each kind of trouble, zero if this history does without it.

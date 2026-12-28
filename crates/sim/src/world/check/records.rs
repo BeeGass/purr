@@ -53,7 +53,41 @@ impl World<'_> {
                 let was = self.facts.reported.get(&run.job);
                 (run, was.is_some_and(|r| (r.1, r.2) != (*state, *exit)))
             }
-            _ => return,
+            Event::Named(_, _)
+            | Event::Submitted { .. }
+            | Event::NodeDone { .. }
+            | Event::Held { .. }
+            | Event::Changed { .. }
+            | Event::Suspended { .. }
+            | Event::Resumed { .. }
+            | Event::Purged(_)
+            | Event::NodeSet { .. }
+            | Event::NodeSeen { .. }
+            | Event::PartitionSet { .. }
+            | Event::Reprioritized(_)
+            | Event::Layouts(_)
+            | Event::ScopeOpened { .. }
+            | Event::ScopeEnded { .. }
+            | Event::ScopeResumed { .. }
+            | Event::ScopeSpent { .. }
+            | Event::ScopesForgotten { .. }
+            | Event::Reserved(_)
+            | Event::Unreserved(_)
+            | Event::Accounts(_)
+            | Event::Relicensed { .. }
+            | Event::Work { .. }
+            | Event::Service(_)
+            | Event::Sweep { .. }
+            | Event::GpuProfile { .. }
+            | Event::PowerProfile { .. }
+            | Event::Routed { .. }
+            | Event::Artifact(_)
+            | Event::Phase { .. }
+            | Event::Accrual(_)
+            | Event::Eligible { .. }
+            | Event::Mail(_)
+            | Event::Reboot(_, _)
+            | Event::MemoryReleased(_, _) => return,
         };
         let reported = self.facts.reported.get(&run.job);
         let stands = !self.facts.undone.contains(run);
@@ -174,7 +208,41 @@ impl World<'_> {
                 Reason::ScopeEnded => {
                     scope.is_some_and(|path| !self.books.is_open(job.spec.cred.uid, path))
                 }
-                _ => false,
+                Reason::None
+                | Reason::Priority
+                | Reason::Resources
+                | Reason::Dependency
+                | Reason::DependencyNeverSatisfied
+                | Reason::BeginTime
+                | Reason::JobHeldUser
+                | Reason::JobHeldAdmin
+                | Reason::PartitionDown
+                | Reason::PartitionInactive
+                | Reason::PartitionTimeLimit
+                | Reason::PartitionNodeLimit
+                | Reason::ReqNodeNotAvail
+                | Reason::JobArrayTaskLimit
+                | Reason::JobLaunchFailure
+                | Reason::JobRequeuedHeld
+                | Reason::NonZeroExitCode
+                | Reason::RaisedSignal
+                | Reason::TimeLimit
+                | Reason::OutOfMemory
+                | Reason::NodeDown
+                | Reason::MaxMemPerLimit
+                | Reason::InactiveLimit
+                | Reason::ScopeStopped
+                | Reason::Reservation
+                | Reason::ReservationDeleted
+                | Reason::NodesReserved
+                | Reason::Limit(_)
+                | Reason::AccountNotAllowed
+                | Reason::QosNotAllowed
+                | Reason::QosUsageThreshold
+                | Reason::InvalidAccount
+                | Reason::InvalidQos
+                | Reason::Licenses
+                | Reason::Deadline => false,
             };
         let queued_again = matches!(
             cause,
@@ -213,7 +281,14 @@ impl World<'_> {
                     JobState::NodeFail => own(&[NodeEnd::BadNode]),
                     JobState::OutOfMemory => own(&[NodeEnd::OutOfMemory, NodeEnd::ShardLimit]),
                     JobState::Failed => own(&[NodeEnd::BadJob]),
-                    _ => false,
+                    JobState::Pending
+                    | JobState::Running
+                    | JobState::Suspended
+                    | JobState::Completed
+                    | JobState::Cancelled
+                    | JobState::Preempted
+                    | JobState::BootFail
+                    | JobState::Deadline => false,
                 };
                 if (state, exit) != (JobState::Cancelled, ok) && !shows {
                     return wrong("its client went away");
@@ -301,7 +376,17 @@ impl World<'_> {
                 // client was missed, counts like one that had ended before.
                 let counted = match self.facts.causes.get(&run) {
                     Some(EndCause::Yield | EndCause::ClientGone) => &natural,
-                    _ => &early,
+                    Some(
+                        EndCause::Done
+                        | EndCause::Released(_)
+                        | EndCause::Cancelled(_)
+                        | EndCause::Requeue { .. }
+                        | EndCause::NodeFail
+                        | EndCause::GpuIdle
+                        | EndCause::ScopeEnded
+                        | EndCause::UsageLimit,
+                    )
+                    | None => &early,
                 };
                 let of_job = match job.spec.kind {
                     JobKind::Batch => counted.get(&0).map(|n| n.0),

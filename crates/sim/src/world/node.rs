@@ -54,6 +54,7 @@ pub(super) enum Out {
 
 /// The processes of one run.
 #[derive(Debug)]
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (attached, frozen, guest, yielding, orphaned)
 pub(super) struct Proc {
     pub(super) alloc: NodeAlloc,
     rank: u32,
@@ -109,6 +110,7 @@ pub(super) struct Odds {
 
 /// See the module documentation.
 #[derive(Debug)]
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (powered, running, cut_off, welcomed)
 pub(super) struct Node {
     index: usize,
     pub(super) shape: Shape,

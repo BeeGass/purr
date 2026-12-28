@@ -49,6 +49,7 @@ pub struct Stats {
     pub slowest: String,
 }
 
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves simulator CLI Result<_, String> contract
 /// Plays one history of `steps` inputs.
 ///
 /// # Errors
@@ -183,8 +184,10 @@ impl Fuzz {
             trace: std::env::var_os("FUZZ_TRACE").is_some(),
         };
         // Nothing has gone wrong before the first step, and nothing can in it.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=initial empty-state absorb before step 0 cannot fail
         let _ = fuzz.absorb();
         for node in 0..NODES {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=initial node hello registration before step 0 cannot fail
             let _ = fuzz.hello(NodeIdx(node));
         }
         fuzz
@@ -243,7 +246,14 @@ impl Fuzz {
                     self.running.insert((node, run), Some(cause));
                 }
                 Effect::Reply(_, Reply::Submitted { .. }) => self.stats.accepted += 1,
-                _ => {}
+                Effect::Reply(_, _)
+                | Effect::Accept(_, _)
+                | Effect::Refuse(_, _)
+                | Effect::ToNode(_, _)
+                | Effect::History(_)
+                | Effect::Prolog(_)
+                | Effect::Epilog(_)
+                | Effect::Log(_) => {}
             }
         }
         Ok(())
@@ -439,11 +449,13 @@ impl Fuzz {
                     uid: self.rng.percent(50).then(|| self.uid()),
                     within: self.rng.percent(50).then(|| self.scope_path()),
                 };
-                self.core.scopes(&filter);
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=fuzz driver exercises scopes() query path
+                let _ = self.core.scopes(&filter);
             }
             _ => {
                 let caller = self.caller();
                 let path = self.scope_path();
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=fuzz query discards authorization result after checking it does not panic
                 let _ = self.core.may_enter(&caller, &path);
             }
         }

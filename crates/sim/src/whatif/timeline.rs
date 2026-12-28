@@ -112,7 +112,29 @@ fn stamp(event: &Event) -> Option<Time> {
         | Event::Undone { at, .. }
         | Event::GpuProfile { at, .. }
         | Event::PowerProfile { at, .. } => Some(*at),
-        _ => None,
+        Event::Named(_, _)
+        | Event::Changed { .. }
+        | Event::Purged(_)
+        | Event::NodeSet { .. }
+        | Event::PartitionSet { .. }
+        | Event::Reprioritized(_)
+        | Event::Layouts(_)
+        | Event::ScopeResumed { .. }
+        | Event::ScopeSpent { .. }
+        | Event::ScopesForgotten { .. }
+        | Event::Reserved(_)
+        | Event::Unreserved(_)
+        | Event::Accounts(_)
+        | Event::Relicensed { .. }
+        | Event::Service(_)
+        | Event::Sweep { .. }
+        | Event::Routed { .. }
+        | Event::Artifact(_)
+        | Event::Phase { .. }
+        | Event::Accrual(_)
+        | Event::Mail(_)
+        | Event::Reboot(_, _)
+        | Event::MemoryReleased(_, _) => None,
     }
 }
 
@@ -221,7 +243,44 @@ fn compare(trace: Timeline, configs: &[(String, ClusterConfig)]) -> Result<Strin
                     Event::NodeDone { report, .. } => {
                         result.recorded.busy_us += u128::from(report.usage.gpu_us);
                     }
-                    _ => {}
+                    Event::Named(_, _)
+                    | Event::Submitted { .. }
+                    | Event::Started { .. }
+                    | Event::Ending { .. }
+                    | Event::Finished { .. }
+                    | Event::Requeued { .. }
+                    | Event::Held { .. }
+                    | Event::Changed { .. }
+                    | Event::Suspended { .. }
+                    | Event::Resumed { .. }
+                    | Event::Purged(_)
+                    | Event::NodeSeen { .. }
+                    | Event::PartitionSet { .. }
+                    | Event::Reprioritized(_)
+                    | Event::Layouts(_)
+                    | Event::ScopeOpened { .. }
+                    | Event::ScopeEnded { .. }
+                    | Event::ScopeResumed { .. }
+                    | Event::ScopeSpent { .. }
+                    | Event::ScopesForgotten { .. }
+                    | Event::Reserved(_)
+                    | Event::Unreserved(_)
+                    | Event::Accounts(_)
+                    | Event::Relicensed { .. }
+                    | Event::Undone { .. }
+                    | Event::Work { .. }
+                    | Event::Service(_)
+                    | Event::Sweep { .. }
+                    | Event::GpuProfile { .. }
+                    | Event::PowerProfile { .. }
+                    | Event::Routed { .. }
+                    | Event::Artifact(_)
+                    | Event::Phase { .. }
+                    | Event::Accrual(_)
+                    | Event::Eligible { .. }
+                    | Event::Mail(_)
+                    | Event::Reboot(_, _)
+                    | Event::MemoryReleased(_, _) => {}
                 }
                 state.apply(event).map_err(|e| e.to_string())?;
                 i += 1;

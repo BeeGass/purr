@@ -89,7 +89,44 @@ pub(in crate::world) fn handed_out(
     let (id, holds) = match event {
         Event::Started { run, alloc, .. } => (run.job, &alloc.licenses),
         Event::Relicensed { job, licenses } => (*job, licenses),
-        _ => return Ok(()),
+        Event::Named(_, _)
+        | Event::Submitted { .. }
+        | Event::Ending { .. }
+        | Event::NodeDone { .. }
+        | Event::Finished { .. }
+        | Event::Requeued { .. }
+        | Event::Held { .. }
+        | Event::Changed { .. }
+        | Event::Suspended { .. }
+        | Event::Resumed { .. }
+        | Event::Purged(_)
+        | Event::NodeSet { .. }
+        | Event::NodeSeen { .. }
+        | Event::PartitionSet { .. }
+        | Event::Reprioritized(_)
+        | Event::Layouts(_)
+        | Event::ScopeOpened { .. }
+        | Event::ScopeEnded { .. }
+        | Event::ScopeResumed { .. }
+        | Event::ScopeSpent { .. }
+        | Event::ScopesForgotten { .. }
+        | Event::Reserved(_)
+        | Event::Unreserved(_)
+        | Event::Accounts(_)
+        | Event::Undone { .. }
+        | Event::Work { .. }
+        | Event::Service(_)
+        | Event::Sweep { .. }
+        | Event::GpuProfile { .. }
+        | Event::PowerProfile { .. }
+        | Event::Routed { .. }
+        | Event::Artifact(_)
+        | Event::Phase { .. }
+        | Event::Accrual(_)
+        | Event::Eligible { .. }
+        | Event::Mail(_)
+        | Event::Reboot(_, _)
+        | Event::MemoryReleased(_, _) => return Ok(()),
     };
     let Some(job) = replay.jobs.get(id) else {
         return Err(format!("job {id} holds licences but does not exist"));

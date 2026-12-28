@@ -149,7 +149,7 @@ impl World<'_> {
                 Peer::Client(c) if self.clients.get(c).is_some_and(|c| c.conn == Some(conn)) => {
                     self.client_notice(c);
                 }
-                _ => {}
+                Peer::Node(_) | Peer::Client(_) => {}
             }
         }
     }

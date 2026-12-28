@@ -27,6 +27,7 @@ mod timeline;
 
 /// How the history is played.
 #[derive(Clone, Copy, Debug, Default)]
+// EXHAUSTIVE-CLOSED-DOMAIN: workspace-internal config struct constructed via struct literals
 pub struct Options {
     /// A job that was cancelled while waiting and that starts earlier runs until then,
     /// rather than ending at once.
@@ -273,14 +274,31 @@ impl World<'_> {
                             *self.played.refused.entry(why).or_insert(0) += 1;
                             self.played.refused_jobs.insert(j);
                         }
-                        _ => {}
+                        Reply::Refused(_)
+                        | Reply::Estimate { .. }
+                        | Reply::Reserved(_)
+                        | Reply::Failed(_)
+                        | Reply::Event(_)
+                        | Reply::Accounted(_)
+                        | Reply::Undone { .. }
+                        | Reply::Service(_)
+                        | Reply::Sweep(_)
+                        | Reply::Dispatch(_)
+                        | Reply::Federation(_)
+                        | Reply::Artifact(_, _) => {}
                     }
                 }
                 Effect::Launch { node, info, .. } => self.launch(at, node, info.run),
                 Effect::ToNode(node, CtlMsg::End { run, .. }) => {
                     self.agenda.push(Reverse((at, Next::Exit(node, run))));
                 }
-                _ => {}
+                Effect::Accept(_, _)
+                | Effect::Refuse(_, _)
+                | Effect::ToNode(_, _)
+                | Effect::History(_)
+                | Effect::Prolog(_)
+                | Effect::Epilog(_)
+                | Effect::Log(_) => {}
             }
         }
         Ok(())
@@ -385,6 +403,7 @@ fn play(
 }
 
 /// The value at the given share of a sorted list; zero for an empty one.
+#[must_use]
 pub fn quantile(sorted: &[i64], q: f64) -> i64 {
     let rank = (q * sorted.len() as f64).ceil() as usize;
     sorted
@@ -522,6 +541,7 @@ Dependencies, constraints and the limits of users are not in the history, so the
 without them.
 ";
 
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves simulator CLI Result<_, String> contract
 /// Reads a job history and one or two configuration files, and compares. `program` is the
 /// command as it was called, for the usage message. What a configuration asks for that is
 /// not honoured is reported on standard error.
@@ -575,6 +595,7 @@ pub fn command(program: &str, args: &[String]) -> Result<String, String> {
     compare(&work, &configs, options)
 }
 
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves simulator CLI Result<_, String> contract
 /// Plays the history under each configuration and describes the outcomes: a table with one
 /// line for what really happened and one for each configuration, the reasons for
 /// refusals, and the jobs that gain and lose most from the first configuration to the

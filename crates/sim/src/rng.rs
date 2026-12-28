@@ -7,6 +7,7 @@ pub struct Rng(u64);
 
 impl Rng {
     /// A generator that depends only on `seed`.
+    #[must_use]
     pub const fn new(seed: u64) -> Self {
         Self(seed ^ 0x5851_f42d_4c95_7f2d)
     }

@@ -109,7 +109,21 @@ impl World<'_> {
                         NodeMsg::Report(report) if current && report.end == NodeEnd::Lost => {
                             self.facts.losing.insert(node, self.now);
                         }
-                        _ => {}
+                        NodeMsg::Report(_)
+                        | NodeMsg::Unkillable(_)
+                        | NodeMsg::Unfit(_)
+                        | NodeMsg::Vitals { .. }
+                        | NodeMsg::Gpus(_)
+                        | NodeMsg::Probe(_)
+                        | NodeMsg::Health(_, _)
+                        | NodeMsg::GpuProfiles(_)
+                        | NodeMsg::Placement(_)
+                        | NodeMsg::Direct(_)
+                        | NodeMsg::Delayed(_, _)
+                        | NodeMsg::Reclaim(_)
+                        | NodeMsg::CancelSeen(_)
+                        | NodeMsg::RebootResult(_, _, _)
+                        | NodeMsg::MemoryReleased(_) => {}
                     }
                     self.input(Input::Node { conn, node, msg });
                 }
@@ -145,7 +159,15 @@ impl World<'_> {
         };
         let reply = (ctl.batch.effects.iter().rev()).find_map(|e| match e {
             Effect::Reply(to, reply) if *to == conn => Some(reply),
-            _ => None,
+            Effect::Reply(_, _)
+            | Effect::Accept(_, _)
+            | Effect::Refuse(_, _)
+            | Effect::ToNode(_, _)
+            | Effect::Launch { .. }
+            | Effect::History(_)
+            | Effect::Prolog(_)
+            | Effect::Epilog(_)
+            | Effect::Log(_) => None,
         });
         let Some(reply) = reply.cloned() else {
             return;
@@ -159,7 +181,33 @@ impl World<'_> {
             {
                 Some(path.clone())
             }
-            _ => None,
+            Request::Submit(_)
+            | Request::TestSubmit(_)
+            | Request::Cancel { .. }
+            | Request::Hold { .. }
+            | Request::Release(_)
+            | Request::Requeue { .. }
+            | Request::Suspend { .. }
+            | Request::Update { .. }
+            | Request::UpdateNode { .. }
+            | Request::UpdatePartition { .. }
+            | Request::Watch(_)
+            | Request::Reattach(_)
+            | Request::Relinquish { .. }
+            | Request::OpenScope { .. }
+            | Request::EndScope(_)
+            | Request::ResumeScope(_)
+            | Request::Reserve(_)
+            | Request::Unreserve(_)
+            | Request::Account { .. }
+            | Request::Undo(_)
+            | Request::Work { .. }
+            | Request::Group(_)
+            | Request::Service(_, _)
+            | Request::Sweep { .. }
+            | Request::Federation(_)
+            | Request::Top(_)
+            | Request::Reboot(_, _) => None,
         };
         match &reply {
             Reply::Submitted { known: true, .. } => {
@@ -169,7 +217,18 @@ impl World<'_> {
                 *self.counts.entry(what).or_insert(0) += 1;
             }
             Reply::Reserved(_) => *self.counts.entry("reservations made").or_insert(0) += 1,
-            _ => {}
+            Reply::Submitted { .. }
+            | Reply::Refused(_)
+            | Reply::Estimate { .. }
+            | Reply::Failed(_)
+            | Reply::Event(_)
+            | Reply::Accounted(_)
+            | Reply::Undone { .. }
+            | Reply::Service(_)
+            | Reply::Sweep(_)
+            | Reply::Dispatch(_)
+            | Reply::Federation(_)
+            | Reply::Artifact(_, _) => {}
         }
         if let Err(e) = self
             .books
@@ -274,13 +333,90 @@ impl World<'_> {
                 Event::Requeued { run, .. } => (ctl.replay.jobs.get(run.job))
                     .filter(|j| j.end.is_some())
                     .map(|j| j.submit),
-                _ => None,
+                Event::Named(_, _)
+                | Event::Submitted { .. }
+                | Event::Started { .. }
+                | Event::Ending { .. }
+                | Event::NodeDone { .. }
+                | Event::Finished { .. }
+                | Event::Held { .. }
+                | Event::Changed { .. }
+                | Event::Suspended { .. }
+                | Event::Resumed { .. }
+                | Event::Purged(_)
+                | Event::NodeSet { .. }
+                | Event::NodeSeen { .. }
+                | Event::PartitionSet { .. }
+                | Event::Reprioritized(_)
+                | Event::Layouts(_)
+                | Event::ScopeOpened { .. }
+                | Event::ScopeEnded { .. }
+                | Event::ScopeResumed { .. }
+                | Event::ScopeSpent { .. }
+                | Event::ScopesForgotten { .. }
+                | Event::Reserved(_)
+                | Event::Unreserved(_)
+                | Event::Accounts(_)
+                | Event::Relicensed { .. }
+                | Event::Undone { .. }
+                | Event::Work { .. }
+                | Event::Service(_)
+                | Event::Sweep { .. }
+                | Event::GpuProfile { .. }
+                | Event::PowerProfile { .. }
+                | Event::Routed { .. }
+                | Event::Artifact(_)
+                | Event::Phase { .. }
+                | Event::Accrual(_)
+                | Event::Eligible { .. }
+                | Event::Mail(_)
+                | Event::Reboot(_, _)
+                | Event::MemoryReleased(_, _) => None,
             };
             let prior = match event {
                 Event::Relicensed { job, .. } if reload => {
                     ctl.replay.jobs.get(*job).and_then(|j| j.alloc.clone())
                 }
-                _ => None,
+                Event::Named(_, _)
+                | Event::Submitted { .. }
+                | Event::Started { .. }
+                | Event::Ending { .. }
+                | Event::NodeDone { .. }
+                | Event::Finished { .. }
+                | Event::Requeued { .. }
+                | Event::Held { .. }
+                | Event::Changed { .. }
+                | Event::Suspended { .. }
+                | Event::Resumed { .. }
+                | Event::Purged(_)
+                | Event::NodeSet { .. }
+                | Event::NodeSeen { .. }
+                | Event::PartitionSet { .. }
+                | Event::Reprioritized(_)
+                | Event::Layouts(_)
+                | Event::ScopeOpened { .. }
+                | Event::ScopeEnded { .. }
+                | Event::ScopeResumed { .. }
+                | Event::ScopeSpent { .. }
+                | Event::ScopesForgotten { .. }
+                | Event::Reserved(_)
+                | Event::Unreserved(_)
+                | Event::Accounts(_)
+                | Event::Relicensed { .. }
+                | Event::Undone { .. }
+                | Event::Work { .. }
+                | Event::Service(_)
+                | Event::Sweep { .. }
+                | Event::GpuProfile { .. }
+                | Event::PowerProfile { .. }
+                | Event::Routed { .. }
+                | Event::Artifact(_)
+                | Event::Phase { .. }
+                | Event::Accrual(_)
+                | Event::Eligible { .. }
+                | Event::Mail(_)
+                | Event::Reboot(_, _)
+                | Event::MemoryReleased(_, _) => None,
             };
             if let Err(e) = ctl.replay.apply(event) {
                 return self.fail(e.to_string());
@@ -322,7 +458,44 @@ impl World<'_> {
                     ..
                 } => (ctl.replay.jobs.get(*job))
                     .map_or(Ok(()), |job| reserve::may_submit(&ctl.replay, &job.spec)),
-                _ => Ok(()),
+                Event::Named(_, _)
+                | Event::Ending { .. }
+                | Event::NodeDone { .. }
+                | Event::Finished { .. }
+                | Event::Requeued { .. }
+                | Event::Held { .. }
+                | Event::Changed { .. }
+                | Event::Suspended { .. }
+                | Event::Resumed { .. }
+                | Event::Purged(_)
+                | Event::NodeSet { .. }
+                | Event::NodeSeen { .. }
+                | Event::PartitionSet { .. }
+                | Event::Reprioritized(_)
+                | Event::Layouts(_)
+                | Event::ScopeOpened { .. }
+                | Event::ScopeEnded { .. }
+                | Event::ScopeResumed { .. }
+                | Event::ScopeSpent { .. }
+                | Event::ScopesForgotten { .. }
+                | Event::Reserved(_)
+                | Event::Unreserved(_)
+                | Event::Accounts(_)
+                | Event::Relicensed { .. }
+                | Event::Undone { .. }
+                | Event::Work { .. }
+                | Event::Service(_)
+                | Event::Sweep { .. }
+                | Event::GpuProfile { .. }
+                | Event::PowerProfile { .. }
+                | Event::Routed { .. }
+                | Event::Artifact(_)
+                | Event::Phase { .. }
+                | Event::Accrual(_)
+                | Event::Eligible { .. }
+                | Event::Mail(_)
+                | Event::Reboot(_, _)
+                | Event::MemoryReleased(_, _) => Ok(()),
             };
             let checked = placed
                 .and_then(|()| {
@@ -415,7 +588,42 @@ impl World<'_> {
                 reason: Reason::ClientGone,
                 ..
             } => "jobs ended with their clients",
-            _ => return,
+            Event::Named(_, _)
+            | Event::Submitted { .. }
+            | Event::Started { .. }
+            | Event::Ending { .. }
+            | Event::NodeDone { .. }
+            | Event::Finished { .. }
+            | Event::Requeued { .. }
+            | Event::Held { .. }
+            | Event::Changed { .. }
+            | Event::Suspended { .. }
+            | Event::Resumed { .. }
+            | Event::Purged(_)
+            | Event::NodeSet { .. }
+            | Event::NodeSeen { .. }
+            | Event::PartitionSet { .. }
+            | Event::Reprioritized(_)
+            | Event::Layouts(_)
+            | Event::ScopeSpent { .. }
+            | Event::ScopesForgotten { .. }
+            | Event::Reserved(_)
+            | Event::Unreserved(_)
+            | Event::Accounts(_)
+            | Event::Relicensed { .. }
+            | Event::Work { .. }
+            | Event::Service(_)
+            | Event::Sweep { .. }
+            | Event::GpuProfile { .. }
+            | Event::PowerProfile { .. }
+            | Event::Routed { .. }
+            | Event::Artifact(_)
+            | Event::Phase { .. }
+            | Event::Accrual(_)
+            | Event::Eligible { .. }
+            | Event::Mail(_)
+            | Event::Reboot(_, _)
+            | Event::MemoryReleased(_, _) => return,
         };
         self.count(what);
     }
@@ -758,7 +966,7 @@ impl World<'_> {
         // The live state when nothing is in flight, to test all that it carries.
         let state = match &self.ctl {
             Some(c) if c.idle() => c.core.state(),
-            _ => &self.disk.state,
+            Some(_) | None => &self.disk.state,
         };
         match postcard::to_stdvec(state) {
             Ok(bytes) => self.disk.snapshot = Some((bytes, self.disk.log.len())),
@@ -779,6 +987,44 @@ fn refusal(code: ErrorCode) -> Option<&'static str> {
         ErrorCode::KeyReused => "refused: the key names another job",
         ErrorCode::Reservation => "refused: no such reservation",
         ErrorCode::ReservationBusy => "refused: the nodes are busy then",
-        _ => return None,
+        ErrorCode::InvalidJobId
+        | ErrorCode::AlreadyDone
+        | ErrorCode::AccessDenied
+        | ErrorCode::InvalidPartition
+        | ErrorCode::PartitionUnavailable
+        | ErrorCode::PartitionAccess
+        | ErrorCode::NodeConfig
+        | ErrorCode::Memory
+        | ErrorCode::Gres
+        | ErrorCode::InvalidNodeName
+        | ErrorCode::TimeLimit
+        | ErrorCode::NodeCount
+        | ErrorCode::Dependency
+        | ErrorCode::Array
+        | ErrorCode::TooManyJobs
+        | ErrorCode::Pending
+        | ErrorCode::BatchOnly
+        | ErrorCode::NotRequeueable
+        | ErrorCode::NotRunning
+        | ErrorCode::NodeState
+        | ErrorCode::NodeTransition
+        | ErrorCode::JobState
+        | ErrorCode::WrongUser
+        | ErrorCode::Unsupported
+        | ErrorCode::Invalid
+        | ErrorCode::Internal
+        | ErrorCode::Feature
+        | ErrorCode::ScopeUnknown
+        | ErrorCode::ReservationAccess
+        | ErrorCode::InvalidAccount
+        | ErrorCode::InvalidQos
+        | ErrorCode::AccountingPolicy
+        | ErrorCode::License
+        | ErrorCode::PreferFeature
+        | ErrorCode::Topology
+        | ErrorCode::Rejected
+        | ErrorCode::Authentication
+        | ErrorCode::InvalidDeadline
+        | ErrorCode::Credits => return None,
     })
 }

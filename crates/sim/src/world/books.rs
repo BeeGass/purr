@@ -138,7 +138,7 @@ fn rate(core: &Core, job: &Job) -> (i128, i128) {
         let part = match &*g.kind {
             "gpu" => WHOLE,
             "shard" => WHOLE / i128::from(SHARDS),
-            _ => 0,
+            _ => 0, // exhaustive-ok: matches resource kind string slice
         };
         let times = match g.per {
             Per::Node => nodes,

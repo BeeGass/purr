@@ -40,6 +40,7 @@ pub struct Report {
 
 /// Plays the history of `seed`. With `trace`, every step is written there, and the steps
 /// remain even if the state machine panics.
+#[must_use]
 pub fn play(seed: u64, trace: Option<&mut Vec<String>>) -> Report {
     let mut world = World::new(seed, trace);
     world.run();

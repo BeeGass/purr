@@ -216,7 +216,9 @@ impl World<'_> {
                         JobKind::Alloc => {
                             s.leaves_at = s.leaves_at.or(Some(now + leaves));
                         }
-                        _ => attach = info.peers.iter().map(|p| p.node.idx()).collect(),
+                        JobKind::Batch | JobKind::Run => {
+                            attach = info.peers.iter().map(|p| p.node.idx()).collect();
+                        }
                     }
                     s.info = Some(info);
                     false
@@ -242,11 +244,11 @@ impl World<'_> {
         };
         let run = match &c.role {
             Role::Session(s) => s.info.as_ref().map(|i| i.run),
-            _ => None,
+            Role::Once(_) | Role::Watch(_) | Role::Agent(_) => None,
         };
         let wake = match &c.role {
             Role::Session(s) => s.leaves_at.filter(|_| !over),
-            _ => None,
+            Role::Once(_) | Role::Watch(_) | Role::Agent(_) => None,
         };
         if over {
             return self.client_leaves(id);
@@ -273,7 +275,7 @@ impl World<'_> {
     pub(super) fn attach(&mut self, client: usize, node: usize, run: Run) {
         let current = |c: &Client| match &c.role {
             Role::Session(s) => !c.done && s.info.as_ref().is_some_and(|i| i.run == run),
-            _ => false,
+            Role::Once(_) | Role::Watch(_) | Role::Agent(_) => false,
         };
         if !self.clients.get(client).is_some_and(current) {
             return;
@@ -307,7 +309,9 @@ impl World<'_> {
             Role::Agent(_) if !gives_up => {
                 self.later(again, Action::Client(id));
             }
-            _ => self.client_leaves(id),
+            Role::Once(_) | Role::Watch(_) | Role::Session(_) | Role::Agent(_) => {
+                self.client_leaves(id);
+            }
         }
     }
 
@@ -321,7 +325,7 @@ impl World<'_> {
         let conn = c.conn.take();
         let tasks = match &c.role {
             Role::Session(s) if s.spec.kind == JobKind::Run => s.info.clone(),
-            _ => None,
+            Role::Once(_) | Role::Watch(_) | Role::Session(_) | Role::Agent(_) => None,
         };
         if let Some(conn) = conn {
             self.peer_closes(conn);

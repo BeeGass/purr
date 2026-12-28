@@ -134,6 +134,7 @@ pub(crate) fn run(args: &[String]) -> Result<bool, String> {
             .collect();
         for w in workers {
             // A panic within a history is caught there.
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=panics inside worker histories are caught by catch_unwind inside play
             let _ = w.join();
         }
         match done.0.lock() {
