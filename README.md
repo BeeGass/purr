@@ -24,6 +24,7 @@
   <a href="docs/performance.md">Performance</a> ·
   <a href="docs/gpus.md">GPUs</a> ·
   <a href="docs/compatibility.md">Compatibility</a> ·
+  <a href="docs/feature-coverage.md">Feature coverage</a> ·
   <a href="docs/agents.md">Coding agents</a>
 </p>
 
@@ -33,6 +34,16 @@
 arrays, dependencies, `slurm.conf` and `gres.conf` work as you know them. Behind them is one binary.
 A single machine needs one daemon and no database, no munge and no configuration file. A cluster
 needs one shared key, and several clusters can use each other.
+
+**Development tree.** The [requirements register](docs/feature-coverage.md) separates the
+published 0.1.0 package from features being tested here. The source includes
+[checkpoint-aware preemption](docs/preemption.md), [shared budgets](docs/placement.md),
+[MPI launch](docs/mpi.md) and [site policies](docs/plugins.md). Use separate state
+directories for trials. Back up an existing store before upgrading. The development
+format can read the release store, while 0.1.0 cannot read new records.
+The [format 5 checks](docs/format-5-checks.md) cover earlier clients, hardware
+recovery and private Linux guests. The [format 4 checks](docs/development-checks.md#format-4-verification)
+preserve the earlier measurements and their limits.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/latency-dark.svg">
@@ -131,11 +142,15 @@ Job 3 (prep, alice) is waiting.
 
 | Ask | and you hear |
 |---|---|
+| `purr top` | The queue, the GPUs and the nodes on one screen |
+| `purr undo` | The job you cancelled by mistake, back where it was |
 | `purr why JOBID` | Why a job waits, when it starts, and what would let it start now; or how it ended, and what to ask for next time |
 | `purr gpus` | Every GPU, who holds it, and since when it has been idle |
 | `purr fit` | Who asks for much more than they use |
 | `purr events --follow` | Everything that happens, as lines of JSON |
 | `purr shell JOBID` | A shell inside a running job |
+| `purr stacks JOBID` | Where every process of a hanging job stands |
+| `purr rerun JOBID` | The same job again, as it was, months later |
 | `purr replay` | What another configuration would have done with last month's jobs |
 
 [More about these commands](docs/commands.md)
@@ -157,8 +172,9 @@ their sessions go on while daemons are restarted or upgraded.
   <img src="docs/assets/footprint-light.svg" width="100%" alt="Memory, wakeups, daemons and lines of code of purr and Slurm">
 </picture>
 
-Part of the reason is that purr does less: there are no plugins and no PMI for MPI programs yet.
-The [list](docs/compatibility.md#not-supported) is complete.
+Site [plugins](docs/plugins.md) run as separate programs.
+The [measurements](docs/performance.md) are for version 0.1.0. See
+[Compatibility](docs/compatibility.md) for the commands and features in this tree.
 
 ## Safe for programs
 
@@ -194,6 +210,7 @@ what it does not.
 | [Commands](docs/commands.md) | [Configuration](docs/configuration.md) | [Correctness](docs/correctness.md) |
 | [Coding agents](docs/agents.md) | [Keeping GPUs busy](docs/gpus.md) | [Architecture](docs/design/architecture.md) |
 | [Compatibility](docs/compatibility.md) | [Operations](docs/operations.md) | [Contributing](CONTRIBUTING.md) |
+| [API & verification](docs/API_AND_VERIFICATION.md) | [Development checks](docs/development-checks.md) | [Security](SECURITY.md) |
 
 ## The name
 

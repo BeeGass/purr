@@ -19,10 +19,21 @@ fail differently.
 | **What needs root** | [Virtual machines](../tests/README.md) with a real kernel and systemd: one machine, and five hosts in two clusters that lose their network and their power | Limits, users, devices, installation | More than a handful of nodes; upgrades from one version to the next, which are tried by hand |
 | **GPUs** | A [script](../tests/README.md#gpus) for a real card | Guests that stop for owners, memory that is lent and given back | MIG; cards of AMD and Intel |
 
+## What the development checks establish
+
+The [Lean decision proofs](../proof/README.md#decisions-checked-separately)
+cover whole-MiB shard arithmetic, checkpoint freshness across attempts,
+minimum victim count for exhaustive placement tables, event cursors, undo
+windows, [soak quorum](soak.md), budget floors, uniform partitions and flexible grants. Corresponding
+[TLA+ models](../proof/tla/README.md#resource-and-recovery-models) explore
+concurrent returns, crash recovery, cancellation, and stale observations.
+These results apply to the stated models. Actual process cleanup, hardware
+telemetry and end-to-end response time require separate tests.
+
 ## Tests that test the tests
 
 A check that never fails proves little. So bugs are planted, one at a time, and a check that does
-not notice is improved. The TLA+ specification has 49 variants with one mistake each, and every one
+not notice is improved. The TLA+ suite includes variants with one mistake each, and every one
 of them has to break a property ([why each assumption is needed](../proof/tla/README.md)). The
 comparison with the Lean model keeps the counterexamples that once were bugs. The simulator was
 tried with bugs in the real code.
@@ -43,6 +54,20 @@ just simulate             # 200,000 random histories, and 10,000 hostile ones
 ```
 
 Every push runs 50,000 others, and all but the largest TLA+ models; those are checked once a week.
+
+### When a job is charged
+
+An owner that is waiting for a guest to leave has already been granted its resources.
+It counts against its group's limits even before the launch. The [simulator](../crates/sim/src/world/check/limits/grants.rs)
+reconstructs the order of new grants, tests each against the applicable account and
+QOS limits, then matches the eventual start to its checked grant. On a controller
+restart the pending reservation disappears and a new grant must be checked.
+
+This distinction matters when a later job uses an overriding QOS. Seeds
+`13752` and `202650013` reproduce the old checker's error. It assessed the first
+job again at launch and counted the second job against a limit that applied to
+the earlier decision. The regression cases check both orders and refuse an
+unobserved grant, a different attempt or allocation and a missing time cut.
 
 ## Running the checks
 

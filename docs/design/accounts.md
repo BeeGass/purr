@@ -5,6 +5,7 @@
 - [Limits](#limits) and the pass of the scheduler
 - [Usage and fair share](#usage-and-fair-share)
 - [Priority](#priority)
+- [Limits on earning age](#limits-on-earning-age)
 - [When nothing changes](#when-nothing-changes)
 
 Slurm keeps accounts in slurmdbd and a SQL database, and slurmctld holds a copy of it. In purr
@@ -21,7 +22,7 @@ site's slurmdbd.
   user association (account, user, and optionally a partition) below that of its account. The
   root account is association 1. Each holds shares (a number or `parent`), limits, a default QOS
   and the QOS that may be used (inherited, replaced, or added to and taken from, as in Slurm).
-- **QOS** with priority, flags, limits, `UsageFactor`, and what preemption will need: `Preempt`,
+- **QOS** with priority, flags, limits, `UsageFactor`, and [preemption policy](../preemption.md) with `Preempt`,
   `PreemptMode`, `PreemptExemptTime` and `GraceTime`. `Accounts::may_preempt(a, b)` answers
   whether a job of QOS `a` may displace one of QOS `b`.
 - **Usage** of every association and QOS: billing seconds, seconds of each kind of resource and
@@ -106,6 +107,76 @@ With weights for fair share, QOS, associations or resources, priority is Slurm's
 weighted factors. It is recorded with the job. Every `PriorityCalcPeriod` it is computed again
 for the waiting jobs, the changes go into one event, and the queue of the scheduler is ordered
 once.
+
+## Limits on earning age
+
+With `AccountingStorageEnforce=limits` or `safe`, the controller enforces
+the [accrual limits](https://slurm.schedmd.com/sacctmgr.html) set on
+associations and job QOS. A limit of zero freezes age for every matching
+pending job. A job can still start as soon as its resources and ordinary
+admission limits permit. A slot contributes to the age factor only, and
+`PriorityWeightAge` sets that factor's weight in scheduling.
+
+| Limit | Jobs counted together |
+|---|---|
+| Association `GrpJobsAccrue` | This association and its descendants |
+| Association `MaxJobsAccrue` | Each user association, inheriting the nearest configured maximum |
+| QOS `GrpJobsAccrue` | Jobs assigned this QOS |
+| QOS `MaxJobsAccruePU` | Each UID in the QOS |
+| QOS `MaxJobsAccruePA` | Each account in the QOS |
+
+As for submitted jobs, a waiting job uses the first eligible partition
+for resolving its user association. Only the job's own QOS contributes
+accrual limits. A partition QOS that is not also the job QOS contributes
+none. A QOS group setting overrides the corresponding association group
+setting, and a per-user QOS setting replaces the inherited user maximum.
+Otherwise every ancestor's group maximum applies. The counters include
+all accruing jobs in each group, including jobs whose applicable limit
+comes from a different level. For the general hierarchy see
+[resource limits](https://slurm.schedmd.com/resource_limits.html).
+
+On a change the controller considers existing holders first. Within each
+class, earlier eligibility, submission time and job ID break ties. A job
+takes a slot from all its groups together or none. A later user can
+therefore gain age when an earlier user's own allowance is exhausted.
+Array elements are individual jobs. Holds, unresolved dependencies,
+future start times, stopped scopes and partition time or size exclusions
+pause the clock. A manually fixed priority does not need a slot.
+[`PriorityFlags=ACCRUE_ALWAYS`](https://slurm.schedmd.com/priority_multifactor.html)
+overrides both the limits and these exclusions, using submission time.
+
+A pause adds the interval just completed to banked time. Resuming opens
+a new interval at the current time. A pending cancellation can be undone
+without losing previous credit or counting time outside the queue. A
+requeue starts a new attempt with no credit. The priority is refreshed as
+clocks change, so the new attempt cannot inherit the old score. Normal
+priority updates between transitions follow `PriorityCalcPeriod`.
+
+Account changes and reloads reconcile the pending attempts. Lowering a
+limit can pause a clock, preserving the credit earned so far. Removing it
+cannot add age retroactively. Changes to the clocks are journaled in
+batches, with the attempt number, and recovered with the jobs. Without
+an active policy or old intervals to preserve, the normal eligibility
+path creates no clocks or extra journal entries. Enabling the policy
+adds a pass over pending jobs at transitions, including a sort, with no
+per-second journal writes for an unchanged interval.
+
+Use these commands to inspect the decision.
+
+```sh
+squeue -r -O JobID,EligibleTime,AccrueTime,AccruedSeconds
+scontrol show job 123
+scontrol show assoc_mgr flags=Assoc,QOS
+sprio -o '%i %A %Y'
+sacct -X -j 123 -o JobID,Eligible,AccrueTime,AccruedSeconds
+```
+
+`EligibleTime` indicates eligibility. `AccrueTime` is the start of the
+current earning interval, or the last such start when a job started
+while earning age. It is unknown while the clock is paused.
+`AccruedSeconds` includes previous intervals and stops growing at launch.
+`sprio` displays the weighted age. In `assoc_mgr` the number in parentheses
+is the current count, so `GrpJobsAccrue=3(2)` means two of three.
 
 ## When nothing changes
 

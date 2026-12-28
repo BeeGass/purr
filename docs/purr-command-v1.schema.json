@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Purr command JSON Lines record, version 1",
+  "type": "object",
+  "required": ["schema", "command", "seq", "event"],
+  "properties": {
+    "schema": {"const": "purr.command/1"},
+    "command": {"type": "string"},
+    "seq": {"type": "integer", "minimum": 0},
+    "event": {"enum": ["rpc", "value", "stdout", "stderr", "result"]},
+    "ok": {"type": "boolean"},
+    "error": {"$ref": "#/$defs/error"}
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "event": {"const": "rpc"},
+        "protocol": {"type": "integer", "minimum": 1},
+        "method": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+        "kind": {"type": "string", "minLength": 1},
+        "has_script": {"type": "boolean"},
+        "exit_code": {"type": "integer", "minimum": 0, "maximum": 255},
+        "signal": {"type": "integer", "minimum": 0, "maximum": 255},
+        "cpu_ms": {"type": "integer"},
+        "gpu_ms": {"type": "integer"},
+        "remaining_cpu_ms": {"type": "integer"},
+        "remaining_gpu_ms": {"type": "integer"},
+        "credits_available": {"$ref": "#/$defs/amount"},
+        "credits_required": {"$ref": "#/$defs/amount"},
+        "outcome": {"type": "string", "minLength": 1},
+        "remaining_ms": {"$ref": "#/$defs/amount"},
+        "retry_after_ms": {"$ref": "#/$defs/amount"},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "failures": {"type": "array", "items": {"$ref": "#/$defs/failure"}}
+      },
+      "required": ["protocol", "kind", "ok"],
+      "$ref": "#/$defs/outcome"
+    },
+    {
+      "properties": {"event": {"const": "value"}, "data": {"type": "object"}},
+      "required": ["data"]
+    },
+    {
+      "properties": {
+        "event": {"enum": ["stdout", "stderr"]},
+        "encoding": {"enum": ["utf8", "hex"]},
+        "data": {"type": "string"}
+      },
+      "required": ["encoding", "data"],
+      "if": {"properties": {"encoding": {"const": "hex"}}},
+      "then": {"properties": {"data": {"pattern": "^([0-9a-f]{2})*$"}}}
+    },
+    {
+      "properties": {
+        "event": {"const": "result"},
+        "rpc_count": {"$ref": "#/$defs/amount"},
+        "failed_rpcs": {"$ref": "#/$defs/amount"},
+        "cause_seq": {"$ref": "#/$defs/amount"},
+        "status": {"type": "integer", "minimum": 0, "maximum": 255}
+      },
+      "required": ["ok", "status"],
+      "$ref": "#/$defs/outcome",
+      "if": {"properties": {"ok": {"const": true}}},
+      "then": {"properties": {"status": {"const": 0}}, "not": {"required": ["cause_seq"]}},
+      "else": {"properties": {"status": {"minimum": 1}}}
+    }
+  ],
+  "$defs": {
+    "outcome": {
+      "if": {"properties": {"ok": {"const": false}}},
+      "then": {"required": ["error"]},
+      "else": {"not": {"required": ["error"]}}
+    },
+    "failure": {
+      "type": "object",
+      "properties": {"job": {"type": "string"}, "error": {"$ref": "#/$defs/error"}},
+      "required": ["job", "error"]
+    },
+    "error": {
+      "type": "object",
+      "required": ["code", "reason", "message", "remediation"],
+      "properties": {
+        "code": {"type": "string", "pattern": "^ERR_[A-Z0-9_]+$"},
+        "reason": {"type": "string"},
+        "message": {"type": "string"},
+        "detail": {"type": "string"},
+        "limit": {"type": "string"},
+        "remediation": {"type": "array", "items": {"$ref": "#/$defs/remedy"}},
+        "options": {"type": "array", "items": {
+          "type": "object",
+          "required": ["option", "value"],
+          "properties": {"option": {"type": "string"}, "value": {"type": ["string", "null"]}}
+        }}
+      }
+    },
+    "amount": {"type": "integer", "minimum": 0},
+    "remedy": {
+      "type": "object",
+      "minProperties": 1,
+      "properties": {
+        "action": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+        "suggested_mem_mib": {"$ref": "#/$defs/amount"},
+        "memory_basis": {"enum": ["node","cpu","gpu","whole_node"]},
+        "suggested_time_s": {"$ref": "#/$defs/amount"},
+        "retry_after_s": {"$ref": "#/$defs/amount"},
+        "suggested_cpus_per_task": {"$ref": "#/$defs/amount"},
+        "suggested_tasks": {"$ref": "#/$defs/amount"},
+        "suggested_nodes": {"$ref": "#/$defs/amount"},
+        "gres_index": {"$ref": "#/$defs/amount"},
+        "suggested_count": {"$ref": "#/$defs/amount"},
+        "valid_partitions": {"type": "array", "items": {"type": "string"}},
+        "exclusive": {"type": "boolean"}
+      },
+      "dependentRequired": {
+        "suggested_mem_mib": ["memory_basis"],
+        "memory_basis": ["suggested_mem_mib"],
+        "gres_index": ["suggested_count"],
+        "suggested_count": ["gres_index"]
+      }
+    }
+  }
+}

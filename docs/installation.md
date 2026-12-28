@@ -98,7 +98,8 @@ cancel them, first.
 ```bash
 sudo purr off                                  # or: sudo purr off --drain, and wait
 sudo systemctl disable --now purr
-cd /usr/local/bin && sudo rm sbatch srun salloc squeue scancel sinfo scontrol sacct sdiag slurmd
+cd /usr/local/bin && sudo rm sbatch srun salloc sattach sbcast squeue scancel sinfo scontrol \
+    sacct sacctmgr sdiag sprio sreport sshare sstat slurmd slurmrestd
 sudo systemctl enable --now slurmctld slurmd slurmdbd
 ```
 
@@ -173,7 +174,7 @@ of the file that has a `Controller`; further ones are reached with `-M`. Keep in
   `--chdir`: the job would start in `/tmp`, and a batch job may fail because its output file cannot
   be made.
 - A job gets the environment of your shell, as with Slurm. From a Mac that includes a `HOME` that
-  means nothing there, so give your own with `--export=ALL,HOME=/home/you`.
+  means nothing there, so give your own with `--export=ALL,HOME=/srv/users/you`.
 - From a Mac the limits of your shell (`ulimit`) are not passed on unless `--propagate` asks for it.
 - You are who you are on the cluster, also if you have another number there: `squeue --me` and `sacct`
   show your jobs. To ask for those of somebody whom your laptop does not know, give their number
@@ -226,8 +227,37 @@ Jobs keep running while daemons are replaced, and so do sessions of `srun`.
 - **Several machines:** the controller first, then the others in any order. A node that has not been
   upgraded gets no new jobs, but those it has go on, and they are not given up as long as its
   daemon keeps calling. The same holds if a node is upgraded first.
-- Commands of another version than the controller say so and end. Sessions of `srun` and `salloc`
-  that were started before go on.
+- Sessions of `srun` and `salloc` that were started before the change go on.
+  The protocol 5 controller also accepts a [limited set of local requests](#older-local-clients)
+  from earlier clients.
 
 A controller reads the state of any older version, but an older one cannot read what a newer one
 has written. To be able to go back, copy the state directory before an upgrade.
+
+### Older local clients
+
+This development controller accepts the local client greeting for
+protocols 1, 2, 3 and 4. Its [compatibility checks](../crates/ctld/src/previous.rs)
+are limited to ordinary untied batch submissions, job and accounting
+history reads, script reads, cluster and configuration reads, ping,
+cancellation, hold and release. The accounting-enabled query is also
+available from protocol 2. Requests still go through the current identity,
+authorization, site policy and durability checks. New fields do not change
+the layout returned to an old client. Before version 3 there is no separate
+channel for advisory plugin notes.
+
+Use the current client for other operations, including interactive launch,
+subscriptions, job updates, authentication tokens and administration.
+A command may use several RPCs. In particular, an older client that submits
+a batch and then asks to watch it can receive a version error after a
+successful submission. Check the job ID before retrying. A decoded but
+unsupported request or an unrepresentable result such as a new scheduling
+reason returns a version error. An unrecognized tag or invalid frame can
+close the connection before a reply can be encoded. The node protocol, peer
+gate and token path still require the current version for new work.
+
+[Process tests](../crates/purr/tests/cluster/upgrades.rs) use the released
+executable and three historical development clients against the current
+controller. They cover submission, ordinary and filtered listings, node
+queries, a held array, cancellation and release. These versions do not
+identify arbitrary intermediate builds that used different layouts.

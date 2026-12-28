@@ -141,6 +141,23 @@ The figures are shown where Slurm shows them (`gres/gpuutil` and `gres/gpumem` i
 `scontrol show job` and `show node`, and all together by `purr gpus`. The record of a finished
 job keeps its GPU time and peak memory.
 
+## Rounding and measurement
+
+For a GPU of `M` MiB split into `P` shards, a job with `k` shards can use
+`floor(k M / P)` MiB. If `F` MiB remain after the margin, other processes and
+owner charges, the largest aggregate offer that can be split in any way is
+`min(P, floor(((F + 1) P - 1) / M))`. The strict inequality
+`k M < (F + 1) P` gives the subtraction by one. Rounding each job down cannot
+increase the total. A single guest taking the whole offer realizes the bound.
+With 10,000 MiB, 96 shards and 4,992 MiB available, only 47 shards fit.
+The next shard would allow 5,000 MiB.
+
+The controller disables measured lending for zero shards or less than one MiB
+per shard. Only current allocations on that device can identify memory as
+already charged. A duplicate report cannot create credit. A new connection
+must supply fresh measurements. The [proof](../../proof/PurrProofs/Lending.lean)
+assumes a fixed budget. Owners can increase their usage between samples.
+
 ## Giving back
 
 On the node, once a second for every card with a guest:
@@ -171,8 +188,26 @@ it heard keeps its own result.
 
 A job has idle GPUs while none of its processes runs a kernel on any of its GPUs and its GPU
 memory does not change. After `IdleGpuWarn` it gets a line in its output that says so, and
-what will happen when. After `IdleGpuEnd` the controller ends it with the state `TIMEOUT` and the
-reason `InactiveLimit`, if that is true on all of its nodes that have GPUs.
+what will happen when. After `IdleGpuEnd` on all GPU nodes an ordinary job
+times out with reason `InactiveLimit`. A [cooperative job](../preemption.md)
+is asked to save and yield, then held for release. A frozen guest cannot
+trigger reclamation from that sample.
+
+The controller publishes `gpu_idle_warning` when every GPU node reports
+the same active attempt idle. `idle_ms` is the shortest reported idle time.
+`warning_ms` and optional `limit_ms` give the thresholds, and `observed_ms`
+timestamps the decision. `purr status` shows the last warning until another
+report clears it or the attempt changes. A report that no longer establishes
+job-wide inactivity emits `gpu_idle_cleared`. The node still prints its own
+warning at `IdleGpuWarn`. When only the end threshold is configured, the
+controller uses half of it for the structured warning. Reports normally
+arrive every five seconds. Use a longer warning interval if the application
+needs time to respond. An initial report can cross both thresholds.
+
+Missing, duplicate, busy or frozen readings, or readings older than
+15 seconds on any participating node, prevent idle reclamation. A warning
+is historical evidence and cannot authorize reclaim on its own. Restart
+requires fresh observations on every node.
 
 ## Choosing cards and nodes
 
