@@ -1,0 +1,28 @@
+[package]
+name = "purr-lua"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "Standalone Lua adapter for purr site policies"
+license = "MIT"
+publish = false
+
+# The interpreter belongs only to this executable.
+[workspace]
+
+[dependencies]
+purr-core = { path = "../../crates/core" }
+purr-plugin = { path = "../../crates/plugin" }
+rustix = { version = "1.1.7", features = ["process"] }
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
