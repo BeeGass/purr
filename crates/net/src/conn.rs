@@ -7,6 +7,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use purr_core::spec::Cred;
 use rustix::io::Errno;
@@ -17,7 +18,10 @@ use rustix::net::{
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::wire::{Inbox, WireError, encode};
+use crate::wire::{Inbox, WireError, encode, encode_within};
+
+/// Byte width of the little-endian frame length prefix produced by `wire`.
+const FRAME_HEADER: usize = 4;
 
 /// Most descriptors that travel with one frame.
 const MAX_FDS: usize = 8;
@@ -270,6 +274,54 @@ impl Conn {
     }
 }
 
+/// Encoded bytes waiting to be written to a socket.
+#[derive(Debug)]
+enum OutBuf {
+    /// Exclusively owned bytes; small messages may coalesce into this buffer.
+    Owned(Vec<u8>),
+    /// Immutable shared frame (such as a cached reply fanned out to many readers).
+    Shared(Arc<[u8]>),
+}
+
+impl OutBuf {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(buf) => buf.as_slice(),
+            Self::Shared(buf) => buf.as_ref(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(buf) => buf.len(),
+            Self::Shared(buf) => buf.len(),
+        }
+    }
+}
+
+/// One queued output entry. Descriptors go with byte `0` of `buf`.
+#[derive(Debug)]
+struct OutEntry {
+    buf: OutBuf,
+    fds: Vec<OwnedFd>,
+}
+
+impl OutEntry {
+    const fn owned(buf: Vec<u8>, fds: Vec<OwnedFd>) -> Self {
+        Self {
+            buf: OutBuf::Owned(buf),
+            fds,
+        }
+    }
+
+    const fn shared(buf: Arc<[u8]>) -> Self {
+        Self {
+            buf: OutBuf::Shared(buf),
+            fds: Vec::new(),
+        }
+    }
+}
+
 // GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=internal connection flags (fresh, vouched, guest) tracking peer vouch state
 /// The non-blocking end of a connection, for event loops.
 #[derive(Debug)]
@@ -282,14 +334,25 @@ pub struct Endpoint {
     guest: bool,
     inbox: Inbox,
     fds_in: VecDeque<OwnedFd>,
-    /// Encoded frames. Descriptors go with the first byte of their entry.
-    out: VecDeque<(Vec<u8>, Vec<OwnedFd>)>,
-    /// Bytes of the first entry that were sent already.
+    /// Normal encoded frames. Descriptors go with the first byte of their entry.
+    out: VecDeque<OutEntry>,
+    /// Bytes of the first normal entry that were sent already.
     sent: usize,
+    /// Unsent bytes in `out`.
     queued: usize,
+    /// Urgent control frames drained ahead of unsent normal entries.
+    urgent: VecDeque<OutEntry>,
+    /// Bytes of the first urgent entry that were sent already.
+    urgent_sent: usize,
+    /// Unsent bytes in `urgent`.
+    urgent_queued: usize,
 }
 
 impl Endpoint {
+    /// Reserved headroom above a caller's soft backlog limit for urgent control frames
+    /// (for example, `CtlMsg::End { cause: EndCause::ScopeEnded }`).
+    pub const URGENT_HEADROOM: usize = 1 << 20;
+
     /// Wraps a connected stream and switches it to non-blocking mode.
     ///
     /// # Errors
@@ -307,6 +370,9 @@ impl Endpoint {
             out: VecDeque::new(),
             sent: 0,
             queued: 0,
+            urgent: VecDeque::new(),
+            urgent_sent: 0,
+            urgent_queued: 0,
         })
     }
 
@@ -328,7 +394,7 @@ impl Endpoint {
     /// flushed.
     #[must_use]
     pub fn into_parts(mut self) -> (UnixStream, Vec<u8>, Vec<OwnedFd>) {
-        debug_assert!(self.out.is_empty());
+        debug_assert!(self.out.is_empty() && self.urgent.is_empty());
         let rest = self.inbox.take_rest();
         (self.stream, rest, self.fds_in.into())
     }
@@ -461,62 +527,212 @@ impl Endpoint {
 
     /// Queues a message together with descriptors.
     pub fn queue_with<T: Serialize + ?Sized>(&mut self, msg: &T, fds: Vec<OwnedFd>) {
-        let mut frame = match self.out.back_mut() {
-            // Small messages share a buffer, unless descriptors mark a boundary.
-            Some((buf, _)) if fds.is_empty() && buf.len() < CHUNK => std::mem::take(buf),
+        Self::encode_into_lane(&mut self.out, self.sent, &mut self.queued, msg, fds);
+    }
+
+    /// Queues bytes that are already frames. Empty buffers are ignored.
+    pub fn queue_frames(&mut self, frames: Vec<u8>) {
+        if frames.is_empty() {
+            return;
+        }
+        self.queued = self.queued.saturating_add(frames.len());
+        self.out.push_back(OutEntry::owned(frames, Vec::new()));
+    }
+
+    /// Queues a pre-encoded shared frame without copying its bytes.
+    ///
+    /// Multiple endpoints can hold clones of the same `Arc<[u8]>` while each tracks its own
+    /// write offset independently during partial flushes. Empty slices are ignored.
+    pub fn queue_shared(&mut self, frame: Arc<[u8]>) {
+        if frame.is_empty() {
+            return;
+        }
+        self.queued = self.queued.saturating_add(frame.len());
+        self.out.push_back(OutEntry::shared(frame));
+    }
+
+    /// Encodes and queues an urgent control frame without applying a headroom bound.
+    ///
+    /// Prefer [`Self::queue_urgent_within`] when enforcing a soft backlog limit plus
+    /// [`Self::URGENT_HEADROOM`].
+    ///
+    /// **Ordering invariant:** Urgent frames bypass unsent entries in the normal queue (once any
+    /// already-partially-written entry finishes). Callers **must** enforce same-`Run` ordering
+    /// against unsent launches before calling this method — never queue a cancellation
+    /// (`CtlMsg::End { cause: EndCause::ScopeEnded }`) on the urgent lane ahead of an unsent
+    /// `CtlMsg::Launch` for the same `Run`. Queueing a cancel ahead of its own launch lets the
+    /// node discard the cancel as unknown and then start the run anyway.
+    pub fn queue_urgent<T: Serialize + ?Sized>(&mut self, msg: &T) {
+        Self::encode_into_lane(
+            &mut self.urgent,
+            self.urgent_sent,
+            &mut self.urgent_queued,
+            msg,
+            Vec::new(),
+        );
+    }
+
+    /// Encodes and queues an urgent control frame only if the total backlog after queueing fits
+    /// within `soft_limit + Self::URGENT_HEADROOM`. Returns `false` without queueing anything
+    /// if there is insufficient headroom.
+    ///
+    /// **Ordering invariant:** Urgent frames bypass unsent entries in the normal queue (once any
+    /// already-partially-written entry finishes). Callers **must** enforce same-`Run` ordering
+    /// against unsent launches before calling this method — never queue a cancellation
+    /// (`CtlMsg::End { cause: EndCause::ScopeEnded }`) on the urgent lane ahead of an unsent
+    /// `CtlMsg::Launch` for the same `Run`. Queueing a cancel ahead of its own launch lets the
+    /// node discard the cancel as unknown and then start the run anyway.
+    #[must_use]
+    pub fn queue_urgent_within<T: Serialize + ?Sized>(
+        &mut self,
+        msg: &T,
+        soft_limit: usize,
+    ) -> bool {
+        let hard_limit = soft_limit.saturating_add(Self::URGENT_HEADROOM);
+        let remaining = hard_limit.saturating_sub(self.backlog());
+        let Some(max_payload) = remaining.checked_sub(FRAME_HEADER) else {
+            return false;
+        };
+        let mut frame = Vec::new();
+        if !encode_within(msg, &mut frame, max_payload) {
+            return false;
+        }
+        debug_assert!(frame.len() <= remaining);
+        Self::push_owned_bytes(
+            &mut self.urgent,
+            self.urgent_sent,
+            &mut self.urgent_queued,
+            frame,
+        );
+        true
+    }
+
+    /// True if one or more urgent frames are waiting to be flushed.
+    #[must_use]
+    pub fn has_urgent(&self) -> bool {
+        !self.urgent.is_empty()
+    }
+
+    /// Unsent bytes waiting in the urgent lane.
+    #[must_use]
+    pub const fn urgent_backlog(&self) -> usize {
+        self.urgent_queued
+    }
+
+    /// Bytes waiting to be sent across both urgent and normal lanes.
+    #[must_use]
+    pub const fn backlog(&self) -> usize {
+        self.queued.saturating_add(self.urgent_queued)
+    }
+
+    /// Sends as much as the socket takes. Returns true if nothing is left in either the urgent
+    /// or normal lane. If not, the caller waits until the socket is writable and calls again.
+    ///
+    /// Complete frames from the urgent lane are sent ahead of unsent normal entries. Once a
+    /// normal (or urgent) entry has been partially written to the socket, that entry finishes
+    /// before switching lanes, so wire frame boundaries are never split.
+    ///
+    /// # Errors
+    /// Returns an I/O error other than `WouldBlock` if transmitting queued bytes or descriptors
+    /// fails, or `WriteZero` if the socket accepts zero bytes for a non-empty buffer.
+    pub fn flush(&mut self) -> io::Result<bool> {
+        loop {
+            let use_urgent = self.urgent_sent > 0 || (self.sent == 0 && !self.urgent.is_empty());
+            let (queue, offset, queued) = if use_urgent {
+                (
+                    &mut self.urgent,
+                    &mut self.urgent_sent,
+                    &mut self.urgent_queued,
+                )
+            } else if !self.out.is_empty() {
+                (&mut self.out, &mut self.sent, &mut self.queued)
+            } else {
+                return Ok(true);
+            };
+            let Some(entry) = queue.front_mut() else {
+                return Ok(true);
+            };
+            let Some(rest) = entry.buf.as_slice().get(*offset..) else {
+                queue.pop_front();
+                *offset = 0;
+                continue;
+            };
+            if rest.is_empty() {
+                queue.pop_front();
+                *offset = 0;
+                continue;
+            }
+            let borrowed: Vec<BorrowedFd<'_>> = entry.fds.iter().map(AsFd::as_fd).collect();
+            match transmit(&self.stream, rest, &borrowed, SendFlags::DONTWAIT) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    let advanced = n.min(rest.len());
+                    entry.fds.clear();
+                    *offset = offset.saturating_add(advanced);
+                    *queued = queued.saturating_sub(advanced);
+                }
+                Err(Errno::AGAIN) => return Ok(false),
+                Err(e) => return Err(e.into()),
+            }
+            if *offset == entry.buf.len() {
+                queue.pop_front();
+                *offset = 0;
+            }
+        }
+    }
+
+    fn encode_into_lane<T: Serialize + ?Sized>(
+        queue: &mut VecDeque<OutEntry>,
+        sent: usize,
+        queued: &mut usize,
+        msg: &T,
+        fds: Vec<OwnedFd>,
+    ) {
+        let can_coalesce = fds.is_empty() && !(queue.len() == 1 && sent > 0);
+        let mut frame = match queue.back_mut() {
+            // Small messages share a buffer, unless descriptors mark a boundary, the back entry
+            // is immutable shared storage, or the sole entry is already mid-transmission (so
+            // urgent frames can interleave once the current write finishes).
+            Some(OutEntry {
+                buf: OutBuf::Owned(buf),
+                ..
+            }) if can_coalesce && buf.len() < CHUNK => std::mem::take(buf),
             _ => {
-                self.out.push_back((Vec::new(), fds));
+                queue.push_back(OutEntry::owned(Vec::new(), fds));
                 Vec::new()
             }
         };
         let before = frame.len();
         encode(msg, &mut frame);
-        self.queued += frame.len() - before;
-        if let Some(last) = self.out.back_mut() {
-            last.0 = frame;
+        *queued = queued.saturating_add(frame.len().saturating_sub(before));
+        if let Some(last) = queue.back_mut() {
+            last.buf = OutBuf::Owned(frame);
         }
     }
 
-    /// Queues bytes that are already frames.
-    pub fn queue_frames(&mut self, frames: Vec<u8>) {
-        self.queued += frames.len();
-        self.out.push_back((frames, Vec::new()));
-    }
-
-    /// Bytes waiting to be sent.
-    #[must_use]
-    pub const fn backlog(&self) -> usize {
-        self.queued
-    }
-
-    /// Sends as much as the socket takes. Returns true if nothing is left. If not, the caller
-    /// waits until the socket is writable and calls again.
-    ///
-    /// # Errors
-    /// Returns an I/O error other than `WouldBlock` if transmitting queued bytes or descriptors fails.
-    pub fn flush(&mut self) -> io::Result<bool> {
-        while let Some((buf, fds)) = self.out.front_mut() {
-            let borrowed: Vec<BorrowedFd<'_>> = fds.iter().map(AsFd::as_fd).collect();
-            match transmit(
-                &self.stream,
-                &buf[self.sent..],
-                &borrowed,
-                SendFlags::DONTWAIT,
-            ) {
-                Ok(n) => {
-                    fds.clear();
-                    self.sent += n;
-                    self.queued -= n;
-                }
-                Err(Errno::AGAIN) => return Ok(false),
-                Err(e) => return Err(e.into()),
+    fn push_owned_bytes(
+        queue: &mut VecDeque<OutEntry>,
+        sent: usize,
+        queued: &mut usize,
+        bytes: Vec<u8>,
+    ) {
+        if bytes.is_empty() {
+            return;
+        }
+        let added = bytes.len();
+        let can_coalesce = !(queue.len() == 1 && sent > 0);
+        match queue.back_mut() {
+            Some(OutEntry {
+                buf: OutBuf::Owned(buf),
+                ..
+            }) if can_coalesce && buf.len() < CHUNK && buf.len().saturating_add(added) <= CHUNK => {
+                buf.extend_from_slice(&bytes);
             }
-            if self.sent == buf.len() {
-                self.out.pop_front();
-                self.sent = 0;
+            _ => {
+                queue.push_back(OutEntry::owned(bytes, Vec::new()));
             }
         }
-        Ok(true)
+        *queued = queued.saturating_add(added);
     }
 }
 
@@ -648,3 +864,300 @@ impl AsFd for Listener {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    const PARTIAL_FRAME_LEN: usize = 2 << 20;
+
+    fn test_err(msg: &'static str) -> io::Error {
+        io::Error::other(msg)
+    }
+
+    fn small_buffer_pair() -> io::Result<(Endpoint, Conn)> {
+        let (a, b) = UnixStream::pair()?;
+        rustix::net::sockopt::set_socket_send_buffer_size(&a, CHUNK)?;
+        rustix::net::sockopt::set_socket_recv_buffer_size(&b, CHUNK)?;
+        Ok((Endpoint::new(a)?, Conn::new(b)))
+    }
+
+    fn encoded_frame<T: Serialize + ?Sized>(msg: &T) -> Vec<u8> {
+        let mut buf = Vec::new();
+        encode(msg, &mut buf);
+        buf
+    }
+
+    fn flush_until_done(end: &mut Endpoint) -> io::Result<()> {
+        while !end.flush()? {
+            std::thread::yield_now();
+        }
+        Ok(())
+    }
+
+    fn recv_expected<T: DeserializeOwned>(conn: &mut Conn) -> io::Result<T> {
+        conn.recv::<T>()?
+            .ok_or_else(|| test_err("unexpected EOF before expected frame"))
+    }
+
+    #[test]
+    fn shared_frame_is_zero_copy_and_survives_partial_writes_independently() -> io::Result<()> {
+        let payload = vec![0x42_u8; PARTIAL_FRAME_LEN];
+        let shared: Arc<[u8]> = Arc::from(encoded_frame(&payload));
+        let (mut end1, mut reader1) = small_buffer_pair()?;
+        let (mut end2, mut reader2) = small_buffer_pair()?;
+
+        end1.queue_shared(Arc::clone(&shared));
+        end2.queue_shared(Arc::clone(&shared));
+        assert_eq!(Arc::strong_count(&shared), 3);
+        assert_eq!(end1.backlog(), shared.len());
+        assert_eq!(end2.backlog(), shared.len());
+        assert_eq!(end1.urgent_backlog(), 0);
+        assert!(!end1.has_urgent());
+
+        assert!(!end1.flush()?);
+        assert!(end1.sent > 0 && end1.sent < shared.len());
+        assert_eq!(end1.backlog(), shared.len() - end1.sent);
+        assert_eq!(end2.sent, 0);
+        assert_eq!(end2.backlog(), shared.len());
+
+        let (got1, got2) = std::thread::scope(|scope| -> io::Result<(Vec<u8>, Vec<u8>)> {
+            let t1 = scope.spawn(move || recv_expected::<Vec<u8>>(&mut reader1));
+            let t2 = scope.spawn(move || recv_expected::<Vec<u8>>(&mut reader2));
+            flush_until_done(&mut end1)?;
+            flush_until_done(&mut end2)?;
+            let r1 = t1.join().map_err(|_| test_err("reader 1 panicked"))??;
+            let r2 = t2.join().map_err(|_| test_err("reader 2 panicked"))??;
+            Ok((r1, r2))
+        })?;
+
+        assert_eq!(end1.backlog(), 0);
+        assert_eq!(end2.backlog(), 0);
+        assert_eq!(Arc::strong_count(&shared), 1);
+        assert_eq!(got1, payload);
+        assert_eq!(got2, payload);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_frame_empty_is_ignored_and_preserves_owned_separation() -> io::Result<()> {
+        let (a, b) = UnixStream::pair()?;
+        let mut end = Endpoint::new(a)?;
+        let mut reader = Conn::new(b);
+
+        end.queue_shared(Arc::from(Vec::<u8>::new()));
+        assert_eq!(end.backlog(), 0);
+        assert!(end.out.is_empty());
+
+        let before = encoded_frame(&"before");
+        let middle: Arc<[u8]> = Arc::from(encoded_frame(&"middle"));
+        let after = encoded_frame(&"after");
+
+        end.queue(&"before");
+        end.queue_shared(Arc::clone(&middle));
+        end.queue(&"after");
+
+        assert_eq!(end.out.len(), 3);
+        assert_eq!(end.backlog(), before.len() + middle.len() + after.len());
+        assert!(end.flush()?);
+        assert_eq!(end.backlog(), 0);
+
+        assert_eq!(recv_expected::<String>(&mut reader)?, "before");
+        assert_eq!(recv_expected::<String>(&mut reader)?, "middle");
+        assert_eq!(recv_expected::<String>(&mut reader)?, "after");
+        Ok(())
+    }
+
+    #[test]
+    fn urgent_frame_bypasses_unsent_normal_entries() -> io::Result<()> {
+        let (a, b) = UnixStream::pair()?;
+        let mut end = Endpoint::new(a)?;
+        let mut reader = Conn::new(b);
+
+        let n1 = encoded_frame(&"normal-1");
+        let n2 = encoded_frame(&"normal-2");
+        let u1 = encoded_frame(&"urgent-1");
+        let u2 = encoded_frame(&"urgent-2");
+
+        end.queue(&"normal-1");
+        end.queue(&"normal-2");
+        assert!(!end.has_urgent());
+        assert_eq!(end.urgent_backlog(), 0);
+        assert_eq!(end.backlog(), n1.len() + n2.len());
+
+        end.queue_urgent(&"urgent-1");
+        end.queue_urgent(&"urgent-2");
+        assert!(end.has_urgent());
+        assert_eq!(end.urgent.len(), 1);
+        assert_eq!(end.urgent_backlog(), u1.len() + u2.len());
+        assert_eq!(end.backlog(), n1.len() + n2.len() + u1.len() + u2.len());
+
+        assert!(end.flush()?);
+        assert!(!end.has_urgent());
+        assert_eq!(end.urgent_backlog(), 0);
+        assert_eq!(end.backlog(), 0);
+
+        assert_eq!(recv_expected::<String>(&mut reader)?, "urgent-1");
+        assert_eq!(recv_expected::<String>(&mut reader)?, "urgent-2");
+        assert_eq!(recv_expected::<String>(&mut reader)?, "normal-1");
+        assert_eq!(recv_expected::<String>(&mut reader)?, "normal-2");
+        Ok(())
+    }
+
+    #[test]
+    fn urgent_frame_does_not_split_partially_written_normal_entry() -> io::Result<()> {
+        let (mut end, mut reader) = small_buffer_pair()?;
+        let big = vec![0x5a_u8; PARTIAL_FRAME_LEN];
+        let big_frame_len = encoded_frame(&big).len();
+        let tail_len = encoded_frame(&"tail").len();
+        let tail2_len = encoded_frame(&"tail-2").len();
+        let urgent_len = encoded_frame(&"urgent").len();
+
+        end.queue(&big);
+        end.queue(&"tail");
+        assert_eq!(end.out.len(), 2);
+
+        assert!(!end.flush()?);
+        assert!(end.sent > 0 && end.sent < big_frame_len);
+        let remaining_big = big_frame_len - end.sent;
+        assert_eq!(end.backlog(), remaining_big + tail_len);
+
+        end.queue_urgent(&"urgent");
+        end.queue(&"tail-2");
+        assert_eq!(end.out.len(), 2);
+        assert!(end.has_urgent());
+        assert_eq!(end.urgent_backlog(), urgent_len);
+        assert_eq!(
+            end.backlog(),
+            remaining_big + tail_len + tail2_len + urgent_len
+        );
+
+        let (got_big, got_urgent, got_tail, got_tail2) =
+            std::thread::scope(|scope| -> io::Result<(Vec<u8>, String, String, String)> {
+                let t = scope.spawn(move || {
+                    let b = recv_expected::<Vec<u8>>(&mut reader)?;
+                    let u = recv_expected::<String>(&mut reader)?;
+                    let s1 = recv_expected::<String>(&mut reader)?;
+                    let s2 = recv_expected::<String>(&mut reader)?;
+                    Ok((b, u, s1, s2))
+                });
+                flush_until_done(&mut end)?;
+                t.join().map_err(|_| test_err("reader panicked"))?
+            })?;
+
+        assert_eq!(end.backlog(), 0);
+        assert_eq!(end.urgent_backlog(), 0);
+        assert!(!end.has_urgent());
+        assert_eq!(got_big, big);
+        assert_eq!(got_urgent, "urgent");
+        assert_eq!(got_tail, "tail");
+        assert_eq!(got_tail2, "tail-2");
+        Ok(())
+    }
+
+    #[test]
+    fn urgent_partial_write_finishes_before_normal_entry() -> io::Result<()> {
+        let (mut end, mut reader) = small_buffer_pair()?;
+        let urgent_big = vec![0xa5_u8; PARTIAL_FRAME_LEN];
+        let urgent_big_len = encoded_frame(&urgent_big).len();
+        let urgent_second_len = encoded_frame(&"urgent-second").len();
+        let normal_len = encoded_frame(&"normal-after").len();
+
+        end.queue(&"normal-after");
+        end.queue_urgent(&urgent_big);
+        end.queue_urgent(&"urgent-second");
+
+        assert!(!end.flush()?);
+        assert!(end.urgent_sent > 0 && end.urgent_sent < urgent_big_len);
+        assert_eq!(end.sent, 0);
+        assert!(end.has_urgent());
+        assert_eq!(
+            end.urgent_backlog(),
+            urgent_big_len - end.urgent_sent + urgent_second_len
+        );
+        assert_eq!(end.backlog(), end.urgent_backlog() + normal_len);
+
+        let (got_big, got_second, got_normal) =
+            std::thread::scope(|scope| -> io::Result<(Vec<u8>, String, String)> {
+                let t = scope.spawn(move || {
+                    let b = recv_expected::<Vec<u8>>(&mut reader)?;
+                    let u2 = recv_expected::<String>(&mut reader)?;
+                    let n = recv_expected::<String>(&mut reader)?;
+                    Ok((b, u2, n))
+                });
+                flush_until_done(&mut end)?;
+                t.join().map_err(|_| test_err("reader panicked"))?
+            })?;
+
+        assert_eq!(end.backlog(), 0);
+        assert_eq!(end.urgent_backlog(), 0);
+        assert!(!end.has_urgent());
+        assert_eq!(got_big, urgent_big);
+        assert_eq!(got_second, "urgent-second");
+        assert_eq!(got_normal, "normal-after");
+        Ok(())
+    }
+
+    #[test]
+    fn urgent_headroom_allows_above_soft_limit_and_refuses_overflow() -> io::Result<()> {
+        assert_eq!(encoded_frame(&()).len(), FRAME_HEADER);
+
+        let (a, _b) = UnixStream::pair()?;
+        let mut end = Endpoint::new(a)?;
+        let soft_limit = 256;
+        let msg = "cancel";
+        let msg_frame_len = encoded_frame(&msg).len();
+
+        end.queue_frames(vec![0_u8; soft_limit]);
+        assert_eq!(end.backlog(), soft_limit);
+        assert!(end.queue_urgent_within(&msg, soft_limit));
+        assert_eq!(end.urgent_backlog(), msg_frame_len);
+        assert_eq!(end.backlog(), soft_limit + msg_frame_len);
+
+        let (a2, _b2) = UnixStream::pair()?;
+        let mut exact = Endpoint::new(a2)?;
+        let filler = soft_limit + Endpoint::URGENT_HEADROOM - msg_frame_len;
+        exact.queue_frames(vec![0_u8; filler]);
+        assert!(!exact.queue_urgent_within(&"cancel!", soft_limit));
+        assert_eq!(exact.urgent_backlog(), 0);
+        assert_eq!(exact.backlog(), filler);
+        assert!(exact.queue_urgent_within(&msg, soft_limit));
+        assert_eq!(exact.urgent_backlog(), msg_frame_len);
+        assert_eq!(exact.backlog(), soft_limit + Endpoint::URGENT_HEADROOM);
+        assert!(!exact.queue_urgent_within(&(), soft_limit));
+        assert_eq!(exact.urgent_backlog(), msg_frame_len);
+        assert_eq!(exact.backlog(), soft_limit + Endpoint::URGENT_HEADROOM);
+
+        let (a3, _b3) = UnixStream::pair()?;
+        let mut short_header = Endpoint::new(a3)?;
+        let near_full = soft_limit + Endpoint::URGENT_HEADROOM - (FRAME_HEADER - 1);
+        short_header.queue_frames(vec![0_u8; near_full]);
+        assert!(!short_header.queue_urgent_within(&(), soft_limit));
+        assert_eq!(short_header.urgent_backlog(), 0);
+        assert_eq!(short_header.backlog(), near_full);
+
+        let (a4, _b4) = UnixStream::pair()?;
+        let mut max_limit = Endpoint::new(a4)?;
+        assert!(max_limit.queue_urgent_within(&msg, usize::MAX));
+        assert_eq!(max_limit.urgent_backlog(), msg_frame_len);
+        Ok(())
+    }
+
+    #[test]
+    fn small_message_does_not_coalesce_into_mid_write_sole_entry() -> io::Result<()> {
+        let (a, _b) = UnixStream::pair()?;
+        let mut end = Endpoint::new(a)?;
+        let first_len = encoded_frame(&"first").len();
+        let second_len = encoded_frame(&"second").len();
+
+        end.queue(&"first");
+        assert_eq!(end.out.len(), 1);
+        end.sent = 1;
+        end.queued = first_len - 1;
+
+        end.queue(&"second");
+        assert_eq!(end.out.len(), 2);
+        assert_eq!(end.backlog(), first_len - 1 + second_len);
+        Ok(())
+    }
+}
