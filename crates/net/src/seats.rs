@@ -21,12 +21,14 @@ const MOST: u64 = if cfg!(target_os = "macos") {
 };
 
 /// Raises the number of descriptors that this process can have open at once, and returns it.
+#[must_use]
 pub fn more_descriptors() -> usize {
     let mut limit = getrlimit(Resource::Nofile);
     let want = limit.maximum.unwrap_or(u64::MAX).min(MOST);
     if limit.current.is_some_and(|c| c < want) {
         limit.current = Some(want);
         // Without it fewer clients can be served at once, which is all.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort RLIMIT_NOFILE raise; actual limit is re-read on the next line
         let _ = setrlimit(Resource::Nofile, limit);
     }
     getrlimit(Resource::Nofile).current.unwrap_or(want) as usize
@@ -43,6 +45,7 @@ pub struct Seats {
 impl Seats {
     /// For a process that may spend this many descriptors on connections and a few other
     /// things.
+    #[must_use]
     pub fn new(descriptors: usize) -> Self {
         Self {
             most: descriptors.saturating_sub(OTHERS).max(SHARE),

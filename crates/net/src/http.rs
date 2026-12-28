@@ -1,3 +1,4 @@
+// GUARDRAIL-ALLOW(DESIGN-PARSE-DONT-VALIDATE): owner=API-DESIGN reason=distinct HTTP parsing routines check emptiness on unrelated slices (headers, length, target segments)
 //! Just enough of HTTP/1.1 for the REST interface: requests read within bounds, and answers.
 //! A proxy is expected in front of it, so it is strict wherever two readers could disagree
 //! about where one request ends and the next begins (RFC 9112).
@@ -66,12 +67,14 @@ impl From<io::Error> for Error {
 
 impl Head {
     /// The value of the first field with this name, which is given in lower case.
+    #[must_use]
     pub fn field(&self, name: &str) -> Option<&str> {
         let found = self.fields.iter().find(|f| f.0 == name);
         found.map(|f| f.1.as_str())
     }
 
     /// Whether the connection stays open for another request.
+    #[must_use]
     pub fn keep_alive(&self) -> bool {
         let said = |word| {
             let values = self.fields.iter().filter(|f| f.0 == "connection");
@@ -86,6 +89,7 @@ impl Head {
     }
 
     /// Whether the client waits to be told to send the body.
+    #[must_use]
     pub fn expects_continue(&self) -> bool {
         let expects = self.field("expect");
         self.current && expects.is_some_and(|e| e.eq_ignore_ascii_case("100-continue"))
@@ -312,6 +316,7 @@ pub struct Response {
 }
 
 /// The words for a status code.
+#[must_use]
 pub const fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -339,6 +344,7 @@ pub const fn reason(status: u16) -> &'static str {
 
 impl Response {
     /// An answer with a body of this kind.
+    #[must_use]
     pub fn new(status: u16, content_type: &'static str, body: impl Into<Vec<u8>>) -> Self {
         Self {
             status,
@@ -350,6 +356,9 @@ impl Response {
 
     /// Writes the answer; `keep` says that the connection stays open, `head_only` that it is
     /// the answer to `HEAD`.
+    ///
+    /// # Errors
+    /// Returns an I/O error if writing or flushing the response fails.
     pub fn write(&self, w: &mut impl Write, keep: bool, head_only: bool) -> io::Result<()> {
         let mut head = format!(
             "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
@@ -380,6 +389,7 @@ impl Response {
 
 /// Undoes `%XX`, and in a query `+` for a space. None if a `%` is not followed by two
 /// hexadecimal digits, or what results is not UTF-8.
+#[must_use]
 pub fn percent_decode(text: &str, plus_is_space: bool) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -407,6 +417,7 @@ pub type Target = (Vec<String>, Vec<(String, String)>);
 
 /// Takes a request target apart, decoded. It is a path with a query, or all of a URL as a proxy
 /// is sent it.
+#[must_use]
 pub fn target(target: &str) -> Option<Target> {
     let url = target
         .strip_prefix("http://")

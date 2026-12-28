@@ -7,8 +7,12 @@ use sha2::{Digest, Sha256};
 
 use crate::token;
 
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, String> error contract
 /// Identify the submitted request before site plugins. The envelope is
 /// separate. Account identity comes from the connection.
+///
+/// # Errors
+/// Returns an error if `spec` already carries a federation dispatch or serialization fails.
 pub fn fingerprint(spec: &JobSpec, script: &[u8], env: &[u8]) -> Result<[u8; 32], String> {
     if spec.dispatch.is_some() {
         return Err("nested federation dispatch".into());
@@ -46,6 +50,7 @@ fn mac(key: &[u8], dispatch: &Dispatch) -> Option<[u8; 32]> {
 }
 
 /// Called by the authority after its binding is durable.
+#[must_use]
 pub fn issue(key: &[u8], dispatch: &mut Dispatch) -> bool {
     let Some(proof) = mac(key, dispatch) else {
         return false;
@@ -55,6 +60,7 @@ pub fn issue(key: &[u8], dispatch: &mut Dispatch) -> bool {
 }
 
 /// Verify and scrub an authenticator before handing work to the controller.
+#[must_use]
 pub fn open(key: &[u8], dispatch: &mut Dispatch) -> bool {
     let proof = std::mem::take(&mut dispatch.seal);
     mac(key, dispatch).is_some_and(|expected| token::same(&expected, &proof))

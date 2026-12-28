@@ -1,3 +1,4 @@
+// GUARDRAIL-ALLOW(DESIGN-PARSE-DONT-VALIDATE): owner=API-DESIGN reason=adjacent methods check emptiness on distinct byte buffers, fd slices, and paths
 //! Connections over unix sockets.
 
 use std::collections::VecDeque;
@@ -161,11 +162,15 @@ pub struct Conn {
 
 impl Conn {
     /// Connects to a socket.
+    ///
+    /// # Errors
+    /// Returns an I/O error if connecting to `path` fails.
     pub fn connect(path: &Path) -> io::Result<Self> {
         UnixStream::connect(path).map(Self::new)
     }
 
     /// Wraps a connected stream, which must be in blocking mode.
+    #[must_use]
     pub fn new(stream: UnixStream) -> Self {
         Self {
             stream,
@@ -176,6 +181,7 @@ impl Conn {
     }
 
     /// The stream, for polling and timeouts.
+    #[must_use]
     pub const fn stream(&self) -> &UnixStream {
         &self.stream
     }
@@ -194,11 +200,17 @@ impl Conn {
     }
 
     /// Sends a message, after the queued ones.
+    ///
+    /// # Errors
+    /// Returns an I/O error if writing queued or encoded bytes fails.
     pub fn send<T: Serialize + ?Sized>(&mut self, msg: &T) -> io::Result<()> {
         self.send_with(msg, &[])
     }
 
     /// Sends a message together with descriptors.
+    ///
+    /// # Errors
+    /// Returns an I/O error if flushing, descriptor limits, or sending fails.
     pub fn send_with<T: Serialize + ?Sized>(
         &mut self,
         msg: &T,
@@ -213,6 +225,9 @@ impl Conn {
     }
 
     /// Sends the queued messages.
+    ///
+    /// # Errors
+    /// Returns an I/O error if writing queued bytes fails.
     pub fn flush(&mut self) -> io::Result<()> {
         self.flush_with(&[])
     }
@@ -255,6 +270,7 @@ impl Conn {
     }
 }
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=internal connection flags (fresh, vouched, guest) tracking peer vouch state
 /// The non-blocking end of a connection, for event loops.
 #[derive(Debug)]
 pub struct Endpoint {
@@ -275,6 +291,9 @@ pub struct Endpoint {
 
 impl Endpoint {
     /// Wraps a connected stream and switches it to non-blocking mode.
+    ///
+    /// # Errors
+    /// Returns an I/O error if setting non-blocking mode or querying peer credentials fails.
     pub fn new(stream: UnixStream) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
         Ok(Self {
@@ -293,6 +312,9 @@ impl Endpoint {
 
     /// Wraps a stream of which `received` was read before, with descriptors that came along.
     /// For connections passed on by another process.
+    ///
+    /// # Errors
+    /// Returns an I/O error if setting non-blocking mode or querying peer credentials fails.
     pub fn resume(stream: UnixStream, received: &[u8], fds: Vec<OwnedFd>) -> io::Result<Self> {
         let mut end = Self::new(stream)?;
         end.inbox.put_back(received);
@@ -304,6 +326,7 @@ impl Endpoint {
 
     /// Gives the connection up for another process to resume. Queued output must have been
     /// flushed.
+    #[must_use]
     pub fn into_parts(mut self) -> (UnixStream, Vec<u8>, Vec<OwnedFd>) {
         debug_assert!(self.out.is_empty());
         let rest = self.inbox.take_rest();
@@ -312,17 +335,20 @@ impl Endpoint {
 
     /// Who is at the other end: the process that connected, or whoever it vouched for. A
     /// vouch comes first on a connection, so ask after the first [`Self::fill`].
+    #[must_use]
     pub const fn cred(&self) -> &Cred {
         &self.cred
     }
 
     /// True if the connection comes from another host through a tunnel.
+    #[must_use]
     pub const fn is_vouched(&self) -> bool {
         self.vouched
     }
 
     /// True if it comes from another cluster. A guest has no rights beyond those of the user it
     /// was matched with, whose id is `u32::MAX` if there is no such user here.
+    #[must_use]
     pub const fn is_guest(&self) -> bool {
         self.guest
     }
@@ -367,6 +393,10 @@ impl Endpoint {
 
     /// [`Self::fill`] that stops after about `limit` bytes, so that a sender that never
     /// pauses cannot keep an event loop to itself. What is left stays readable.
+    ///
+    /// # Errors
+    /// Returns `InvalidData` if an untrusted peer exceeds frame or descriptor limits,
+    /// `PermissionDenied` on an unauthorized vouch, or any underlying socket error.
     pub fn fill_up_to(&mut self, limit: usize) -> io::Result<bool> {
         let until = self.inbox.buffered().saturating_add(limit);
         loop {
@@ -397,17 +427,24 @@ impl Endpoint {
     }
 
     /// Bytes received and not yet taken as messages.
+    #[must_use]
     pub fn buffered(&self) -> usize {
         self.inbox.buffered()
     }
 
     /// Takes the next complete message, if there is one.
+    ///
+    /// # Errors
+    /// Returns a [`WireError`] if the next frame exceeds `MAX_FRAME` or cannot be decoded as `T`.
     pub fn take<T: DeserializeOwned>(&mut self) -> Result<Option<T>, WireError> {
         self.inbox.next()
     }
 
     /// Takes the next complete message, if there is one, but decodes only the value it begins
     /// with. For messages of other versions.
+    ///
+    /// # Errors
+    /// Returns a [`WireError`] if the next frame exceeds `MAX_FRAME` or its prefix cannot be decoded as `T`.
     pub fn take_start<T: DeserializeOwned>(&mut self) -> Result<Option<T>, WireError> {
         self.inbox.next_start()
     }
@@ -447,12 +484,16 @@ impl Endpoint {
     }
 
     /// Bytes waiting to be sent.
+    #[must_use]
     pub const fn backlog(&self) -> usize {
         self.queued
     }
 
     /// Sends as much as the socket takes. Returns true if nothing is left. If not, the caller
     /// waits until the socket is writable and calls again.
+    ///
+    /// # Errors
+    /// Returns an I/O error other than `WouldBlock` if transmitting queued bytes or descriptors fails.
     pub fn flush(&mut self) -> io::Result<bool> {
         while let Some((buf, fds)) = self.out.front_mut() {
             let borrowed: Vec<BorrowedFd<'_>> = fds.iter().map(AsFd::as_fd).collect();
@@ -574,6 +615,9 @@ impl Listener {
     }
 
     /// Accepts one connection if there is one.
+    ///
+    /// # Errors
+    /// Returns an I/O error other than `WouldBlock` if accepting or wrapping the connection fails.
     pub fn accept(&self) -> io::Result<Option<Endpoint>> {
         match self.0.accept() {
             Ok((stream, _)) => Endpoint::new(stream).map(Some),

@@ -4,12 +4,14 @@
 use sha2::{Digest, Sha256};
 
 /// Canonical digest for an in-memory output or input.
+#[must_use]
 pub fn digest(data: &[u8]) -> String {
     hex(&Sha256::digest(data).into())
 }
 use std::io::{self, Read};
 
 /// Hexadecimal file name of one blob.
+#[must_use]
 pub fn hex(digest: &[u8; 32]) -> String {
     use std::fmt::Write;
     let mut text = String::with_capacity(64);
@@ -20,6 +22,7 @@ pub fn hex(digest: &[u8; 32]) -> String {
 }
 
 /// Only canonical lowercase SHA-256 identifiers.
+#[must_use]
 pub fn parse(s: &str) -> Option<[u8; 32]> {
     let text = s.strip_prefix("sha256:").unwrap_or(s);
     if text.len() != 64
@@ -45,6 +48,7 @@ pub struct Checking<R> {
 
 impl<R> Checking<R> {
     /// Wrap a stream without buffering the layer.
+    #[must_use]
     pub fn new(inner: R, digest: [u8; 32]) -> Self {
         Self {
             inner,

@@ -392,6 +392,7 @@ impl Hub {
                 Voucher::Member(cred)
             };
             let (first, tcp) = ((voucher, received), connect(&host));
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=hub receiver dropped during shutdown; worker thread exits cleanly
             let _ = orders.send(Order::Connected(id, first, host, tcp));
             waker.wake();
         };
@@ -536,6 +537,7 @@ impl Hub {
         let Some(Caller { mut end, seat, .. }) = self.callers.remove(&id) else {
             return;
         };
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort unregistration before caller endpoint is handed off or dropped
         let _ = self.poller.remove(&end);
         let Some(name) = name else {
             return self.seats.free(seat);
@@ -556,6 +558,7 @@ impl Hub {
             let why = format!("no node {name} is known on this host");
             end.queue(&FromStep::Refused(why));
             // It is short, so it fits into the socket at once.
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort single-shot refusal reply before dropping caller endpoint
             let _ = end.flush();
         }
     }
@@ -597,6 +600,7 @@ impl Hub {
     fn rest(&mut self, id: u64, why: &io::Error) {
         (self.log)(format!("cannot accept: {why}"));
         if let Some(fd) = self.listening(id) {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort unregistration while backing off failing listener
             let _ = self.poller.remove(fd);
             self.resting.push((id, Instant::now() + REST));
         }
@@ -609,6 +613,7 @@ impl Hub {
         self.resting = resting;
         for (id, _) in due {
             if let Some(fd) = self.listening(id) {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort re-registration of rested listener
                 let _ = self.poller.add(fd, id, false);
             }
         }
@@ -682,6 +687,7 @@ impl Hub {
             if old != new {
                 let token = id + i as u64;
                 let was = (old.read, old.write);
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller interest update; closed fds are torn down on next event
                 let _ = self.poller.change(fd, token, was, (new.read, new.write));
                 pair.watched[i] = new;
             }

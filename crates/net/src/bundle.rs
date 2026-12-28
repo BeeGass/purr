@@ -30,6 +30,7 @@ pub enum Kind {
 
 impl Kind {
     /// Name in a verification report.
+    #[must_use]
     pub fn name(self) -> &'static str {
         match self {
             Self::Code => "code",
@@ -39,6 +40,7 @@ impl Kind {
     }
 }
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=frozen serialized wire DTO with flags (selected, directory, executable)
 /// The portable parts of a regular file or directory.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
@@ -58,6 +60,7 @@ pub struct Entry {
 
 /// The digest is for content identity and integrity. A trusted expected
 /// value must come from outside an untrusted archive.
+#[must_use]
 pub fn digest(bytes: &[u8]) -> String {
     let mut hex = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {
@@ -66,9 +69,13 @@ pub fn digest(bytes: &[u8]) -> String {
     hex
 }
 
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, String> error contract
 /// Record the post-policy program and stable, non-secret branch identity.
 /// Never include an access token. Reopened scopes with the same path have
 /// different creation times. A client cannot choose either digest.
+///
+/// # Errors
+/// Returns an error if the program or scope metadata fails to serialize.
 pub fn stamp(
     spec: &mut JobSpec,
     bytes: &[u8],
@@ -94,6 +101,7 @@ pub fn stamp(
 /// Portable, unambiguous path components only. Hidden paths include
 /// checkout metadata, credential directories, dotenv files and the
 /// private script name used by the job-user helper.
+#[must_use]
 pub fn safe(path: &str) -> bool {
     path.len() <= 1024
         && fits(1, 0, path.split('/').count())
@@ -148,7 +156,11 @@ fn validate(entries: &[Entry]) -> Result<(), String> {
     Ok(())
 }
 
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, String> error contract
 /// Create one canonical record independent of filesystem traversal order.
+///
+/// # Errors
+/// Returns an error if the script lacks a shebang, entries fail validation or limits, serialization fails, or the packed record exceeds `MAX_BYTES`.
 pub fn pack(script: &[u8], entries: &[Entry]) -> Result<Vec<u8>, String> {
     if !fits(entries.len(), script.len(), 1) || !script.starts_with(b"#!") {
         return Err("invalid bundled script or number of inputs".into());
@@ -175,12 +187,17 @@ fn split(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// Site policies and script queries see the program, never the user's data.
+#[must_use]
 pub fn script(bytes: &[u8]) -> &[u8] {
     split(bytes).map_or(bytes, |(script, _)| script)
 }
 
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, String> error contract
 /// Decode one bounded record at a time. There is no unbounded list length
 /// to reserve before we know the number of entries.
+///
+/// # Errors
+/// Returns an error if the size or digest fails, the header or entries are malformed, allocation is refused, trailing bytes remain, or entry validation fails.
 pub fn unpack(bytes: &[u8], expected: &str) -> Result<Vec<Entry>, String> {
     if bytes.len() > MAX_BYTES || digest(bytes) != expected {
         return Err("bundle input digest mismatch".into());
@@ -207,7 +224,11 @@ pub fn unpack(bytes: &[u8], expected: &str) -> Result<Vec<Entry>, String> {
     Ok(entries)
 }
 
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, String> error contract
 /// Verify the relationship between the request and its content after plugins.
+///
+/// # Errors
+/// Returns an error if the bundle label is missing, duplicated, or inconsistent with the script, or if [`unpack`] rejects the bundle.
 pub fn checked(spec: &JobSpec, bytes: &[u8]) -> Result<Option<Vec<Entry>>, String> {
     let mut pins = spec.labels.iter().filter(|l| l.0 == LABEL);
     match pins.next() {

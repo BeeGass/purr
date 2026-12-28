@@ -24,6 +24,7 @@ pub const SOCKET_PATH: usize = if cfg!(target_os = "macos") { 103 } else { 107 }
 /// That is `$PURR_RUN_DIR` if set, [`SYSTEM_RUN_DIR`] for root, and otherwise `purr` in the
 /// user's runtime directory, or where macOS has none `.purr/run` in their home. Nobody else can
 /// create any of them, so whoever listens there can be trusted.
+#[must_use]
 pub fn own_run_dir(is_root: bool) -> PathBuf {
     if let Some(dir) = std::env::var_os(RUN_DIR_VAR).filter(|d| !d.is_empty()) {
         return dir.into();
@@ -60,6 +61,7 @@ const GONE: Duration = Duration::from_secs(1);
 
 /// Directory in which a command finds the sockets: `$PURR_RUN_DIR` if set, otherwise the
 /// system daemon's if there is one, otherwise the user's own daemon's.
+#[must_use]
 pub fn find_run_dir() -> PathBuf {
     // The same answer every time a command asks, and it waits only once.
     static SYSTEM: OnceLock<bool> = OnceLock::new();
@@ -102,17 +104,20 @@ fn system_serves(system: &Path, own: &Path) -> bool {
 }
 
 /// The controller's socket.
+#[must_use]
 pub fn controller(run_dir: &Path) -> PathBuf {
     run_dir.join("ctl.sock")
 }
 
 /// The node daemon's socket.
+#[must_use]
 pub fn node(run_dir: &Path) -> PathBuf {
     run_dir.join("node.sock")
 }
 
 /// Where a client names a node of the cluster and is connected with its daemon. Only on hosts
 /// of a cluster with a key.
+#[must_use]
 pub fn gate(run_dir: &Path) -> PathBuf {
     run_dir.join("gate.sock")
 }
@@ -122,17 +127,22 @@ fn node_name(run_dir: &Path) -> PathBuf {
 }
 
 /// Leaves word which node the daemon with this directory is.
+///
+/// # Errors
+/// Returns an I/O error if writing the `node.name` file fails.
 pub fn set_local_node(run_dir: &Path, name: &str) -> io::Result<()> {
     std::fs::write(node_name(run_dir), name)
 }
 
 /// The node whose daemon uses this directory. Host names do not tell: a node may be called
 /// something else, and one host can be several nodes.
+#[must_use]
 pub fn local_node(run_dir: &Path) -> Option<String> {
     std::fs::read_to_string(node_name(run_dir)).ok()
 }
 
 /// The door to the controller of another cluster.
+#[must_use]
 pub fn cluster(run_dir: &Path, name: &str) -> PathBuf {
     run_dir.join("clusters").join(format!("{name}.sock"))
 }
@@ -158,6 +168,7 @@ pub fn lead_to(run_dir: &Path, name: &str) -> io::Result<()> {
 }
 
 /// The cluster that the controller's socket leads to, where this host belongs to none.
+#[must_use]
 pub fn leads_to(run_dir: &Path) -> Option<String> {
     let door = std::fs::read_link(controller(run_dir)).ok()?;
     Some(door.file_stem()?.to_str()?.to_owned())

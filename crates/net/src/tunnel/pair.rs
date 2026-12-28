@@ -150,6 +150,7 @@ pub(super) struct Interest {
     pub(super) write: bool,
 }
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (guest, daemons, crowded, unix_ended, tcp_ended)
 /// A connection being carried.
 pub(super) struct Pair {
     /// The local end; none until the other host has said for whom it speaks.

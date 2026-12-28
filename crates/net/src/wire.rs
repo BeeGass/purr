@@ -57,6 +57,7 @@ pub fn encode<T: Serialize + ?Sized>(msg: &T, out: &mut Vec<u8>) {
 
 /// [`encode`], unless the message is longer than `most` bytes: then nothing is appended and
 /// the result is false. An answer that nobody can take must not be built up in full first.
+#[must_use]
 pub fn encode_within<T: Serialize + ?Sized>(msg: &T, out: &mut Vec<u8>, most: usize) -> bool {
     let start = out.len();
     out.extend_from_slice(&[0; HEADER]);

@@ -5,9 +5,13 @@ use purr_core::spec::JobSpec;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, String> error contract
 /// Include the actual program, argument vector, effective exported bytes,
 /// launch shape and registered hardware. Omit controller bookkeeping,
 /// connection state and text such as the literal submission command.
+///
+/// # Errors
+/// Returns an error if serializing the job metadata or OCI bundle descriptor fails.
 pub fn identity(
     spec: &JobSpec,
     script: &[u8],

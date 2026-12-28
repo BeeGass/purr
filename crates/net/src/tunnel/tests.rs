@@ -248,6 +248,7 @@ fn a_long_answer_arrives_whole_although_much_was_left_unread() {
     sender.set_nonblocking(true).unwrap();
     let junk = vec![0_u8; 1 << 20];
     for _ in 0..100 {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=test intentionally saturates non-blocking socket buffer and ignores WouldBlock
         let _ = sender.write(&junk);
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -510,7 +511,9 @@ fn turned(to: std::net::SocketAddr) -> String {
     let addr = listener.local_addr().unwrap().to_string();
     let pipe = |mut from: TcpStream, mut into: TcpStream| {
         std::thread::spawn(move || {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=test relay helper ignores peer disconnect before write-half shutdown
             let _ = io::copy(&mut from, &mut into);
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=test relay helper best-effort write-half shutdown
             let _ = into.shutdown(Shutdown::Write);
         });
     };
@@ -625,6 +628,7 @@ fn a_gate_waits_for_a_short_name_only() {
         .unwrap();
     caller.write_all(&(10_u32 << 20).to_le_bytes()).unwrap();
     // It may hang up before it has all of this.
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=test expects server may close socket before write completes
     let _ = caller.write_all(&vec![0; 64 << 10]);
     let heard = caller.read(&mut [0]);
     let closed = matches!(&heard, Ok(0))
@@ -712,6 +716,7 @@ fn a_stranger_cannot_fill_the_log() {
         let mut nonsense = [0x55; 66];
         nonsense[..2].copy_from_slice(&64_u16.to_be_bytes());
         stranger.write_all(&nonsense).unwrap();
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=test expects server resets or closes invalid handshake socket
         let _ = stranger.read_to_end(&mut Vec::new());
     }
     let lines = net.log.lock().unwrap();

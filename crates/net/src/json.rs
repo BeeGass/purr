@@ -29,28 +29,34 @@ pub enum Value {
 
 impl Value {
     /// The member of an object with this name.
+    #[must_use]
     pub fn get(&self, name: &str) -> Option<&Value> {
         let members = self.as_object()?;
         members.iter().rev().find(|m| m.0 == name).map(|m| &m.1)
     }
 
     /// The text of a string.
+    #[must_use]
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(text) => Some(text),
-            _ => None,
+            Self::Null | Self::Bool(_) | Self::Number(_) | Self::Array(_) | Self::Object(_) => None,
         }
     }
 
     /// The value of `true` or `false`.
+    #[must_use]
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
-            _ => None,
+            Self::Null | Self::Number(_) | Self::String(_) | Self::Array(_) | Self::Object(_) => {
+                None
+            }
         }
     }
 
     /// A whole number that fits, also if written as `60.0` or `6e1`.
+    #[must_use]
     pub fn as_i64(&self) -> Option<i64> {
         let Self::Number(text) = self else {
             return None;
@@ -63,18 +69,22 @@ impl Value {
     }
 
     /// The items of an array.
+    #[must_use]
     pub fn as_array(&self) -> Option<&[Value]> {
         match self {
             Self::Array(items) => Some(items),
-            _ => None,
+            Self::Null | Self::Bool(_) | Self::Number(_) | Self::String(_) | Self::Object(_) => {
+                None
+            }
         }
     }
 
     /// The members of an object.
+    #[must_use]
     pub fn as_object(&self) -> Option<&[(String, Value)]> {
         match self {
             Self::Object(members) => Some(members),
-            _ => None,
+            Self::Null | Self::Bool(_) | Self::Number(_) | Self::String(_) | Self::Array(_) => None,
         }
     }
 }

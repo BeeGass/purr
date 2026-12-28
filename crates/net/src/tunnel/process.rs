@@ -60,6 +60,7 @@ pub(super) fn spawn(
     std::thread::Builder::new()
         .name("tunnel-watch".into())
         .spawn(move || {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=watcher reaps tunnel child before calling ended callback regardless of exit status
             let _ = child.wait();
             ended();
         })?;

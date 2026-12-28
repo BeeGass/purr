@@ -146,7 +146,9 @@ fn time(value: &Value) -> Option<i64> {
             }
             Some(parsed.floor() as i64)
         }
-        _ => None,
+        Value::Null | Value::Bool(_) | Value::String(_) | Value::Array(_) | Value::Object(_) => {
+            None
+        }
     })
 }
 
@@ -223,6 +225,7 @@ const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 
 /// Base64 with the alphabet of URLs and without padding (RFC 7515).
 fn encode(data: &[u8]) -> String {
+    // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=exact base64url output size (data.len().div_ceil(3) * 4) for already-resident slice data
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let mut bits = 0_u32;

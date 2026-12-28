@@ -10,11 +10,13 @@ use std::sync::Arc;
 pub const MAX: usize = 7 << 20;
 
 /// A checksum of the exact common payload as seen on the control channel.
+#[must_use]
 pub fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
 /// Fallback to an ordinary direct launch if this cannot be relayed.
+#[must_use]
 pub fn material(launch: &Launch) -> Option<Vec<u8>> {
     let data = postcard::to_stdvec(&(&launch.info, &launch.env)).ok()?;
     (data.len() <= MAX).then_some(data)
