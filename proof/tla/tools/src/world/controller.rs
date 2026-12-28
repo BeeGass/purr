@@ -115,7 +115,7 @@ impl World {
                 "[e |-> \"requeued\", j |-> {}, a |-> {}]",
                 run.job, run.attempt
             ),
-            Event::NodeSet { node, status } => {
+            Event::NodeSet { node, status, .. } => {
                 let admin = match status.admin {
                     NodeAdmin::Up => "up",
                     NodeAdmin::Drain => "drain",
@@ -201,7 +201,7 @@ impl World {
                     last: finished.contains(&r),
                 });
             }
-            Effect::Log(_) | Effect::Prolog(_) | Effect::Epilog(_) => {}
+            Effect::Log(_) | Effect::Prolog(_) | Effect::Epilog(_) | Effect::NodeHistory(_) => {}
             _ => return Err(format!("unexpected effect {f:?}")), // exhaustive-ok: tracegen fails closed on unexpected Effect variants
         }
         Ok(())
