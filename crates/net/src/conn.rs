@@ -180,6 +180,14 @@ impl Conn {
         &self.stream
     }
 
+    /// Says that what follows comes from `cred` and not from this process, which the other side
+    /// believes from root and from its own user. Before anything is queued.
+    pub fn vouch(&mut self, cred: Cred) {
+        debug_assert!(self.out.is_empty(), "a vouch comes first");
+        let frame = vouch_frame(&Vouch { cred, guest: false });
+        self.out.extend_from_slice(&frame);
+    }
+
     /// Adds a message to the ones sent by the next [`Self::send`] or [`Self::flush`].
     pub fn queue<T: Serialize + ?Sized>(&mut self, msg: &T) {
         encode(msg, &mut self.out);

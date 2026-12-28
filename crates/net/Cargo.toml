@@ -14,6 +14,7 @@ purr-core.workspace = true
 purr-sys.workspace = true
 rustix.workspace = true
 serde.workspace = true
+sha2.workspace = true
 snow.workspace = true
 
 [dev-dependencies]

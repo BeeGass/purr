@@ -466,6 +466,7 @@ fn many_connections_at_once_do_not_mix() {
             (i, c)
         })
         .collect();
+    let mut open = Vec::new();
     for _ in 0..100 {
         let mut end = net.answer();
         let n: u32 = wait(|| {
@@ -475,11 +476,12 @@ fn many_connections_at_once_do_not_mix() {
         end.queue(&(n * 7));
         assert!(end.flush().unwrap());
         // Leave it open for the client to read.
-        std::mem::forget(end);
+        open.push(end);
     }
     for (i, mut c) in clients {
         assert_eq!(c.recv::<u32>().unwrap(), Some(i * 7));
     }
+    drop(open);
 }
 
 #[test]

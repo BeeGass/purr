@@ -12,6 +12,7 @@ pub const MAX_FRAME: usize = 256 << 20;
 const HEADER: usize = 4;
 
 /// The other side sent something that is not a frame of this protocol.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireError {
     /// A length above [`MAX_FRAME`].
@@ -19,6 +20,8 @@ pub enum WireError {
     /// Bytes that do not decode to the expected message.
     Malformed,
 }
+
+const _: () = assert!(std::mem::size_of::<WireError>() <= 16);
 
 impl fmt::Display for WireError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -45,7 +48,10 @@ pub fn encode<T: Serialize + ?Sized>(msg: &T, out: &mut Vec<u8>) {
     let done = postcard::to_extend(msg, std::mem::take(out));
     debug_assert!(done.is_ok(), "message cannot be encoded");
     *out = done.unwrap_or_default();
-    let len = (out.len() - start - HEADER) as u32;
+    let payload_len = out.len().saturating_sub(start + HEADER);
+    debug_assert!(payload_len <= MAX_FRAME, "encoded frame exceeds MAX_FRAME");
+    // Fail closed if length ever exceeds u32: receiver rejects u32::MAX as WireError::TooLong.
+    let len = u32::try_from(payload_len).unwrap_or(u32::MAX);
     out[start..start + HEADER].copy_from_slice(&len.to_le_bytes());
 }
 
@@ -63,7 +69,8 @@ pub fn encode_within<T: Serialize + ?Sized>(msg: &T, out: &mut Vec<u8>, most: us
         out.truncate(start);
         return false;
     }
-    let len = (out.len() - start - HEADER) as u32;
+    let payload_len = out.len().saturating_sub(start + HEADER);
+    let len = u32::try_from(payload_len).unwrap_or(u32::MAX);
     out[start..start + HEADER].copy_from_slice(&len.to_le_bytes());
     true
 }
@@ -115,8 +122,9 @@ impl Inbox {
             (self.from, self.to) = (0, self.to - self.from);
         }
         // Room that is there is not cleared again: a large message comes in many pieces.
-        if self.buf.len() < self.to + n {
-            self.buf.resize(self.to + n, 0);
+        let needed = self.to.saturating_add(n);
+        if self.buf.len() < needed {
+            self.buf.resize(needed, 0);
         }
         &mut self.buf[self.to..self.to + n]
     }
@@ -216,6 +224,65 @@ mod tests {
     fn arrive(inbox: &mut Inbox, bytes: &[u8]) {
         inbox.space(100)[..bytes.len()].copy_from_slice(bytes);
         inbox.filled(bytes.len());
+    }
+
+    #[test]
+    fn detailed_submissions_are_append_only() {
+        use crate::ClientMsg;
+        let mut plain = Vec::new();
+        encode(
+            &ClientMsg::Submit {
+                spec: Box::default(),
+                script: None,
+                env: vec![0],
+                test: true,
+                strict: false,
+            },
+            &mut plain,
+        );
+        let mut detailed = Vec::new();
+        encode(
+            &ClientMsg::DetailedSubmit {
+                spec: Box::default(),
+                script: None,
+                env: vec![0],
+                test: true,
+                strict: false,
+            },
+            &mut detailed,
+        );
+        assert_eq!(plain[HEADER], 0);
+        let mut group = Vec::new();
+        encode(&ClientMsg::Group(Vec::new()), &mut group);
+        assert_eq!(group[HEADER], 9);
+        assert_eq!(detailed[HEADER], 10);
+        for (expected, request) in [
+            (
+                11,
+                ClientMsg::Publish(purr_core::ids::Run::default(), "result".into(), vec![7]),
+            ),
+            (
+                12,
+                ClientMsg::Fetch(purr_core::ids::JobId(1), "result".into()),
+            ),
+        ] {
+            let mut bytes = Vec::new();
+            encode(&request, &mut bytes);
+            assert_eq!(bytes[HEADER], expected);
+            let parsed = postcard::from_bytes::<ClientMsg>(&bytes[HEADER..]).unwrap();
+            let mut roundtrip = Vec::new();
+            encode(&parsed, &mut roundtrip);
+            assert_eq!(bytes, roundtrip);
+        }
+        assert_eq!(plain[HEADER + 1..], detailed[HEADER + 1..]);
+        assert!(matches!(
+            postcard::from_bytes::<ClientMsg>(&plain[HEADER..]),
+            Ok(ClientMsg::Submit { .. })
+        ));
+        assert!(matches!(
+            postcard::from_bytes::<ClientMsg>(&detailed[HEADER..]),
+            Ok(ClientMsg::DetailedSubmit { .. })
+        ));
     }
 
     #[test]
