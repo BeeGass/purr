@@ -51,6 +51,7 @@ macro_rules! tests {
 mod agent;
 mod clusters;
 mod connections;
+mod mpi;
 mod options;
 mod salloc;
 mod sbatch;
@@ -74,6 +75,7 @@ const TOPICS: &[&[Test]] = &[
     salloc::TESTS,
     #[cfg(target_os = "linux")]
     terminal::TESTS,
+    mpi::TESTS,
 ];
 
 fn main() {
@@ -405,6 +407,7 @@ fn run_info(job: u32, nodes: &[(&str, &str)], tasks: u32) -> Arc<RunInfo> {
         addr: (*addr).into(),
         port: 0,
         devices: Vec::new(),
+        network: Default::default(),
     };
     let share = |i: usize| NodeAlloc {
         node: NodeIdx(i as u32),
@@ -432,6 +435,7 @@ fn run_info(job: u32, nodes: &[(&str, &str)], tasks: u32) -> Arc<RunInfo> {
         limit: Span::UNLIMITED,
         mem: None,
         sharing: Sharing::default(),
+        resume_from: None,
     })
 }
 
@@ -467,6 +471,9 @@ fn record(job: u32, state: JobState, exit: Exit) -> Box<Job> {
         node_end: NodeEnd::Ended,
         suspended: None,
         suspended_for: Span(0),
+        work: None,
+        trace: None,
+        accrual: None,
     })
 }
 

@@ -5,6 +5,34 @@ use purr_core::msg::{FoundGpu, GpuMem, GpuReport, GpuUse};
 use crate::facts::fixture::{self, NOW};
 use crate::nodes::fixture as node_fixture;
 
+#[test]
+fn gpu_json_reports_what_is_known_without_inventing_a_switch_count() {
+    use purr_core::affinity::{Endpoint, Hca, Transport};
+    let (mut cluster, jobs) = scene(None);
+    let hw = Arc::make_mut(cluster.nodes[0].hardware.as_mut().unwrap());
+    let io = Arc::make_mut(&mut hw.io_topology);
+    let location = |dev: &str| Endpoint {
+        numa: Some(2),
+        root: Some("pci0000:00".into()),
+        path: vec!["0000:00:01.0".into(), dev.into()],
+        switches: None,
+    };
+    io.gpus
+        .insert("/dev/nvidia0".into(), location("0000:01:00.0"));
+    io.ports.push(Hca {
+        name: "mlx5_3".into(),
+        port: 1,
+        transport: Transport::Roce,
+        endpoint: location("0000:02:00.0"),
+        cores: purr_core::bits::BitSet::new(),
+    });
+    let cards = cards(&cluster, &jobs, None, &People::default());
+    let line = Json::compact(|j| j.arr("gpus", |j| json(j, &cards, "test")));
+    assert!(line.contains("\"id\":\"mlx5_3:1\""), "{line}");
+    assert!(line.contains("\"pci_edges\":2"));
+    assert!(!line.contains("pcie_switches"));
+}
+
 /// `n2` with its one GPU shared out in 96 shards, measured, and two jobs on it.
 fn scene(state: Option<GpuState>) -> (ClusterView, JobsView) {
     let mut node = node_fixture::node(1, 8);
@@ -81,6 +109,7 @@ fn measured() -> GpuState {
         quiet: false,
         temp: 65,
         slowed: false,
+        clock_mhz: 0,
     }
 }
 

@@ -14,13 +14,19 @@ use crate::text;
 
 mod assoc_mgr;
 mod control;
+mod processes;
 mod query;
-mod reservations;
-mod show;
-mod update;
+#[cfg(target_os = "linux")]
+pub(crate) use query::license;
+pub(crate) mod reservations;
+pub(crate) mod show;
+mod token;
+mod topology;
+pub(crate) mod update;
+mod wait;
 
 const OPTIONS: &str = "all:a details:d oneliner:o quiet:Q verbose:v version:V help:h clusters=M \
-json? yaml? federation: future:F local: sibling:";
+json? yaml? federation: future:F local: sibling: +glob:";
 
 const HELP: &str = "\
 Usage: scontrol [options] [command]
@@ -29,7 +35,8 @@ Usage: scontrol [options] [command]
   -M, --clusters=name   the cluster to talk to
   -o, --oneliner        one line for each record
   -Q, --quiet           no messages about failures
-      --json            JSON (show job, show node, show partition)
+      --json            JSON (show job, show node, show partition, show licenses)
+      --glob            expand wildcards for one explicit control command
   -h, --help            this text
   -V, --version         the version
 
@@ -42,15 +49,26 @@ Commands, which may be abbreviated:
   create reservation key=value ...
   delete ReservationName=..
   hold|uhold|release|suspend|resume <job list>
+  top <job,job,...>      move jobs to the front of their matching queue
   requeue|requeuehold [incomplete] <job list>
   update JobId=..|NodeName=..|PartitionName=..|ReservationName=.. key=value ...
   write batch_script <job> [file|-]
+  write config [file]    save the active configuration with a timestamp
+  wait_job <job>         wait for the current attempt on all its nodes
+  listpids [job[.step]] [node]    list process IDs on one node
+  pidinfo <pid>          job and scheduled end of a local process
+  notify <job> <message> send one line to a running job
   ping, reconfigure, shutdown
+  reboot [ASAP] [FORCE] [nextstate=RESUME|DOWN] [reason=TEXT] NODES
+  cancel_reboot NODES
+  token [username=name] [lifespan=seconds|infinite] [scope=path]
 ";
 
 /// Commands, each with the shortest abbreviation it is known by.
 const COMMANDS: &[(&str, usize)] = &[
     ("show", 2),
+    ("token", 3),
+    ("top", 3),
     ("update", 2),
     ("hold", 4),
     ("holdu", 5),
@@ -63,7 +81,13 @@ const COMMANDS: &[(&str, usize)] = &[
     ("ping", 2),
     ("reconfigure", 3),
     ("shutdown", 5),
+    ("reboot", 3),
+    ("cancel_reboot", 7),
     ("write", 2),
+    ("wait_job", 2),
+    ("listpids", 4),
+    ("pidinfo", 4),
+    ("notify", 3),
     ("cluster", 2),
     ("create", 2),
     ("delete", 3),
@@ -92,6 +116,7 @@ const ENTITIES: &[(&str, usize)] = &[
     ("reservationname", 12),
     ("licenses", 2),
     ("assoc_mgr", 5),
+    ("topology", 4),
 ];
 
 fn keyword(table: &[(&'static str, usize)], word: &str) -> Option<&'static str> {
@@ -125,6 +150,7 @@ fn words(line: &str) -> Vec<String> {
 #[derive(Clone, Copy, Debug, Default)]
 struct Options {
     all: bool,
+    glob: bool,
     details: bool,
     oneliner: bool,
     quiet: bool,
@@ -231,7 +257,12 @@ impl Scontrol {
             "ping" => self.ping(),
             "reconfigure" => self.order("slurm_reconfigure", &ClientMsg::Reconfigure),
             "shutdown" => self.order("slurm_shutdown", &ClientMsg::Shutdown),
+            "reboot" | "cancel_reboot" => self.reboot(verb == "cancel_reboot", rest),
             "write" => self.write_script(rest),
+            "wait_job" => self.wait_job(rest),
+            "notify" => self.notify_job(rest),
+            "listpids" | "pidinfo" => self.processes(verb, rest),
+            "token" => self.token(rest),
             "cluster" => self.switch(rest),
             "all" => self.options.all = true,
             "details" => self.options.details = true,
@@ -274,14 +305,24 @@ pub fn run(args: Vec<String>) -> i32 {
         }
     }
     let list = args.get("clusters").map(str::to_owned);
+    if args.has("glob") && args.operands.is_empty() {
+        crate::complain!("scontrol", "--glob requires a command on the same line");
+        return 1;
+    }
     let list = multi::list(list, &|name| std::env::var(name).ok());
-    let target = match multi::single("scontrol", list.as_deref()) {
+    let command = args.operands.first().and_then(|v| keyword(COMMANDS, v));
+    let permitted = matches!(
+        command,
+        Some("show" | "ping" | "wait_job" | "listpids" | "pidinfo")
+    ) || args.has("glob") && args.has("clusters");
+    let target = match multi::select_one("scontrol", list.as_deref(), permitted) {
         Ok(target) => target,
         Err(status) => return status,
     };
     let mut scontrol = Scontrol {
         options: Options {
             all: args.has("all"),
+            glob: args.has("glob"),
             details: args.has("details"),
             oneliner: args.has("oneliner"),
             quiet: args.has("quiet"),

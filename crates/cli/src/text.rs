@@ -286,6 +286,10 @@ const UNITS: [&str; 6] = ["", "K", "M", "G", "T", "P"];
 /// Position of a unit letter in [`UNITS`], for `--units`.
 pub fn unit(letter: &str) -> Option<usize> {
     let letter = letter.to_ascii_uppercase();
+    let letter = letter
+        .strip_suffix("IB")
+        .or_else(|| letter.strip_suffix('B'))
+        .unwrap_or(&letter);
     UNITS.iter().position(|u| *u == letter).filter(|i| *i > 0)
 }
 

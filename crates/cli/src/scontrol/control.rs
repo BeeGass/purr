@@ -15,7 +15,10 @@ use crate::ctl::{self, CtlError};
 pub(super) fn selections(item: &str) -> Option<Vec<JobSel>> {
     let one = |id: &str| grammar::job_sel(id).ok();
     if item.starts_with('[') {
-        hostlist::expand(item)?.iter().map(|n| one(n)).collect()
+        hostlist::patterns(item, 131_072, false)?
+            .iter()
+            .map(|n| one(n))
+            .collect()
     } else {
         one(item).map(|sel| vec![sel])
     }
@@ -49,6 +52,9 @@ impl Scontrol {
         if words.is_empty() {
             return self.fail(format_args!("too few arguments for keyword:{verb}"));
         }
+        if verb == "top" && (words.len() != 1 || words[0].contains('=')) {
+            return self.fail("top requires one ordered comma-separated list of job IDs");
+        }
         let Some(jobs) = self.job_list(words) else {
             return;
         };
@@ -63,6 +69,7 @@ impl Scontrol {
                 as_user: true,
             },
             "release" => Request::Release(jobs),
+            "top" => Request::Top(jobs),
             "suspend" | "resume" => Request::Suspend {
                 jobs,
                 on: verb == "suspend",
@@ -84,12 +91,20 @@ impl Scontrol {
             match key.to_ascii_lowercase().as_str() {
                 "name" | "jobname" => jobs.extend(self.called(value)?),
                 "" | "jobid" | "job" => {
-                    for item in hostlist::split(value) {
+                    let Ok(items) = grammar::job_items(value) else {
+                        self.fail(format_args!("Invalid job list: {value}"));
+                        return None;
+                    };
+                    for item in items {
                         let Some(found) = selections(item) else {
                             self.fail(format_args!("Invalid job id specified for job {item}"));
                             return None;
                         };
                         jobs.extend(found);
+                        if jobs.len() > 131_072 {
+                            self.fail("too many job selections");
+                            return None;
+                        }
                     }
                 }
                 _ => {
@@ -98,25 +113,56 @@ impl Scontrol {
                 }
             }
         }
+        if jobs.len() > 131_072 {
+            self.fail("too many job selections");
+            return None;
+        }
         Some(jobs)
     }
 
-    /// The jobs of a name that are not over; an array counts once.
+    /// Resolve the task IDs precisely. An array task can have been renamed
+    /// independently of siblings that keep their original job name.
     pub(super) fn called(&mut self, name: &str) -> Option<Vec<JobSel>> {
+        if let Err(why) = crate::glob::consent(name, self.options.glob) {
+            self.fail(why);
+            return None;
+        }
+        let names = if self.options.glob {
+            match crate::glob::list(Some(name)) {
+                Ok(names) => names,
+                Err(why) => {
+                    self.fail(why);
+                    return None;
+                }
+            }
+        } else {
+            vec![name.to_owned()]
+        };
         let filter = JobFilter {
-            names: vec![name.to_owned()],
+            names: if self.options.glob {
+                Vec::new()
+            } else {
+                names.clone()
+            },
+            brief: true,
             ..JobFilter::default()
         };
         let view = self.ask("slurm_load_jobs", |c| c.jobs(filter))?;
-        let mut found = Vec::new();
-        for job in &view.jobs {
-            let sel = JobSel::job(job.array.map_or(job.id, |a| a.base));
-            if job.spec.name == name && !job.state.is_final() && !found.contains(&sel) {
-                found.push(sel);
+        let live = view.jobs.iter().filter(|j| !j.state.is_final());
+        let inventory: Vec<_> = live.clone().map(|j| j.spec.name.as_str()).collect();
+        let names = match hostlist::resolve("job name", &names, &inventory) {
+            Ok(names) => names.into_iter().collect::<std::collections::HashSet<_>>(),
+            Err(why) => {
+                self.fail(why);
+                return None;
             }
-        }
-        if found.is_empty() {
-            self.fail(format_args!("Invalid job id specified for job {name}"));
+        };
+        let found: Vec<_> = live
+            .filter(|job| names.contains(&job.spec.name))
+            .map(|job| crate::scancel::only(job))
+            .collect();
+        if found.len() > 131_072 {
+            self.fail("too many job selections");
             return None;
         }
         Some(found)
@@ -125,7 +171,24 @@ impl Scontrol {
     /// Makes a request about jobs and reports what could not be done.
     pub(super) fn send(&mut self, asked: &[JobSel], request: Request) {
         self.acted = true;
-        let failed = match self.target.connect().and_then(|mut c| c.request(request)) {
+        // What plugins of the site say about an update comes with the answer.
+        let mut said = Vec::new();
+        let answer = self.target.connect().and_then(|mut c| {
+            let answer = c.request(request);
+            said = c.take_notes();
+            answer
+        });
+        let refused = !matches!(&answer, Ok(Reply::Failed(failed)) if failed.is_empty());
+        for line in said {
+            if self.answers_programs() {
+                agent::note(&line);
+            } else if refused {
+                eprintln!("scontrol: error: {line}");
+            } else {
+                eprintln!("scontrol: {line}");
+            }
+        }
+        let failed = match answer {
             Ok(Reply::Failed(failed)) => failed,
             Ok(Reply::Refused(why)) => asked.iter().map(|s| (s.clone(), why.clone())).collect(),
             Ok(_) => return self.lost("scontrol", &CtlError::Unexpected),

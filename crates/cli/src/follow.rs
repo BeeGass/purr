@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use purr_core::ids::JobId;
 use purr_core::job::Job;
-use purr_core::msg::{JobEvent, JobSel, Reply, Request};
+use purr_core::msg::{JobEvent, JobSel, Reply, Request, RunInfo};
 use purr_core::view::HistoryFilter;
 use purr_net::ServerMsg;
 
@@ -20,14 +20,25 @@ const AGAIN: Duration = Duration::from_millis(500);
 /// # Errors
 /// The controller was replaced by another version, and nothing more will be understood.
 pub(crate) fn to_the_end(
+    ctl: Controller,
+    connect: &impl Fn() -> Result<Controller, CtlError>,
+    jobs: impl IntoIterator<Item = JobId>,
+    ended: impl FnMut(JobId, Option<&Job>),
+) -> Result<(), CtlError> {
+    with_starts(ctl, connect, jobs, ended, |_| {})
+}
+
+/// Also report the current attempt when a waiting job starts or a watch reconnects.
+pub(crate) fn with_starts(
     mut ctl: Controller,
     connect: &impl Fn() -> Result<Controller, CtlError>,
     jobs: impl IntoIterator<Item = JobId>,
     mut ended: impl FnMut(JobId, Option<&Job>),
+    mut started: impl FnMut(&RunInfo),
 ) -> Result<(), CtlError> {
     let mut open: BTreeSet<JobId> = jobs.into_iter().collect();
     loop {
-        match watch(&mut ctl, connect, &mut open, &mut ended) {
+        match watch(&mut ctl, connect, &mut open, &mut ended, &mut started) {
             Ok(()) => return Ok(()),
             Err(why @ CtlError::Version(_)) => return Err(why),
             // The controller went away. It comes back knowing the jobs.
@@ -49,19 +60,13 @@ fn watch(
     connect: &impl Fn() -> Result<Controller, CtlError>,
     open: &mut BTreeSet<JobId>,
     ended: &mut impl FnMut(JobId, Option<&Job>),
+    started: &mut impl FnMut(&RunInfo),
 ) -> Result<(), CtlError> {
-    let mut heard = |reply: Reply, open: &mut BTreeSet<JobId>| {
-        if let Reply::Event(JobEvent::Finished(job)) = reply
-            && open.remove(&job.id)
-        {
-            ended(job.id, Some(&job));
-        }
-    };
     let mut forgotten = false;
     for job in open.clone() {
         match ctl.request(Request::Watch(job))? {
             Reply::Refused(_) => forgotten = true,
-            reply => heard(reply, open),
+            reply => heard(reply, open, ended, started),
         }
     }
     if forgotten {
@@ -70,14 +75,24 @@ fn watch(
         settle(&mut connect()?, open, ended)?;
     }
     while !open.is_empty() {
-        if let ServerMsg::Reply(reply) = ctl.receive()?
-            && let Reply::Event(JobEvent::Finished(job)) = reply
-            && open.remove(&job.id)
-        {
-            ended(job.id, Some(&job));
+        if let ServerMsg::Reply(reply) = ctl.receive()? {
+            heard(reply, open, ended, started);
         }
     }
     Ok(())
+}
+
+fn heard(
+    reply: Reply,
+    open: &mut BTreeSet<JobId>,
+    ended: &mut impl FnMut(JobId, Option<&Job>),
+    started: &mut impl FnMut(&RunInfo),
+) {
+    match reply {
+        Reply::Event(JobEvent::Started(info)) if open.contains(&info.run.job) => started(&info),
+        Reply::Event(JobEvent::Finished(job)) if open.remove(&job.id) => ended(job.id, Some(&job)),
+        _ => {}
+    }
 }
 
 /// The controller has purged some of these jobs, of which nothing more will be heard: their

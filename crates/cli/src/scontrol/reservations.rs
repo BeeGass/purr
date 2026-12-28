@@ -2,6 +2,7 @@
 
 use purr_conf::grammar;
 use purr_core::hostlist;
+use purr_core::license;
 use purr_core::msg::{ApiError, ErrorCode, Reply, Request, ReserveSpec};
 use purr_core::reserve::Reservation;
 use purr_core::time::{Span, Time};
@@ -28,6 +29,7 @@ enum Key {
     Count,
     Partition,
     Flags,
+    Licenses,
     /// One of Slurm's that there is nothing behind here.
     Refused(&'static str),
 }
@@ -51,7 +53,7 @@ const KEYS: &[(&str, Key)] = &[
     ("comment", Key::Refused("Comment")),
     ("corecnt", Key::Refused("CoreCnt")),
     ("features", Key::Refused("Features")),
-    ("licenses", Key::Refused("Licenses")),
+    ("licenses", Key::Licenses),
     ("maxstartdelay", Key::Refused("MaxStartDelay")),
     ("qos", Key::Refused("QOS")),
     ("tres", Key::Refused("TRES")),
@@ -59,9 +61,8 @@ const KEYS: &[(&str, Key)] = &[
 ];
 
 /// Flags of Slurm's that are not supported.
-const OTHER_FLAGS: &str = "ANY_NODES FLEX FORCE_START LICENSE_ONLY MAGNETIC NO_HOLD_JOBS_AFTER \
-                           PART_NODES PURGE_COMP REPLACE REPLACE_DOWN SPEC_NODES STATIC_ALLOC \
-                           TIME_FLOAT USER_DELETE";
+const OTHER_FLAGS: &str = "FLEX FORCE_START MAGNETIC NO_HOLD_JOBS_AFTER PART_NODES PURGE_COMP \
+                           REPLACE REPLACE_DOWN SPEC_NODES STATIC_ALLOC TIME_FLOAT USER_DELETE";
 
 /// The key a word means: its full name or a beginning that means only one.
 fn key(word: &str) -> Option<Key> {
@@ -133,6 +134,7 @@ struct Asked {
     count: Option<u32>,
     partition: Option<String>,
     flags: Vec<(Op, String)>,
+    licenses: Option<Vec<(String, u32)>>,
 }
 
 /// How long a reservation without end lasts, as with Slurm.
@@ -203,7 +205,11 @@ fn read(words: &[String], now: Time) -> Result<Asked, String> {
                     vec!["ALL".to_owned()]
                 } else {
                     let bad = || format!("Invalid node name {value}");
-                    hostlist::expand(value).ok_or_else(bad)?
+                    let names = hostlist::patterns(value, 1 << 16, false).ok_or_else(bad)?;
+                    if names.iter().any(|n| n.eq_ignore_ascii_case("all")) {
+                        return Err("Nodes=ALL must be used alone".into());
+                    }
+                    names
                 };
                 asked.nodes.0.push((op, names));
             }
@@ -217,6 +223,12 @@ fn read(words: &[String], now: Time) -> Result<Asked, String> {
                 asked.count = Some(count.ok_or_else(|| format!("Invalid node count {value}"))?);
             }
             Key::Partition => asked.partition = Some(value.to_owned()),
+            Key::Licenses => {
+                let read = license::parse(value).filter(|read| !read.any);
+                let read = read.ok_or("Invalid license specification")?;
+                let items = read.items.into_iter().filter(|item| item.1 > 0);
+                asked.licenses = Some(items.map(|(name, n)| (name.to_owned(), n)).collect());
+            }
             Key::Flags => {
                 // Each may also say for itself whether it is added or removed.
                 let flags = listed().map(|flag| match flag.split_at_checked(1) {
@@ -250,6 +262,7 @@ fn spec(
         count: asked.count,
         uids: asked.users.apply(&old.uids),
         gids: asked.groups.apply(&old.gids),
+        licenses: asked.licenses,
         ..ReserveSpec::default()
     };
     let every = |name: &str| {
@@ -262,6 +275,8 @@ fn spec(
             "MAINT" => spec.maintenance = Some(on),
             "IGNORE_JOBS" => spec.ignore_jobs = on,
             "OVERLAP" => spec.overlap = on,
+            // Seen to by [`complete`].
+            "LICENSE_ONLY" | "ANY_NODES" => {}
             name => {
                 let Some(span) = every(name) else {
                     let other = OTHER_FLAGS
@@ -309,6 +324,101 @@ fn spec(
     Ok(spec)
 }
 
+/// Why words make no request about a reservation.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Unmade {
+    /// Said before anything is asked of the controller.
+    Mistaken(String),
+    /// As the controller would refuse it.
+    Refused(ErrorCode),
+    /// A change that would name both users and groups.
+    Both,
+}
+
+/// The request that the words of `create` or `update reservation` make, on this cluster.
+pub(crate) fn request(
+    words: &[String],
+    update: bool,
+    cluster: &ClusterView,
+    glob: bool,
+) -> Result<ReserveSpec, Unmade> {
+    let mistaken = |why: &str| Unmade::Mistaken(why.to_owned());
+    let mut asked = read(words, cluster.now).map_err(Unmade::Mistaken)?;
+    if let Some(name) = &mut asked.partition
+        && hostlist::magic(name)
+    {
+        crate::glob::consent(name, glob).map_err(Unmade::Mistaken)?;
+        *name = crate::glob::single_partition(name, cluster).map_err(Unmade::Mistaken)?;
+    }
+    if asked
+        .nodes
+        .0
+        .iter()
+        .any(|(_, names)| names.iter().any(|n| hostlist::magic(n)))
+    {
+        if !glob {
+            return Err(mistaken("wildcard selection requires explicit --glob"));
+        }
+        let inventory: Vec<_> = match &asked.partition {
+            Some(name) => {
+                let part = cluster
+                    .partitions
+                    .iter()
+                    .find(|p| &p.name == name)
+                    .ok_or(Unmade::Refused(ErrorCode::InvalidPartition))?;
+                part.nodes.iter().map(String::as_str).collect()
+            }
+            None => cluster
+                .nodes
+                .iter()
+                .map(|n| n.config.name.as_str())
+                .collect(),
+        };
+        for (_, names) in &mut asked.nodes.0 {
+            if names.iter().any(|n| hostlist::magic(n)) {
+                *names = crate::glob::resolve(names, &inventory).map_err(Unmade::Mistaken)?;
+            }
+        }
+    }
+    if !update {
+        asked.name = asked.name.filter(|name| !name.is_empty());
+    }
+    let current = if update {
+        let name = asked.name.as_deref().unwrap_or_default();
+        let found = cluster.reservations.iter().find(|r| r.name == name);
+        Some(found.ok_or(Unmade::Refused(ErrorCode::Reservation))?)
+    } else {
+        None
+    };
+    let known = |name: &String| cluster.partitions.iter().any(|p| p.name == *name);
+    if asked.partition.as_ref().is_some_and(|name| !known(name)) {
+        return Err(Unmade::Refused(ErrorCode::InvalidPartition));
+    }
+    let licenses_only = asked.flags.iter().any(|(op, flag)| {
+        *op != Op::Remove && matches!(flag.as_str(), "LICENSE_ONLY" | "ANY_NODES")
+    });
+    let spec = spec(asked, current, cluster).map_err(Unmade::Mistaken)?;
+    if both(&spec, current) {
+        return Err(if update {
+            Unmade::Both
+        } else {
+            mistaken(
+                "Users and Groups are mutually exclusive.  You can have one or the other, but \
+                 not both",
+            )
+        });
+    }
+    if let (Some(end), Some(start)) = (spec.end, spec.start)
+        && end < start
+    {
+        return Err(mistaken("Start time cannot be after end time"));
+    }
+    if !update {
+        complete(&spec, licenses_only).map_err(mistaken)?;
+    }
+    Ok(spec)
+}
+
 /// True if both users and groups would be named, which Slurm does not allow.
 fn both(spec: &ReserveSpec, current: Option<&Reservation>) -> bool {
     let named = |new: &Option<Vec<u32>>, old: Option<&Vec<u32>>| {
@@ -317,14 +427,21 @@ fn both(spec: &ReserveSpec, current: Option<&Reservation>) -> bool {
     named(&spec.uids, current.map(|r| &r.uids)) && named(&spec.gids, current.map(|r| &r.gids))
 }
 
-/// What Slurm asks of a new reservation before it sends it.
-fn complete(spec: &ReserveSpec) -> Result<(), &'static str> {
+/// What Slurm asks of a new reservation before it sends it. `licenses_only` says that the flags
+/// allow one without nodes.
+fn complete(spec: &ReserveSpec, licenses_only: bool) -> Result<(), &'static str> {
+    let nodes = spec.nodes.is_some() || spec.count.is_some();
+    let licenses = spec.licenses.as_ref().is_some_and(|l| !l.is_empty());
     let none = |list: &Option<Vec<u32>>| list.as_ref().is_none_or(Vec::is_empty);
     if spec.start.is_none() {
         Err("A start time must be given")
     } else if spec.end.is_none() && spec.duration.is_none() {
         Err("An end time or duration must be given")
-    } else if spec.nodes.is_none() && spec.count.is_none() {
+    } else if licenses_only && nodes {
+        Err("Flags=LICENSE_ONLY is for a reservation of licenses alone")
+    } else if licenses && !nodes && !licenses_only {
+        Err("A reservation of licenses alone needs Flags=LICENSE_ONLY")
+    } else if !(nodes || licenses && licenses_only) {
         Err("CoreCnt, Nodes, NodeCnt, TRES or Watts must be specified")
     } else if none(&spec.uids) && none(&spec.gids) {
         Err("Either Users/Groups, AllowedPartitions, QOS and/or Accounts must be specified")
@@ -343,7 +460,16 @@ fn repeats(every: Span) -> Option<&'static str> {
 fn flags(reservation: &Reservation) -> Vec<&'static str> {
     let maintenance = reservation.maintenance.then_some("MAINT");
     let every = reservation.period.every.and_then(repeats);
-    maintenance.into_iter().chain(every).collect()
+    let anywhere = reservation.nodes.is_empty().then_some("ANY_NODES");
+    let all = maintenance.into_iter().chain(every).chain(anywhere);
+    all.collect()
+}
+
+/// `name:count` of the licences of a reservation.
+fn licenses(reservation: &Reservation) -> String {
+    let each = reservation.licenses.iter();
+    let each = each.map(|(name, n)| format!("{name}:{n}"));
+    each.collect::<Vec<_>>().join(",")
 }
 
 /// The names of users or groups, or `(null)`.
@@ -384,24 +510,36 @@ fn record(reservation: &Reservation, cluster: &ClusterView) -> Vec<String> {
         ),
         format!(
             "Nodes={} NodeCnt={} CoreCnt={cores} Features=(null) PartitionName=(null) Flags={}",
-            text::node_list(&reservation.nodes),
+            if reservation.nodes.is_empty() {
+                "(null)".into()
+            } else {
+                text::node_list(&reservation.nodes)
+            },
             reservation.nodes.len(),
             flags(reservation).join(","),
         ),
-        format!("TRES=cpu={cpus}"),
+        if reservation.nodes.is_empty() {
+            "TRES=(null)".into()
+        } else {
+            format!("TRES=cpu={cpus}")
+        },
         "AllowedPartitions=(null) QOS=(null)".into(),
         format!(
-            "Users={} Groups={} Accounts=(null) Licenses=(null) State={state} \
-             BurstBuffer=(null)",
+            "Users={} Groups={} Accounts=(null) Licenses={} State={state} BurstBuffer=(null)",
             listed(&reservation.uids, user),
             listed(&reservation.gids, purr_sys::user::group_name),
+            if reservation.licenses.is_empty() {
+                "(null)".into()
+            } else {
+                licenses(reservation)
+            },
         ),
         "MaxStartDelay=(null)".into(),
     ]
 }
 
 /// A reservation as `--json` writes it.
-fn json(j: &mut Json, reservation: &Reservation, cluster: &ClusterView) {
+pub(crate) fn json(j: &mut Json, reservation: &Reservation, cluster: &ClusterView) {
     let (from, until) = reservation.period.next(cluster.now).unwrap_or_default();
     let (cpus, cores) = size(reservation, cluster);
     let names = |ids: &[u32], name: &dyn Fn(u32) -> Option<String>| {
@@ -422,7 +560,7 @@ fn json(j: &mut Json, reservation: &Reservation, cluster: &ClusterView) {
         "groups",
         &names(&reservation.gids, &purr_sys::user::group_name),
     );
-    j.str("licenses", "");
+    j.str("licenses", &licenses(reservation));
     j.raw("max_start_delay", 0);
     j.str("name", &reservation.name);
     j.raw("node_count", reservation.nodes.len());
@@ -481,56 +619,22 @@ impl Scontrol {
         let Some(cluster) = self.ask(call, Controller::cluster) else {
             return;
         };
-        let mut asked = match read(words, cluster.now) {
-            Ok(asked) => asked,
-            Err(why) => return self.mistaken(&why, what),
-        };
-        if !update {
-            asked.name = asked.name.filter(|name| !name.is_empty());
-        }
+        let made = request(words, update, &cluster, self.options.glob);
         let call = if update {
             "slurm_update error"
         } else {
             "Error creating the reservation"
         };
-        let current = if update {
-            let name = asked.name.as_deref().unwrap_or_default();
-            let found = cluster.reservations.iter().find(|r| r.name == name);
-            let Some(found) = found else {
-                let unknown = ErrorCode::Reservation.into();
-                return self.denied(call, &unknown);
-            };
-            Some(found)
-        } else {
-            None
-        };
-        let known = |name: &String| cluster.partitions.iter().any(|p| p.name == *name);
-        if asked.partition.as_ref().is_some_and(|name| !known(name)) {
-            let unknown = ErrorCode::InvalidPartition.into();
-            return self.denied(call, &unknown);
-        }
-        let spec = match spec(asked, current, &cluster) {
+        let spec = match made {
             Ok(spec) => spec,
-            Err(why) => return self.mistaken(&why, what),
-        };
-        if both(&spec, current) {
-            if update {
+            Err(Unmade::Mistaken(why)) => return self.mistaken(&why, what),
+            Err(Unmade::Refused(code)) => return self.denied(call, &code.into()),
+            Err(Unmade::Both) => {
                 let why = "Reservations can't have users and groups specified, only one or \
                            the other";
                 return self.fail(format_args!("{call}: {why}"));
             }
-            let why = "Users and Groups are mutually exclusive.  You can have one or the \
-                       other, but not both";
-            return self.mistaken(why, what);
-        }
-        if let (Some(end), Some(start)) = (spec.end, spec.start)
-            && end < start
-        {
-            return self.mistaken("Start time cannot be after end time", what);
-        }
-        if !update && let Err(why) = complete(&spec) {
-            return self.mistaken(why, what);
-        }
+        };
         let Some(Reply::Reserved(name)) = self.reserve(call, Request::Reserve(Box::new(spec)))
         else {
             return;
@@ -579,7 +683,13 @@ impl Scontrol {
             return;
         };
         let all = cluster.reservations.iter();
-        let chosen: Vec<&Reservation> = all.filter(|r| name.is_none_or(|n| r.name == n)).collect();
+        let filters = match crate::glob::list(name) {
+            Ok(names) => names,
+            Err(why) => return self.fail(why),
+        };
+        let chosen: Vec<&Reservation> = all
+            .filter(|r| name.is_none() || crate::glob::any(&filters, &r.name))
+            .collect();
         if let (true, Some(name)) = (chosen.is_empty(), name) {
             return self.fail(format_args!("Reservation {name} not found"));
         }

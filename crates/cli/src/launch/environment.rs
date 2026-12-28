@@ -2,9 +2,10 @@
 //! was asked for.
 
 use std::ffi::OsString;
+use std::io::Read as _;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
-use super::{Cmd, Halt, Settings, hostname};
+use super::{Cmd, Halt, Settings, hostname, mpi, plugins};
 
 /// An environment as it is put together.
 pub(crate) type Environment = Vec<(OsString, OsString)>;
@@ -39,13 +40,27 @@ pub(crate) fn put(env: &mut Environment, name: impl Into<OsString>, value: impl 
 /// Variables that describe the enclosing job. Left in the environment of a new one, they
 /// would be taken for its own, and for defaults of its steps.
 pub(crate) fn drop_outer_job(env: &mut Environment) {
-    const PREFIXES: [&str; 3] = ["SLURM_STEP_", "SLURM_ARRAY_", "SLURM_MEM_PER_"];
-    const NAMES: [&str; 9] = [
+    const PREFIXES: [&str; 5] = [
+        "SLURM_STEP_",
+        "SLURM_ARRAY_",
+        "SLURM_MEM_PER_",
+        "SLURM_CPU_BIND",
+        "SLURM_MEM_BIND",
+    ];
+    const NAMES: [&str; 17] = [
+        "SLURM_CORE_SPEC",
+        "SLURM_THREAD_SPEC",
         "SLURM_STEPID",
         "SLURM_RESTART_COUNT",
         "SLURM_NTASKS",
         "SLURM_NPROCS",
         "SLURM_CPUS_PER_TASK",
+        "SLURM_CPUS_PER_GPU",
+        "SLURM_NTASKS_PER_GPU",
+        "SLURM_NTASKS_PER_SOCKET",
+        "SLURM_GPUS_PER_SOCKET",
+        "SLURM_GPU_BIND",
+        "SLURM_TRES_BIND",
         "SLURM_TRES_PER_TASK",
         "SLURM_GPUS",
         "SLURM_GPUS_PER_NODE",
@@ -61,7 +76,7 @@ pub(crate) fn drop_outer_job(env: &mut Environment) {
 }
 
 /// Splits `--export` at commas outside quotes, which are removed.
-fn export_items(list: &str) -> Vec<(String, Option<String>)> {
+pub(crate) fn export_items(list: &str) -> Vec<(String, Option<String>)> {
     let mut items = Vec::new();
     let (mut item, mut quote) = (String::new(), None);
     for c in list.chars() {
@@ -171,6 +186,7 @@ impl Settings {
                 put(env, name, LAUNCHER);
             }
         }
+        let hydra = mpi::bootstraps_hydra();
         for (bootstrap, extra) in [
             ("HYDRA_BOOTSTRAP", "HYDRA_LAUNCHER_EXTRA_ARGS"),
             (
@@ -178,16 +194,18 @@ impl Settings {
                 "I_MPI_HYDRA_BOOTSTRAP_EXEC_EXTRA_ARGS",
             ),
         ] {
-            if lookup(env, bootstrap).is_none_or(|v| v == "slurm") {
+            if hydra && lookup(env, bootstrap).is_none_or(|v| v == "slurm") {
                 put(env, bootstrap, "slurm");
                 put(env, extra, LAUNCHER);
             }
         }
+        plugins::describe(&self.plugin_options, env);
         Ok(())
     }
 
     /// Adds the variables of `--export-file`, a file or an open descriptor.
     pub(crate) fn add_export_file(&self, cmd: Cmd, env: &mut Environment) -> Result<(), Halt> {
+        const MAX: u64 = 4 << 20;
         let Some(file) = &self.export_file else {
             return Ok(());
         };
@@ -195,13 +213,19 @@ impl Settings {
             Ok(fd) if fd > 2 => purr_sys::os::descriptor_path(fd),
             _ => file.clone(),
         };
-        let data = std::fs::read(path)
+        let mut data = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|reader| reader.take(MAX + 1).read_to_end(&mut data))
             .map_err(|_| cmd.fail(&format!("Could not open user environment file {file}")))?;
-        for entry in data.split(|b| *b == 0) {
-            if let Some(at) = entry.iter().position(|b| *b == b'=') {
-                let (name, value) = (entry[..at].to_vec(), entry[at + 1..].to_vec());
-                put(env, OsString::from_vec(name), OsString::from_vec(value));
-            }
+        if data.len() as u64 > MAX {
+            return Err(cmd.fail("the export file exceeds 4 MiB"));
+        }
+        for entry in data.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+            let Some(at) = entry.iter().position(|b| *b == b'=').filter(|i| *i > 0) else {
+                return Err(cmd.fail("the export file needs NUL-separated NAME=value entries"));
+            };
+            let (name, value) = (entry[..at].to_vec(), entry[at + 1..].to_vec());
+            put(env, OsString::from_vec(name), OsString::from_vec(value));
         }
         Ok(())
     }

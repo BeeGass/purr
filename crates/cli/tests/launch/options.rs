@@ -42,9 +42,83 @@ fn only_options_that_lose_something_are_reported() {
         "--oom-kill-step",
         "true",
     ];
-    let said = "srun: warning: ignoring --distribution, --hint, --mail-type, --oom-kill-step: \
+    let said = "srun: warning: ignoring --distribution, --hint, --oom-kill-step: \
                 no effect with purr\nsrun: warning: ignoring --qos: no effect with purr\n";
     assert_eq!(said_on_submission(&site, &lost), said);
+}
+
+fn declared_capacity_reaches_the_controller_once_per_allocation() {
+    let site = Site::new();
+    script(
+        &site,
+        "work.sh",
+        "#!/bin/sh\n#SBATCH --power-watts=42 --network-mbps=1800\n",
+    );
+    for command in ["sbatch", "srun", "salloc"] {
+        let mut args = vec!["-N3", "-n6", "--io-mibps=384", "--power-watts=240"];
+        if command == "sbatch" {
+            args.push("work.sh");
+        } else {
+            args.extend(["--network-mbps=1800", "true"]);
+        }
+        let child = Running::quiet(site.command(command, &args));
+        let mut ctl = site.controller();
+        let (spec, _, _, _) = ctl.submission();
+        assert_eq!(spec.res.min_nodes, 3);
+        let request = spec.res.extras.unwrap().budget;
+        assert_eq!(
+            (request.watts, request.io_mibps, request.network_mbps),
+            (240, 384, 1800)
+        );
+        ctl.reply(Reply::Refused(ApiError::from(ErrorCode::NodeConfig)));
+        assert_ne!(child.finish().code, 0);
+    }
+    let step = site.command("srun", &["--jobid=3", "--power-watts=100", "true"]);
+    let result = Running::quiet(step).finish();
+    assert!(
+        result.err.contains("apply only to a new job allocation"),
+        "{}",
+        result.err
+    );
+}
+
+fn mail_options_reach_new_allocations_but_cannot_change_a_running_job() {
+    use purr_core::mail::Kind;
+    let site = Site::new();
+    script(
+        &site,
+        "work.sh",
+        "#!/bin/sh\n#SBATCH --mail-type=FAIL\n#SBATCH --mail-user=script\n",
+    );
+    for command in ["sbatch", "srun", "salloc"] {
+        let args = [
+            "--mail-user=team@site.invalid",
+            "--mail-type=END,FAIL",
+            if command == "sbatch" {
+                "work.sh"
+            } else {
+                "true"
+            },
+        ];
+        let child = Running::quiet(site.command(command, &args));
+        let mut ctl = site.controller();
+        let (spec, _, _, _) = ctl.submission();
+        let plan = spec.mail.unwrap();
+        assert_eq!(
+            plan.events.into_iter().collect::<Vec<_>>(),
+            [Kind::End, Kind::Fail]
+        );
+        assert_eq!(plan.recipient.as_deref(), Some("team@site.invalid"));
+        ctl.reply(Reply::Refused(ApiError::from(ErrorCode::NodeConfig)));
+        assert_ne!(child.finish().code, 0);
+    }
+    let step = site.command("srun", &["--jobid=7", "--mail-type=END", "true"]);
+    let result = Running::quiet(step).finish();
+    assert!(
+        result.err.contains("applies only to a new allocation"),
+        "{}",
+        result.err
+    );
 }
 
 fn a_reservation_is_asked_for_by_name() {
@@ -94,6 +168,8 @@ fn srun_passes_the_binding_on_to_the_node() {
     for (args, expected) in [
         (&["--cpu-bind=Verbose,CORES", "true"][..], "verbose,cores"),
         (&["true"][..], "threads"),
+        (&["--cpu-bind=sockets", "true"][..], "sockets"),
+        (&["--cpu-bind=v,map_ldom:0,1", "true"][..], "v,map_ldom:0,1"),
         (
             &["--cpu-bind", "quiet,map_cpu:0*2,0x3", "true"][..],
             "quiet,map_cpu:0*2,0x3",
@@ -116,12 +192,9 @@ fn srun_passes_the_binding_on_to_the_node() {
     // What a node cannot do is refused by name before anything is sent.
     for (value, said) in [
         (
-            "sockets",
-            "srun: error: --cpu-bind=sockets is not supported by purr\n",
-        ),
-        (
-            "v,map_ldom:0,1",
-            "srun: error: --cpu-bind=map_ldom is not supported by purr\n",
+            "mask_ldom:0",
+            "srun: error: Failed to validate number: 0\n\
+             srun: fatal: Failed to parse --cpu-bind= values.\n",
         ),
         (
             "boards",
@@ -147,6 +220,64 @@ fn srun_passes_the_binding_on_to_the_node() {
         let option = format!("--cpu-bind={value}");
         let done = Running::quiet(site.command("srun", &[&option, "true"])).finish();
         assert_eq!((done.code, done.err.as_str()), (1, said), "{value}");
+    }
+}
+
+fn binding_defaults_and_explicit_overrides_reach_the_node() {
+    let site = Site::new();
+    for (args, gpu, mem) in [
+        (&["true"][..], "gres/gpu:verbose,map:1,0", "rank"),
+        (
+            &["--gpu-bind=closest", "--mem-bind=local", "true"][..],
+            "gres/gpu:closest",
+            "local",
+        ),
+        (
+            &["--tres-bind=gres/gpu:none", "--mem-bind=none", "true"][..],
+            "gres/gpu:none",
+            "none",
+        ),
+    ] {
+        let mut command = site.command("srun", args);
+        command.env("SLURM_TRES_BIND", "gres/gpu:verbose,map:1,0");
+        command.env("SLURM_MEM_BIND", "rank");
+        let srun = Running::quiet(command);
+        let mut ctl = site.controller();
+        let (_, _, env, _) = ctl.submission();
+        assert!(env.contains(&format!("SLURM_TRES_BIND={gpu}")), "{env:?}");
+        assert!(env.contains(&format!("SLURM_MEM_BIND={mem}")), "{env:?}");
+        ctl.reply(Reply::Refused(ApiError::from(ErrorCode::NodeConfig)));
+        assert_eq!(srun.finish().code, 1);
+    }
+    for (args, expected) in [
+        (
+            &["--gpus-per-task=a:1,b:2", "--wrap=true"][..],
+            "per_task:3",
+        ),
+        (
+            &["--gpus-per-task=2", "--gpu-bind=none", "--wrap=true"][..],
+            "none",
+        ),
+    ] {
+        let mut command = site.command("sbatch", args);
+        command.env("SBATCH_MEM_BIND", "prefer,map_mem:3");
+        let sbatch = Running::quiet(command);
+        let (_, _, env) = site.controller().submitted(1);
+        assert!(
+            env.contains(&format!("SLURM_TRES_BIND=gres/gpu:{expected}")),
+            "{env:?}"
+        );
+        assert!(env.contains(&"SLURM_MEM_BIND=prefer,map_mem:3".to_owned()));
+        assert_eq!(sbatch.finish().code, 0);
+    }
+    for bad in [
+        "--gpu-bind=per_task:0",
+        "--gpu-bind=map:0*0",
+        "--mem-bind=mask_mem:0",
+    ] {
+        let done = Running::quiet(site.command("srun", &[bad, "true"])).finish();
+        assert_ne!(done.code, 0, "{bad}");
+        assert!(done.err.contains("Invalid"), "{}", done.err);
     }
 }
 
@@ -230,8 +361,11 @@ fn jobs_that_look_dead_on_arrival_are_warned_about() {
 }
 
 tests![
+    mail_options_reach_new_allocations_but_cannot_change_a_running_job,
     only_options_that_lose_something_are_reported,
     srun_passes_the_binding_on_to_the_node,
+    binding_defaults_and_explicit_overrides_reach_the_node,
+    declared_capacity_reaches_the_controller_once_per_allocation,
     a_reservation_is_asked_for_by_name,
     jobs_that_look_dead_on_arrival_are_warned_about,
     the_options_of_a_job_wrapper_are_all_understood,

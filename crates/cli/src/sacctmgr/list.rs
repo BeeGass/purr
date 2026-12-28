@@ -53,7 +53,17 @@ fn read(subject: Subject, items: &[Item], with_assoc: bool) -> Result<Shown, Str
             continue;
         }
         if !item.key.is_empty() {
-            condition(subject, &mut shown.filter, item)?;
+            // Expand names only for the read-only command. The same
+            // condition decoder is shared with delete and modify.
+            if item.value.contains('[')
+                && !matches!(item.key.as_str(), "description" | "organization")
+            {
+                let mut expanded = item.clone();
+                expanded.value = crate::glob::list(Some(&item.value))?.join(",");
+                condition(subject, &mut shown.filter, &expanded)?;
+            } else {
+                condition(subject, &mut shown.filter, item)?;
+            }
             continue;
         }
         let word = item.value.to_ascii_lowercase();
@@ -70,8 +80,7 @@ fn read(subject: Subject, items: &[Item], with_assoc: bool) -> Result<Shown, Str
             | "onlydefaults"
             | "withdeleted"
             | "and" => {}
-            _ if subject == Subject::Qos => shown.filter.names.push(word),
-            _ => shown.filter.names.push(word),
+            _ => shown.filter.names.extend(crate::glob::list(Some(&word))?),
         }
     }
     Ok(shown)
@@ -135,7 +144,7 @@ fn meets(view: &AccountsView, filter: &Filter, id: u32) -> bool {
         return false;
     };
     let among = |wanted: &[String], value: &str| {
-        wanted.is_empty() || wanted.iter().any(|w| w.eq_ignore_ascii_case(value))
+        wanted.is_empty() || wanted.iter().any(|w| crate::glob::matches(w, value, true))
     };
     let parent = db.assoc(a.parent).map_or("", |p| p.account.as_str());
     among(&filter.accounts, &a.account)
@@ -152,7 +161,7 @@ fn rows<'a>(view: &'a AccountsView, subject: Subject, shown: &Shown) -> Vec<Row<
     let db = &*view.accounts;
     let filter = &shown.filter;
     let among =
-        |wanted: &[String], value: &str| wanted.is_empty() || wanted.iter().any(|w| w == value);
+        |wanted: &[String], value: &str| wanted.is_empty() || crate::glob::any(wanted, value);
     match subject {
         Subject::Association => {
             let mut filter = filter.clone();
@@ -234,6 +243,7 @@ fn rows<'a>(view: &'a AccountsView, subject: Subject, shown: &Shown) -> Vec<Row<
             here.then_some(Row::Cluster).into_iter().collect()
         }
         Subject::Tres => (view.tres.iter().enumerate())
+            .filter(|(_, name)| among(&filter.names, name))
             .map(|(i, name)| Row::Tres(name, i))
             .collect(),
         Subject::Problem => problems(view),
@@ -414,7 +424,7 @@ fn quality(view: &AccountsView, id: u32, field: &str) -> String {
 }
 
 /// The number `sacctmgr` gives a resource.
-pub(super) fn tres_id(name: &str, position: usize) -> usize {
+pub(crate) fn tres_id(name: &str, position: usize) -> usize {
     const KNOWN: [&str; 8] = [
         "cpu", "mem", "energy", "node", "billing", "fs/disk", "vmem", "pages",
     ];

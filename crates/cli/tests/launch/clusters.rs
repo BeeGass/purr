@@ -65,6 +65,7 @@ fn a_cluster(name: &'static str, start: i64) -> impl Fn(ClientMsg) -> Vec<Server
                 cpus: 1,
                 cost: Cost::default(),
                 left: (None, None),
+                credits: None,
             },
             ClientMsg::Submit { .. } => Reply::Submitted {
                 job: JobId(start as u32),

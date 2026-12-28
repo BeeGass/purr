@@ -173,12 +173,21 @@ pub(crate) fn said(home: &Target, sel: &JobSel) -> String {
 // --- logs -------------------------------------------------------------------------------
 
 const LOGS: &str = "\
-Usage: purr logs [-f] [-e] [-M cluster] JOB
+Usage: purr logs [-f] [-e] [-M cluster] [filters] JOB
 
 Prints what a job in the background has printed, one of purr batch or of sbatch.
 
   -f, --follow   wait for more, and for the job to start, until it is over
   -e, --error    what it wrote to standard error, if that has a file of its own
+
+Use --indexed or any filter to read steps started with --indexed-logs.
+      --step N         one numbered step
+      --rank N         one task rank
+      --node NAME      one node
+      --stream NAME    stdout, stderr or both (default)
+      --severity NAME  trace, debug, info, warn, error, fatal or unknown
+      --grep REGEX     lines matching a regular expression
+      --raw            omit tags and preserve the original bytes
 
 What purr batch started is kept for two weeks after the last word of the job, in
 ~/.local/state/purr/logs. What purr run started has shown it where it was started.
@@ -190,9 +199,13 @@ const LOOK: Duration = Duration::from_millis(200);
 /// `purr logs`.
 pub fn logs(args: Vec<String>) -> i32 {
     const CMD: &str = "purr logs";
-    let options = "clusters=M error:e follow:f help:h version:V";
+    let options = "clusters=M error:e follow:f help:h version:V +indexed: +step= +rank= +node= +stream= +severity= +grep= +raw:";
     let read = Args::command(CMD, options, LOGS, args, &[]);
     let args = or_end!(read, |stop: crate::Stop| stop.report());
+    let selection = or_end!(
+        crate::indexed::Selection::parse(&args),
+        |stop: crate::Stop| stop.report()
+    );
     let sel = or_end!(job(CMD, &args), |stop: crate::Stop| stop.report());
     let home = or_end!(cluster(CMD, &args), |status| status);
     let mut ctl = or_end!(home.connect(), |why| failed(CMD, why));
@@ -215,6 +228,16 @@ pub fn logs(args: Vec<String>) -> i32 {
             );
         }
     };
+    if let Some(selection) = selection {
+        if job.spec.cred.uid != view.me {
+            return failed(CMD, "indexed output belongs to the job owner");
+        }
+        return match selection.show(ctl, &home, job, &view.names.cluster) {
+            Ok(()) => 0,
+            Err(e) if e.kind() == ErrorKind::BrokenPipe => 0,
+            Err(e) => failed(CMD, e),
+        };
+    }
     let stream = if args.has("error") {
         Stream::Err
     } else {

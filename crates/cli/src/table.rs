@@ -204,10 +204,17 @@ impl<K: Copy> Layout<K> {
 
 /// Rows of cells, the first of them the headings, each column as wide as its widest cell and
 /// those in `right` flush right.
+#[must_use]
 pub fn fitted(rows: &[impl AsRef<[String]>], right: &[usize]) -> String {
+    let refs: Vec<&[String]> = rows.iter().map(AsRef::as_ref).collect();
+    fitted_inner(&refs, right)
+}
+
+#[inline(never)]
+fn fitted_inner(rows: &[&[String]], right: &[usize]) -> String {
     let safe: Vec<Vec<_>> = rows
         .iter()
-        .map(|row| row.as_ref().iter().map(|cell| crate::text::safe(cell)))
+        .map(|row| row.iter().map(|cell| crate::text::safe(cell)))
         .map(Iterator::collect)
         .collect();
     let columns = safe.iter().map(Vec::len).max().unwrap_or(0);

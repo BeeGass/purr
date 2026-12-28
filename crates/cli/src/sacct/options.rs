@@ -36,7 +36,7 @@ pub(super) enum Part {
 }
 
 #[derive(Debug)]
-pub(super) struct Options {
+pub(crate) struct Options {
     pub(super) fields: Vec<Field>,
     /// Delimiter, and whether it also ends each line.
     pub(super) parsable: Option<(String, bool)>,
@@ -45,6 +45,7 @@ pub(super) struct Options {
     pub(super) jobs: Vec<(JobSel, Part)>,
     /// `None` for every user.
     pub(super) uids: Option<Vec<u32>>,
+    pub(super) user_masks: Vec<String>,
     states: Vec<JobState>,
     pub(super) since: Time,
     pub(super) until: Time,
@@ -54,6 +55,7 @@ pub(super) struct Options {
     qos: Vec<String>,
     nodes: Vec<String>,
     gids: Vec<u32>,
+    group_masks: Vec<String>,
     node_count: Option<(u64, u64)>,
     cpu_count: Option<(u64, u64)>,
     limit: (Option<Span>, Option<Span>),
@@ -136,7 +138,7 @@ fn midnight(now: Time) -> Time {
     localtime::unix(&midnight).map_or(Time(0), Time::from_secs)
 }
 
-fn users(args: &Args, jobs: bool) -> Result<Option<Vec<u32>>, Stop> {
+fn users(args: &Args, jobs: bool, patterns: &mut Vec<String>) -> Result<Option<Vec<u32>>, Stop> {
     let Some(names) = args.get("uid").or_else(|| args.get("user")) else {
         let root = rustix::process::getuid().is_root();
         let everyone = args.has("allusers") || root || jobs || args.has("nodelist");
@@ -147,10 +149,15 @@ fn users(args: &Args, jobs: bool) -> Result<Option<Vec<u32>>, Stop> {
     }
     let uid =
         |name: &str| args::whose(name).ok_or_else(|| fail(format_args!("Invalid user id: {name}")));
-    items(Some(names))
-        .map(uid)
-        .collect::<Result<_, _>>()
-        .map(Some)
+    let mut uids = Vec::new();
+    for name in crate::glob::list(Some(names)).map_err(fail)? {
+        if crate::glob::magic(&name) {
+            patterns.push(name);
+        } else {
+            uids.push(uid(&name)?);
+        }
+    }
+    Ok(Some(uids))
 }
 pub(super) fn parse(
     args: Vec<String>,
@@ -209,7 +216,13 @@ pub(super) fn parse(
     } else {
         args.has("parsable").then_some((delimiter, true))
     };
-    let jobs: Vec<(JobSel, Part)> = items(args.get("jobs"))
+    let jobs: Vec<(JobSel, Part)> = args
+        .get("jobs")
+        .map(grammar::job_items)
+        .transpose()
+        .map_err(fail)?
+        .unwrap_or_default()
+        .into_iter()
         .map(job_entry)
         .collect::<Result<_, _>>()?;
     let mut states = Vec::new();
@@ -250,7 +263,7 @@ pub(super) fn parse(
     let unit = match args.get("units") {
         Some(letter) => Some(text::unit(letter).ok_or_else(|| {
             Stop::Fail(format!(
-                "sacct: error: Invalid unit type '{letter}'. Possible options are 'KMGTP'\n\
+                "sacct: error: Invalid unit type '{letter}'. Use K, M, G, T or P, optionally followed by B or iB\n\
                  sacct: fatal: Invalid unit type\n"
             ))
         })?),
@@ -267,14 +280,23 @@ pub(super) fn parse(
             .map(|v| grammar::duration(v).map_err(fail))
             .transpose()
     };
-    let owned = |value: Option<&str>| items(value).map(str::to_owned).collect::<Vec<_>>();
+    let owned = |value: Option<&str>| crate::glob::list(value).map_err(fail);
+    let mut user_masks = Vec::new();
+    let mut group_masks = Vec::new();
     let mut gids = Vec::new();
-    for name in items(args.get("gid").or_else(|| args.get("group"))) {
-        let found = name.parse().ok().or_else(|| purr_sys::user::group_id(name));
+    for name in owned(args.get("gid").or_else(|| args.get("group")))? {
+        if crate::glob::magic(&name) {
+            group_masks.push(name);
+            continue;
+        }
+        let found = name
+            .parse()
+            .ok()
+            .or_else(|| purr_sys::user::group_id(&name));
         gids.push(found.ok_or_else(|| fail(format_args!("Invalid group id: {name}")))?);
     }
     let nodes = match args.get("nodelist") {
-        Some(hosts) => purr_core::hostlist::expand(hosts)
+        Some(hosts) => purr_core::hostlist::patterns(hosts, 10_000, false)
             .ok_or_else(|| fail(format_args!("Invalid node name {hosts}")))?,
         None => Vec::new(),
     };
@@ -285,25 +307,30 @@ pub(super) fn parse(
              option.",
         ));
     }
+    if scripts && jobs.iter().any(|(_, part)| *part != Part::Whole) {
+        return Err(fail("--batch-script needs jobs or array tasks, not steps"));
+    }
     let clusters = args.get("clusters").or_else(|| args.get("cluster"));
     let clusters = clusters.or_else(|| args.has("allclusters").then_some("all"));
     // Naming a format on the command line asks for Slurm's answer.
     let shaped = ["format", "parsable", "parsable2", "json", "batch-script"];
-    let agent = env("PURR_AGENT").is_some_and(|v| agent::asks(&v))
-        && !shaped.iter().any(|option| args.has(option));
+    let agent =
+        agent::formatted(env("PURR_AGENT")) && !shaped.iter().any(|option| args.has(option));
     Ok(Options {
         fields,
         parsable,
         header: !args.has("noheader"),
         allocations: args.has("allocations"),
-        uids: users(&args, !jobs.is_empty())?,
+        uids: users(&args, !jobs.is_empty(), &mut user_masks)?,
+        user_masks,
+        group_masks,
         jobs,
         states,
         since,
         until,
-        names: owned(args.get("name")),
-        partitions: owned(args.get("partition")),
-        accounts: owned(args.get("accounts")),
+        names: owned(args.get("name"))?,
+        partitions: owned(args.get("partition"))?,
+        accounts: owned(args.get("accounts"))?,
         nodes,
         gids,
         node_count: ranged("nnodes")?,
@@ -311,7 +338,7 @@ pub(super) fn parse(
         limit: (span("timelimit-min")?, span("timelimit-max")?),
         reason: opt("reason"),
         constraint: opt("constraints"),
-        qos: owned(args.get("qos")),
+        qos: owned(args.get("qos"))?,
         nothing: args.has("wckeys") || args.has("flags") || absent_state,
         duplicates: args.has("duplicates"),
         array: agent || args.has("array"),
@@ -363,21 +390,33 @@ pub(super) fn selected(job: &Job, facts: &Facts<'_>, options: &Options) -> bool 
     };
     let spec = &job.spec;
     let same = |wanted: &[String], found: &str| {
-        wanted.is_empty() || wanted.iter().any(|w| w.eq_ignore_ascii_case(found))
+        wanted.is_empty() || wanted.iter().any(|w| crate::glob::matches(w, found, true))
     };
     let within = |range: Option<(u64, u64)>, n: u32| {
         range.is_none_or(|(low, high)| (low..=high).contains(&u64::from(n)))
     };
     let partitions = facts.partitions(job);
-    let on_node = |w: &String| facts.node_names(job).iter().any(|n| n == w);
+    let on_node = |w: &String| {
+        facts
+            .node_names(job)
+            .iter()
+            .any(|n| crate::glob::matches(w, n, false))
+    };
     in_window
         && !options.nothing
         && (options.jobs.is_empty() || options.jobs.iter().any(|(sel, _)| names(sel, job)))
-        && options
-            .uids
-            .as_ref()
-            .is_none_or(|u| facts.view.asked_for(u, spec.cred.uid))
-        && (options.gids.is_empty() || options.gids.contains(&spec.cred.gid))
+        && options.uids.as_ref().is_none_or(|u| {
+            facts.view.asked_for(u, spec.cred.uid)
+                || !options.user_masks.is_empty()
+                    && crate::glob::any(
+                        &options.user_masks,
+                        &facts.people.user_in(facts.view, spec.cred.uid),
+                    )
+        })
+        && (options.gids.is_empty() && options.group_masks.is_empty()
+            || options.gids.contains(&spec.cred.gid)
+            || !options.group_masks.is_empty()
+                && crate::glob::any(&options.group_masks, &facts.people.group(spec.cred.gid)))
         && same(&options.names, &spec.name)
         && same(&options.qos, facts::qos(job))
         && same(
@@ -387,7 +426,7 @@ pub(super) fn selected(job: &Job, facts: &Facts<'_>, options: &Options) -> bool 
         && (options.partitions.is_empty()
             || partitions
                 .split(',')
-                .any(|p| options.partitions.iter().any(|w| w == p)))
+                .any(|p| crate::glob::any(&options.partitions, p)))
         && (options.nodes.is_empty() || options.nodes.iter().any(on_node))
         && within(options.node_count, facts.nodes(job))
         && within(options.cpu_count, facts.cpus(job))

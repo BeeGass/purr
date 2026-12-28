@@ -134,47 +134,68 @@ fn render(stats: &StatsView, sort: Sort) -> String {
             "\t{name:<40} count:{count:<6} ave_time:{mean:<6} total_time:{total}"
         );
     }
+    let m = stats.mail;
+    if m != purr_core::mail::Summary::default() {
+        let _ = writeln!(
+            out,
+            "\nJob mail (durable totals)\n\tPending: {}\n\tAccepted by MailProg: {}\n\tExhausted: {}\n\tUncertain attempts: {}\n\tDropped: {}",
+            m.pending, m.accepted, m.failed, m.uncertain, m.dropped
+        );
+    }
     out
 }
 
 fn json(stats: &StatsView, cluster: &str, compact: bool) -> String {
+    Json::shaped(compact, |j| {
+        members(j, stats);
+        j.trailer(&["sdiag"], cluster);
+    })
+}
+
+/// The `statistics` member of the document.
+pub(crate) fn members(j: &mut Json, stats: &StatsView) {
     let f = figures(stats, Sort::Count);
     let at = |t: Time| Num::from(Some(t.secs()));
     let [last, longest, total] = stats.sched_us;
-    Json::shaped(compact, |j| {
-        j.obj("statistics", |j| {
-            j.num("req_time", at(stats.now));
-            j.num("req_time_start", at(stats.started));
-            for (key, value) in [
-                ("jobs_submitted", stats.submitted),
-                ("jobs_started", stats.started_jobs),
-                ("jobs_completed", stats.finished),
-                ("jobs_pending", stats.pending),
-                ("jobs_running", stats.running),
-                ("schedule_cycle_last", last),
-                ("schedule_cycle_max", longest),
-                ("schedule_cycle_sum", total),
-                ("schedule_cycle_total", f.passes),
-                ("schedule_cycle_mean", f.mean_us),
-                ("schedule_cycle_mean_depth", f.depth),
-                ("schedule_cycle_per_minute", f.per_minute),
-                ("schedule_queue_length", stats.queued),
-            ] {
-                j.raw(key, value);
-            }
-            j.arr("rpcs_by_message_type", |j| {
-                for (name, count, total, mean) in &f.requests {
-                    j.obj("", |j| {
-                        j.str("message_type", name);
-                        j.raw("count", count);
-                        j.raw("average_time", mean);
-                        j.raw("total_time", total);
-                    });
-                }
-            });
+    j.obj("statistics", |j| {
+        j.num("req_time", at(stats.now));
+        j.num("req_time_start", at(stats.started));
+        for (key, value) in [
+            ("jobs_submitted", stats.submitted),
+            ("jobs_started", stats.started_jobs),
+            ("jobs_completed", stats.finished),
+            ("jobs_pending", stats.pending),
+            ("jobs_running", stats.running),
+            ("schedule_cycle_last", last),
+            ("schedule_cycle_max", longest),
+            ("schedule_cycle_sum", total),
+            ("schedule_cycle_total", f.passes),
+            ("schedule_cycle_mean", f.mean_us),
+            ("schedule_cycle_mean_depth", f.depth),
+            ("schedule_cycle_per_minute", f.per_minute),
+            ("schedule_queue_length", stats.queued),
+        ] {
+            j.raw(key, value);
+        }
+        let m = stats.mail;
+        j.obj("job_mail", |j| {
+            j.raw("pending", m.pending);
+            j.raw("accepted_by_program", m.accepted);
+            j.raw("exhausted", m.failed);
+            j.raw("uncertain_attempts", m.uncertain);
+            j.raw("dropped", m.dropped);
         });
-        j.trailer(&["sdiag"], cluster);
-    })
+        j.arr("rpcs_by_message_type", |j| {
+            for (name, count, total, mean) in &f.requests {
+                j.obj("", |j| {
+                    j.str("message_type", name);
+                    j.raw("count", count);
+                    j.raw("average_time", mean);
+                    j.raw("total_time", total);
+                });
+            }
+        });
+    });
 }
 
 fn parse(args: Vec<String>) -> Result<Args, Stop> {
@@ -230,7 +251,7 @@ pub fn run(args: Vec<String>) -> i32 {
     }
     let list = args.get("cluster").or_else(|| args.get("clusters"));
     let list = multi::list(list.map(str::to_owned), &|name| std::env::var(name).ok());
-    let target = match multi::single("sdiag", list.as_deref()) {
+    let target = match multi::select_one("sdiag", list.as_deref(), !args.has("reset")) {
         Ok(target) => target,
         Err(status) => return status,
     };

@@ -26,6 +26,7 @@ pub(crate) fn config() -> ClusterConfig {
         partitions: vec![main, debug],
         gres_types: vec!["gpu".into(), "shard".into()],
         params: purr_core::cluster::Params::default(),
+        topology: purr_core::topology::Topology::default(),
     }
 }
 
@@ -80,6 +81,9 @@ pub(crate) fn job(id: u32, state: JobState) -> Job {
         node_end: NodeEnd::Ended,
         suspended: None,
         suspended_for: Span(0),
+        work: None,
+        trace: None,
+        accrual: None,
     }
 }
 
@@ -94,6 +98,7 @@ pub(crate) fn start(job: &mut Job, node: u32, at: i64) {
     job.active = BitSet::first(1);
     job.alloc = Some(Arc::new(Alloc {
         nodes: vec![NodeAlloc {
+            application: None,
             node: NodeIdx(node),
             cores: BitSet::from_iter([0, 1]),
             cpus: 4,

@@ -22,6 +22,10 @@ pub enum Base {
     Allocated = 3,
     /// Something allocated.
     Mixed = 5,
+    /// Isolated while qualifying.
+    Soak = 6,
+    /// Failed qualification or isolated by an operator.
+    Quarantine = 7,
 }
 
 /// The base state of a node and its flags.
@@ -64,11 +68,15 @@ impl State {
             .chain(&node.alloc_counts)
             .any(|n| *n > 0);
         let busy = node.alloc_cpus > 0 || held;
-        let base = if node.status.admin == NodeAdmin::Down {
+        let base = if node.status.admin == NodeAdmin::Soak {
+            Base::Soak
+        } else if node.status.admin == NodeAdmin::Quarantine {
+            Base::Quarantine
+        } else if node.status.admin == NodeAdmin::Down {
             Base::Down
         } else if node.hardware.is_none() {
             Base::Unknown
-        } else if node.alloc_cpus >= node.config.cpus() && busy {
+        } else if node.alloc_cpus >= node.config.usable_cpus() && busy {
             Base::Allocated
         } else if busy {
             Base::Mixed
@@ -107,6 +115,8 @@ impl State {
         } else {
             match self.base {
                 Base::Down => ("down", "down"),
+                Base::Soak => ("soak", "soak"),
+                Base::Quarantine => ("quar", "quarantine"),
                 Base::Allocated => ("alloc", "allocated"),
                 _ if self.completing => ("comp", "completing"),
                 Base::Idle if self.maintenance => ("maint", "maint"),
@@ -136,6 +146,8 @@ impl State {
         let base = match self.base {
             Base::Unknown => "UNKNOWN",
             Base::Down => "DOWN",
+            Base::Soak => "SOAK",
+            Base::Quarantine => "QUARANTINE",
             Base::Idle => "IDLE",
             Base::Allocated => "ALLOCATED",
             Base::Mixed => "MIXED",
@@ -150,6 +162,11 @@ impl State {
         ];
         let set = flags.into_iter().filter(|f| f.0).map(|f| f.1);
         std::iter::once(base).chain(set).collect()
+    }
+
+    /// Whether the node can take no new allocation by administrative policy.
+    pub fn unavailable(self) -> bool {
+        self.drain || matches!(self.base, Base::Down | Base::Soak | Base::Quarantine)
     }
 
     /// Where the state sorts: flagged states first, then mixed, allocated, idle, down.
@@ -325,13 +342,26 @@ pub fn allocated(node: &NodeView) -> Tres {
 /// Hidden partitions and those closed to the user's groups are left out without `--all`.
 pub fn closed(partition: &PartitionConfig) -> bool {
     let uid = rustix::process::getuid().as_raw();
+    let mine = || {
+        let mut mine = vec![rustix::process::getgid().as_raw()];
+        let groups = rustix::process::getgroups().unwrap_or_default();
+        mine.extend(groups.iter().map(|g| g.as_raw()));
+        mine
+    };
+    closed_to(partition, uid, mine)
+}
+
+/// Whether the partition is one of those for this user, who is in the groups `gids` gives.
+pub(crate) fn closed_to(
+    partition: &PartitionConfig,
+    uid: u32,
+    gids: impl FnOnce() -> Vec<u32>,
+) -> bool {
     if uid == 0 {
         return false;
     }
     let allowed = || {
-        let mut mine = vec![rustix::process::getgid().as_raw()];
-        let groups = rustix::process::getgroups().unwrap_or_default();
-        mine.extend(groups.iter().map(|g| g.as_raw()));
+        let mine = gids();
         partition.allow_gids.iter().any(|g| mine.contains(g))
     };
     partition.hidden || (!partition.allow_gids.is_empty() && !allowed())
@@ -384,6 +414,8 @@ pub(crate) mod fixture {
             free_mem_mb: 20_000,
             load: 150,
             gpus: None,
+            health: None,
+            reboot: None,
         }
     }
 
@@ -403,6 +435,7 @@ pub(crate) mod fixture {
             nodes: vec![node(0, 4), node(1, 0)],
             partitions,
             reservations: Vec::new(),
+            licenses: Vec::new(),
         }
     }
 }

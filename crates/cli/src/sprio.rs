@@ -193,15 +193,21 @@ fn default_format(view: &PrioritiesView, long: bool, norm: bool, weights: bool) 
 struct Wanted {
     jobs: Vec<u32>,
     users: Vec<u32>,
+    user_masks: Vec<String>,
     partitions: Vec<String>,
 }
 
 fn matching<'a>(view: &'a PrioritiesView, wanted: &Wanted) -> Vec<&'a PriorityRow> {
     let among = |list: &[u32], value| list.is_empty() || list.contains(&value);
+    let people = People::default();
     let rows = view.jobs.iter().filter(|row| {
         among(&wanted.jobs, row.job.0)
-            && among(&wanted.users, row.uid)
-            && (wanted.partitions.is_empty() || wanted.partitions.contains(&row.partition))
+            && (wanted.user_masks.is_empty() && wanted.users.is_empty()
+                || wanted.users.contains(&row.uid)
+                || !wanted.user_masks.is_empty()
+                    && crate::glob::any(&wanted.user_masks, &people.user(row.uid)))
+            && (wanted.partitions.is_empty()
+                || crate::glob::any(&wanted.partitions, &row.partition))
     });
     rows.collect()
 }
@@ -280,14 +286,23 @@ fn wanted(args: &Args) -> Result<Wanted, Stop> {
     let jobs = jobs
         .map(|j| j.parse().map_err(|_| bad("job id", j)))
         .collect::<Result<_, _>>()?;
-    let users = items(args.get("user")).chain(items(args.get("users")));
-    let users = users
-        .map(|u| uid(u).ok_or_else(|| bad("user", u)))
-        .collect::<Result<_, _>>()?;
-    let partitions = items(args.get("partition")).map(str::to_owned).collect();
+    let mut users = Vec::new();
+    let mut user_masks = Vec::new();
+    for user in [args.get("user"), args.get("users")] {
+        for name in crate::glob::list(user).map_err(|why| Stop::error("sprio", why))? {
+            if crate::glob::magic(&name) {
+                user_masks.push(name);
+            } else {
+                users.push(uid(&name).ok_or_else(|| bad("user", &name))?);
+            }
+        }
+    }
+    let partitions =
+        crate::glob::list(args.get("partition")).map_err(|e| Stop::error("sprio", e))?;
     Ok(Wanted {
         jobs,
         users,
+        user_masks,
         partitions,
     })
 }

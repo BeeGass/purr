@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use purr_conf::grammar;
-use purr_core::job::{Job, JobState};
+use purr_core::job::{Job, JobState, StepId};
 use purr_core::msg::JobSel;
 use purr_core::time::Span;
 use purr_core::view::ME;
@@ -32,7 +32,7 @@ stage_out,stopped";
 
 /// Flags that `--states` takes and no job here ever has.
 const NEVER_SET: &str = "CONFIGURING CF EXPEDITING RESIZING RS RESV_DEL_HOLD RD REQUEUED RQ \
-REQUEUE_FED RF REVOKED RV SIGNALING SI SPECIAL_EXIT SE STAGE_OUT SO STOPPED ST";
+REQUEUE_FED RF REVOKED RV SIGNALING SI STAGE_OUT SO STOPPED ST";
 
 /// A state `--states` can ask for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +40,7 @@ pub(super) enum Wanted {
     Base(JobState),
     Completing,
     RequeueHold,
+    SpecialExit,
     /// A flag no job here ever has.
     Never,
 }
@@ -56,6 +57,7 @@ impl Wanted {
         match name.as_str() {
             "COMPLETING" | "CG" => Some(Self::Completing),
             "REQUEUE_HOLD" | "RH" => Some(Self::RequeueHold),
+            "SPECIAL_EXIT" | "SE" => Some(Self::SpecialExit),
             other => table::among(NEVER_SET, other).then_some(Self::Never),
         }
     }
@@ -63,10 +65,14 @@ impl Wanted {
     pub(super) fn matches(self, job: &Job) -> bool {
         match self {
             Self::Base(state) => {
-                job.state == state && job.ending.is_none() && !facts::requeue_held(job)
+                job.state == state
+                    && job.ending.is_none()
+                    && !facts::requeue_held(job)
+                    && !facts::special_exit(job)
             }
             Self::Completing => job.ending.is_some(),
             Self::RequeueHold => facts::requeue_held(job),
+            Self::SpecialExit => facts::special_exit(job),
             Self::Never => false,
         }
     }
@@ -86,6 +92,7 @@ pub(super) struct Options {
     pub(super) layout: Layout<Heading>,
     pub(super) jobs: Vec<JobSel>,
     pub(super) uids: Option<Vec<u32>>,
+    pub(super) user_masks: Vec<String>,
     pub(super) not_me: bool,
     pub(super) states: Option<Vec<Wanted>>,
     pub(super) partitions: Vec<String>,
@@ -93,6 +100,8 @@ pub(super) struct Options {
     pub(super) accounts: Vec<String>,
     pub(super) qos: Vec<String>,
     pub(super) reservations: Vec<String>,
+    /// `--licenses`: jobs that ask for one of these.
+    pub(super) licenses: Vec<String>,
     pub(super) nodes: Vec<String>,
     /// Letter, column name and whether it sorts downwards.
     pub(super) sort: Vec<(char, &'static str, bool)>,
@@ -100,11 +109,10 @@ pub(super) struct Options {
     pub(super) under: Option<Span>,
     /// The format is the user's own, so clusters are not named in front of its rows.
     pub(super) custom: bool,
-    /// A filter on something that does not exist here, which matches nothing.
-    pub(super) nothing: bool,
     pub(super) all: bool,
     pub(super) array: bool,
     pub(super) steps: bool,
+    pub(super) step_ids: Vec<(JobSel, StepId)>,
     pub(super) header: bool,
     pub(super) banner: bool,
     pub(super) json: bool,
@@ -183,26 +191,55 @@ pub(super) fn parse(
     };
 
     let mut jobs = Vec::new();
-    for name in items(args.get("jobs")) {
-        let id = name.split_once('.').map_or(name, |(job, _step)| job);
-        let sel = grammar::job_sel(id).map_err(|_| fail(format_args!("Invalid job id: {name}")));
-        jobs.push(sel?);
+    if let Some(list) = args.get("jobs") {
+        for name in grammar::job_items(list).map_err(fail)? {
+            let sel =
+                grammar::job_sel(name).map_err(|_| fail(format_args!("Invalid job id: {name}")))?;
+            jobs.push(sel);
+        }
+    }
+    let mut step_ids = Vec::new();
+    if let Some(list) = args.get("steps") {
+        let infer_jobs = jobs.is_empty();
+        for item in grammar::job_items(list).map_err(fail)? {
+            let bad = || fail(format_args!("Invalid step id: {item}"));
+            let (id, step) = item.split_once('.').ok_or_else(bad)?;
+            let id = grammar::job_sel(id).map_err(|_| bad())?;
+            let step = if step == "batch" {
+                StepId::Batch
+            } else {
+                StepId::Num(step.parse().map_err(|_| bad())?)
+            };
+            if infer_jobs {
+                jobs.push(id.clone());
+            }
+            step_ids.push((id, step));
+        }
+    }
+    if jobs.len() > 10_000 || step_ids.len() > 10_000 {
+        return Err(fail("too many job or step selections"));
     }
 
     let users = opt("user").or_else(|| var("SQUEUE_USERS"));
-    let mut uids = users.map(|users| {
+    let mut user_masks = Vec::new();
+    let uids = if args.has("me") {
+        Some(vec![ME])
+    } else if let Some(users) = users {
         let mut uids = Vec::new();
-        for name in items(Some(&users)) {
-            match args::whose(name) {
+        for name in crate::glob::list(Some(&users)).map_err(fail)? {
+            if crate::glob::magic(&name) {
+                user_masks.push(name);
+                continue;
+            }
+            match args::whose(&name) {
                 Some(uid) => uids.push(uid),
                 None => warnings.push(format!("squeue: error: Invalid user: {name}\n\n")),
             }
         }
-        uids
-    });
-    if args.has("me") {
-        uids = Some(vec![ME]);
-    }
+        Some(uids)
+    } else {
+        None
+    };
 
     let states = opt("states").or_else(|| var("SQUEUE_STATES"));
     let states = match states.as_deref() {
@@ -238,22 +275,9 @@ pub(super) fn parse(
     };
     let iterate = args.interval("squeue")?;
 
-    // Filters on things purr does not have are answered, and match nothing.
-    let mut nothing = false;
-    let absent = [(
-        opt("licenses").or_else(|| var("SQUEUE_LICENSES")),
-        "licenses: there are no licenses",
-    )];
-    for (given, what) in absent {
-        if given.is_some() {
-            nothing = true;
-            warnings.push(format!("squeue: error: --{what}\n"));
-        }
-    }
-
-    let owned = |value: Option<String>| items(value.as_deref()).map(str::to_owned).collect();
+    let owned = |value: Option<String>| crate::glob::list(value.as_deref()).map_err(fail);
     let nodes = match args.get("nodelist") {
-        Some(hosts) => purr_core::hostlist::expand(hosts)
+        Some(hosts) => purr_core::hostlist::patterns(hosts, 10_000, false)
             .ok_or_else(|| fail(format_args!("Invalid node name {hosts}")))?,
         None => Vec::new(),
     };
@@ -261,28 +285,30 @@ pub(super) fn parse(
     let custom = format.is_some() || long_format.is_some();
     // Naming a format on the command line asks for Slurm's answer.
     let shaped = ["format", "Format", "json", "steps"];
-    let agent = env("PURR_AGENT").is_some_and(|v| agent::asks(&v))
-        && !shaped.iter().any(|option| args.has(option));
+    let agent =
+        agent::formatted(env("PURR_AGENT")) && !shaped.iter().any(|option| args.has(option));
     Ok(Options {
         layout,
         jobs,
         uids,
+        user_masks,
         not_me: args.has("notme"),
         states,
-        partitions: owned(opt("partition").or_else(|| var("SQUEUE_PARTITION"))),
-        names: owned(opt("name").or_else(|| var("SQUEUE_NAMES"))),
-        accounts: owned(opt("account").or_else(|| var("SQUEUE_ACCOUNT"))),
-        qos: owned(opt("qos").or_else(|| var("SQUEUE_QOS"))),
-        reservations: owned(opt("reservation")),
+        partitions: owned(opt("partition").or_else(|| var("SQUEUE_PARTITION")))?,
+        names: owned(opt("name").or_else(|| var("SQUEUE_NAMES")))?,
+        accounts: owned(opt("account").or_else(|| var("SQUEUE_ACCOUNT")))?,
+        qos: owned(opt("qos").or_else(|| var("SQUEUE_QOS")))?,
+        reservations: owned(opt("reservation"))?,
+        licenses: owned(opt("licenses").or_else(|| var("SQUEUE_LICENSES")))?,
         nodes,
         sort,
         over: span("running-over")?,
         under: span("running-under")?,
         custom,
-        nothing,
         all: args.has("all") || args.has("jobs") || var("SQUEUE_ALL").is_some(),
         array: agent || args.has("array") || var("SQUEUE_ARRAY").is_some(),
         steps,
+        step_ids,
         header,
         banner: header && (long || iterate.is_some()),
         json: args.has("json"),

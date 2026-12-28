@@ -9,14 +9,15 @@ use std::time::Duration;
 
 use purr_conf::grammar;
 use purr_core::msg::{ErrorCode, Reply, Request};
-use purr_core::scope::{Cost, End, Limits, ScopeView};
+use purr_core::outcome::{self, Condition};
+use purr_core::scope::{Cost, End, Limits, Race, ScopeView};
 use purr_core::time::Span;
 use purr_core::view::{Answer, ME, Query, ScopeFilter};
 use purr_net::{Listener, gate, paths};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, Signal};
 
-use crate::args::{Args, items};
+use crate::args::Args;
 use crate::ctl::{Controller, CtlError, Target};
 use crate::json::Json;
 use crate::launch::Signals;
@@ -29,6 +30,8 @@ Usage: purr agent COMMAND
               open a scope and print what a shell has to set to be in it
   run [sbatch options] [--wait TIME] [--tail SIZE] [SCRIPT | -- COMMAND...]
               submit a job, wait for it and print how it went, as one line of JSON
+  run --cache git|dir:PATH --cache-context ID [options] -- COMMAND...
+              share a pure result with identical inputs in this scope
   show [NAME] what scopes have spent and have left
   stop [NAME] end a scope and cancel its jobs
   resume NAME let a scope go on that was stopped after repeated failures
@@ -36,11 +39,13 @@ Usage: purr agent COMMAND
 
 Limits of start: --gpu-hours H, --cpu-hours H, --jobs N, --rate N (submissions a minute),
 --stop-after N (failures alike in a row), --lease TIME, --first-wins, --partition A,B.
+Use --glob to expand wildcards into a fixed partition list when opening a scope.
+--win-if NAME.OP.VALUE[:...] ends the scope on the first success meeting every test.
 Names are below PURR_SCOPE. See docs/agents.md.
 ";
 
 const START: &str = "gpu-hours= cpu-hours= jobs= rate= stop-after= lease= first-wins: \
-partition= while= json: help:h version:V";
+win-if= partition= while= json: help:h version:V +glob:";
 
 const PLAIN: &str = "json: help:h version:V";
 
@@ -57,6 +62,7 @@ pub fn run(mut args: Vec<String>) -> i32 {
     match command.as_str() {
         "start" => start(args),
         "run" => super::hold(|| launching::run(&args)),
+        "cache-exec" => super::content::execute(&args),
         "show" => super::hold(|| carry_out("show", args, show)),
         "stop" => super::hold(|| carry_out("stop", args, |args| end(args, true))),
         "resume" => super::hold(|| carry_out("resume", args, |args| end(args, false))),
@@ -132,7 +138,7 @@ fn start(args: Vec<String>) -> i32 {
         Ok(args) => args,
         Err(stop) => return stop.report(),
     };
-    let json = args.has("json");
+    let json = args.has("json") || super::structured::enabled();
     match open(&args) {
         Ok(path) if json => {
             crate::emit(&Json::compact(|j| {
@@ -164,7 +170,11 @@ fn open(args: &Args) -> Result<String, Error> {
         Some(path) => path,
         None => within(&made_up()?),
     };
-    let limits = Box::new(limits(args)?);
+    let mut limits = Box::new(limits(args)?);
+    if limits.partitions.iter().any(|p| crate::glob::magic(p)) {
+        let view = connect()?.cluster().map_err(|why| Error::from(&why))?;
+        limits.partitions = crate::glob::partitions(&limits.partitions, &view).map_err(invalid)?;
+    }
     let holder = match args.get("while") {
         Some(pid) => Some(process(pid)?.0),
         None => None,
@@ -187,6 +197,20 @@ fn made_up() -> Result<String, Error> {
     Ok(format!("agent-{:08x}", u32::from_le_bytes(bytes)))
 }
 
+pub(crate) fn winning_rule<'a>(
+    values: impl Iterator<Item = &'a str>,
+) -> Result<Race, &'static str> {
+    let conditions = values
+        .flat_map(|word| word.split(':'))
+        .take(outcome::MOST + 1)
+        .map(Condition::parse)
+        .collect::<Option<Vec<_>>>()
+        .ok_or("--win-if takes NAME.OP.VALUE conditions separated by ':'")?;
+    let race = Race::FirstMatch(conditions);
+    race.check()?;
+    Ok(race)
+}
+
 fn limits(args: &Args) -> Result<Limits, Error> {
     let bad = |name: &str, value: &str| invalid(format!("Invalid --{name} value: {value}"));
     let count = |name: &str| {
@@ -198,15 +222,30 @@ fn limits(args: &Args) -> Result<Limits, Error> {
     let hours = |name: &str| {
         let value = args.get(name);
         let span = |v: &str| {
+            if v.ends_with(|c: char| c.is_ascii_alphabetic()) {
+                return grammar::seconds(v)
+                    .and_then(|n| i64::try_from(n).ok())
+                    .filter(|n| *n < Span::UNLIMITED.secs())
+                    .map(Span::from_secs)
+                    .ok_or_else(|| bad(name, v));
+            }
             let hours = v.parse::<f64>().ok();
             let hours = hours.filter(|h| h.is_finite() && *h >= 0.0);
-            let span = hours.map(|h| Span((h * 3_600_000.0) as i64));
+            let span = hours
+                .map(|h| h * 3_600_000.0)
+                .filter(|ms| *ms < Span::UNLIMITED.0 as f64)
+                .map(|ms| Span(ms as i64));
             span.ok_or_else(|| bad(name, v))
         };
         value.map(span).transpose()
     };
     let lease = args.get("lease");
     let lease = lease.map(|v| grammar::exact(v).map_err(|_| bad("lease", v)));
+    let race = if args.has("win-if") {
+        winning_rule(args.values("win-if")).map_err(invalid)?
+    } else {
+        args.has("first-wins").into()
+    };
     Ok(Limits {
         gpu: hours("gpu-hours")?,
         cpu: hours("cpu-hours")?,
@@ -214,8 +253,15 @@ fn limits(args: &Args) -> Result<Limits, Error> {
         rate: count("rate")?,
         failures: count("stop-after")?,
         lease: lease.transpose()?.filter(|l| !l.is_unlimited()),
-        first_wins: args.has("first-wins"),
-        partitions: items(args.get("partition")).map(str::to_owned).collect(),
+        race,
+        partitions: match args.get("partition") {
+            Some(value) => {
+                crate::glob::consent(value, args.has("glob")).map_err(invalid)?;
+                purr_core::hostlist::patterns(value, 64, false)
+                    .ok_or_else(|| bad("partition", value))?
+            }
+            None => Vec::new(),
+        },
     })
 }
 
@@ -349,8 +395,11 @@ fn line(j: &mut Json, view: &ScopeView) {
                 j.raw(name, count);
             }
         }
-        if limits.first_wins {
+        if limits.race != Race::None {
             j.raw("first_wins", true);
+        }
+        if let Race::FirstMatch(conditions) = &limits.race {
+            j.str("win_if", &outcome::written(conditions));
         }
         if !limits.partitions.is_empty() {
             j.strs("partitions", &limits.partitions);
@@ -465,7 +514,7 @@ mod tests {
             gpu: Some(Span::from_mins(60)),
             jobs: Some(4),
             lease: Some(Span::from_secs(90)),
-            first_wins: true,
+            race: Race::FirstSuccess,
             ..Limits::default()
         };
         let spent = Cost {
@@ -521,17 +570,44 @@ mod tests {
             rate: Some(4),
             failures: Some(5),
             lease: Some(Span::from_secs(90)),
-            first_wins: true,
+            race: Race::FirstSuccess,
             partitions: vec!["a".into(), "b".into()],
         };
         assert_eq!(read(all).unwrap(), expected);
+        let won = read("--win-if loss.lt.0.5:stage.eq.done --win-if=score.ge.1").unwrap();
+        let Race::FirstMatch(conditions) = won.race else {
+            panic!("expected a race")
+        };
+        assert_eq!(
+            outcome::written(&conditions),
+            "loss.lt.0.5:stage.eq.done:score.ge.1"
+        );
+        assert_eq!(
+            read("--first-wins --win-if=stage.eq.done").unwrap(),
+            read("--win-if=stage.eq.done").unwrap()
+        );
         assert_eq!(read("").unwrap(), Limits::default());
         assert_eq!(read("--lease 2").unwrap().lease, Some(Span::from_mins(2)));
+        assert_eq!(
+            read("--cpu-hours 2h30m").unwrap().cpu,
+            Some(Span::from_mins(150))
+        );
+        assert_eq!(read("--partition p[1,2]").unwrap().partitions, ["p1", "p2"]);
+        assert!(read("--glob --partition p*").is_ok());
         for wrong in [
+            "--gpu-hours=1e90",
+            "--partition=p*",
+            "--partition=p1,,p2",
             "--gpu-hours=-1",
             "--cpu-hours=inf",
             "--jobs=x",
             "--lease=soon",
+            "--win-if=score",
+            "--win-if=tag.eq.OK:",
+            "--win-if=x.gt.NaN",
+            "--win-if=x.le.1::y.gt.2",
+            "--win-if=stage.ne.",
+            "--win-if=a.eq.yes --win-if=b.ge.bad",
         ] {
             assert_eq!(read(wrong).map_err(|e| e.code), Err("INVALID"), "{wrong}");
         }

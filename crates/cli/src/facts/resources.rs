@@ -5,14 +5,41 @@ use std::collections::BTreeMap;
 
 use purr_core::ids::GresIdx;
 use purr_core::job::{Alloc, Job};
+use purr_core::license;
 use purr_core::spec::{MemReq, Per};
 
 use super::Facts;
 use crate::text;
 
+/// Socket, core or thread minimum for text job listings.
+pub fn dimension(n: u16) -> String {
+    if n == 0 { "*".into() } else { n.to_string() }
+}
+
+/// The three configured topology minima separated as in `squeue -o %z`.
+pub fn topology(job: &Job) -> String {
+    let m = job.spec.res.node_minimum();
+    format!(
+        "{}:{}:{}",
+        dimension(m.sockets),
+        dimension(m.cores),
+        dimension(m.threads)
+    )
+}
+
 /// `gres/gpu:1,gres/shard:4`: what was asked for per node, task or job.
 pub fn gres_per(job: &Job, per: Per) -> String {
-    let asked = job.spec.res.gres.iter().filter(|g| g.per == per);
+    let sockets = job
+        .spec
+        .res
+        .socket_placement()
+        .is_some_and(|s| s.gpu_sockets > 0);
+    let asked = job
+        .spec
+        .res
+        .gres
+        .iter()
+        .filter(|g| g.per == per && !(sockets && per == Per::Node && g.kind == "gpu"));
     let each = asked.map(|g| match &g.model {
         Some(model) => format!("gres/{}:{model}:{}", g.kind, g.count),
         None => format!("gres/{}:{}", g.kind, g.count),
@@ -53,7 +80,7 @@ pub struct Tres {
     pub mem_mb: u64,
     /// Nodes.
     pub node: u64,
-    /// `gres/...` entries.
+    /// `gres/...` and `license/...` entries.
     pub gres: BTreeMap<String, u64>,
 }
 
@@ -94,6 +121,14 @@ impl Tres {
     }
 }
 
+/// Adds `license/...` for what a job asks for.
+fn add_licenses(tres: &mut BTreeMap<String, u64>, job: &Job) {
+    let asked = job.spec.res.licenses().and_then(license::parse);
+    for (name, n) in asked.iter().flat_map(|l| &l.items) {
+        *tres.entry(format!("license/{name}")).or_default() += u64::from(*n);
+    }
+}
+
 /// Resources of this kind are shares of a device, so their number is a sum of shares.
 fn is_share(name: &str) -> bool {
     matches!(name, "shard" | "mps")
@@ -122,12 +157,19 @@ impl<'a> Facts<'a> {
             Some(n) if n > 0 => least.max(tasks.div_ceil(n)),
             _ => least,
         };
-        let cpus = tasks.saturating_mul(cpus_per_task).max(nodes);
+        let gpu_cpus = res.gpu_cpus(u64::from(nodes), u64::from(tasks));
+        let cpus = tasks
+            .saturating_mul(cpus_per_task)
+            .max(nodes)
+            .max(nodes.saturating_mul(res.min_cpus()))
+            .max(u32::try_from(gpu_cpus).unwrap_or(u32::MAX));
         let node_cpus = res
             .ntasks_per_node
             .unwrap_or(1)
             .max(1)
-            .saturating_mul(cpus_per_task);
+            .saturating_mul(cpus_per_task)
+            .max(res.min_cpus())
+            .max(u32::try_from(gpu_cpus.div_ceil(u64::from(nodes))).unwrap_or(u32::MAX));
         Asked {
             nodes,
             tasks,
@@ -198,6 +240,9 @@ impl<'a> Facts<'a> {
                 add(self.gres_name(c.kind), c.units);
             }
         }
+        for (name, n) in &alloc.licenses {
+            *tres.gres.entry(format!("license/{name}")).or_default() += u64::from(*n);
+        }
         tres
     }
 
@@ -207,10 +252,14 @@ impl<'a> Facts<'a> {
         let asked = self.asked(job);
         if let Some(alloc) = &job.alloc {
             let cpu = asked.cpus.into();
-            return Tres {
+            let mut tres = Tres {
                 cpu,
                 ..self.held(alloc)
             };
+            // All that was asked for, also where one of several would do.
+            tres.gres.retain(|name, _| !name.starts_with("license/"));
+            add_licenses(&mut tres.gres, job);
+            return tres;
         }
         let mut gres = BTreeMap::new();
         for g in &job.spec.res.gres {
@@ -225,6 +274,7 @@ impl<'a> Facts<'a> {
                 *gres.entry(format!("gres/{}:{model}", g.kind)).or_default() += count;
             }
         }
+        add_licenses(&mut gres, job);
         let devices = gres.get("gres/gpu").copied().unwrap_or(1);
         let node_mem = || {
             let nodes = self.config.map(|c| &c.nodes[..]).unwrap_or_default();

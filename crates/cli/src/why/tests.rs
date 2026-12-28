@@ -26,6 +26,8 @@ fn explanation(start: i64, after: &[u32], changes: Vec<Change>) -> Explanation {
         after: after.iter().map(|id| JobId(*id)).collect(),
         changes,
         limit: None,
+        licenses: Vec::new(),
+        switches: None,
     }
 }
 

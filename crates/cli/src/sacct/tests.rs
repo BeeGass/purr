@@ -55,6 +55,17 @@ fn step(id: StepId, name: &str, rss: u64, state: JobState, exit: Exit) -> Step {
     }
 }
 
+#[test]
+fn capacity_is_declared_once_in_history_not_repeated_per_step() {
+    let mut record = finished();
+    Arc::make_mut(&mut record.spec)
+        .res
+        .set_extras(|e| e.budget.watts = 175);
+    let json = render_jobs(&[SINCE, "--json"], vec![record]);
+    assert_eq!(json.matches("\"power_watts\": 175").count(), 1, "{json}");
+    assert!(!json.contains("\"io_mibps\""));
+}
+
 /// A finished batch job with one srun step inside, which ran out of memory.
 fn finished() -> Job {
     let mut job = job(90, JobState::OutOfMemory);
@@ -79,6 +90,18 @@ fn finished() -> Job {
         ),
     ];
     job
+}
+
+#[test]
+fn explicit_user_patterns_filter_the_rows_returned_to_the_caller() {
+    let list = |user| {
+        render_jobs(
+            &[SINCE, "-n", "-X", "-P", "-u", user, "-o", "JobID"],
+            vec![finished()],
+        )
+    };
+    assert_eq!(list("ali*,99991"), "90\n");
+    assert_eq!(list("other*,99991"), "");
 }
 
 #[test]
@@ -298,6 +321,50 @@ fn every_field_answers() {
     assert_eq!(header.len(), all_fields().count() + 1);
     let row = out.lines().nth(1).unwrap_or_default();
     assert_eq!(row.split('|').count(), header.len());
+}
+
+#[test]
+fn measured_step_fields_do_not_inherit_another_steps_gpu_or_add_parent_and_child() {
+    use purr_core::job::{Energy, GpuSamples, Measurements, Oom, Throttling};
+    let mut record = finished();
+    let mut gpu = GpuSamples::default();
+    gpu.observe(Some(80), 500);
+    gpu.observe(Some(40), 1500);
+    let counters = Measurements {
+        cpu: Some(Throttling {
+            nodes: 1,
+            periods: 9,
+            throttled: 3,
+            throttled_us: 42,
+        }),
+        oom: Some(Oom {
+            nodes: 1,
+            events: 3,
+            kills: 2,
+        }),
+        energy: Some(Energy {
+            mj: 2105,
+            observed_us: 2000,
+        }),
+        gpu: Some(gpu),
+        ..Measurements::default()
+    };
+    record.usage.measurements = Some(counters);
+    record.usage.gpu_mem_mb = 88;
+    record.steps[0].usage.measurements = Some(Measurements::default());
+    record.steps[1].usage.measurements = Some(counters);
+    record.steps[1].usage.gpu_mem_mb = 60;
+    let cols = "JobID,CPUThrottledUS,OOMKills,GPUMemMaxMiB,GPUUtilAvg,GPUUtilMax,GPUEnergyMJ,ConsumedEnergy,ConsumedEnergyRaw";
+    let out = render_jobs(&["-nP", "-j", "90", "-o", cols], vec![record.clone()]);
+    assert_eq!(
+        out,
+        "90|42|2|88|50|80|2105|2.105|2\n90.batch||||||||\n90.0|42|2|60|50|80|2105|2.105|2\n"
+    );
+    let json = render_jobs(&["--json", "-j", "90"], vec![record]);
+    assert_eq!(json.matches("\"gpu_energy_mj\": 2105").count(), 2);
+    assert_eq!(json.matches("\"oom_kills\": 2").count(), 2);
+    assert_eq!(json.matches("\"gpu_mem_max_mib\": 60").count(), 1);
+    assert_eq!(json.matches("\"step_cpu_throttled_us\": 42").count(), 1);
 }
 
 #[test]

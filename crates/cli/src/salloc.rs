@@ -16,7 +16,9 @@ use rustix::process::{Pid, Signal, WaitOptions, WaitStatus};
 use rustix::termios::{self, OptionalActions};
 
 use crate::ctl::{Controller, CtlError, Target};
-use crate::launch::{self, Cmd, Environment, Halt, Settings, Signals, Source, read_args, read_env};
+use crate::launch::{
+    self, Cmd, Environment, Halt, Settings, Signals, Source, plugins, read_args, read_env, sourced,
+};
 use crate::opts::Order;
 use crate::text;
 
@@ -419,15 +421,21 @@ fn suspend(child: Pid) {
 }
 
 fn allocate(args: &[String]) -> Result<i32, Halt> {
+    plugins::load(CMD);
     let (typed, mut command) = read_args(CMD, Order::OptionsFirst, args.iter().cloned())?;
     let var = |name: &str| std::env::var(name).ok();
-    let mut set = Settings::default();
-    set.apply_all(CMD, Source::Env, &read_env(CMD, var))?;
-    set.apply_all(CMD, Source::Cli, &typed)?;
+    let options = sourced(Source::Env, read_env(CMD, var))
+        .chain(sourced(Source::Cli, typed))
+        .collect();
+    let mut set = launch::add_up(CMD, options, &command)?;
+    set.gpu_counts(CMD)?;
     set.place();
     launch::check_values(CMD, &set)?;
     CMD.warn_ignored(&set);
     if command.is_empty() {
+        if set.oci(CMD)?.is_some() {
+            return Err(CMD.usage("interactive OCI shells require an interactive step, use salloc --container=PATH srun COMMAND"));
+        }
         command.push(shell());
     }
     let (_, dir) = set.directories(CMD)?;
@@ -447,23 +455,30 @@ fn allocate(args: &[String]) -> Result<i32, Halt> {
     let name = set.name.clone().unwrap_or_else(|| "interactive".into());
     let spec = set.job_spec(CMD, JobKind::Alloc, name, command.clone(), args)?;
     // Without its directory the command cannot start, and what is said then names the command.
-    launch::foresee(CMD, &set, &dir, None, None);
+    let program = command
+        .first()
+        .filter(|_| set.preflight)
+        .map(String::as_str);
+    launch::foresee(CMD, &set, &dir, None, program)?;
     let signals = Signals::watch(&SIGNALS)
         .map_err(|e| CMD.fail(&format!("Unable to watch for signals: {e}")))?;
     let refused = |f| launch::refused(CMD, &f, false);
     let choose = |list| {
         launch::choose_cluster(CMD, list, |ctl| {
-            launch::try_submit(CMD, ctl, &spec, None, &env, true)
+            launch::checked_submit(CMD, ctl, &spec, None, &env, (true, set.preflight))
         })
     };
     let home = set.clusters.as_deref().map(choose).transpose()?;
     let home = home.unwrap_or_else(Target::own);
     let mut ctl = home.connect().map_err(|e| refused(e.into()))?;
     CMD.warn_qos(&set, &mut ctl);
-    let reply = launch::try_submit(CMD, &mut ctl, &spec, None, &env, false).map_err(refused)?;
+    let reply = launch::checked_submit(CMD, &mut ctl, &spec, None, &env, (false, set.preflight))
+        .map_err(refused)?;
+    launch::pass_on(CMD, &mut ctl);
     let Reply::Submitted { job, .. } = reply else {
         return Err(CMD.fail("Unexpected message received"));
     };
+    plugins::submitted(CMD, job, None);
     let mut allocation = Allocation {
         set: &set,
         job,
@@ -479,6 +494,13 @@ fn allocate(args: &[String]) -> Result<i32, Halt> {
     // The command sees the job as it was granted, with the request described on top.
     for (name, value) in job_env(&info, None) {
         launch::put(&mut caller, name, value);
+    }
+    if let Some(bundle) = &info.spec.oci {
+        caller.retain(|(name, _)| name != "SRUN_CONTAINER_ID");
+        launch::put(&mut caller, "SRUN_CONTAINER", bundle.path.clone());
+        if let Some(id) = &bundle.id {
+            launch::put(&mut caller, "SRUN_CONTAINER_ID", id.clone());
+        }
     }
     set.describe(CMD, &mut caller)?;
     // A job elsewhere: the commands typed here are to mean that cluster.

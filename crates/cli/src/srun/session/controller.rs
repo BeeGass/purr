@@ -178,7 +178,8 @@ impl Session<'_> {
                 self.cmd.complain(note);
             }
         } else if record.state == JobState::NodeFail {
-            let nodes: Vec<&str> = self.links.iter().map(|l| l.node.as_str()).collect();
+            let ran = self.links.iter().filter(|l| !l.holder);
+            let nodes: Vec<&str> = ran.map(|l| l.node.as_str()).collect();
             self.cmd
                 .complain(&format!("Node failure on {}", text::node_list(&nodes)));
         }

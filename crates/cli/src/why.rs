@@ -190,7 +190,8 @@ fn answer(controller: &mut Controller, options: &Options) -> Result<(String, i32
             | DepTerm::AfterAny(t)
             | DepTerm::AfterOk(t)
             | DepTerm::AfterNotOk(t)
-            | DepTerm::AfterCorr(t) => Some(JobSel::job(t.job)),
+            | DepTerm::AfterCorr(t)
+            | DepTerm::AfterIf(t, _) => Some(JobSel::job(t.job)),
             DepTerm::Singleton => None,
         }));
         if considered(job) {
@@ -226,7 +227,7 @@ fn answer(controller: &mut Controller, options: &Options) -> Result<(String, i32
     Ok(render(&view, cluster, &people, options, &explained))
 }
 
-/// The output and the exit status.
+/// The output and the exit status. Ids that name nothing are told to standard error.
 fn render(
     view: &JobsView,
     (config, cluster, accounts): (&ClusterConfig, &ClusterView, Option<&AccountsView>),
@@ -281,6 +282,16 @@ pub(crate) fn told(controller: &mut Controller, job: &JobSel) -> Result<String, 
         json: false,
     };
     Ok(answer(controller, &options)?.0)
+}
+
+/// What `purr why` says about a job, for `purr top`; nothing if there is no such job.
+pub(crate) fn words_for(controller: &mut Controller, job: JobSel) -> Result<String, CtlError> {
+    // Whoever asks for a job that is gone would be told on standard error, which is
+    // somebody's screen here.
+    if controller.look_up(vec![job.clone()])?.jobs.is_empty() {
+        return Ok(String::new());
+    }
+    told(controller, &job)
 }
 
 /// Runs the command and returns its exit status.

@@ -116,6 +116,13 @@ fn entity(subject: Subject) -> Option<Entity> {
 /// What a command asks for.
 pub(super) fn operation(verb: Verb, subject: Subject, items: &[Item]) -> Result<Op, String> {
     let unsupported = || "That cannot be added, changed or deleted".to_owned();
+    if matches!(verb, Verb::Modify | Verb::Delete)
+        && items.iter().any(|item| {
+            (verb == Verb::Delete || !item.set) && item.value.contains(['*', '?', '[', ']'])
+        })
+    {
+        return Err("accounting changes require literal conditions".into());
+    }
     Ok(match verb {
         Verb::Add => {
             let add = added(subject, items)?;

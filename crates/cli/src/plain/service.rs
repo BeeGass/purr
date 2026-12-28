@@ -4,7 +4,6 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use purr_core::cluster::NodeAdmin;
-use purr_core::hostlist;
 use purr_core::job::{Job, JobState};
 use purr_core::msg::{ErrorCode, JobSel, NodeTarget, Reply, Request, SignalScope};
 use purr_core::spec::JobKind;
@@ -17,20 +16,21 @@ use crate::ctl::{Controller, CtlError};
 use crate::{agent, launch, text};
 
 const OFF: &str = "\
-Usage: purr off [--drain] [-M cluster] [NODE...]
+Usage: purr off [--drain] [--glob] [-M cluster] [NODE...]
 
 Takes this machine out of service, or the nodes that are named, so that you can have it to
 yourself. Jobs in the background that run there go back into the queue and begin anew when it
 is their turn again. Sessions, and jobs that must not be repeated, are cancelled.
 
       --drain  let what runs finish, and only start nothing new
+      --glob   expand * and ? in node names within this cluster
 
 Jobs can be submitted all the while; they wait. It lasts until purr on, also when the machine is
 restarted. Only root and the user named by SlurmUser may do this.
 ";
 
 const ON: &str = "\
-Usage: purr on [-M cluster] [NODE...]
+Usage: purr on [--glob] [-M cluster] [NODE...]
 
 Puts this machine back into service after purr off, or the nodes that are named. What waits
 starts at once. Only root and the user named by SlurmUser may do this.
@@ -80,11 +80,14 @@ pub(super) fn meant<'v>(
             node.ok_or("This host is not a node of the cluster. Name the one that is meant")?;
         return Ok(vec![node]);
     }
-    let names = named.iter().flat_map(|list| {
-        let expanded = hostlist::expand(list);
-        expanded.unwrap_or_else(|| vec![list.clone()])
-    });
-    let each = names.map(|name| find(&name).ok_or_else(|| format!("There is no node {name}")));
+    let mut names = crate::glob::nodes(&named.join(","))?;
+    if names.iter().any(|n| crate::glob::magic(n)) {
+        let inventory: Vec<_> = view.nodes.iter().map(|n| n.config.name.as_str()).collect();
+        names = crate::glob::resolve(&names, &inventory)?;
+    }
+    let each = names
+        .into_iter()
+        .map(|name| find(&name).ok_or_else(|| format!("There is no node {name}")));
     each.collect()
 }
 
@@ -122,6 +125,9 @@ fn begin(
     args: Vec<String>,
 ) -> Result<(Args, Controller, Vec<NodeView>), i32> {
     let args = Args::command(cmd, options, help, args, &[]).map_err(|stop| stop.report())?;
+    for name in &args.operands {
+        crate::glob::consent(name, args.has("glob")).map_err(|why| failed(cmd, why))?;
+    }
     let home = cluster(cmd, &args)?;
     let mut ctl = home.connect().map_err(|why| failed(cmd, why))?;
     let view = ctl.cluster().map_err(|why| failed(cmd, why))?;
@@ -143,7 +149,7 @@ fn begin(
 /// `purr off`.
 pub fn off(args: Vec<String>) -> i32 {
     const CMD: &str = "purr off";
-    let options = "clusters=M drain: help:h version:V";
+    let options = "clusters=M drain: help:h version:V +glob:";
     let (args, mut ctl, nodes) = match begin(CMD, options, OFF, args) {
         Ok(begun) => begun,
         Err(status) => return status,
@@ -271,7 +277,7 @@ fn until_gone(ctl: &mut Controller, nodes: &[String]) -> Result<String, CtlError
 /// `purr on`.
 pub fn on(args: Vec<String>) -> i32 {
     const CMD: &str = "purr on";
-    let (_, mut ctl, nodes) = match begin(CMD, "clusters=M help:h version:V", ON, args) {
+    let (_, mut ctl, nodes) = match begin(CMD, "clusters=M help:h version:V +glob:", ON, args) {
         Ok(begun) => begun,
         Err(status) => return status,
     };
@@ -291,7 +297,11 @@ pub fn on(args: Vec<String>) -> i32 {
         }
     }
     let names: Vec<&str> = nodes.iter().map(|n| n.config.name.as_str()).collect();
-    let _ = writeln!(said, "In service: {}.", text::node_list(&names));
+    if !out.is_empty() && ctl.config().is_ok_and(|cfg| cfg.params.node.soak.is_some()) {
+        let _ = writeln!(said, "Soak requested for {}.", text::node_list(&names));
+    } else {
+        let _ = writeln!(said, "In service: {}.", text::node_list(&names));
+    }
     for node in out {
         let reason = node.status.reason.as_ref().map_or("", |r| r.text.as_str());
         if reason != REASON && !reason.is_empty() {

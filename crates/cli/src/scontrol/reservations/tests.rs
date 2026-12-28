@@ -31,7 +31,25 @@ fn course() -> Reservation {
         uids: vec![0],
         gids: Vec::new(),
         maintenance: false,
+        licenses: Vec::new(),
     }
+}
+
+#[test]
+fn reservation_patterns_are_opt_in_and_partition_local() {
+    let view = cluster();
+    let resolve = |terms: &str, glob: bool| {
+        let line = format!("reservation=class start=now duration=1.5h users=root {terms}");
+        super::request(&words(&line), false, &view, glob)
+    };
+    assert!(resolve("nodes=n*", false).is_err());
+    assert!(resolve("nodes=n*,missing?", true).is_err());
+    assert!(resolve("nodes=ALL,n*", true).is_err());
+    assert!(resolve("partition=* nodes=n*", true).is_err());
+    let spec = resolve("partition=d?bug nodes=n*", true).unwrap();
+    assert_eq!(spec.nodes.unwrap(), ["n2"]);
+    let spec = resolve("nodes=n[1,2],n?", true).unwrap();
+    assert_eq!(spec.nodes.unwrap(), ["n1", "n2"]);
 }
 
 #[test]
@@ -48,12 +66,12 @@ fn a_new_reservation_is_what_its_words_say() {
     assert_eq!(spec.nodes, Some(vec!["n1".into(), "n2".into()]));
     assert_eq!(spec.maintenance, Some(true));
     assert_eq!(spec.every, Some(Some(Span::from_mins(24 * 60))));
-    assert_eq!(complete(&spec), Ok(()));
+    assert_eq!(complete(&spec, false), Ok(()));
     // The example in the operations guide: some nodes of a partition, for maintenance.
     let line = "Users=root NodeCnt=2 PartitionName=main StartTime=now Duration=60 Flags=MAINT";
     let example = request(line, None).unwrap();
     assert_eq!((example.count, example.nodes.as_ref()), (Some(2), None));
-    assert_eq!(complete(&example), Ok(()));
+    assert_eq!(complete(&example, false), Ok(()));
     // Keys may be shortened, and `ALL` means the nodes of the partition if one is named.
     let spec = request(
         "res=a start=now dur=10 user=root,1000 nodes=all partition=debug",
@@ -124,7 +142,7 @@ fn what_cannot_be_done_is_refused_by_name() {
             "{line}"
         );
     }
-    let missing = |line: &str| complete(&request(line, None).unwrap()).unwrap_err();
+    let missing = |line: &str| complete(&request(line, None).unwrap(), false).unwrap_err();
     assert_eq!(missing("users=root"), "A start time must be given");
     assert_eq!(
         missing("start=now"),
@@ -134,6 +152,14 @@ fn what_cannot_be_done_is_refused_by_name() {
         missing("start=now duration=10 users=root"),
         "CoreCnt, Nodes, NodeCnt, TRES or Watts must be specified"
     );
+    let licensed = "start=now duration=10 users=root licenses=a:2,b";
+    assert_eq!(
+        missing(licensed),
+        "A reservation of licenses alone needs Flags=LICENSE_ONLY"
+    );
+    let spec = request(licensed, None).unwrap();
+    assert_eq!(spec.licenses, Some(vec![("a".into(), 2), ("b".into(), 1)]));
+    assert_eq!(complete(&spec, true), Ok(()));
     assert_eq!(
         missing("start=now duration=10 nodes=n1"),
         "Either Users/Groups, AllowedPartitions, QOS and/or Accounts must be specified"

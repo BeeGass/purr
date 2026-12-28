@@ -23,9 +23,9 @@ o:Command:COMMAND O:Contiguous:CONTIGUOUS p:Priority:PRIORITY P:Partition:PARTIT
 q:QOS:QOS Q:PriorityLong:PRIORITY r:Reason:REASON R:ReasonList:NODELIST(REASON) \
 s:SLUID:SLUID S:StartTime:START_TIME t:StateCompact:ST T:State:STATE u:UserName:USER \
 U:UserId:UID v:Reservation:RESERVATION V:SubmitTime:SUBMIT_TIME w:WCKey:WCKEY \
-W:Licenses:LICENSES x:ExcNodes:EXC_NODES X:CoreSpec:CORE_SPEC y:Nice:NICE \
+W:Licenses:LICENSES -:LicensesAlloc:LICENSES_ALLOC x:ExcNodes:EXC_NODES X:CoreSpec:CORE_SPEC y:Nice:NICE \
 Y:SchedNodes:SCHEDNODES z:SCT:S:C:T Z:WorkDir:WORK_DIR -:MinTime:TIME_MIN -:NumTasks:TASKS \
--:BatchFlag:BATCH_FLAG -:EligibleTime:ELIGIBLE_TIME -:AccrueTime:ACCRUE_TIME \
+-:BatchFlag:BATCH_FLAG -:EligibleTime:ELIGIBLE_TIME -:AccrueTime:ACCRUE_TIME -:AccruedSeconds:ACCRUED_SECONDS \
 -:LastSchedEval:LAST_SCHED_EVAL -:PendingTime:PENDING_TIME -:StdIn:STDIN -:StdOut:STDOUT \
 -:StdErr:STDERR -:Requeue:REQUEUE -:RestartCnt:RESTART_COUNT -:exit_code:EXIT_CODE \
 -:DerivedEC:DERIVED_EC -:tres-alloc:TRES_ALLOC -:Tres:TRES_ALLOC \
@@ -116,7 +116,15 @@ pub(super) fn job_value<'a>(name: &str, row: &Row<'a>, look: &Look<'a>) -> (Cow<
         "BatchHost" => facts.batch_host(job).unwrap_or("n/a").into(),
         "MinCPUs" => facts.asked(job).node_cpus.to_string().into(),
         "NumCPUs" => facts.cpus(job).to_string().into(),
-        "MinTmpDisk" | "Contiguous" => "0".into(),
+        "MinTmpDisk" => {
+            let disk = spec.res.node_minimum().tmp_mb;
+            if disk == 0 {
+                "0".into()
+            } else {
+                look.memory(disk).into()
+            }
+        }
+        "Contiguous" => u8::from(spec.res.contiguous()).to_string().into(),
         "NumNodes" => facts.nodes(job).to_string().into(),
         "EndTime" => match facts.end(job) {
             None if job.state == JobState::Running && job.limit.is_unlimited() => "NONE".into(),
@@ -142,7 +150,9 @@ pub(super) fn job_value<'a>(name: &str, row: &Row<'a>, look: &Look<'a>) -> (Cow<
         "GroupName" => facts.people.group(spec.cred.gid).to_string().into(),
         "GroupId" => spec.cred.gid.to_string().into(),
         "OverSubscribe" | "Shared" => if spec.res.exclusive { "NO" } else { "OK" }.into(),
-        "Sockets" | "Cores" | "Threads" => "*".into(),
+        "Sockets" => facts::dimension(spec.res.node_minimum().sockets).into(),
+        "Cores" => facts::dimension(spec.res.node_minimum().cores).into(),
+        "Threads" => facts::dimension(spec.res.node_minimum().threads).into(),
         "Name" => spec.name.as_str().into(),
         "Comment" => or_null(spec.comment.as_deref()),
         "TimeLimit" => {
@@ -190,7 +200,14 @@ pub(super) fn job_value<'a>(name: &str, row: &Row<'a>, look: &Look<'a>) -> (Cow<
             }
         }
         "Reservation" => or_null(spec.res.reservation.as_deref()),
-        "SLUID" | "WCKey" | "Licenses" | "Container" | "ContainerId" | "Prefer" => "(null)".into(),
+        "Licenses" => or_null(spec.res.licenses()),
+        "LicensesAlloc" => or_null(facts::licenses_held(job).as_deref())
+            .into_owned()
+            .into(),
+        "Prefer" => or_null(spec.res.prefer().map(ToString::to_string).as_deref())
+            .into_owned()
+            .into(),
+        "SLUID" | "WCKey" | "Container" | "ContainerId" => "(null)".into(),
         "SchedNodes" => return (facts.planned_node(job).unwrap_or("(null)").into(), true),
         "StartTime" => look.stamp(facts.start(job)),
         "StateCompact" => facts::state(job).1.into(),
@@ -199,15 +216,27 @@ pub(super) fn job_value<'a>(name: &str, row: &Row<'a>, look: &Look<'a>) -> (Cow<
         "UserId" => spec.cred.uid.to_string().into(),
         "SubmitTime" => look.stamp(Some(job.submit)),
         "Nice" => spec.nice.to_string().into(),
-        "SCT" => "*:*:*".into(),
+        "SCT" => facts::topology(job).into(),
         "WorkDir" => spec.cwd.as_str().into(),
-        "MinTime" | "Wait4Switch" | "DelayBoot" => "0:00".into(),
+        "MinTime" => {
+            text::short_duration(spec.res.time_min().map_or(0, purr_core::time::Span::secs)).into()
+        }
+        "DelayBoot" => "0:00".into(),
+        "Wait4Switch" => {
+            let wait = facts.switches(job).map_or(0, |(_, wait)| wait.secs());
+            text::short_duration(wait).into()
+        }
         "NumTasks" => facts.tasks(job).to_string().into(),
         "BatchFlag" => u8::from(spec.kind == JobKind::Batch).to_string().into(),
         "EligibleTime" => look.stamp(facts.eligible(job)),
-        "CoreSpec" | "AccrueTime" | "Deadline" | "tres-per-socket" | "tres-bind" | "tres-freq" => {
-            "N/A".into()
-        }
+        "AccrueTime" => look.stamp(job.accrue_time()),
+        "AccruedSeconds" => job.accrued(now).secs().to_string().into(),
+        "Deadline" => look.stamp(spec.deadline),
+        "CoreSpec" => spec
+            .res
+            .specialization()
+            .map_or_else(|| "N/A".into(), |r| r.count().to_string().into()),
+        "tres-per-socket" | "tres-bind" | "tres-freq" => "N/A".into(),
         "LastSchedEval" => look.stamp(job.start.or(Some(job.submit))),
         "PendingTime" => {
             let waited = job.start.unwrap_or(now) - job.submit;

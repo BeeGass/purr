@@ -31,6 +31,30 @@ fn keys_may_be_cut_short_while_only_one_fits() {
 }
 
 #[test]
+fn duration_settings_preserve_zero_and_binary_multipliers() {
+    let read = |line: &str| {
+        let mut settings = Settings::default();
+        for item in items(&words(line)) {
+            setting(&mut settings, &item.key, &item)?;
+        }
+        Ok::<_, String>(settings)
+    };
+    let settings = read(
+        "GraceTime=1.5m MaxWall=0s GrpCPUMins=1h30m GrpTRESMins=gres/gpu=.5h,cpu=1M,mem=1.5GiB",
+    )
+    .unwrap();
+    assert_eq!(settings.grace_secs, Some(Some(90)));
+    assert_eq!(settings.counts, [(Count::MaxWall, Some(0))]);
+    let values: Vec<_> = settings.tres.iter().map(|t| t.3.unwrap()).collect();
+    assert_eq!(values, [90, 30, 1 << 20, 1536]);
+    assert_eq!(read("GrpCPUMins=2m").unwrap().tres[0].3, Some(2));
+    assert_eq!(read("GrpCPUMins=.5m").unwrap().tres[0].3, Some(1));
+    assert_eq!(read("GraceTime=-1").unwrap().grace_secs, Some(None));
+    assert!(read("GraceTime=4294967296s").is_err());
+    assert!(read("GrpTRES=cpu=2h").is_err());
+}
+
+#[test]
 fn values_are_read_as_sacctmgr_reads_them() {
     let mut settings = Settings::default();
     let mut take = |line: &str| {

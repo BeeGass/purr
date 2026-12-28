@@ -1,6 +1,16 @@
 use super::*;
 
 #[test]
+fn changing_accounting_records_never_expands_read_only_selectors() {
+    for verb in [words::Verb::Modify, words::Verb::Delete] {
+        for list in ["name=lab*", "partition=dev[1,2]", "account=lab?"] {
+            let items = words::items(&[list.into()]);
+            assert!(change::operation(verb, words::Subject::User, &items).is_err());
+        }
+    }
+}
+
+#[test]
 fn options_may_stand_anywhere_and_together() {
     let args = |line: &str| split(line);
     let mut session = Session::default();

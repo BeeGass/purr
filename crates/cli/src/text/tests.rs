@@ -56,6 +56,8 @@ fn sizes_move_up_only_without_loss() {
     assert_eq!(in_unit(8192, 2, 2), "8192M");
     assert_eq!(in_unit(1537, 2, 3), "1.50G");
     assert_eq!(unit("g"), Some(3));
+    assert_eq!(unit("GiB"), Some(3));
+    assert_eq!(unit("tb"), Some(4));
     assert_eq!(unit("Q"), None);
 }
 

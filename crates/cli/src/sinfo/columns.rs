@@ -96,11 +96,13 @@ pub(super) fn cpu_counts(nodes: &[&NodeView]) -> [u32; 4] {
     for node in nodes {
         let state = nodes::State::of(node);
         let total = node.config.cpus();
-        let out = state.drain || state.base == nodes::Base::Down;
+        let out = state.unavailable();
         let other = if out {
             total.saturating_sub(node.alloc_cpus)
         } else {
-            0
+            total
+                .saturating_sub(node.config.usable_cpus())
+                .min(total.saturating_sub(node.alloc_cpus))
         };
         counts[0] += node.alloc_cpus;
         counts[1] += total.saturating_sub(node.alloc_cpus + other);
@@ -117,7 +119,7 @@ pub(super) fn node_counts(nodes: &[&NodeView]) -> [usize; 4] {
         let state = nodes::State::of(node);
         let at = if state.busy || state.completing {
             0
-        } else if state.drain || state.base == nodes::Base::Down {
+        } else if state.unavailable() {
             2
         } else {
             1
@@ -193,7 +195,7 @@ pub(super) fn cell(name: &str, line: &Line<'_>, look: &Look<'_>) -> String {
         "Size" => part(&job_size),
         "PriorityTier" => part(&|p| p.priority_tier.to_string()),
         "PriorityJobFactor" => part(&|p| p.priority_factor.to_string()),
-        "PreemptMode" => "OFF".to_owned(),
+        "PreemptMode" => part(&|p| p.preempt.name().to_owned()),
         "MaxCPUsPerNode" => "UNLIMITED".to_owned(),
         "Nodes" => nodes.len().to_string(),
         "StateCompact" => state(&|s| s.word(false)),

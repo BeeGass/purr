@@ -125,9 +125,12 @@ impl Session<'_> {
     }
 
     fn feed_nodes(&mut self, message: &ToStep) {
-        for link in self.links.iter_mut().filter(|l| l.fed) {
+        for link in self.links.iter_mut().filter(|l| l.fed && !l.holder) {
             if let Some(end) = &mut link.end {
                 end.queue(message);
+                if let ToStep::Stdin(data) = message {
+                    link.sent += data.len() as u64;
+                }
                 // A full socket is flushed by the loop; a broken one shows when read.
                 let _ = end.flush();
             }
@@ -139,7 +142,11 @@ impl Session<'_> {
         match rustix::io::read(rustix::stdio::stdin(), &mut buffer) {
             Ok(n) if n > 0 => {
                 buffer.truncate(n);
-                if self.links.iter().any(|l| l.fed && l.end.is_some()) {
+                if self
+                    .links
+                    .iter()
+                    .any(|l| l.fed && !l.holder && l.end.is_some())
+                {
                     self.feed_nodes(&ToStep::Stdin(buffer.clone()));
                 }
                 if let Some(feed) = &mut self.feed

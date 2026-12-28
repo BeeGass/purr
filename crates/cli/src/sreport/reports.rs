@@ -170,6 +170,16 @@ impl Accounts {
 
     /// True if `account` is `under` or below it; everything is below the root.
     fn within(&self, account: &str, under: &str) -> bool {
+        if crate::glob::magic(under) {
+            return self.order.iter().any(|(name, _)| {
+                crate::glob::matches(under, name, false)
+                    && (name == purr_core::acct::ROOT
+                        || self
+                            .below
+                            .get(name)
+                            .is_some_and(|all| all.iter().any(|a| a == account)))
+            });
+        }
         under == purr_core::acct::ROOT
             || self
                 .below
@@ -185,9 +195,15 @@ fn chosen<'a>(asked: &Asked, view: &'a ReportView, accounts: &Accounts) -> Vec<&
         .iter()
         .filter_map(|u| crate::args::uid(u))
         .collect();
+    let people = crate::facts::People::default();
+    let globs = asked.users.iter().any(|n| crate::glob::magic(n));
     view.held
         .iter()
-        .filter(|h| asked.users.is_empty() || users.contains(&h.uid))
+        .filter(|h| {
+            asked.users.is_empty()
+                || users.contains(&h.uid)
+                || globs && crate::glob::any(&asked.users, &people.user(h.uid))
+        })
         .filter(|h| {
             asked.accounts.is_empty()
                 || asked
@@ -362,6 +378,13 @@ fn job_sizes(
         all
     } else if asked.accounts.is_empty() {
         vec![purr_core::acct::ROOT.to_owned()]
+    } else if asked.accounts.iter().any(|n| crate::glob::magic(n)) {
+        accounts
+            .order
+            .iter()
+            .filter(|(name, _)| crate::glob::any(&asked.accounts, name))
+            .map(|(name, _)| name.clone())
+            .collect()
     } else {
         asked.accounts.clone()
     };

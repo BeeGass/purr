@@ -84,4 +84,12 @@ fn accounts_that_the_database_does_not_have_are_listed_under_the_root() {
     assert_eq!(out, "root||130\nphysics||120\nphysics|root|120\n");
     let out = rendered("-n -P job SizesByAccount PrintJobCount FlatView");
     assert_eq!(out, "lab|physics|3|0|0|0|0|3|100.00%\n");
+    assert_eq!(
+        rendered("-n -P job SizesByAccount PrintJobCount Accounts=phy*,test[1,2]"),
+        out
+    );
+    assert_eq!(
+        rendered("-n -P job SizesByAccount PrintJobCount Accounts=missing*"),
+        ""
+    );
 }

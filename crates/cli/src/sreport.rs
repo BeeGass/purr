@@ -190,9 +190,7 @@ fn parse(args: Vec<String>, now: Time) -> Result<Asked, String> {
                 asked.unit = Unit::named(&word).ok_or(format!("Invalid time format: {word}"))?;
             }
             "T" | "tres" => {
-                asked.tres = items(Some(&value()?))
-                    .map(str::to_ascii_lowercase)
-                    .collect();
+                asked.tres = crate::glob::list(Some(&value()?.to_ascii_lowercase()))?;
             }
             "M" | "cluster" | "clusters" => asked.cluster = Some(value()?),
             "Q" | "quiet" | "v" | "verbose" | "a" | "all_clusters" => {}
@@ -215,18 +213,14 @@ fn condition(asked: &mut Asked, word: &str, now: Time) -> Result<(), String> {
     let (key, value) = word.split_once('=').unwrap_or((word, ""));
     let key = key.to_ascii_lowercase();
     let is = |full: &str| !key.is_empty() && full.starts_with(&key);
-    let names = || {
-        items(Some(value))
-            .map(str::to_ascii_lowercase)
-            .collect::<Vec<_>>()
-    };
+    let names = || crate::glob::list(Some(&value.to_ascii_lowercase()));
     let instant = || grammar::instant(value, now, true).map_err(|e| e.to_string());
     let number = || value.parse().map_err(|_| format!("Bad number: {word}"));
     match () {
         () if is("start") => asked.start = Some(instant()?),
         () if is("end") => asked.end = Some(instant()?),
-        () if is("accounts") => asked.accounts = names(),
-        () if is("users") => asked.users = names(),
+        () if is("accounts") => asked.accounts = names()?,
+        () if is("users") => asked.users = names()?,
         () if is("clusters") => asked.cluster = Some(value.to_owned()),
         () if is("format") => asked.format = Some(value.to_owned()),
         () if is("tree") => asked.tree = true,
@@ -318,6 +312,12 @@ fn answer(asked: &Asked, now: Time) -> Result<String, i32> {
     let mut tres = asked.tres.clone();
     if tres.iter().any(|t| t == "all") {
         tres.clone_from(&view.tres);
+    } else if tres.iter().any(|n| crate::glob::magic(n)) {
+        let names: Vec<_> = view.tres.iter().map(String::as_str).collect();
+        tres = purr_core::hostlist::resolve("TRES", &tres, &names).map_err(|why| {
+            eprintln!("sreport: error: {why}");
+            1
+        })?;
     }
     if let Some(unknown) = tres.iter().find(|t| !view.tres.contains(t)) {
         eprintln!("sreport: fatal: No valid TRES given: {unknown}");

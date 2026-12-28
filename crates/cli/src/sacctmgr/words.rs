@@ -327,7 +327,7 @@ fn bad(key: &str, value: &str) -> String {
 
 /// A wall time in minutes; `-1` and `unlimited` take the limit away, zero is zero.
 fn minutes(key: &str, value: &str) -> Result<Option<u64>, String> {
-    if value == "0" {
+    if grammar::minute_count(value) == Some(0) {
         return Ok(Some(0));
     }
     let span = grammar::duration(value).map_err(|_| bad(key, value))?;
@@ -377,7 +377,7 @@ fn resources(key: &str, amount: Amount, op: ListOp, value: &str) -> Result<Vec<L
     each.map(|one| {
         let (name, count) = one.split_once('=').ok_or_else(|| bad(key, value))?;
         let name = resource(name.trim());
-        let count = one_resource(key, &name, count.trim())?;
+        let count = one_resource(key, amount, &name, count.trim())?;
         Ok((amount, name, op, count))
     })
     .collect()
@@ -385,9 +385,28 @@ fn resources(key: &str, amount: Amount, op: ListOp, value: &str) -> Result<Vec<L
 
 /// The amount of one resource: memory in MB unless it has a unit, anything else a number,
 /// which may end in `K`, `M` or `G`.
-fn one_resource(key: &str, name: &str, value: &str) -> Result<Option<u64>, String> {
+fn one_resource(key: &str, amount: Amount, name: &str, value: &str) -> Result<Option<u64>, String> {
     if value == "-1" {
         return Ok(None);
+    }
+    // In a resource-minute field a lone lowercase m means minutes.
+    // An uppercase M retains the binary multiplier. Keep bare u64 totals.
+    let timed = matches!(
+        amount,
+        Amount::GrpTresMins
+            | Amount::GrpTresRunMins
+            | Amount::MaxTresMinsPj
+            | Amount::MaxTresRunMinsPu
+            | Amount::MaxTresRunMinsPa
+    );
+    let multiplier = value
+        .strip_suffix('M')
+        .is_some_and(|v| v.bytes().all(|c| c.is_ascii_digit() || c == b'.'));
+    if timed
+        && !multiplier
+        && let Some(n) = grammar::minute_count(value)
+    {
+        return Ok(Some(n));
     }
     if name == "mem" {
         let mb = grammar::memory_mb(value).map_err(|_| bad(key, value))?;
@@ -500,7 +519,11 @@ pub(super) fn setting(into: &mut Settings, key_word: &str, item: &Item) -> Resul
         Key::UsageThreshold => into.usage_threshold = Some(millionths(key_word, value)?),
         Key::LimitFactor => into.limit_factor = Some(millionths(key_word, value)?),
         Key::GraceTime => {
-            let secs = number(key_word, value)?;
+            let secs = if value == "-1" {
+                None
+            } else {
+                Some(grammar::seconds(value).ok_or_else(|| bad(key_word, value))?)
+            };
             let fits = |s| u32::try_from(s).map_err(|_| bad(key_word, value));
             into.grace_secs = Some(secs.map(fits).transpose()?);
         }
@@ -526,7 +549,7 @@ pub(super) fn setting(into: &mut Settings, key_word: &str, item: &Item) -> Resul
         }
         Key::Tres(amount) => into.tres.extend(resources(key_word, amount, op, value)?),
         Key::One(amount, name) => {
-            let n = one_resource(key_word, name, value)?;
+            let n = one_resource(key_word, amount, name, value)?;
             into.tres.push((amount, name.to_owned(), op, n));
         }
         Key::Names | Key::Accounts | Key::Users | Key::Clusters | Key::Partitions => {

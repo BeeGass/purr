@@ -56,6 +56,60 @@ fn sbatch_submits_a_script() {
     assert_eq!(done.err, "");
 }
 
+fn gpu_ratios_are_resolved_after_reading_all_sources() {
+    let site = Site::new();
+    script(
+        &site,
+        "gpu.sh",
+        "#!/bin/sh\n#SBATCH -N2 --gpus-per-node=a100:2 --cpus-per-gpu=4\n",
+    );
+    let mut cmd = site.command("sbatch", &["--cpus-per-gpu=5", "gpu.sh"]);
+    cmd.env("SBATCH_NTASKS_PER_GPU", "3");
+    let sbatch = Running::quiet(cmd);
+    let (spec, _, env) = site.controller().submitted(1);
+    assert_eq!(
+        (spec.res.ntasks, spec.res.ntasks_per_node),
+        (Some(12), Some(6))
+    );
+    assert_eq!(spec.res.cpus_per_gpu(), 5);
+    assert_eq!(spec.res.gres[0].model.as_deref(), Some("a100"));
+    assert!(env.contains(&"SLURM_TRES_BIND=gres/gpu:single:3".into()));
+    assert!(env.contains(&"SLURM_CPUS_PER_GPU=5".into()));
+    assert_eq!(sbatch.finish().code, 0);
+}
+
+fn deadlines_use_the_begin_grammar_and_command_line_precedence() {
+    let site = Site::new();
+    script(
+        &site,
+        "when.sh",
+        "#!/bin/sh\n#SBATCH --deadline=uts1900000000 --time=20 --time-min=4\n",
+    );
+    let cmd = site.command(
+        "sbatch",
+        &["--deadline=uts1900000300", "--time-min=8:01", "when.sh"],
+    );
+    let sbatch = Running::quiet(cmd);
+    let (spec, _, _) = site.controller().submitted(1);
+    assert_eq!(spec.deadline, Some(Time::from_secs(1_900_000_300)));
+    assert_eq!(spec.limit, Some(Span::from_mins(20)));
+    assert_eq!(spec.res.time_min(), Some(Span::from_mins(9)));
+    assert_eq!(sbatch.finish().code, 0);
+    for bad in ["--time-min=0", "--time-min=-1", "--time-min=wrong"] {
+        let output = Running::quiet(site.command("sbatch", &[bad, "--wrap=true"])).finish();
+        assert!(output.err.contains("Invalid --time-min"), "{}", output.err);
+    }
+    let step = site.command("srun", &["--jobid=4", "--deadline=now+1hour", "true"]);
+    let result = Running::quiet(step).finish();
+    assert!(
+        result
+            .err
+            .contains("--deadline applies only to a new job allocation"),
+        "{}",
+        result.err
+    );
+}
+
 fn sbatch_wraps_and_prints_the_bare_id() {
     let site = Site::new();
     std::fs::create_dir(site.path().join("logs")).unwrap();
@@ -159,7 +213,7 @@ fn sbatch_rejects_what_is_not_a_script() {
 
 fn sbatch_complains_in_the_words_of_slurm() {
     let site = Site::new();
-    let cases: [(&[&str], i32, &str); 9] = [
+    let cases: [(&[&str], i32, &str); 10] = [
         (
             &["--foo", "--wrap=true"],
             255,
@@ -199,6 +253,12 @@ fn sbatch_complains_in_the_words_of_slurm() {
             &["/nonexistent"],
             1,
             "sbatch: error: Unable to open file /nonexistent\n",
+        ),
+        (
+            &["--deadline=abc", "--wrap=true"],
+            255,
+            "Invalid time specification (pos=0): abc\nsbatch: error: Invalid --deadline \
+             specification\n",
         ),
         (
             &["--begin=abc", "--wrap=true"],
@@ -265,6 +325,7 @@ fn sbatch_tests_without_submitting() {
         cpus: 8,
         cost: Cost::default(),
         left: (None, None),
+        credits: None,
     });
     let done = sbatch.finish();
     assert_eq!(done.code, 0);
@@ -326,6 +387,55 @@ fn sbatch_takes_the_result_of_a_purged_job_from_its_record() {
     };
     asked.send(&ServerMsg::Answer(Answer::History(view)));
     assert_eq!(sbatch.finish().code, 3);
+}
+
+fn directive_and_environment_precedence_preserves_literals() {
+    let site = Site::new();
+    script(
+        &site,
+        "job",
+        "#!/bin/sh\n#SBATCH --switches=3@5m --job-name='a#b $USER' --comment=a\\ b\ntrue\n",
+    );
+    for (args, count, seconds) in [
+        (vec!["job"], 3, 120),
+        (vec!["--switches=4@1m", "job"], 4, 60),
+    ] {
+        let mut command = site.command("sbatch", &args);
+        command
+            .env("SBATCH_WAIT4SWITCH", "2m")
+            .env("SLURM_UMASK", "0077");
+        let child = Running::quiet(command);
+        let mut ctl = site.controller();
+        let (spec, _, _) = ctl.submitted(1);
+        assert_eq!(
+            spec.res.switches(),
+            Some((count, Some(Span::from_secs(seconds))))
+        );
+        assert_eq!(spec.name, "a#b $USER");
+        assert_eq!(spec.comment.as_deref(), Some("a b"));
+        assert_eq!(spec.umask, 0o077);
+        assert_eq!(child.finish().code, 0);
+    }
+    for (name, line, reason) in [
+        ("quote", "--job-name='bad", "unterminated quote"),
+        ("escape", "--comment=bad\\", "unfinished backslash escape"),
+    ] {
+        script(&site, name, &format!("#!/bin/sh\n#SBATCH {line}\ntrue\n"));
+        let done = Running::quiet(site.command("sbatch", &[name])).finish();
+        assert!(
+            done.code != 0 && done.err.contains("line 2") && done.err.contains(reason),
+            "{}",
+            done.err
+        );
+    }
+    std::fs::write(site.path().join("bad-env"), b"ONE=1\0not_an_assignment\0").unwrap();
+    let done =
+        Running::quiet(site.command("sbatch", &["--export-file=bad-env", "--wrap=true"])).finish();
+    assert!(
+        done.code != 0 && done.err.contains("NAME=value"),
+        "{}",
+        done.err
+    );
 }
 
 fn export_chooses_the_environment() {
@@ -397,6 +507,8 @@ fn a_nested_submission_forgets_the_outer_job() {
 
 tests![
     sbatch_submits_a_script,
+    gpu_ratios_are_resolved_after_reading_all_sources,
+    deadlines_use_the_begin_grammar_and_command_line_precedence,
     sbatch_wraps_and_prints_the_bare_id,
     the_command_line_beats_the_environment_which_beats_the_script,
     sbatch_reads_the_script_from_standard_input,
@@ -408,6 +520,7 @@ tests![
     sbatch_waits_for_every_task_of_an_array,
     sbatch_takes_the_result_of_a_purged_job_from_its_record,
     export_chooses_the_environment,
+    directive_and_environment_precedence_preserves_literals,
     sbatch_takes_variables_from_a_file_and_limits_from_its_caller,
     a_nested_submission_forgets_the_outer_job,
 ];

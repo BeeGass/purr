@@ -3,9 +3,9 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
-use purr_core::hostlist;
+use purr_core::ids::Run;
 use purr_core::job::{Job, JobState};
-use purr_core::msg::GpuState;
+use purr_core::msg::{GpuState, Hardware};
 use purr_core::time::{Span, Time};
 use purr_core::view::{ClusterView, JobFilter, JobsView, NodeView};
 
@@ -27,29 +27,32 @@ how long it has left them idle. Guests are jobs that run on what others leave id
 ";
 
 /// A job on a card.
-struct Holder {
-    job: String,
-    user: Arc<str>,
-    name: String,
+pub(crate) struct Holder {
+    pub(crate) run: Run,
+    pub(crate) job: String,
+    pub(crate) user: Arc<str>,
+    pub(crate) name: String,
     since: Time,
     guest: bool,
     /// Its share of the card's memory, in MB.
     holds_mb: u64,
     /// Memory it uses on this card now and at its most, in MB.
-    uses: Option<(u64, u64)>,
+    pub(crate) uses: Option<(u64, u64)>,
     /// How busy it keeps its GPUs, for how long it has used none, and whether it is stopped.
-    activity: Option<(u8, Span, bool)>,
+    pub(crate) activity: Option<(u8, Span, bool)>,
 }
 
-struct Card {
-    node: String,
+pub(crate) struct Card {
+    /// The GPU's registration index can differ from its configured position.
+    registration: Option<(Arc<Hardware>, usize)>,
+    pub(crate) node: String,
     /// Among the GPUs of its node.
-    index: usize,
+    pub(crate) index: usize,
     model: String,
-    state: Option<GpuState>,
-    total_mb: u64,
-    responding: bool,
-    jobs: Vec<Holder>,
+    pub(crate) state: Option<GpuState>,
+    pub(crate) total_mb: u64,
+    pub(crate) responding: bool,
+    pub(crate) jobs: Vec<Holder>,
 }
 
 /// The jobs on the device at position `at` of a node, those who came first on top.
@@ -76,6 +79,7 @@ fn holders(
         let used = report.and_then(|r| r.runs.iter().find(|u| u.run == run));
         let memory = used.and_then(|u| u.memory.iter().find(|m| usize::from(m.device) == at));
         Some(Holder {
+            run,
             job: text::job_id(job),
             user: people.user_in(jobs, job.spec.cred.uid),
             name: job.spec.name.clone(),
@@ -96,7 +100,7 @@ fn holders(
 }
 
 /// Every card of the nodes wanted.
-fn cards(
+pub(crate) fn cards(
     cluster: &ClusterView,
     jobs: &JobsView,
     wanted: Option<&[String]>,
@@ -104,15 +108,17 @@ fn cards(
 ) -> Vec<Card> {
     let mut cards = Vec::new();
     let nodes = cluster.nodes.iter();
-    for node in nodes.filter(|n| wanted.is_none_or(|w| w.contains(&n.config.name))) {
+    for node in nodes.filter(|n| wanted.is_none_or(|w| crate::glob::any(w, &n.config.name))) {
         let found = node.hardware.as_ref().map_or(&[][..], |h| &h.gpus[..]);
         let devices = node.config.devices.iter().enumerate();
         let gpus = devices.filter(|(_, d)| d.kind == "gpu");
         for (index, (at, device)) in gpus.enumerate() {
             let detected = match &device.file {
-                Some(file) => found.iter().find(|g| g.file == *file),
-                None => found.get(index),
+                Some(file) => found.iter().position(|g| g.file == *file),
+                None => (index < found.len()).then_some(index),
             };
+            let registration = node.hardware.clone().zip(detected);
+            let detected = detected.and_then(|i| found.get(i));
             let model = device.model.clone();
             let model = model.or_else(|| detected.map(|g| g.model.clone()));
             let report = node.gpus.as_ref();
@@ -120,6 +126,7 @@ fn cards(
             let known = detected.map_or(0, |g| g.mem_mb);
             let total_mb = state.map_or(known, |s| s.mem_mb);
             cards.push(Card {
+                registration,
                 node: node.config.name.clone(),
                 index,
                 model: model.unwrap_or_default(),
@@ -149,7 +156,7 @@ fn lapse(span: Span) -> String {
     }
 }
 
-fn render(cards: &[Card]) -> String {
+pub(crate) fn render(cards: &[Card]) -> String {
     if cards.is_empty() {
         return "There are no GPUs here.\n".to_owned();
     }
@@ -217,6 +224,63 @@ fn render(cards: &[Card]) -> String {
     out
 }
 
+/// Registration evidence only. Jobs recheck active port state before binding.
+fn locality(j: &mut Json, card: &Card) {
+    let Some((hardware, index)) = &card.registration else {
+        return;
+    };
+    let Some(gpu) = hardware.gpus.get(*index) else {
+        return;
+    };
+    let io = &hardware.io_topology;
+    let Some(place) = io.gpus.get(&gpu.file) else {
+        return;
+    };
+    j.obj("affinity", |j| {
+        j.str("source", "registration");
+        j.str("file", &gpu.file);
+        if let Some(numa) = place.numa {
+            j.raw("numa_node", numa);
+        }
+        if let Some(root) = &place.root {
+            j.str("pci_root", root);
+        }
+        if !place.path.is_empty() {
+            j.strs("pci_path", &place.path);
+        }
+        if let Some(switches) = &place.switches {
+            j.strs("switch_upstream_ports", switches);
+        }
+        j.raw("observed_rdma_ports", io.ports.len());
+        if let Some(port) = io.nearest(&[gpu.file.as_str()], &gpu.cores, |_| true) {
+            let route = place.distance(&port.endpoint);
+            j.obj("nearest_hca", |j| {
+                j.str("id", &port.id());
+                j.str("transport", port.transport.name());
+                j.str("basis", if route.known() { "gpu" } else { "cpu" });
+                if let Some(numa) = port.endpoint.numa {
+                    j.raw("numa_node", numa);
+                }
+                if let Some(pci) = port.endpoint.path.last() {
+                    j.str("pci_address", pci);
+                }
+                if let Some(same) = route.same_numa {
+                    j.raw("same_numa", same);
+                }
+                if let Some(host) = route.via_host {
+                    j.raw("via_host", host);
+                }
+                if let Some(edges) = route.edges {
+                    j.raw("pci_edges", edges);
+                }
+                if let Some(count) = route.switches {
+                    j.raw("pcie_switches", count);
+                }
+            });
+        }
+    });
+}
+
 fn json(j: &mut Json, cards: &[Card], cluster: &str) {
     for card in cards {
         j.obj("", |j| {
@@ -227,12 +291,16 @@ fn json(j: &mut Json, cards: &[Card], cluster: &str) {
             j.raw("responding", card.responding);
             j.raw("measured", card.state.is_some());
             j.raw("memory_total_mb", card.total_mb);
+            locality(j, card);
             if let Some(s) = card.state {
                 j.raw("memory_used_mb", s.used_mb);
                 j.raw("compute_percent", u16::from(s.owners) + u16::from(s.guests));
                 j.raw("guest_percent", s.guests);
                 j.raw("temperature_c", s.temp);
                 j.raw("slowed", s.slowed);
+                if s.clock_mhz != 0 {
+                    j.raw("clock_mhz", s.clock_mhz);
+                }
             }
             j.arr("jobs", |j| {
                 for h in &card.jobs {
@@ -282,10 +350,13 @@ pub fn run(args: Vec<String>) -> i32 {
         Ok(targets) => targets,
         Err(status) => return status,
     };
-    let wanted = args.get("nodelist").map(|l| {
-        let expanded = hostlist::expand(l);
-        expanded.unwrap_or_else(|| vec![l.to_owned()])
-    });
+    let wanted = match args.get("nodelist").map(crate::glob::nodes).transpose() {
+        Ok(names) => names,
+        Err(why) => {
+            crate::complain!("purr gpus", "{why}");
+            return 1;
+        }
+    };
     let people = People::default();
     let complain = |t: &_, why: &_| multi::unreachable("purr gpus", t, why);
     let (heard, status) = multi::ask_all(&targets, ask, complain);

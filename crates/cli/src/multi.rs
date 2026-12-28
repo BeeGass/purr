@@ -31,6 +31,29 @@ pub fn targets(cmd: &str, list: Option<&str>) -> Result<Vec<Target>, i32> {
 
 /// The one cluster scontrol and sdiag are to act on.
 pub fn single(cmd: &str, list: Option<&str>) -> Result<Target, i32> {
+    // Commands that change a single cluster must not acquire a different
+    // target merely because an environment variable matches one socket.
+    let read_only = matches!(
+        cmd,
+        "sshare"
+            | "sprio"
+            | "sreport"
+            | "purr history"
+            | "purr queue"
+            | "purr status"
+            | "purr logs"
+            | "purr wait"
+            | "purr events"
+            | "purr stacks"
+    );
+    select_one(cmd, list, read_only)
+}
+
+pub(crate) fn select_one(cmd: &str, list: Option<&str>, patterns: bool) -> Result<Target, i32> {
+    if !patterns && list.is_some_and(crate::glob::magic) {
+        crate::complain!(cmd, "name one cluster explicitly for this command");
+        return Err(1);
+    }
     let mut found = targets(cmd, list)?;
     match found.pop() {
         Some(target) if found.is_empty() => Ok(target),

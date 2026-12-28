@@ -7,17 +7,22 @@ use std::path::Path;
 
 use purr_core::ids::JobId;
 use purr_core::msg::Reply;
-use purr_core::spec::{JobKind, JobSpec};
+use purr_core::spec::{BUNDLE_LABEL, JobKind, JobSpec};
 
 use crate::ctl::{Controller, CtlError, Target};
+use crate::hint;
 use crate::json::Json;
 use crate::launch::{
-    self, Cmd, Environment, Failure, Given, Halt, Key, Settings, Source, print, read_args, read_env,
+    self, Cmd, Environment, Failure, Given, Halt, Key, Settings, Source, plugins, print, read_args,
+    read_env, sourced,
 };
 use crate::opts::Order;
 use crate::{agent, follow};
 
 const CMD: Cmd = Cmd::Sbatch;
+
+mod group;
+pub use group::group;
 
 /// Runs the command and returns its exit status.
 pub fn run(args: Vec<String>) -> i32 {
@@ -116,7 +121,7 @@ fn exec(words: &[OsString]) -> Vec<u8> {
     text
 }
 
-fn check(text: &[u8]) -> Result<(), Halt> {
+pub(crate) fn check(text: &[u8]) -> Result<(), Halt> {
     let lines: &[&str] = if text.is_empty() {
         &["Batch script is empty!"]
     } else if text.iter().all(u8::is_ascii_whitespace) {
@@ -148,7 +153,7 @@ fn check(text: &[u8]) -> Result<(), Halt> {
 
 /// Splits a directive at blanks. Quotes group, a backslash takes a blank or quote as it is,
 /// and an unquoted `#` starts a comment.
-fn words(line: &str) -> Vec<String> {
+fn words(line: &str) -> Result<Vec<String>, &'static str> {
     let mut words = Vec::new();
     let mut word: Option<String> = None;
     let mut quote = None;
@@ -156,6 +161,9 @@ fn words(line: &str) -> Vec<String> {
     while let Some(c) = chars.next() {
         let special = |n: &char| n.is_whitespace() || matches!(n, '"' | '\'' | '\\');
         match c {
+            '\\' if quote.is_none() && chars.peek().is_none() => {
+                return Err("unfinished backslash escape");
+            }
             '\\' if chars.peek().is_some_and(special) => {
                 word.get_or_insert_default().extend(chars.next());
             }
@@ -170,15 +178,18 @@ fn words(line: &str) -> Vec<String> {
             _ => word.get_or_insert_default().push(c),
         }
     }
+    if quote.is_some() {
+        return Err("unterminated quote");
+    }
     words.extend(word);
-    words
+    Ok(words)
 }
 
 /// The options in the `#SBATCH` lines before the first command of the script.
 fn directives(text: &[u8]) -> Result<Vec<Given>, Halt> {
     let mut given = Vec::new();
     let mut foreign = false;
-    for line in String::from_utf8_lossy(text).lines() {
+    for (index, line) in String::from_utf8_lossy(text).lines().enumerate() {
         let rest = if let Some(rest) = line.strip_prefix("#SBATCH") {
             rest
         } else if let Some(rest) = line.strip_prefix("#SLURM") {
@@ -193,7 +204,9 @@ fn directives(text: &[u8]) -> Result<Vec<Given>, Halt> {
         } else {
             break;
         };
-        let (options, operands) = read_args(CMD, Order::Any, words(rest))?;
+        let given_words = words(rest)
+            .map_err(|why| CMD.usage(&format!("Invalid directive on line {}: {why}", index + 1)))?;
+        let (options, operands) = read_args(CMD, Order::Any, given_words)?;
         if let Some(word) = operands.first() {
             let why = format!("Invalid directive found in batch script: {word}");
             return Err(CMD.usage(&why));
@@ -216,6 +229,9 @@ fn environment(set: &Settings, scope: Option<&str>) -> Result<Environment, Halt>
     let mut env = launch::exported(caller, export);
     set.add_export_file(CMD, &mut env)?;
     set.describe(CMD, &mut env)?;
+    if set.indexed_logs {
+        launch::put(&mut env, "PURR_INDEXED_LOGS", "1");
+    }
     if let Some(export) = export.filter(|e| *e != "ALL") {
         launch::put(&mut env, "SLURM_EXPORT_ENV", export);
     }
@@ -246,8 +262,8 @@ fn make_aside(cwd: &Path) -> bool {
 pub(crate) struct Job {
     pub(crate) set: Settings,
     pub(crate) spec: JobSpec,
-    script: Vec<u8>,
-    env: Vec<u8>,
+    pub(crate) script: Vec<u8>,
+    pub(crate) env: Vec<u8>,
 }
 
 /// What the cluster said to a submission.
@@ -259,9 +275,22 @@ pub(crate) struct Submitted {
 }
 
 impl Job {
+    pub(crate) fn prepare_cache(&mut self) -> Result<(), Halt> {
+        agent::content::prepare(&self.set, &mut self.spec, &mut self.script, &mut self.env)
+            .map_err(|why| Cmd::AgentRun.fail(&why))
+    }
+
     fn send(&self, cmd: Cmd, ctl: &mut Controller, test: bool) -> Result<Reply, Failure> {
         let script = Some(&self.script[..]);
-        launch::try_submit(cmd, ctl, &self.spec, script, &self.env, test)
+        launch::checked_batch(
+            cmd,
+            ctl,
+            &self.spec,
+            script,
+            &self.env,
+            (test, self.set.preflight),
+            self.set.cancel_losers_on.as_ref(),
+        )
     }
 
     /// Submits the job to its cluster, or only has it checked there.
@@ -277,6 +306,13 @@ impl Job {
         let reply = self
             .send(cmd, &mut ctl, test)
             .map_err(|f| launch::refused(cmd, &f, test))?;
+        launch::pass_on(cmd, &mut ctl);
+        if let Reply::Submitted { job, known, .. } = &reply
+            && !test
+            && !(*known && self.spec.content_key().is_some())
+        {
+            plugins::submitted(cmd, *job, None);
+        }
         Ok(Submitted {
             ctl,
             cluster,
@@ -288,7 +324,18 @@ impl Job {
 /// Reads the options and the script and puts the job together. For `purr agent run` what
 /// follows `--` is the command the job runs.
 pub(crate) fn read(cmd: Cmd, args: &[String]) -> Result<Job, Halt> {
+    plugins::load(cmd);
     let (typed, operands) = read_args(cmd, Order::OptionsFirst, args.iter().cloned())?;
+    if typed.iter().any(|g| g.0 == Key::QuoteJson) {
+        if !typed
+            .iter()
+            .any(|g| matches!(g.0, Key::Quote | Key::TestOnly))
+            || typed.iter().any(|g| g.0 == Key::Parsable)
+        {
+            return Err(cmd.usage("--json needs --quote or --test-only and cannot use --parsable"));
+        }
+        agent::quote_mode();
+    }
     let after = args
         .iter()
         .position(|a| a == "--")
@@ -309,9 +356,18 @@ pub(crate) fn prepare(
     command: bool,
     args: &[String],
 ) -> Result<Job, Halt> {
+    plugins::load(cmd);
     // The command line alone decides where the script comes from.
     let mut line = Settings::default();
     line.apply_all(cmd, Source::Cli, typed)?;
+    if line.race_group.is_some() != line.cancel_losers_on.is_some() {
+        return Err(cmd.fail("supply --race-group and --cancel-losers-on together"));
+    }
+    if line.cache.is_some()
+        && (!command || words.is_empty() || raw(words).iter().any(|s| s.to_str().is_none()))
+    {
+        return Err(cmd.fail("--cache requires -- followed by a UTF-8 command and arguments"));
+    }
     let script = if command {
         let Some(program) = words.first().filter(|_| line.wrap.is_none()) else {
             return Err(cmd.fail("A command after -- or a script is needed, not both"));
@@ -329,11 +385,97 @@ pub(crate) fn prepare(
         script
     };
 
-    let mut set = Settings::default();
-    set.apply_all(CMD, Source::Script, &directives(&script.text)?)?;
     let var = |name: &str| std::env::var(name).ok();
-    set.apply_all(CMD, Source::Env, &read_env(CMD, var))?;
-    set.apply_all(cmd, Source::Cli, typed)?;
+    let header = directives(&script.text)?;
+    if line.race_group.is_some() && typed.iter().chain(&header).any(|g| g.0 == Key::Scope) {
+        return Err(cmd.fail("--race-group conflicts with --scope"));
+    }
+    let mut environment_options = read_env(CMD, var);
+    if let Some(wait) = var("SBATCH_WAIT4SWITCH")
+        && let Some((_, Some(request))) = header
+            .iter()
+            .chain(&environment_options)
+            .rev()
+            .find(|(key, _)| *key == Key::Switches)
+    {
+        let count = request.split_once('@').map_or(request.as_str(), |(n, _)| n);
+        environment_options.push((Key::Switches, Some(format!("{count}@{wait}"))));
+    }
+    let options = sourced(Source::Script, header)
+        .chain(sourced(Source::Env, environment_options))
+        .chain(sourced(Source::Cli, typed.to_vec()))
+        .collect();
+    let mut set = launch::add_up(cmd, options, words)?;
+    if set.race_group != line.race_group || set.cancel_losers_on != line.cancel_losers_on {
+        return Err(cmd.fail("a submission filter changed the requested race"));
+    }
+    if let Some(group) = &set.race_group {
+        if set.scope.is_some()
+            || set.clusters.is_some()
+            || set.run_as.is_some()
+            || set.key.is_some()
+            || set.cache.is_some()
+        {
+            return Err(cmd.fail("--race-group cannot be combined with --scope, --clusters, delegated identity, --key or --cache"));
+        }
+        set.scope = Some(group.clone());
+    }
+    if line.run_as != set.run_as {
+        return Err(cmd.fail("the batch identity must match the explicit command line"));
+    }
+    if set.run_as.is_some() {
+        if set.export != line.export
+            || set.export_file != line.export_file
+            || set.get_user_env != line.get_user_env
+        {
+            return Err(cmd.fail("supply any delegated environment explicitly on the command line"));
+        }
+        if set.export.is_none() {
+            set.export = Some("NIL".into());
+        }
+    }
+    // A filter must never turn an explicit price enquiry into a submission.
+    set.test_only |= typed
+        .iter()
+        .any(|g| matches!(g.0, Key::Quote | Key::TestOnly));
+    if !set.inputs.is_empty() {
+        if !line.bundle || line.inputs != set.inputs {
+            return Err(cmd.fail(
+                "pinning files requires explicit --bundle and input paths on the command line",
+            ));
+        }
+        if set.export_file.is_some() || set.get_user_env || set.throwaway || set.cache.is_some() {
+            return Err(cmd.fail(
+                "pinned bundles cannot use --export-file, --get-user-env, --throwaway or --cache",
+            ));
+        }
+        if set.export != line.export {
+            return Err(
+                cmd.fail("supply the pinned bundle's --export directly on the command line")
+            );
+        }
+        if set.chdir != line.chdir {
+            return Err(
+                cmd.fail("the directory of pinned inputs must be chosen on the command line")
+            );
+        }
+        if set.export.as_deref().is_some_and(|v| {
+            launch::export_items(v)
+                .iter()
+                .any(|(n, _)| n == "ALL" || n == "NONE" || n == "SLURM_GET_USER_ENV")
+        }) {
+            return Err(cmd.fail("pinned bundles need an explicit export list or NIL"));
+        }
+        let selected = set
+            .export
+            .take()
+            .map_or_else(|| "NIL".to_owned(), |v| format!("NIL,{v}"));
+        set.export = Some(selected);
+    }
+    if set.auto_mem != line.auto_mem {
+        return Err(cmd.fail("--auto-mem requires explicit command-line consent"));
+    }
+    set.gpu_counts(cmd)?;
     launch::check_values(cmd, &set)?;
     cmd.warn_ignored(&set);
     set.place();
@@ -361,18 +503,81 @@ pub(crate) fn prepare(
     let interpreter = interpreter.and_then(|line| line.split_whitespace().next());
     let program = words.first().filter(|_| command).map(String::as_str);
     let program = program.or(interpreter);
-    launch::foresee(cmd, &set, &spec.cwd, Some(&spec.name), program);
+    launch::foresee(cmd, &set, &spec.cwd, Some(&spec.name), program)?;
+    if set.preflight {
+        if program.is_none() {
+            return Err(cmd.fail("preflight: the batch script has no usable interpreter"));
+        }
+        if !spec.script_path.is_empty()
+            && rustix::fs::access(&spec.script_path, rustix::fs::Access::EXEC_OK).is_err()
+        {
+            return Err(cmd.fail("preflight: the submitted script is not executable"));
+        }
+    }
+    spec.movable = set.movable;
+    spec.save_and_yield = set.save_and_yield || set.stall_after.is_some() || set.movable;
+    spec.stall_after = set.stall_after;
+    if spec.save_and_yield {
+        spec.requeue.get_or_insert(true);
+    }
+    if set.bundle && !spec.labels.iter().any(|l| l.0 == BUNDLE_LABEL) {
+        spec.labels.push((BUNDLE_LABEL.into(), "1".into()));
+    }
+    if spec.labels.iter().any(|l| {
+        matches!(
+            l.0.as_str(),
+            purr_core::sizing::REQUEST | purr_core::sizing::RECEIPT
+        )
+    }) {
+        return Err(cmd.fail("the purr.size labels are reserved"));
+    }
+    if set.auto_mem.is_some() || set.size_hints {
+        if set.cache.is_some() {
+            return Err(cmd.fail("--cache cannot be combined with workload sizing"));
+        }
+        let value = if let Some(floor) = set.auto_mem {
+            let Some(purr_core::spec::MemReq::PerNode(asked)) = spec.res.mem else {
+                return Err(cmd.fail("--auto-mem requires a positive per-node --mem amount"));
+            };
+            if floor > asked
+                || spec.res.nodelist.len() != 1
+                || crate::glob::magic(&spec.res.nodelist[0])
+                || spec.res.max_nodes != Some(1)
+                || spec.partitions.len() != 1
+                || crate::glob::magic(&spec.partitions[0])
+                || spec.array.is_some()
+                || spec.key.is_some()
+                || spec.save_and_yield
+                || spec.scope.is_some()
+                || cmd == Cmd::AgentRun
+            {
+                return Err(cmd.fail("--auto-mem needs a floor within --mem, -N1, one named -w node, one -p partition and an independent batch job"));
+            }
+            format!("auto/{asked}/{floor}")
+        } else {
+            "hint".to_owned()
+        };
+        spec.labels.push((purr_core::sizing::REQUEST.into(), value));
+    }
     // Which code a result belongs to, without the program having to say it.
     let unlabelled = !spec.labels.iter().any(|l| l.0 == "commit");
-    if unlabelled && (cmd == Cmd::AgentRun || agent::on()) {
+    if unlabelled
+        && set.cache.is_none()
+        && (cmd == Cmd::AgentRun || set.bundle || agent::configured())
+    {
         let commit = agent::head(Path::new(&spec.cwd));
         spec.labels.extend(commit.map(|id| ("commit".into(), id)));
     }
     let env = launch::blob(&environment(&set, spec.scope.as_deref())?);
+    let mut text = script.text;
+    if !set.inputs.is_empty() {
+        text = crate::provenance::prepare(&mut spec, &text, &env, &set.inputs)
+            .map_err(|why| cmd.fail(&why))?;
+    }
     Ok(Job {
         set,
         spec,
-        script: script.text,
+        script: text,
         env,
     })
 }
@@ -380,6 +585,7 @@ pub(crate) fn prepare(
 /// Submits a job and says which one it is, or what `--test-only` found out.
 pub(crate) fn submit(cmd: Cmd, job: &Job) -> Result<i32, Halt> {
     let set = &job.set;
+    let spec = &job.spec;
     let Submitted {
         ctl,
         cluster: target,
@@ -414,6 +620,7 @@ pub(crate) fn submit(cmd: Cmd, job: &Job) -> Result<i32, Halt> {
                         if let Some(cluster) = cluster {
                             j.str("cluster", cluster);
                         }
+                        agent::notes(j);
                     });
                     out.write_all(line.as_bytes())
                 }
@@ -422,6 +629,16 @@ pub(crate) fn submit(cmd: Cmd, job: &Job) -> Result<i32, Halt> {
                 None => writeln!(out, "Submitted batch job {job}"),
             };
             drop(out);
+            let asks = matches!(cmd, Cmd::Sbatch | Cmd::Batch);
+            if asks
+                && !known
+                && !set.parsable
+                && !set.quiet
+                && !set.size_hints
+                && set.auto_mem.is_none()
+            {
+                hint::after_submit(target.as_ref(), job, spec, set.name.is_some());
+            }
             if set.wait {
                 return Ok(wait(ctl, &connect, job, tasks));
             }
@@ -433,9 +650,13 @@ pub(crate) fn submit(cmd: Cmd, job: &Job) -> Result<i32, Halt> {
             ref nodes,
             cost,
             left,
+            credits,
             ..
         } if set.test_only && agent::speaks() => {
-            let quote = |j: &mut Json| agent::quote(j, start, partition, nodes, cost, left);
+            let quote = |j: &mut Json| {
+                agent::quote(j, start, partition, nodes, cost, left, credits);
+                agent::notes(j);
+            };
             crate::emit(&Json::compact(quote));
             Ok(0)
         }

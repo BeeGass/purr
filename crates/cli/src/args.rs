@@ -52,20 +52,19 @@ impl Args {
         args: Vec<String>,
         next: &[&str],
     ) -> Result<Self, Stop> {
-        Self::ordered(cmd, spec, Order::Any, args, next)
+        Self::ordered(cmd, &table(spec), Order::Any, args, next)
     }
 
     fn ordered(
         cmd: &str,
-        spec: &'static str,
+        options: &[Opt<&'static str>],
         order: Order,
         args: Vec<String>,
         next: &[&str],
     ) -> Result<Self, Stop> {
         let mut read = Self::default();
         let mut open = false;
-        let table = table(spec);
-        for item in Reader::new(&table, order, args) {
+        for item in Reader::new(options, order, args) {
             match item.map_err(|m| bad_option(cmd, &m))? {
                 Item::Opt(name, value) => {
                     open = value.is_none() && next.contains(&name);
@@ -100,7 +99,17 @@ impl Args {
         help: &str,
         args: Vec<String>,
     ) -> Result<Self, Stop> {
-        Self::ordered(cmd, spec, Order::OptionsFirst, args, &[])?.unless_asked(help)
+        Self::before_command_with(cmd, &table(spec), help, args)
+    }
+
+    /// Also accept options declared by the site for this invocation.
+    pub(crate) fn before_command_with(
+        cmd: &str,
+        options: &[Opt<&'static str>],
+        help: &str,
+        args: Vec<String>,
+    ) -> Result<Self, Stop> {
+        Self::ordered(cmd, options, Order::OptionsFirst, args, &[])?.unless_asked(help)
     }
 
     fn unless_asked(self, help: &str) -> Result<Self, Stop> {
@@ -118,7 +127,7 @@ impl Args {
         let Some(value) = self.get("iterate") else {
             return Ok(None);
         };
-        let seconds = value.parse().ok().filter(|s| *s > 0);
+        let seconds = purr_conf::grammar::seconds(value).filter(|s| *s > 0);
         let bad = || Stop::error(cmd, format_args!("Invalid --iterate value: {value}"));
         Ok(Some(Duration::from_secs(seconds.ok_or_else(bad)?)))
     }
@@ -126,6 +135,14 @@ impl Args {
     /// Whether an option was given.
     pub fn has(&self, name: &str) -> bool {
         self.given.iter().any(|g| g.0 == name)
+    }
+
+    /// All values, in command-line order, for an option whose occurrences add up.
+    pub(crate) fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.given
+            .iter()
+            .filter(move |g| g.0 == name)
+            .filter_map(|g| g.1.as_deref())
     }
 
     /// The value of the last occurrence of an option.

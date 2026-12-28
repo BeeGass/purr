@@ -31,15 +31,12 @@ fn wanted(words: &[String]) -> Result<Wanted, String> {
     let mut flags = Vec::new();
     for word in words {
         let (key, value) = word.split_once('=').unwrap_or((word, ""));
-        let names = || {
-            let each = value.split(',').filter(|v| !v.is_empty());
-            each.map(str::to_ascii_lowercase).collect::<Vec<_>>()
-        };
+        let names = || crate::glob::list(Some(&value.to_ascii_lowercase()));
         match key.to_ascii_lowercase().as_str() {
-            "accounts" | "account" => out.accounts = names(),
-            "users" | "user" => out.users = names(),
-            "qos" => out.qos = names(),
-            "flags" => flags = names(),
+            "accounts" | "account" => out.accounts = names()?,
+            "users" | "user" => out.users = names()?,
+            "qos" => out.qos = names()?,
+            "flags" => flags = names()?,
             _ => return Err(format!("invalid entity:{word} for keyword:show assoc_mgr")),
         }
     }
@@ -98,6 +95,7 @@ struct Look<'a> {
     people: People,
     held: BTreeMap<Whose, Held>,
     submitted: BTreeMap<Whose, u64>,
+    accruing: BTreeMap<Whose, u64>,
     shares: BTreeMap<u32, Share>,
 }
 
@@ -113,6 +111,10 @@ impl Look<'_> {
 
     fn submitted(&self, whose: Whose) -> u64 {
         self.submitted.get(&whose).copied().unwrap_or(0)
+    }
+
+    fn accruing(&self, whose: Whose) -> u64 {
+        self.accruing.get(&whose).copied().unwrap_or(0)
     }
 
     /// The path of accounts and the user that lead to an association.
@@ -204,7 +206,7 @@ impl Look<'_> {
             format!(
                 "GrpJobs={} GrpJobsAccrue={}",
                 pair(l.count(Count::GrpJobs), self.running(whose)),
-                pair(l.count(Count::GrpJobsAccrue), 0)
+                pair(l.count(Count::GrpJobsAccrue), self.accruing(whose))
             ),
             format!(
                 "GrpSubmitJobs={} GrpWall={}",
@@ -227,7 +229,11 @@ impl Look<'_> {
             format!(
                 "MaxJobs={} MaxJobsAccrue={} MaxSubmitJobs={} MaxWallPJ={}",
                 plain(&near, Count::MaxJobs),
-                plain(&near, Count::MaxJobsAccrue),
+                if user.is_some() {
+                    pair(near.count(Count::MaxJobsAccrue), self.accruing(whose))
+                } else {
+                    plain(&near, Count::MaxJobsAccrue)
+                },
                 plain(&near, Count::MaxSubmit),
                 plain(&near, Count::MaxWall)
             ),
@@ -267,7 +273,7 @@ impl Look<'_> {
             format!(
                 "GrpJobs={} GrpJobsAccrue={} GrpSubmitJobs={} GrpWall={}",
                 pair(l.count(Count::GrpJobs), self.running(whose)),
-                pair(l.count(Count::GrpJobsAccrue), 0),
+                pair(l.count(Count::GrpJobsAccrue), self.accruing(whose)),
                 pair(l.count(Count::GrpSubmit), self.submitted(whose)),
                 pair(l.count(Count::GrpWall), format!("{wall:.2}"))
             ),
@@ -314,8 +320,9 @@ impl Look<'_> {
                 .map_or_else(String::new, |a| a.account.clone());
             out.push(format!("    {name}"));
             out.push(format!(
-                "      MaxJobsPA={} MaxSubmitJobsPA={}",
+                "      MaxJobsPA={} MaxJobsAccruePA={} MaxSubmitJobsPA={}",
                 pair(l.count(Count::MaxJobsPa), self.running(whose)),
+                pair(l.count(Count::MaxJobsAccruePa), self.accruing(whose)),
                 pair(l.count(Count::MaxSubmitPa), self.submitted(whose))
             ));
             out.push(format!(
@@ -339,8 +346,9 @@ impl Look<'_> {
         for (uid, whose) in users {
             out.push(format!("    {}({uid})", self.people.user(uid)));
             out.push(format!(
-                "      MaxJobsPU={} MaxSubmitJobsPU={}",
+                "      MaxJobsPU={} MaxJobsAccruePU={} MaxSubmitJobsPU={}",
                 pair(l.count(Count::MaxJobsPu), self.running(whose)),
+                pair(l.count(Count::MaxJobsAccruePu), self.accruing(whose)),
                 pair(l.count(Count::MaxSubmitPu), self.submitted(whose))
             ));
             out.push(format!(
@@ -384,9 +392,10 @@ impl Scontrol {
             people: People::default(),
             held: held.collect(),
             submitted: view.submitted.iter().copied().collect(),
+            accruing: view.accruing.iter().copied().collect(),
             shares,
         };
-        let among = |list: &[String], name: &str| list.is_empty() || list.iter().any(|n| n == name);
+        let among = |list: &[String], name: &str| list.is_empty() || crate::glob::any(list, name);
         let db = &view.accounts;
         crate::emit("Current Association Manager state\n\n");
         if wanted.user_records {

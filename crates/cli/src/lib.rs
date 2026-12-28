@@ -8,19 +8,28 @@ pub mod args;
 pub mod ctl;
 pub mod facts;
 mod follow;
+mod glob;
 mod help;
+mod hint;
+mod indexed;
 pub mod jobjson;
 pub mod json;
 pub mod limits;
 pub mod multi;
 pub mod nodes;
 pub mod opts;
+mod phases;
+mod reach;
+mod running;
+mod send;
 pub mod table;
 pub mod text;
 
 // Asking and controlling.
 pub mod sacct;
 pub mod sacctmgr;
+pub mod sattach;
+pub mod sbcast;
 pub mod scancel;
 pub mod scontrol;
 pub mod sdiag;
@@ -29,14 +38,32 @@ pub mod sprio;
 pub mod squeue;
 pub mod sreport;
 pub mod sshare;
+pub mod sstat;
+
+// The REST interface.
+#[cfg(target_os = "linux")]
+pub mod rest;
 
 // What only purr has.
 pub mod agent;
+pub mod artifact;
 pub mod events;
+pub mod federation;
 pub mod fit;
 pub mod gpus;
+pub mod image;
+pub mod outcome;
 pub mod plain;
+pub mod pool;
+pub mod provenance;
+pub mod rerun;
+pub mod service;
+pub mod stacks;
+pub mod sweep;
+pub mod top;
+pub mod undo;
 pub mod why;
+pub mod work;
 
 // Launching.
 mod launch;

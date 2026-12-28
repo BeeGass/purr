@@ -1,10 +1,12 @@
 //! What there is to say about a job, gathered from what the controller answered.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use purr_core::cluster::NodeAdmin;
 use purr_core::ids::PartIdx;
 use purr_core::job::{Hold, Job, JobState, Reason};
+use purr_core::outcome;
 use purr_core::sched::Explanation;
 use purr_core::spec::DepTerm;
 use purr_core::view::NodeView;
@@ -35,6 +37,8 @@ impl<'a> World<'a> {
             let state = match node.status.admin {
                 NodeAdmin::Drain => "drained",
                 NodeAdmin::Down => "down",
+                NodeAdmin::Soak => "in soak",
+                NodeAdmin::Quarantine => "quarantined",
                 NodeAdmin::Up if !node.responding => "not answering",
                 NodeAdmin::Up => continue,
             };
@@ -103,7 +107,8 @@ impl<'a> World<'a> {
             | DepTerm::AfterAny(t)
             | DepTerm::AfterOk(t)
             | DepTerm::AfterNotOk(t)
-            | DepTerm::AfterCorr(t) => Some(t.job),
+            | DepTerm::AfterCorr(t)
+            | DepTerm::AfterIf(t, _) => Some(t.job),
             DepTerm::Singleton => None,
         };
         let task = unmet.on.split_once('_').and_then(|(_, t)| t.parse().ok());
@@ -114,7 +119,7 @@ impl<'a> World<'a> {
             same || array.is_some_and(|a| task.is_none_or(|t: u32| a.task == t))
         };
         let others: Vec<&Job> = jobs.iter().filter(of).map(|j| &**j).collect();
-        let state = match others[..] {
+        let mut state = match others[..] {
             [] if target.is_none() => String::new(),
             [] => "of which there is no record".to_owned(),
             [one] => format!("which is {}", self.doing(one)),
@@ -123,6 +128,20 @@ impl<'a> World<'a> {
                 format!("of which {over} of {} tasks are over", others.len())
             }
         };
+        // What it found, for a condition about that.
+        if let (DepTerm::AfterIf(..), [one]) = (unmet.term, &others[..])
+            && one.state.is_final()
+        {
+            let found: Vec<String> = outcome::of(&one.spec.labels)
+                .map(|(key, value)| format!("{key}={}", text::safe(value)))
+                .collect();
+            let found = if found.is_empty() {
+                "nothing".to_owned()
+            } else {
+                found.join(" ")
+            };
+            let _ = write!(state, " and recorded {found}");
+        }
         let on = &unmet.on;
         let (kind, what) = match unmet.term {
             DepTerm::After(_, delay) if delay.secs() > 0 => (
@@ -139,6 +158,13 @@ impl<'a> World<'a> {
             DepTerm::AfterCorr(_) => (
                 "aftercorr",
                 format!("the same task of job {on} to end successfully"),
+            ),
+            DepTerm::AfterIf(_, conditions) => (
+                "afterif",
+                format!(
+                    "job {on} to end successfully with {}",
+                    outcome::written(conditions)
+                ),
             ),
             DepTerm::Singleton => (
                 "singleton",
@@ -188,6 +214,10 @@ impl<'a> World<'a> {
         let release = format!("`scontrol release {}` lets it go", job.id);
         match job.hold {
             Some(Hold::User) => report.holds.push(format!("held by its owner; {release}")),
+            Some(Hold::SpecialExit) => report.holds.push(format!(
+                "exit code {} matched RequeueExitHold. {release}",
+                job.exit.code
+            )),
             Some(Hold::Admin) => report.holds.push(format!(
                 "held by an administrator, and only an administrator can release it: {release}"
             )),
@@ -196,7 +226,7 @@ impl<'a> World<'a> {
         if job.reason == Reason::JobLaunchFailure || job.reason == Reason::JobRequeuedHeld {
             report
                 .holds
-                .push(format!("held after failing to start too often; {release}"));
+                .push(format!("automatic retry limit reached. {release}"));
         }
         // A requeued job waits a moment before it may start again.
         let begin = spec.begin.max(Some(job.eligible));

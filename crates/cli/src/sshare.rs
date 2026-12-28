@@ -95,7 +95,7 @@ fn chosen(view: &AccountsView, wanted: &Wanted) -> Vec<Row> {
         wanted.accounts.is_empty()
             || db
                 .path(id)
-                .any(|(_, a)| wanted.accounts.contains(&a.account))
+                .any(|(_, a)| crate::glob::any(&wanted.accounts, &a.account))
     };
     let shown = tree(db).into_iter().filter(|&(id, _)| inside(id));
     let shown = shown.filter(|&(id, _)| {
@@ -103,7 +103,10 @@ fn chosen(view: &AccountsView, wanted: &Wanted) -> Vec<Row> {
             return false;
         };
         match &assoc.user {
-            Some(user) => wanted.users.as_ref().is_none_or(|u| u.contains(user)),
+            Some(user) => wanted
+                .users
+                .as_ref()
+                .is_none_or(|u| crate::glob::any(u, user)),
             None => !wanted.only_users,
         }
     });
@@ -111,7 +114,7 @@ fn chosen(view: &AccountsView, wanted: &Wanted) -> Vec<Row> {
 }
 
 /// Seconds of billing that each association has used by now.
-fn used(view: &AccountsView) -> impl Fn(u32) -> u128 + '_ {
+pub(crate) fn used(view: &AccountsView) -> impl Fn(u32) -> u128 + '_ {
     |id| {
         let usage = view.usage.assocs.get(&id);
         usage.map_or(0, |u| u.billing / PER_SECOND)
@@ -224,9 +227,10 @@ pub fn run(args: Vec<String>) -> i32 {
     if args.has("json") || args.has("yaml") {
         return Stop::error("sshare", "--json and --yaml are not supported").report();
     }
-    let list = |option| {
-        let each = items(args.get(option)).map(str::to_ascii_lowercase);
-        each.collect::<Vec<_>>()
+    let list = |option| crate::glob::list(args.get(option).map(str::to_ascii_lowercase).as_deref());
+    let (accounts, selected_users) = match list("accounts").and_then(|a| Ok((a, list("users")?))) {
+        Ok(lists) => lists,
+        Err(why) => return Stop::error("sshare", why).report(),
     };
     let login = purr_sys::user::by_uid(rustix::process::getuid().as_raw())
         .map(|u| u.name.to_ascii_lowercase())
@@ -234,12 +238,12 @@ pub fn run(args: Vec<String>) -> i32 {
     let users = if args.has("all") {
         None
     } else if args.has("users") {
-        Some(list("users"))
+        Some(selected_users)
     } else {
         Some(vec![login])
     };
     let wanted = Wanted {
-        accounts: list("accounts"),
+        accounts,
         users,
         only_users: args.has("Users"),
     };

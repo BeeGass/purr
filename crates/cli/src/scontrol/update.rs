@@ -29,7 +29,7 @@ fn relative<'a>(key: &str, value: &'a str) -> Option<(i64, &'a str)> {
 }
 
 /// One `key=value` of `scontrol update` on a job; `limit` is what relative times count from.
-pub(super) fn change(pair: &Pair<'_>, limit: Span, now: Time) -> Result<JobChange, String> {
+pub(crate) fn change(pair: &Pair<'_>, limit: Span, now: Time) -> Result<JobChange, String> {
     let value = pair.value;
     let bad = |e: grammar::Bad| e.to_string();
     let number = |what: &str| {
@@ -39,13 +39,22 @@ pub(super) fn change(pair: &Pair<'_>, limit: Span, now: Time) -> Result<JobChang
     Ok(match pair.key.trim_end_matches(['+', '-']) {
         "timelimit" | "time" => JobChange::Limit(match relative(&pair.key, value) {
             Some((sign, amount)) if !limit.is_unlimited() => {
-                let by = grammar::duration(amount).map_err(bad)?;
+                let by = grammar::minute_count(amount)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .map(|n| Span::from_mins(n.into()))
+                    .ok_or_else(|| format!("Invalid time specification: {amount}"))?;
                 Span(limit.0.saturating_add(sign * by.0).max(0))
             }
             Some(_) => limit,
             None => grammar::duration(value).map_err(bad)?,
         }),
         "priority" => JobChange::Priority(number("priority")?),
+        "corespec" => JobChange::Specialization(purr_core::specialization::Request::Cores(number(
+            "core count",
+        )?)),
+        "threadspec" => JobChange::Specialization(purr_core::specialization::Request::Threads(
+            number("thread count")?,
+        )),
         "nice" => {
             let nice = value.parse();
             JobChange::Nice(nice.map_err(|_| format!("Invalid nice value: {value}"))?)
@@ -61,9 +70,25 @@ pub(super) fn change(pair: &Pair<'_>, limit: Span, now: Time) -> Result<JobChang
             JobChange::Reservation((!value.is_empty()).then(|| value.to_owned()))
         }
         "starttime" => JobChange::Begin(grammar::instant(value, now, false).map_err(bad)?),
+        "deadline" if value == "0" || value.is_empty() => JobChange::Deadline(None),
+        "deadline" => JobChange::Deadline(Some(grammar::instant(value, now, false).map_err(bad)?)),
         "dependency" => JobChange::Dependency(grammar::dependency(value).map_err(bad)?),
-        "partition" => JobChange::Partitions(value.split(',').map(str::to_owned).collect()),
+        "partition" => JobChange::Partitions(
+            hostlist::patterns(value, 64, false).ok_or("Invalid or excessive partition list")?,
+        ),
         "requeue" => JobChange::Requeue(number("requeue")? != 0),
+        "licenses" => JobChange::Licenses((!value.is_empty()).then(|| value.to_owned())),
+        // A count of none takes the limit away.
+        "switches" => {
+            let (count, wait) = value
+                .split_once('@')
+                .map_or((value, None), |(count, wait)| (count, Some(wait)));
+            let count: u32 = count
+                .parse()
+                .map_err(|_| format!("Invalid switches value: {value}"))?;
+            let wait = wait.map(grammar::duration).transpose().map_err(bad)?;
+            JobChange::Switches((count > 0).then_some((count, wait)))
+        }
         "arraytaskthrottle" => JobChange::Throttle(number("array task throttle")?),
         _ => return Err(unsupported(pair.word)),
     })
@@ -74,11 +99,11 @@ fn unsupported(word: &str) -> String {
 }
 
 /// A word of `scontrol update`.
-pub(super) struct Pair<'a> {
+pub(crate) struct Pair<'a> {
     /// In lower case.
-    pub(super) key: String,
-    pub(super) value: &'a str,
-    pub(super) word: &'a str,
+    pub(crate) key: String,
+    pub(crate) value: &'a str,
+    pub(crate) word: &'a str,
 }
 
 impl Scontrol {
@@ -153,6 +178,20 @@ impl Scontrol {
         if changes.is_empty() {
             return self.fail("No changes specified");
         }
+        let partitions = if changes
+            .iter()
+            .any(|p| p.key == "partition" && hostlist::magic(p.value))
+        {
+            if !self.options.glob {
+                return self.fail("wildcard selection requires explicit --glob");
+            }
+            let Some(view) = self.ask("slurm_load_partitions", Controller::cluster) else {
+                return;
+            };
+            Some(view)
+        } else {
+            None
+        };
         for sel in jobs {
             // A relative time limit counts from the one the job has.
             let mut limit = Span(0);
@@ -167,8 +206,18 @@ impl Scontrol {
                 limit = view.jobs.first().map_or(limit, |j| j.limit);
             }
             let now = text::now();
-            let changes: Result<Vec<_>, _> =
-                changes.iter().map(|p| change(p, limit, now)).collect();
+            let changes: Result<Vec<_>, String> = changes
+                .iter()
+                .map(|p| {
+                    let mut change = change(p, limit, now)?;
+                    if let (Some(view), JobChange::Partitions(patterns)) =
+                        (&partitions, &mut change)
+                    {
+                        *patterns = crate::glob::partitions(patterns, view)?;
+                    }
+                    Ok(change)
+                })
+                .collect();
             match changes {
                 Ok(changes) => {
                     let request = Request::Update {
@@ -182,7 +231,80 @@ impl Scontrol {
         }
     }
 
+    pub(super) fn reboot(&mut self, cancel: bool, args: &[String]) {
+        use purr_core::reboot::{After, Order};
+        let mut nodes = None;
+        let (mut asap, mut force, mut reason, mut after) = (false, false, None, None);
+        for arg in args {
+            if !cancel && arg.eq_ignore_ascii_case("asap") && !asap {
+                asap = true;
+            } else if !cancel && arg.eq_ignore_ascii_case("force") && !force {
+                force = true;
+            } else if let Some((key, value)) = arg.split_once('=') {
+                if cancel || value.is_empty() {
+                    return self.fail("invalid reboot option");
+                }
+                match key.to_ascii_lowercase().as_str() {
+                    "reason" if reason.is_none() => reason = Some(value.to_owned()),
+                    "nextstate" if after.is_none() => {
+                        after = Some(match value.to_ascii_lowercase().as_str() {
+                            "down" => After::Down,
+                            "resume" => After::Resume,
+                            _ => return self.fail("expected nextstate=RESUME or DOWN"),
+                        });
+                    }
+                    _ => return self.fail("unsupported or repeated reboot option"),
+                }
+            } else if nodes.replace(arg.as_str()).is_some() {
+                return self.fail("expected one node list");
+            }
+        }
+        let Some(list) = nodes else {
+            return self.fail("reboot needs a node list or ALL");
+        };
+        if let Err(e) = crate::glob::consent(list, self.options.glob) {
+            return self.fail(e);
+        }
+        let Some(view) = self.ask("slurm_load_node", Controller::cluster) else {
+            return;
+        };
+        let names: Vec<_> = view.nodes.iter().map(|n| n.config.name.as_str()).collect();
+        let nodes = if list.eq_ignore_ascii_case("all") {
+            names.into_iter().map(str::to_owned).collect()
+        } else {
+            match crate::glob::nodes(list)
+                .and_then(|patterns| crate::glob::resolve(&patterns, &names))
+            {
+                Ok(nodes) => nodes,
+                Err(e) => return self.fail(e),
+            }
+        };
+        let order = (!cancel).then(|| Order {
+            asap,
+            force,
+            after: after.unwrap_or(if asap { After::Resume } else { After::Preserve }),
+            reason: reason.unwrap_or_else(|| {
+                if asap {
+                    "Reboot ASAP".into()
+                } else {
+                    "reboot requested".into()
+                }
+            }),
+        });
+        self.apply(Request::Reboot(nodes, order));
+    }
+
     fn update_node(&mut self, pairs: &[Pair<'_>]) {
+        if let [a, b] = pairs {
+            for (name, state) in [(a, b), (b, a)] {
+                if name.key == "nodename"
+                    && state.key == "state"
+                    && state.value.eq_ignore_ascii_case("CANCEL_REBOOT")
+                {
+                    return self.reboot(true, &[name.value.to_owned()]);
+                }
+            }
+        }
         let (mut list, mut state, mut reason) = ("", None, None);
         for pair in pairs {
             match pair.key.as_str() {
@@ -193,6 +315,8 @@ impl Scontrol {
                         "resume" | "idle" | "undrain" => NodeTarget::Resume,
                         "drain" => NodeTarget::Drain,
                         "down" => NodeTarget::Down,
+                        "soak" => NodeTarget::Soak,
+                        "quarantine" => NodeTarget::Quarantine,
                         _ => return self.fail("slurm_update error: Invalid node state specified"),
                     });
                 }
@@ -203,8 +327,16 @@ impl Scontrol {
             return self
                 .fail("You must specify a reason when DOWNING or DRAINING a node. Request denied");
         }
+        if state == Some(NodeTarget::Quarantine)
+            && reason.as_deref().is_none_or(|r| r.trim().is_empty())
+        {
+            return self.fail("A reason is required for QUARANTINE");
+        }
         if state.is_none() && reason.is_none() {
             return self.fail("No changes specified");
+        }
+        if let Err(why) = crate::glob::consent(list, self.options.glob) {
+            return self.fail(why);
         }
         let nodes = if list.eq_ignore_ascii_case("all") {
             let Some(view) = self.ask("slurm_load_node", Controller::cluster) else {
@@ -212,7 +344,22 @@ impl Scontrol {
             };
             view.nodes.iter().map(|n| n.config.name.clone()).collect()
         } else {
-            hostlist::expand(list).unwrap_or_default()
+            let patterns = match crate::glob::nodes(list) {
+                Ok(names) => names,
+                Err(why) => return self.fail(why),
+            };
+            if hostlist::magic(list) {
+                let Some(view) = self.ask("slurm_load_node", Controller::cluster) else {
+                    return;
+                };
+                let names: Vec<_> = view.nodes.iter().map(|n| n.config.name.as_str()).collect();
+                match crate::glob::resolve(&patterns, &names) {
+                    Ok(nodes) => nodes,
+                    Err(why) => return self.fail(why),
+                }
+            } else {
+                patterns
+            }
         };
         if nodes.is_empty() {
             return self.fail("slurm_update error: Invalid node name specified");
@@ -242,7 +389,19 @@ impl Scontrol {
             }
         }
         match (name, state) {
-            (Some(name), Some(state)) => {
+            (Some(mut name), Some(state)) => {
+                if let Err(why) = crate::glob::consent(&name, self.options.glob) {
+                    return self.fail(why);
+                }
+                if self.options.glob {
+                    let Some(view) = self.ask("slurm_load_partitions", Controller::cluster) else {
+                        return;
+                    };
+                    name = match crate::glob::single_partition(&name, &view) {
+                        Ok(name) => name,
+                        Err(why) => return self.fail(why),
+                    };
+                }
                 self.apply(Request::UpdatePartition { name, state });
             }
             _ => self.fail("No changes specified"),

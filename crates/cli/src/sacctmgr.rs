@@ -19,6 +19,8 @@ mod file;
 mod list;
 mod words;
 
+#[cfg(target_os = "linux")]
+pub(crate) use list::tres_id;
 pub(crate) use list::{table, tree};
 use words::{Subject, Verb};
 

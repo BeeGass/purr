@@ -50,6 +50,8 @@ const STATES: &[(&str, Option<Test>)] = &[
     ("external", None),
     ("dynamic_future", None),
     ("dynamic_norm", None),
+    ("soak", Some(Test::Soak)),
+    ("quarantine", Some(Test::Quarantine)),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +69,8 @@ pub(super) enum Test {
     Completing,
     Reserved,
     Maintenance,
+    Soak,
+    Quarantine,
 }
 
 impl Test {
@@ -87,6 +91,8 @@ impl Test {
             Self::Completing => state.completing,
             Self::Reserved => state.reserved,
             Self::Maintenance => state.maintenance,
+            Self::Soak => state.base == nodes::Base::Soak,
+            Self::Quarantine => state.base == nodes::Base::Quarantine,
         }
     }
 }
@@ -235,9 +241,9 @@ pub(super) fn parse(
     }
     all |= var("SINFO_ALL").is_some();
     let partitions = partitions.or(env_partitions.filter(|_| !all));
-    let partitions = items(partitions.as_deref()).map(str::to_owned).collect();
+    let partitions = crate::glob::list(partitions.as_deref()).map_err(fail)?;
     let nodes = match args.get("nodes") {
-        Some(hosts) => purr_core::hostlist::expand(hosts)
+        Some(hosts) => purr_core::hostlist::patterns(hosts, 10_000, false)
             .ok_or_else(|| fail(format_args!("Invalid node name {hosts}")))?,
         None => Vec::new(),
     };
@@ -264,8 +270,8 @@ pub(super) fn parse(
     };
     // Naming a format on the command line asks for Slurm's answer.
     let shaped = ["format", "Format", "json"];
-    let agent = env("PURR_AGENT").is_some_and(|v| agent::asks(&v))
-        && !shaped.iter().any(|option| args.has(option));
+    let agent =
+        agent::formatted(env("PURR_AGENT")) && !shaped.iter().any(|option| args.has(option));
     Ok(Options {
         agent,
         layout,

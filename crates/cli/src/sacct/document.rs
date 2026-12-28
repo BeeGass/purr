@@ -2,6 +2,7 @@
 
 use purr_core::ids::JobId;
 use purr_core::job::Step;
+use purr_core::outcome;
 use purr_core::spec::MemReq;
 use purr_core::time::{Span, Time};
 
@@ -33,28 +34,32 @@ pub(super) fn lines(clusters: &[Cluster], options: &Options) -> String {
 
 /// The accounting objects of `--json`.
 pub(super) fn json(clusters: &[Cluster], options: &Options, command: &[&str]) -> String {
-    let people = People::default();
-    let rows = chosen(clusters, &people, options);
     let cluster = clusters
         .first()
         .map_or("", |c| c.view.names.cluster.as_str());
-    let style = TimeStyle::Standard;
     Json::document(|j| {
-        j.arr("jobs", |j| {
-            for (facts, row) in &rows {
-                let line = Line {
-                    facts: *facts,
-                    row,
-                    step: None,
-                    options,
-                    style: &style,
-                    qos_ids: None,
-                };
-                j.obj("", |j| json_job(j, &line));
-            }
-        });
+        members(j, clusters, options);
         j.trailer(command, cluster);
     })
+}
+
+/// The `jobs` member of the document.
+pub(super) fn members(j: &mut Json, clusters: &[Cluster], options: &Options) {
+    let people = People::default();
+    let style = TimeStyle::Standard;
+    j.arr("jobs", |j| {
+        for (facts, row) in &chosen(clusters, &people, options) {
+            let line = Line {
+                facts: *facts,
+                row,
+                step: None,
+                options,
+                style: &style,
+                qos_ids: None,
+            };
+            j.obj("", |j| json_job(j, &line));
+        }
+    });
 }
 
 /// `[{"type", "name", "id", "count"}]`; memory is in MB.
@@ -114,11 +119,21 @@ fn json_job(j: &mut Json, line: &Line<'_>) {
     };
 
     j.str("account", spec.account.as_deref().unwrap_or(""));
+    super::measurements::json(j, &job.usage, &job.steps);
     j.obj("comment", |j| {
         j.str("administrator", "");
         j.str("job", spec.comment.as_deref().unwrap_or(""));
         j.str("system", "");
     });
+    // Only where a job recorded one, as Slurm knows nothing of it.
+    let mut found = outcome::of(&spec.labels).peekable();
+    if found.peek().is_some() {
+        j.obj("outcome", |j| {
+            for (name, value) in found {
+                j.str(name, value);
+            }
+        });
+    }
     j.raw(
         "allocation_nodes",
         job.alloc.as_ref().map_or(0, |a| a.nodes.len()),
@@ -148,7 +163,17 @@ fn json_job(j: &mut Json, line: &Line<'_>) {
     j.str("block", "");
     j.str("cluster", cluster);
     j.str("constraints", &line.job_field("Constraints"));
-    j.str("container", "");
+    j.str(
+        "container",
+        spec.oci.as_ref().map_or("", |b| b.path.as_str()),
+    );
+    j.str(
+        "container_id",
+        spec.oci
+            .as_ref()
+            .and_then(|b| b.id.as_deref())
+            .unwrap_or_default(),
+    );
     j.exit("derived_exit_code", facts::derived_exit(job));
     j.obj("time", |j| {
         j.raw("elapsed", line.elapsed());
@@ -175,12 +200,37 @@ fn json_job(j: &mut Json, line: &Line<'_>) {
     j.strs("flags", flags);
     j.str("group", &facts.people.group(spec.cred.gid));
     j.obj("het", |j| {
-        j.raw("job_id", 0);
-        j.num("job_offset", Num::Unset);
+        if let Some(group) = spec.group {
+            j.raw("job_id", group.first.0);
+            j.num("job_offset", Some(job.id.0.saturating_sub(group.first.0)));
+        } else {
+            j.raw("job_id", 0);
+            j.num("job_offset", Num::Unset);
+        }
     });
     j.raw("job_id", job.id);
     j.str("name", &spec.name);
-    j.str("licenses", "");
+    j.str("licenses", spec.res.licenses().unwrap_or_default());
+    facts::credits(j, job);
+    if let Some(profile) = job.spec.res.hardware_profile() {
+        j.str("hardware_profile", profile);
+    }
+    crate::phases::json(j, job, cluster);
+    if let Some(work) = &job.work
+        && !work.warnings.is_empty()
+    {
+        j.arr("warnings", |j| {
+            for &item in &work.warnings {
+                j.obj("", |j| crate::work::warning(j, item));
+            }
+        });
+    }
+    if let Some(c) = spec.res.gpu_consent() {
+        j.str("gpu_sharing", c.class.name());
+    }
+    for (_, key, n) in facts::declared_capacity(job) {
+        j.raw(key, n);
+    }
     j.obj("mcs", |j| j.str("label", ""));
     j.str("nodes", &line.value("NodeList"));
     j.str("partition", &facts.partitions(job));
@@ -253,6 +303,7 @@ fn json_job(j: &mut Json, line: &Line<'_>) {
 
 fn json_step(j: &mut Json, line: &Line<'_>, step: &Step) {
     let usage = step.usage;
+    super::measurements::json(j, &usage, &[]);
     j.obj("time", |j| {
         j.raw("elapsed", line.elapsed());
         j.num(
@@ -290,7 +341,11 @@ fn json_step(j: &mut Json, line: &Line<'_>, step: &Step) {
     j.strs("state", [step.state.name()]);
     j.obj("statistics", |j| {
         j.obj("CPU", |j| j.raw("actual_frequency", 0));
-        j.obj("energy", |j| j.num("consumed", Some(0)));
+        let joules = usage
+            .measurements
+            .and_then(|m| m.energy)
+            .map(|e| (e.mj / 1000) as i64);
+        j.obj("energy", |j| j.num("consumed", joules));
     });
     j.obj("step", |j| {
         j.str("id", &line.id(true));
@@ -312,7 +367,9 @@ fn json_step(j: &mut Json, line: &Line<'_>, step: &Step) {
         let mut gpu = Tres::default();
         if let Some((peak, busy)) = line.gpu_usage(step) {
             gpu.gres.insert("gres/gpumem".to_owned(), peak * 1_048_576);
-            gpu.gres.insert("gres/gpuutil".to_owned(), busy);
+            if let Some(busy) = busy {
+                gpu.gres.insert("gres/gpuutil".to_owned(), busy);
+            }
         }
         let peak = Tres {
             gres: gpu.gres.clone(),

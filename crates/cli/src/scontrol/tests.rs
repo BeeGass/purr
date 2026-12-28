@@ -30,6 +30,41 @@ fn record(jobs: Vec<Job>, details: bool) -> Vec<String> {
 }
 
 #[test]
+fn capacity_is_listed_once_per_job_in_text_and_json() {
+    let mut asked = fixture::job(88, JobState::Pending);
+    let res = &mut std::sync::Arc::make_mut(&mut asked.spec).res;
+    res.min_nodes = 3;
+    res.set_extras(|e| {
+        e.budget.watts = 325;
+        e.budget.io_mibps = 240;
+        e.budget.network_mbps = 10_000;
+    });
+    let ordinary = fixture::job(89, JobState::Pending);
+    let text = record(vec![asked.clone(), ordinary.clone()], false);
+    assert!(
+        text[0].contains("PowerWatts=325 IOMiBps=240 NetworkMbps=10000"),
+        "{text:?}"
+    );
+    assert!(!text[1].contains("PowerWatts="));
+    let view = fixture::view(vec![asked, ordinary]);
+    let people = People::of(&[(1000, "alice")]);
+    let facts = Facts {
+        view: &view,
+        config: None,
+        people: &people,
+    };
+    let rows = facts::rows(&view.jobs, true);
+    let json = crate::jobjson::document(&[(rows, facts)], &["scontrol", "show", "job"]);
+    for field in [
+        "\"power_watts\": 325",
+        "\"io_mibps\": 240",
+        "\"network_mbps\": 10000",
+    ] {
+        assert_eq!(json.matches(field).count(), 1, "{json}");
+    }
+}
+
+#[test]
 fn a_running_batch_job_is_described_line_by_line() {
     let mut job = fixture::job(8, JobState::Running);
     fixture::start(&mut job, 0, NOW - 90);
@@ -48,7 +83,15 @@ fn a_running_batch_job_is_described_line_by_line() {
     for part in expected {
         assert!(text.contains(part), "{part:?} in\n{text}");
     }
-    let waiting = record(vec![fixture::job(8, JobState::Pending)], true);
+    let mut waiting_job = fixture::job(8, JobState::Pending);
+    let due = Time::from_secs(NOW + 7200);
+    std::sync::Arc::make_mut(&mut waiting_job.spec).deadline = Some(due);
+    std::sync::Arc::make_mut(&mut waiting_job.spec)
+        .res
+        .set_extras(|e| e.time_min = Some(Span::from_mins(10)));
+    let waiting = record(vec![waiting_job], true);
+    assert!(waiting[0].contains("TimeMin=00:10:00"));
+    assert!(waiting[0].contains(&format!("Deadline={}", crate::text::timestamp(due))));
     assert!(!waiting[0].contains("JOB_GRES"), "{waiting:?}");
 
     let mut with_gpu = fixture::job(9, JobState::Running);
@@ -192,9 +235,17 @@ fn update_values_become_changes() {
     assert_eq!(made("TimeLimit=30"), limit(30));
     assert_eq!(made("TimeLimit=+30"), limit(90));
     assert_eq!(made("TimeLimit+=30"), limit(90));
+    assert_eq!(made("TimeLimit+=0s"), limit(60));
+    assert_eq!(made("TimeLimit-=.5h"), limit(30));
     assert_eq!(made("TimeLimit=-15"), limit(45));
     assert_eq!(made("TimeLimit-=600"), limit(0));
     assert_eq!(made("TimeLimit=-1"), Ok(JobChange::Limit(Span::UNLIMITED)));
+    assert_eq!(made("Deadline=0"), Ok(JobChange::Deadline(None)));
+    assert_eq!(
+        made("Deadline=now+2hours"),
+        Ok(JobChange::Deadline(Some(now + Span::from_mins(120))))
+    );
+    assert!(made("Deadline=bad").is_err());
     assert_eq!(made("Priority=7"), Ok(JobChange::Priority(7)));
     assert_eq!(made("Nice=-5"), Ok(JobChange::Nice(-5)));
     assert_eq!(made("Name=a b"), Ok(JobChange::Name("a b".into())));
@@ -243,6 +294,18 @@ fn a_partition_record_has_slurms_lines() {
 }
 
 #[test]
+fn undo_window_is_shown_only_if_the_controller_set_one() {
+    let mut config = fixture::config();
+    let at = Time::from_secs(NOW);
+    assert!(!show::config(&config, "head", at, at).contains("UndoWindow"));
+    for secs in [0, 30] {
+        config.params.undo_window = Some(Span::from_secs(secs));
+        let text = show::config(&config, "head", at, at);
+        assert!(text.contains(&format!("UndoWindow              = {secs} sec\n")));
+    }
+}
+
+#[test]
 fn the_configuration_is_listed_under_slurms_names() {
     let config = fixture::config();
     let at = Time::from_secs(NOW);
@@ -272,6 +335,7 @@ fn gpus_show_on_their_jobs_and_nodes() {
         quiet: false,
         temp: 61,
         slowed: true,
+        clock_mhz: 0,
     };
     let mut job = fixture::job(7, JobState::Running);
     fixture::start(&mut job, 1, NOW - 90);
