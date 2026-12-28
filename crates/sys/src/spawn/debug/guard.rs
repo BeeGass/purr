@@ -22,8 +22,10 @@ impl Guard {
     /// buffer cannot postpone a kill, even if its reader is not scheduled.
     pub fn signal(&self, signal: i32) {
         if signal == libc::SIGKILL {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort control channel shutdown on SIGKILL; peer may already have exited
             let _ = shutdown(&self.0, Shutdown::Write);
         } else if (1..=64).contains(&signal) {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort nonblocking signal forward; peer may have exited or buffer may be full
             let _ = send(
                 &self.0,
                 &[signal as u8],
@@ -33,6 +35,7 @@ impl Guard {
     }
 
     /// The command's exit code and signal after the monitor has exited.
+    #[must_use]
     pub fn result(&self) -> Option<(u8, u8)> {
         let mut bytes = [0u8; 2];
         let (n, _) = recv(&self.0, &mut bytes, RecvFlags::DONTWAIT).ok()?;
@@ -146,6 +149,7 @@ impl Runtime {
                     unsafe { libc::waitpid(-1, &raw mut status, libc::WNOHANG | libc::__WALL) };
                 if found < 0 {
                     if io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+                        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort exit outcome send before _exit(0); parent may have closed channel
                         let _ = send(signals, &outcome, SendFlags::NOSIGNAL | SendFlags::DONTWAIT);
                         exit(0);
                     }
@@ -166,6 +170,7 @@ impl Runtime {
             }
             if stopping {
                 kill_children(children.as_fd());
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort 2ms sleep via poll during child teardown; EINTR is harmless
                 let _ = poll(
                     &mut [],
                     Some(&Timespec {
@@ -242,6 +247,7 @@ fn kill_children(children: BorrowedFd<'_>) {
                     libc::waitid(libc::P_PIDFD, fd.as_raw_fd() as _, info.as_mut_ptr(), flags)
                 } == 0
                 {
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort SIGKILL to verified child pidfd; child may already be exiting
                     let _ = pidfd_send_signal(&fd, Signal::KILL);
                 }
             }

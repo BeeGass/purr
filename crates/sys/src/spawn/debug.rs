@@ -254,6 +254,7 @@ fn namespaces(
                 Ns::User => check_user(proc, fd.as_fd(), own.as_fd(), user)?,
                 Ns::ProcessID | Ns::Time => return Err(deny("PID or time namespace changed")),
                 _ => {
+                    // exhaustive-ok: rustix::thread::LinkNameSpaceType is an external enum
                     let Some((Ns::User, parent, true)) = namespaces.first() else {
                         return Err(deny("foreign privileged namespace"));
                     };
@@ -291,6 +292,11 @@ pub struct Runtime {
 impl Runtime {
     /// Capture only the metadata needed for admission and execution, never
     /// the task environment, address space or file descriptors.
+    ///
+    /// # Errors
+    /// Returns an error if the caller is not root, the target is not a live managed
+    /// process inside `group` with matching credentials, namespaces, and policy, or
+    /// any `/proc` or syscall inspection fails.
     pub fn capture(
         pid: u32,
         target: BorrowedFd<'_>,
@@ -391,11 +397,13 @@ impl Runtime {
     }
 
     /// A fixed-layout description for equality checking over a client round trip.
+    #[must_use]
     pub fn observation(&self) -> &[u8] {
         &self.observation
     }
 
     /// Current CPU affinity, which may have narrowed since launch.
+    #[must_use]
     pub fn cpus(&self) -> Vec<usize> {
         let mut ids = Vec::new();
         for (nth, &word) in self.mask.iter().enumerate() {

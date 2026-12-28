@@ -40,6 +40,9 @@ pub fn exited_child() -> io::Result<Option<u32>> {
 }
 
 /// Collects a child that has exited. `None` if it is still running.
+///
+/// # Errors
+/// Returns an error if `wait4` fails.
 pub fn reap(pid: u32) -> io::Result<Option<Exited>> {
     let mut status: libc::c_int = 0;
     let mut usage = MaybeUninit::<libc::rusage>::zeroed();
@@ -80,6 +83,9 @@ pub fn reap(pid: u32) -> io::Result<Option<Exited>> {
 }
 
 /// Sends any signal to a process, or with a negative pid to a process group.
+///
+/// # Errors
+/// Returns `InvalidInput` if `pid` is `0` or `-1`, or the OS error if `kill` fails.
 pub fn kill(pid: i32, signal: i32) -> io::Result<()> {
     // Neither everything this user may signal nor the caller's own group is ever meant.
     if pid == 0 || pid == -1 {
@@ -93,6 +99,7 @@ pub fn kill(pid: i32, signal: i32) -> io::Result<()> {
 }
 
 /// The CPUs this process may run on, in increasing order.
+#[must_use]
 pub fn affinity() -> Vec<usize> {
     // Larger than any kernel is built for, so that no machine is cut short.
     let mut mask = vec![0_u64; 1024];

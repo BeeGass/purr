@@ -157,6 +157,10 @@ fn prepare<'a>(
 /// kernel's default if zero) on a filesystem mounted on `scratch`, an empty directory. With
 /// `owner`, the caller is root and the directory is entered with the owner's rights; without
 /// it, a user namespace is made as well, and the view is the caller's own.
+///
+/// # Errors
+/// Returns the failing [`Step`] and OS error if preparing options, creating
+/// namespaces, mounting scratch or overlay filesystems, or entering `dir` fails.
 pub fn make(
     dir: &CStr,
     scratch: &Path,
@@ -169,6 +173,10 @@ pub fn make(
 /// Create a shared namespace for a job. When `overlay` is set, writes under
 /// that directory go to a private overlay. When `tmp` is set, the job gets
 /// private temporary storage even when it opens its standard streams.
+///
+/// # Errors
+/// Returns the failing [`Step`] and OS error if preparing options or temporary
+/// storage, creating namespaces, mounting filesystems, or entering the directory fails.
 pub fn make_job(
     overlay: Option<&CStr>,
     scratch: &Path,
@@ -197,6 +205,7 @@ fn build(ready: &Prepared<'_>) -> Result<View, (Step, io::Error)> {
     let answer = receive(&ours, ready);
     if answer.is_err() {
         // Nothing of its mounts stays once it is gone.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort SIGKILL of view helper during error cleanup before wait
         let _ = crate::process::kill(pid, libc::SIGKILL);
     }
     wait(pid);
@@ -307,6 +316,7 @@ fn say(to: BorrowedFd<'_>, data: [&[u8]; 2], fds: &[BorrowedFd<'_>]) {
     }
     let data = [IoSlice::new(data[0]), IoSlice::new(data[1])];
     // There is nothing to do if the parent is gone.
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort status sendmsg; nothing to do if parent closed socket
     let _ = sendmsg(to, &data, &mut control, SendFlags::NOSIGNAL);
 }
 
@@ -419,6 +429,7 @@ fn overlay(ready: &Prepared<'_>, to: BorrowedFd<'_>) {
     let upper = ready.upper.as_c_str();
     let uid = rustix::process::Uid::from_raw(below.st_uid);
     let gid = rustix::process::Gid::from_raw(below.st_gid);
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort chown on overlay upperdir; unmapped userns retains caller owner
     let _ = rustix::fs::chown(upper, Some(uid), Some(gid));
     if let Err(e) = rustix::fs::chmod(upper, Mode::from_raw_mode(below.st_mode)) {
         fail(to, Step::Scratch, e);

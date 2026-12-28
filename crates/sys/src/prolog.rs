@@ -44,8 +44,10 @@ pub(crate) fn run(
     if pid == 0 {
         // The task's input is the task's: the prolog reads nothing.
         if let Ok(null) = rustix::fs::open(c"/dev/null", OFlags::RDONLY, Mode::empty()) {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort stdin redirect to /dev/null before execve
             let _ = rustix::stdio::dup2_stdin(&null);
         }
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort stdout redirect to pipe before execve
         let _ = rustix::stdio::dup2_stdout(&write);
         let args = [prolog.as_ptr(), std::ptr::null()];
         // SAFETY: both vectors end with a null pointer, and every string they point to is
@@ -128,6 +130,7 @@ fn apply(mut text: &mut [u8], env: &mut Vec<*const libc::c_char>) {
         if let Some(said) = line[..end].strip_prefix(b"print ") {
             // SAFETY: standard output is in place when a prolog is run.
             let out = unsafe { BorrowedFd::borrow_raw(1) };
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort writev of TaskProlog print line to stdout
             let _ = rustix::io::writev(out, &[IoSlice::new(said), IoSlice::new(b"\n")]);
         } else if let Some(name) = line[..end].strip_prefix(b"unset ") {
             remove(env, name);

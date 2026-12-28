@@ -22,6 +22,7 @@ pub struct Local {
 }
 
 /// A UTC certificate expiry date, using a four-digit year.
+#[must_use]
 pub fn utc_date(secs: i64) -> Option<String> {
     let mut tm = MaybeUninit::<libc::tm>::zeroed();
     // SAFETY: the input and output pointers are valid for the duration of the call.
@@ -43,6 +44,7 @@ pub fn utc_date(secs: i64) -> Option<String> {
 }
 
 /// Local time at a Unix time in seconds.
+#[must_use]
 pub fn local(secs: i64) -> Local {
     let mut tm = MaybeUninit::<libc::tm>::zeroed();
     // SAFETY: both pointers are valid. If the year is out of range nothing is written.
@@ -62,6 +64,7 @@ pub fn local(secs: i64) -> Local {
 
 /// Unix time of a local calendar time. Fields out of range are carried over, so the day after
 /// the 31st of January may be written as the 32nd.
+#[must_use]
 pub fn unix(t: &Local) -> Option<i64> {
     // SAFETY: all-zero is a valid `tm`.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };

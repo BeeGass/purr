@@ -378,31 +378,37 @@ impl Nvml {
     }
 
     /// Memory in use in bytes, including what the driver keeps for itself.
+    #[must_use]
     pub fn memory_used(&self, gpu: Gpu) -> Option<u64> {
         self.ask(gpu, Some(self.memory)).map(|m| m.used)
     }
 
     /// Percentage of the driver's sampling period in which any kernel ran.
+    #[must_use]
     pub fn utilization(&self, gpu: Gpu) -> Option<u32> {
         self.ask(gpu, self.utilization).map(|u| u.gpu)
     }
 
     /// Cumulative whole-card energy in millijoules, when supported by the driver.
+    #[must_use]
     pub fn energy_mj(&self, gpu: Gpu) -> Option<u64> {
         self.ask(gpu, self.energy_mj)
     }
 
     /// Why the clocks are held down: see [`POWER_CAP`] and [`SLOWDOWN`].
+    #[must_use]
     pub fn clock_reasons(&self, gpu: Gpu) -> Option<u64> {
         self.ask(gpu, self.reasons)
     }
 
     /// Where the GPU sits on the PCI bus, as the kernel names it.
+    #[must_use]
     pub fn pci_address(&self, gpu: Gpu) -> Option<String> {
         self.ask(gpu, self.pci).map(|p| address(&p))
     }
 
     /// Current clock of the shader processors in MHz.
+    #[must_use]
     pub fn clock(&self, gpu: Gpu) -> Option<u32> {
         let (function, device) = (self.clock?, self.device(gpu)?);
         let mut mhz = 0;
@@ -413,6 +419,7 @@ impl Nvml {
     }
 
     /// Degrees Celsius of the GPU itself.
+    #[must_use]
     pub fn temperature(&self, gpu: Gpu) -> Option<u32> {
         let (function, device) = (self.temperature?, self.device(gpu)?);
         let mut degrees = 0;
@@ -422,6 +429,7 @@ impl Nvml {
     }
 
     /// What the GPU calls itself.
+    #[must_use]
     pub fn name(&self, gpu: Gpu) -> Option<String> {
         text(self.name?, self.device(gpu)?)
     }
@@ -429,6 +437,7 @@ impl Nvml {
     /// The processes with a compute or graphics context on the GPU, each once, with the
     /// memory it holds in bytes where the driver can tell. `None` if the driver does not
     /// answer.
+    #[must_use]
     pub fn processes(&self, gpu: Gpu) -> Option<Vec<(u32, Option<u64>)>> {
         self.processes_of(self.device(gpu)?)
     }
@@ -441,6 +450,7 @@ impl Nvml {
 
     /// The slices of a GPU that MIG has divided; none where it has not, or where the driver
     /// cannot tell.
+    #[must_use]
     pub fn slices(&self, gpu: Gpu) -> Vec<Slice> {
         let (Some(mig), Some(device)) = (self.slicing, self.device(gpu)) else {
             return Vec::new();
@@ -462,6 +472,11 @@ impl Nvml {
     /// monitoring, never interpret a failed query as an empty device.
     /// Return the physical card, current management index and MIG devices.
     /// A management index need not match the kernel device minor.
+    ///
+    /// # Errors
+    /// Returns an error if MIG symbols or inventory queries are unavailable,
+    /// `uuid` does not uniquely match a GPU, MIG is not stably enabled, active
+    /// processes are present, or any slice descriptor is incomplete.
     pub fn idle_mig(&self, uuid: &str) -> io::Result<(Gpu, u32, Vec<Slice>)> {
         let missing = || io::Error::other("MIG inventory is unavailable or ambiguous");
         let mig = self.slicing.ok_or_else(missing)?;
@@ -551,6 +566,7 @@ impl Nvml {
     }
 
     /// Memory in use on a slice in bytes.
+    #[must_use]
     pub fn slice_used(&self, slice: &Slice) -> Option<u64> {
         let mut memory = Memory::default();
         // SAFETY: a handle of a slice from `slices` and a structure of the expected layout.
@@ -559,6 +575,7 @@ impl Nvml {
     }
 
     /// The processes on a slice, as [`Nvml::processes`] has those of a GPU.
+    #[must_use]
     pub fn slice_processes(&self, slice: &Slice) -> Option<Vec<(u32, Option<u64>)>> {
         self.processes_of(slice.device)
     }
@@ -576,6 +593,7 @@ impl Nvml {
     /// The measurements of single processes after `since_us`. A process that computed is in
     /// them at least once; one that did nothing may or may not be. `None` if the driver cannot
     /// tell what single processes compute.
+    #[must_use]
     pub fn computed(&self, gpu: Gpu, since_us: u64) -> Option<Vec<Computed>> {
         let (function, device) = (self.samples?, self.device(gpu)?);
         if self.divided(device) {
@@ -606,6 +624,7 @@ impl Nvml {
     }
 
     /// The active `NVLink`s of the GPU.
+    #[must_use]
     pub fn links(&self, gpu: Gpu) -> Vec<Link> {
         let (Some(state), Some(remote), Some(device)) =
             (self.link_state, self.link_pci, self.device(gpu))

@@ -27,6 +27,7 @@ fn report(to: BorrowedFd<'_>, kind: u8, stage: Stage, error: i32, fd: Option<Bor
         control.push(SendAncillaryMessage::ScmRights(&fds));
     }
     // There is nothing to do if the parent is gone.
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort status sendmsg; nothing to do if parent closed socket
     let _ = sendmsg(
         to,
         &[IoSlice::new(&record)],
@@ -52,7 +53,7 @@ fn words(error: Errno) -> &'static [u8] {
         Errno::NOMEM => b"Cannot allocate memory",
         Errno::TOOBIG => b"Argument list too long",
         Errno::TXTBSY => b"Text file busy",
-        _ => b"error",
+        _ => b"error", // exhaustive-ok: rustix::io::Errno is an external OS errno type
     }
 }
 
@@ -69,6 +70,7 @@ pub(crate) fn complain(before: &[u8], error: Errno, after: &[u8]) {
         IoSlice::new(after),
     ];
     // The exit status says it too.
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort stderr diagnostic writev; exit status also reports failure
     let _ = rustix::io::writev(out, &parts);
 }
 
@@ -92,6 +94,7 @@ fn required_prolog(
     ];
     // SAFETY: descriptor 2 is in place.
     let out = unsafe { BorrowedFd::borrow_raw(2) };
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort stderr diagnostic writev before _exit(1)
     let _ = rustix::io::writev(out, &parts);
     // The task says it, so that nothing else has to.
     exit(1);
@@ -154,6 +157,7 @@ fn open_file(stream: &Stream<'_>, read_write: bool) -> Result<OwnedFd, Errno> {
         } => {
             for dir in dirs {
                 // Existing ones are expected; a real problem shows when the file is opened.
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort mkdir; existing directories are expected and open reports real errors
                 let _ = rustix::fs::mkdir(dir, Mode::from_raw_mode(0o755));
             }
             let access = if read_write {
@@ -175,7 +179,7 @@ fn move_to(target: usize, fd: BorrowedFd<'_>) -> Result<(), Errno> {
     match target {
         0 => rustix::stdio::dup2_stdin(fd),
         1 => rustix::stdio::dup2_stdout(fd),
-        _ => rustix::stdio::dup2_stderr(fd),
+        _ => rustix::stdio::dup2_stderr(fd), // exhaustive-ok: matching usize stdio fd index 0/1/other
     }
 }
 
@@ -208,7 +212,7 @@ fn set_streams(cmd: &Command<'_>, ready: &Prepared, status: BorrowedFd<'_>) {
                     let kind = match target {
                         1 => Some(STDOUT),
                         2 => Some(STDERR),
-                        _ => None,
+                        _ => None, // exhaustive-ok: matching usize stdio fd index 1/2/other
                     };
                     if let Some(kind) = kind {
                         report(status, kind, stage, 0, Some(fd.as_fd()));
@@ -220,7 +224,9 @@ fn set_streams(cmd: &Command<'_>, ready: &Prepared, status: BorrowedFd<'_>) {
                         } if is_regular(fd.as_fd()) => {
                             ready.moved[target].as_ref().map_or(*through, AsFd::as_fd)
                         }
-                        _ => fd.as_fd(),
+                        Stream::Fd(_) | Stream::Read(_) | Stream::Write { .. } | Stream::Stdout => {
+                            fd.as_fd()
+                        }
                     };
                     let moved = move_to(target, program);
                     // Dropping would close it; exec does that for us.
@@ -281,6 +287,7 @@ fn become_user(cmd: &Command<'_>, ready: &Prepared, status: BorrowedFd<'_>) {
 
 /// Dies with the parent. Set after every change of identity, which clears it.
 fn die_with_parent() {
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort PR_SET_PDEATHSIG; cannot report failure without aborting child setup
     let _ = rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL));
 }
 
@@ -456,6 +463,7 @@ fn temporary_directory(cmd: &Command<'_>, ready: &mut Prepared) {
         let usable = path
             .and_then(|p| CStr::from_bytes_with_nul(p).ok())
             .is_some_and(|p| {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort TMPDIR mkdir; following access check falls back to /tmp
                 let _ = rustix::fs::mkdir(p, Mode::from_raw_mode(0o755));
                 !p.is_empty() && rustix::fs::access(p, Access::WRITE_OK | Access::EXEC_OK).is_ok()
             });
@@ -477,6 +485,7 @@ pub(super) fn start(
 ) -> ! {
     reset_signals();
     // A session of its own: signals for the parent's terminal or group do not reach it.
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort setsid; child may already lead a session
     let _ = rustix::process::setsid();
     for &(resource, soft) in &cmd.limits {
         set_limit(resource, soft);
@@ -543,6 +552,7 @@ pub(super) fn start(
         ];
         // SAFETY: descriptor 2 is in place.
         let out = unsafe { BorrowedFd::borrow_raw(2) };
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort pid announcement writev to stderr
         let _ = rustix::io::writev(out, &parts);
     }
     if let Some(program) = cmd.prolog
@@ -578,6 +588,7 @@ pub(super) fn start(
             Errno::NOENT | Errno::NOTDIR => {}
             Errno::ACCESS => error = now,
             _ => {
+                // exhaustive-ok: rustix::io::Errno is an external OS errno type
                 complain(&cmd.exec_message, now, b"\n");
                 fail(status, Stage::Exec, now)
             }

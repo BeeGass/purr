@@ -101,7 +101,7 @@ fn output_in_a_file_is_opened_again_for_reading() {
     let readable = |seen: Vec<Note>| {
         seen.into_iter().find_map(|n| match n {
             Note::Readable(fd) => Some(std::fs::File::from(fd)),
-            _ => None,
+            Note::Stdout(_) | Note::Stderr(_) | Note::Opened | Note::Failed(_, _) => None,
         })
     };
     std::fs::write(&out, "before\n").unwrap();
@@ -370,6 +370,7 @@ fn a_child_never_waits_for_a_lock_that_another_thread_held() {
                 tv_nsec: 0,
             };
             let done = rustix::event::poll(&mut poll, Some(&patience)).unwrap() > 0;
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort test cleanup SIGKILL; child may have already exited before reap
             let _ = crate::process::kill(child.pid as i32, libc::SIGKILL);
             while crate::process::reap(child.pid).unwrap().is_none() {
                 std::thread::sleep(Duration::from_millis(1));

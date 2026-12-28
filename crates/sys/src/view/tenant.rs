@@ -27,6 +27,7 @@ pub(crate) struct Tenant {
 
 impl View {
     /// The namespace descriptor is held by the supervisor for this attempt.
+    #[must_use]
     pub fn network_path(&self) -> Option<PathBuf> {
         let fd = self.tenant.as_ref()?.network.as_raw_fd();
         Some(PathBuf::from(format!(
@@ -60,6 +61,10 @@ impl Paths {
 
 /// Bind a trusted root read-only, then provide writable tmpfs for work and
 /// temporary files. The only host device mounted into the view is /dev/null.
+///
+/// # Errors
+/// Returns the failing [`Step`] and OS error if the identity or paths are invalid,
+/// the caller is not root, `bytes` is zero, or namespace and bind-mount setup fails.
 pub fn make_tenant(
     image: &Path,
     target: &Path,

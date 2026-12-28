@@ -37,6 +37,9 @@ pub struct Happened {
 }
 
 /// A new, empty queue, which programs that are started do not get.
+///
+/// # Errors
+/// Returns an error if creating the kqueue descriptor or setting `CLOEXEC` fails.
 pub fn new() -> io::Result<OwnedFd> {
     let queue = kqueue()?;
     fcntl_setfd(&queue, FdFlags::CLOEXEC)?;
@@ -66,11 +69,17 @@ fn filter(fd: BorrowedFd<'_>, side: Side) -> EventFilter {
 
 /// Watches one side of a descriptor, with `token` to know it by. Watching it again changes the
 /// token.
+///
+/// # Errors
+/// Returns an error if `kevent` rejects the registration.
 pub fn watch(queue: BorrowedFd<'_>, fd: BorrowedFd<'_>, side: Side, token: u64) -> io::Result<()> {
     change(queue, filter(fd, side), EventFlags::ADD, token)
 }
 
 /// Stops watching one side of a descriptor. False if it was not watched.
+///
+/// # Errors
+/// Returns an error if `kevent` fails with any error other than `ENOENT`.
 pub fn unwatch(queue: BorrowedFd<'_>, fd: BorrowedFd<'_>, side: Side) -> io::Result<bool> {
     match change(queue, filter(fd, side), EventFlags::DELETE, 0) {
         Ok(()) => Ok(true),
@@ -91,6 +100,9 @@ pub fn watch_exit(queue: BorrowedFd<'_>, pid: Pid) -> io::Result<()> {
 
 /// Waits until something happens to a descriptor or the time is up, and tells of each. Ends
 /// without a word if a signal arrives.
+///
+/// # Errors
+/// Returns an error if `kevent` fails with any error other than `EINTR`.
 pub fn wait(
     queue: BorrowedFd<'_>,
     timeout: Option<Duration>,
@@ -106,7 +118,7 @@ pub fn wait(
     for event in events {
         let side = match event.filter() {
             EventFilter::Write(_) => Side::Write,
-            _ => Side::Read,
+            _ => Side::Read, // exhaustive-ok: rustix::event::kqueue::EventFilter is an external enum with OS-specific filters
         };
         tell(Happened {
             token: event.udata() as usize as u64,

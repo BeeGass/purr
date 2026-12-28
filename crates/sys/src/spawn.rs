@@ -407,6 +407,9 @@ fn start(cmd: &Command<'_>, fork: Fork) -> io::Result<Child> {
 /// Reads what a child has reported. Returns false once it has said everything, because the
 /// program runs or because it gave up. With `wait`, blocks for up to ten seconds for the
 /// next report instead of returning when there is none.
+///
+/// # Errors
+/// Returns an error if `recvmsg` fails with any error other than `EINTR` or `EAGAIN`.
 pub fn notes(status: &UnixStream, wait: bool, into: &mut Vec<Note>) -> io::Result<bool> {
     let flags = RecvFlags::CMSG_CLOEXEC
         | if wait {

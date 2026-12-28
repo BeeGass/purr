@@ -169,6 +169,10 @@ fn install(
 /// partial attachment failure the caller must discard the whole group.
 /// The namespace packet filter also covers datagrams, established sockets
 /// and expiration after a process has completed connect(2).
+///
+/// # Errors
+/// Returns an error if `host` is not private, `ports` is empty, exceeds 64
+/// entries, or contains `0`, or if loading or attaching either eBPF program fails.
 pub fn tenant_gateway(
     cgroup: BorrowedFd<'_>,
     host: std::net::Ipv4Addr,
@@ -218,7 +222,8 @@ fn connection_code(host: std::net::Ipv4Addr, ports: &[u16]) -> Vec<Insn> {
         off,
         imm: 0,
     };
-    let mut code = Vec::with_capacity(19 + 3 * ports.len());
+    let cap = 19 + 3 * ports.len().min(64);
+    let mut code = Vec::with_capacity(cap);
     for (off, imm) in [
         (0, libc::AF_INET),
         (4, u32::from(host).to_be() as i32),

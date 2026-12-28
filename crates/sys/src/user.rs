@@ -70,6 +70,7 @@ fn read_user(pw: &libc::passwd) -> User {
 }
 
 /// Finds a user by id.
+#[must_use]
 pub fn by_uid(uid: u32) -> Option<User> {
     lookup(
         // SAFETY: all pointers come from `lookup` and are valid for the given length.
@@ -79,6 +80,7 @@ pub fn by_uid(uid: u32) -> Option<User> {
 }
 
 /// Finds a user by name.
+#[must_use]
 pub fn by_name(name: &str) -> Option<User> {
     let name = CString::new(name).ok()?;
     lookup(
@@ -89,6 +91,7 @@ pub fn by_name(name: &str) -> Option<User> {
 }
 
 /// Finds the id of a group.
+#[must_use]
 pub fn group_id(name: &str) -> Option<u32> {
     let name = CString::new(name).ok()?;
     lookup(
@@ -99,6 +102,7 @@ pub fn group_id(name: &str) -> Option<u32> {
 }
 
 /// Finds the name of a group.
+#[must_use]
 pub fn group_name(gid: u32) -> Option<String> {
     lookup(
         // SAFETY: as above.
@@ -108,6 +112,7 @@ pub fn group_name(gid: u32) -> Option<String> {
 }
 
 /// All groups a user belongs to according to the group database.
+#[must_use]
 pub fn groups_of(user: &User) -> Vec<u32> {
     let Ok(name) = CString::new(user.name.as_str()) else {
         return Vec::new();
