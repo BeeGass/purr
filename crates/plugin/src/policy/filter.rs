@@ -17,6 +17,7 @@ pub struct Batch {
 
 impl Batch {
     /// Project the immutable part of the request and the current candidates.
+    #[must_use]
     pub fn new(mut base: Packet, nodes: &[Permit]) -> Option<Self> {
         if !(1..=MAX_CANDIDATES).contains(&nodes.len()) {
             return None;
@@ -41,6 +42,7 @@ impl Batch {
         Some(Self { base, nodes })
     }
     /// A single IPC exchange per filter and submission.
+    #[must_use]
     pub fn line(&self) -> String {
         let nodes = self
             .nodes
@@ -57,6 +59,7 @@ impl Batch {
         .to_string()
     }
     /// Reject partial, expanded and noncanonical inputs.
+    #[must_use]
     pub fn read(line: &str) -> Option<Self> {
         fn array<const N: usize>(value: &Value) -> Option<[i64; N]> {
             let items = value.as_array()?;
@@ -84,6 +87,11 @@ impl Batch {
     }
     /// A fresh instance is run for each candidate. A single error aborts
     /// the whole mask. No prefix can authorize a request.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error produced by `run` for the first failing candidate,
+    /// aborting evaluation of the remaining candidates.
     pub fn answer<E>(&self, mut run: impl FnMut(Packet) -> Result<bool, E>) -> Result<String, E> {
         let mut mask = String::with_capacity(self.nodes.len());
         for row in &self.nodes {
@@ -95,8 +103,14 @@ impl Batch {
     }
 }
 
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate/CLI error contract
 /// Check the whole reply before modifying anything. The order and identity
 /// of the input candidates are fixed by the controller.
+///
+/// # Errors
+///
+/// Returns an error if `line` is not a canonical `{"message":"..."}` placement
+/// mask of `'0'` and `'1'` characters matching `pool.len()`.
 pub fn select(line: &str, pool: &mut Vec<Permit>) -> Result<(), String> {
     let mask = line
         .strip_prefix("{\"message\":\"")

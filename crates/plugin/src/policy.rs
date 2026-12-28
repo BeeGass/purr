@@ -24,6 +24,7 @@ pub struct Packet(pub [i64; WIDTH]);
 
 impl Packet {
     /// Return a canonical question with no extensible payload.
+    #[must_use]
     pub fn line(&self) -> String {
         let hook = match self.0[0] {
             1 => Hook::Submit,
@@ -40,6 +41,7 @@ impl Packet {
 
     /// Check and re-encode all fields before forwarding anything. Extra
     /// fields and duplicates cannot be passed through to a socket listener.
+    #[must_use]
     pub fn read(line: &str) -> Option<Self> {
         if line.len() >= MAX_LINE {
             return None;

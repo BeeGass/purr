@@ -19,6 +19,7 @@ pub use json::Value;
 pub const VERSION: i64 = 1;
 
 /// A question about `hook` with these members after the version and the hook.
+#[must_use]
 pub fn question(
     hook: purr_core::plugin::Hook,
     members: impl IntoIterator<Item = (&'static str, Value)>,
