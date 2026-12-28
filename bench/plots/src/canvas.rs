@@ -125,7 +125,7 @@ impl Canvas {
         let (size, weight) = look.size_and_weight();
         let color = match look {
             Look::Note => self.theme.muted,
-            _ => self.theme.ink,
+            Look::Title | Look::Label | Look::Value | Look::Figure => self.theme.ink,
         };
         let anchor = match align {
             Align::Start => "start",
