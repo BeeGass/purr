@@ -117,7 +117,7 @@ pub(crate) fn partition_json(
             j.arr("flags", |_| {});
         });
         j.num("time", minutes(p.max_time));
-        j.num("over_time_limit", Num::Unset);
+        j.num("over_time_limit", p.over_time.map_or(Num::Unset, minutes));
     });
     j.obj("minimums", |j| j.raw("nodes", p.min_nodes));
     j.str("name", &p.name);

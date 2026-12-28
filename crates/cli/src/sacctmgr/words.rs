@@ -3,7 +3,9 @@
 
 use purr_conf::grammar;
 use purr_core::acct::op::{ListOp, Settings};
-use purr_core::acct::{Admin, Amount, Count, PreemptMode, Preempted, QosFlags, Shares};
+use purr_core::acct::{
+    Admin, Amount, Count, PreemptMode, Preempted, QosFlags, ResourceType, Shares,
+};
 
 /// What a command does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +30,7 @@ pub(super) enum Subject {
     Coordinator,
     Problem,
     Qos,
+    Resource,
     Tres,
     User,
     /// Something that Slurm's database has and this one does not.
@@ -81,8 +84,8 @@ pub(super) fn subject(word: &str) -> Option<Subject> {
             ("configuration", 3, S::Other("configuration")),
             ("events", 2, S::Other("event")),
             ("federations", 1, S::Other("federation")),
-            ("resources", 3, S::Other("resource")),
-            ("reservations", 3, S::Other("reservation")),
+            ("resources", 4, S::Resource),
+            ("reservations", 4, S::Other("reservation")),
             ("runawayjobs", 3, S::Other("runaway job")),
             ("stats", 3, S::Other("statistics of a database")),
             ("transactions", 3, S::Other("transaction")),
@@ -182,6 +185,11 @@ pub(super) enum Key {
     Tres(Amount),
     /// An old name for one resource of a limit, such as `GrpCPUs`.
     One(Amount, &'static str),
+    Server,
+    ServerType,
+    ResourceCount,
+    Allowed,
+    Type,
     Format,
 }
 
@@ -289,6 +297,12 @@ const KEYS: &[(&str, Key)] = &[
     ("maxcpumins", Key::One(Amount::MaxTresMinsPj, "cpu")),
     ("maxcpusperuser", Key::One(Amount::MaxTresPu, "cpu")),
     ("maxnodesperuser", Key::One(Amount::MaxTresPu, "node")),
+    ("server", Key::Server),
+    ("servertype", Key::ServerType),
+    ("count", Key::ResourceCount),
+    ("percentallowed", Key::Allowed),
+    ("allowed", Key::Allowed),
+    ("type", Key::Type),
     ("format", Key::Format),
 ];
 
@@ -553,6 +567,30 @@ pub(super) fn setting(into: &mut Settings, key_word: &str, item: &Item) -> Resul
             let n = one_resource(key_word, amount, name, value)?;
             into.tres.push((amount, name.to_owned(), op, n));
         }
+        Key::Server => into.server = text(),
+        Key::ServerType => into.server_type = text(),
+        Key::ResourceCount => {
+            let count = number(key_word, value)?;
+            let fits = |c| u32::try_from(c).map_err(|_| bad(key_word, value));
+            into.count = Some(count.map(fits).transpose()?);
+        }
+        Key::Allowed => {
+            let allowed = number(key_word, value)?;
+            let fits = |a: u64| {
+                u8::try_from(a)
+                    .ok()
+                    .filter(|&n| n <= 100)
+                    .ok_or_else(|| bad(key_word, value))
+            };
+            into.allowed = Some(allowed.map(fits).transpose()?);
+        }
+        Key::Type => {
+            let kind = match value.to_ascii_lowercase().as_str() {
+                "license" | "licenses" => ResourceType::License,
+                _ => return Err(bad(key_word, value)), // exhaustive-ok: matching &str resource type name; unknown values rejected
+            };
+            into.resource_type = Some(kind);
+        }
         Key::Names | Key::Accounts | Key::Users | Key::Clusters | Key::Partitions => {
             return Err(format!("Unknown option: {key_word}={value}"));
         }
@@ -563,10 +601,13 @@ pub(super) fn setting(into: &mut Settings, key_word: &str, item: &Item) -> Resul
 
 /// `Flags=` of a QOS, or `UsersAreCoords` of an account.
 fn flags(into: &mut Settings, op: ListOp, value: &str) -> Result<(), String> {
-    match value.to_ascii_lowercase().as_str() {
-        "usersarecoords" => into.users_are_coords = Some(op != ListOp::Remove),
-        "nousersarecoords" => into.users_are_coords = Some(false),
-        _ => into.flags.push((op, qos_flags(value)?)),
+    let lower = value.to_ascii_lowercase();
+    if lower == "usersarecoords" {
+        into.users_are_coords = Some(op != ListOp::Remove);
+    } else if lower == "nousersarecoords" {
+        into.users_are_coords = Some(false);
+    } else {
+        into.flags.push((op, qos_flags(value)?));
     }
     Ok(())
 }

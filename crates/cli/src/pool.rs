@@ -6,7 +6,7 @@ mod slot;
 mod wire;
 
 use std::io::{self, BufRead, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -139,11 +139,64 @@ struct Call {
     payload: Vec<u8>,
 }
 
+impl Drop for Call {
+    fn drop(&mut self) {
+        zeroize_vec(&mut self.payload);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotKind {
+    Cold,
+    Warm,
+    Replacement,
+}
+
+impl SlotKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cold => "cold",
+            Self::Warm => "warm",
+            Self::Replacement => "replacement",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PhaseTimes {
+    launch: u128,
+    call: u128,
+    reset: u128,
+    shutdown: u128,
+}
+
+/// Overwrites sensitive buffer contents with zeroes, emits a compiler barrier,
+/// and issues a `SeqCst` fence so dropped request/response/token buffers do not
+/// retain prior contents in process memory.
+pub(super) fn zeroize_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    std::hint::black_box(buf);
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// Zeroizes a byte vector's active contents before clearing it.
+pub(super) fn zeroize_vec(buf: &mut Vec<u8>) {
+    zeroize_bytes(buf);
+    buf.clear();
+}
+
+/// Zeroizes a `String`'s backing bytes before clearing it.
+pub(super) fn zeroize_string(text: &mut String) {
+    let mut bytes = std::mem::take(text).into_bytes();
+    zeroize_bytes(&mut bytes);
+}
+
 struct Pool {
     config: Config,
     tenant: Mutex<Option<Tenant>>,
     eof: AtomicBool,
     failed: AtomicBool,
+    replacement_failures: AtomicU64,
 }
 
 #[test]
@@ -196,8 +249,9 @@ impl Pool {
         ready: mpsc::Sender<Result<(), String>>,
         jobs: &Mutex<mpsc::Receiver<Call>>,
     ) -> Result<(), String> {
+        let initial_launch = Instant::now();
         let mut slot = match Slot::launch(self) {
-            Ok(slot) => Some(slot),
+            Ok(slot) => Some((slot, SlotKind::Cold, initial_launch.elapsed().as_micros())),
             Err(e) => {
                 // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort startup error notification; receiver may already be dropped
                 let _ = ready.send(Err(e.clone()));
@@ -209,41 +263,63 @@ impl Pool {
         loop {
             let received = jobs.lock().map_err(|_| "pool queue unavailable")?.recv();
             let Ok(call) = received else {
-                if let Some(healthy) = slot {
+                if let Some((healthy, _, _)) = slot {
                     healthy.shutdown(Instant::now() + self.config.timeout)?;
                 }
                 return Ok(());
             };
             let started = Instant::now();
             let mut job = None;
+            let mut slot_kind = SlotKind::Cold;
+            let mut phases = PhaseTimes::default();
             let result = (|| {
-                let mut current = match slot.take() {
-                    Some(worker) if worker.live()? => worker,
-                    _ => Slot::launch(self)?,
+                let (mut current, kind, launch_us) = match slot.take() {
+                    Some((worker, kind, launch_us)) if worker.live()? => (worker, kind, launch_us),
+                    _ => {
+                        let launch_start = Instant::now();
+                        let worker = Slot::launch(self)?;
+                        (
+                            worker,
+                            SlotKind::Replacement,
+                            launch_start.elapsed().as_micros(),
+                        )
+                    }
                 };
+                slot_kind = kind;
+                phases.launch = launch_us;
                 job = Some(current.run.job);
                 let deadline = Instant::now() + self.config.timeout;
-                let (code, data, keep) = current.call(self, &call, deadline)?;
+                let (code, data, keep) = current.call(self, &call, deadline, &mut phases)?;
                 if keep {
-                    slot = Some(current);
+                    slot = Some((current, SlotKind::Warm, 0));
                 } else {
-                    current.shutdown(deadline)?;
+                    let shutdown_start = Instant::now();
+                    let shut = current.shutdown(deadline);
+                    phases.shutdown = shutdown_start.elapsed().as_micros();
+                    shut?;
                 }
                 Ok::<_, String>((code, data))
             })();
-            let line = Json::compact(|j| {
+            let mut secret_data = None;
+            let mut line = Json::compact(|j| {
                 j.str("event", if result.is_ok() { "result" } else { "failed" });
                 j.raw("id", call.id);
                 j.raw("slot", index);
+                j.str("slot_kind", slot_kind.as_str());
                 if let Some(job) = job {
                     j.raw("job", job);
                 }
                 j.raw("elapsed_us", started.elapsed().as_micros());
+                j.raw("launch_us", phases.launch);
+                j.raw("call_us", phases.call);
+                j.raw("reset_us", phases.reset);
+                j.raw("shutdown_us", phases.shutdown);
                 match result {
                     Ok((code, data)) => {
                         self.failed.fetch_or(code != 0, Ordering::Relaxed);
                         j.raw("code", code);
                         j.str("data", &data);
+                        secret_data = Some(data);
                     }
                     Err(e) => {
                         self.failed.store(true, Ordering::Relaxed);
@@ -251,11 +327,40 @@ impl Pool {
                     }
                 }
             });
-            print(&line).map_err(|e| e.to_string())?;
+            if let Some(mut data) = secret_data {
+                zeroize_string(&mut data);
+            }
+            drop(call);
+            let printed = print(&line);
+            zeroize_string(&mut line);
+            printed.map_err(|e| e.to_string())?;
             if slot.is_none() && !self.eof.load(Ordering::Acquire) {
                 // Replacement never replays the failed call. If the site
-                // refuses an idle replacement, the next call can try again.
-                slot = Slot::launch(self).ok();
+                // refuses an idle replacement, record and emit the failure so
+                // the next call can try again.
+                let launch_start = Instant::now();
+                match Slot::launch(self) {
+                    Ok(next) => {
+                        slot = Some((
+                            next,
+                            SlotKind::Replacement,
+                            launch_start.elapsed().as_micros(),
+                        ));
+                    }
+                    Err(err) => {
+                        let count = self.replacement_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                        crate::complain!(CMD, "slot {index} replacement failed (#{count}): {err}");
+                        let event = Json::compact(|j| {
+                            j.str("event", "replacement_failed");
+                            j.raw("slot", index);
+                            j.str("slot_kind", SlotKind::Replacement.as_str());
+                            j.raw("launch_us", launch_start.elapsed().as_micros());
+                            j.raw("replacement_failures", count);
+                            j.str("error", &err);
+                        });
+                        print(&event).map_err(|e| e.to_string())?;
+                    }
+                }
             }
         }
     }
@@ -338,6 +443,7 @@ fn start(args: &[String]) -> Result<i32, String> {
         tenant: Mutex::default(),
         eof: AtomicBool::new(false),
         failed: AtomicBool::new(false),
+        replacement_failures: AtomicU64::new(0),
     };
     pool.serve()
 }

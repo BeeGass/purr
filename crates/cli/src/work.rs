@@ -105,7 +105,8 @@ fn send(command: &str, value: &str, every: Option<&str>) -> Result<(), String> {
         | Reply::Sweep(_)
         | Reply::Dispatch(_)
         | Reply::Federation(_)
-        | Reply::Artifact(_, _) => Err("unexpected response from controller".into()),
+        | Reply::Artifact(_, _)
+        | Reply::TriggerSet(_) => Err("unexpected response from controller".into()),
     }
 }
 

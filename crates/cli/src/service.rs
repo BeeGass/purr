@@ -160,7 +160,8 @@ fn start(args: &[String]) -> Result<i32, Halt> {
         | Reply::Sweep(_)
         | Reply::Dispatch(_)
         | Reply::Federation(_)
-        | Reply::Artifact(_, _) => Err(cmd.fail("unexpected service reply")),
+        | Reply::Artifact(_, _)
+        | Reply::TriggerSet(_) => Err(cmd.fail("unexpected service reply")),
     }
 }
 
@@ -186,7 +187,8 @@ fn exchange(ctl: &mut Controller, base: JobId, command: Command) -> Result<Box<V
         | Reply::Sweep(_)
         | Reply::Dispatch(_)
         | Reply::Federation(_)
-        | Reply::Artifact(_, _) => Err(CtlError::Unexpected),
+        | Reply::Artifact(_, _)
+        | Reply::TriggerSet(_) => Err(CtlError::Unexpected),
     }
 }
 

@@ -203,7 +203,9 @@ impl Controller {
             | Answer::Report(_)
             | Answer::Accounting(_)
             | Answer::Bundle(_)
-            | Answer::ConfigFile(..) => Err(CtlError::Unexpected),
+            | Answer::ConfigFile(..)
+            | Answer::Crontab(_)
+            | Answer::Triggers(_) => Err(CtlError::Unexpected),
         }
     }
 
@@ -228,7 +230,9 @@ impl Controller {
             | Answer::Report(_)
             | Answer::Accounting(_)
             | Answer::Bundle(_)
-            | Answer::ConfigFile(..) => Err(CtlError::Unexpected),
+            | Answer::ConfigFile(..)
+            | Answer::Crontab(_)
+            | Answer::Triggers(_) => Err(CtlError::Unexpected),
         }
     }
 
@@ -275,7 +279,9 @@ impl Controller {
             | Answer::Report(_)
             | Answer::Accounting(_)
             | Answer::Bundle(_)
-            | Answer::ConfigFile(..) => Err(CtlError::Unexpected),
+            | Answer::ConfigFile(..)
+            | Answer::Crontab(_)
+            | Answer::Triggers(_) => Err(CtlError::Unexpected),
         }
     }
 
@@ -300,7 +306,9 @@ impl Controller {
             | Answer::Report(_)
             | Answer::Accounting(_)
             | Answer::Bundle(_)
-            | Answer::ConfigFile(..) => Err(CtlError::Unexpected),
+            | Answer::ConfigFile(..)
+            | Answer::Crontab(_)
+            | Answer::Triggers(_) => Err(CtlError::Unexpected),
         }
     }
 
@@ -343,7 +351,9 @@ impl Controller {
             | Answer::Report(_)
             | Answer::Accounting(_)
             | Answer::Bundle(_)
-            | Answer::ConfigFile(..) => Err(CtlError::Unexpected),
+            | Answer::ConfigFile(..)
+            | Answer::Crontab(_)
+            | Answer::Triggers(_) => Err(CtlError::Unexpected),
         }
     }
 

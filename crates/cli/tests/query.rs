@@ -130,6 +130,8 @@ fn job(id: u32, state: JobState) -> Job {
         work: None,
         trace: None,
         accrual: None,
+        suspend_cause: None,
+        resumed_at: None,
     }
 }
 
@@ -316,6 +318,8 @@ impl Fake {
                 licenses: Vec::new(),
                 switches: None,
             }]),
+            Query::Crontab(_) => Answer::Crontab(None),
+            Query::Triggers(_) => Answer::Triggers(Vec::new()),
         }
     }
 

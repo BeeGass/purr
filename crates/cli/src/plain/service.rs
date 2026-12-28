@@ -70,7 +70,8 @@ fn ask(ctl: &mut Controller, request: Request) -> Result<Vec<(JobSel, ErrorCode)
         | Reply::Sweep(_)
         | Reply::Dispatch(_)
         | Reply::Federation(_)
-        | Reply::Artifact(_, _) => Err(CtlError::Unexpected),
+        | Reply::Artifact(_, _)
+        | Reply::TriggerSet(_) => Err(CtlError::Unexpected),
     }
 }
 

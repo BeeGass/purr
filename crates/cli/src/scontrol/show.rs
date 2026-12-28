@@ -791,7 +791,21 @@ pub(super) fn partition(p: &PartitionConfig, view: &ClusterView, people: &People
             yes(p.require_reservation),
             if p.exclusive { "EXCLUSIVE" } else { "NO" }
         ),
-        format!("OverTimeLimit=NONE PreemptMode={}", p.preempt.name()),
+        format!(
+            "OverTimeLimit={} PreemptMode={}{}",
+            p.over_time.map_or_else(
+                || "NONE".to_owned(),
+                |s| {
+                    if s.is_unlimited() {
+                        "UNLIMITED".to_owned()
+                    } else {
+                        (s.secs() / 60).to_string()
+                    }
+                }
+            ),
+            p.preempt.name(),
+            if p.preempt_gang { ",GANG" } else { "" },
+        ),
         format!(
             "State={} TotalCPUs={} TotalNodes={} SelectTypeParameters=NONE",
             state_name(p.state),
@@ -910,7 +924,14 @@ pub(super) fn config(config: &ClusterConfig, host: &str, started: Time, now: Tim
         ("MinJobAge", secs(p.min_job_age)),
         ("OverTimeLimit", format!("{} min", p.over_time.secs() / 60)),
         ("PreemptType", fixed(p.preempt_type.name())),
-        ("PreemptMode", fixed(p.preempt_mode.name())),
+        (
+            "PreemptMode",
+            format!(
+                "{}{}",
+                p.preempt_mode.name(),
+                if p.preempt_gang { ",GANG" } else { "" }
+            ),
+        ),
         (
             "PreemptExemptTime",
             text::long_duration(p.preempt_exempt.secs()),
@@ -1022,6 +1043,18 @@ pub(super) fn config(config: &ClusterConfig, host: &str, started: Time, now: Tim
         if value > 0 {
             main.push((key, value.to_string()));
         }
+    }
+    if let Some(cpus) = p.def_cpu_per_gpu {
+        main.push(("DefCpuPerGPU", cpus.to_string()));
+    }
+    if p.reclaim_licenses {
+        main.push(("PreemptParameters", "reclaim_licenses".into()));
+    }
+    if p.preempt_gang || p.scheduler_time_slice != purr_core::time::Span(0) {
+        main.push(("SchedulerTimeSlice", secs(p.scheduler_time_slice)));
+    }
+    if p.scron_enabled {
+        main.push(("ScronParameters", "enable".into()));
     }
     if let Some(path) = &p.mail_program {
         main.push(("MailProg", path.clone()));

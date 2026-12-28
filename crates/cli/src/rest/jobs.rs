@@ -88,7 +88,8 @@ pub(super) fn changed(
         | Reply::Sweep(_)
         | Reply::Dispatch(_)
         | Reply::Federation(_)
-        | Reply::Artifact(_, _) => Err(Failure::lost(&CtlError::Unexpected, source)),
+        | Reply::Artifact(_, _)
+        | Reply::TriggerSet(_) => Err(Failure::lost(&CtlError::Unexpected, source)),
     }
 }
 
@@ -303,6 +304,19 @@ pub(super) fn cancel_many(call: &mut Call, j: &mut Json) -> Result<(), Failure> 
 /// Words of `scontrol update`, and whether to hold the job or release it.
 type Words = (Vec<(&'static str, String)>, Option<bool>);
 
+#[must_use]
+fn is_relative_time(value: &str) -> bool {
+    value != "-1" && value.starts_with(['+', '-'])
+}
+
+fn validate_relative_time(word: &str) -> Result<(), Failure> {
+    let amount = word.strip_prefix(['+', '-']).unwrap_or(word);
+    grammar::minute_count(amount)
+        .and_then(|n| u32::try_from(n).ok())
+        .map(|_| ())
+        .ok_or_else(|| Failure::bad(format!("Invalid time specification: {amount}")))
+}
+
 /// What a `job_desc_msg` says in the words of `scontrol update`.
 fn words(members: &[(String, Value)]) -> Result<Words, Failure> {
     let (mut words, mut hold) = (Vec::new(), None);
@@ -313,6 +327,11 @@ fn words(members: &[(String, Value)]) -> Result<Words, Failure> {
             Number::Infinite => Ok(Some("UNLIMITED".to_owned())),
             Number::Unset => Ok(None),
         };
+        let nonneg = || match values::set(value, name)? {
+            Some(n) if n >= 0 => Ok(Some(n.to_string())),
+            Some(_) => Err(Failure::bad(format!("{name} is negative"))),
+            None => Ok(None),
+        };
         let text = || values::text(value, name).map(|t| t.map(str::to_owned));
         let (key, word) = match name.as_str() {
             "hold" => {
@@ -320,8 +339,12 @@ fn words(members: &[(String, Value)]) -> Result<Words, Failure> {
                 continue;
             }
             "time_limit" if value.as_str().is_some() => {
-                let word = value.as_str().unwrap_or_default();
-                grammar::duration(word).map_err(|why| Failure::bad(why.0))?;
+                let word = value.as_str().unwrap_or_default().trim();
+                if is_relative_time(word) {
+                    validate_relative_time(word)?;
+                } else {
+                    grammar::duration(word).map_err(|why| Failure::bad(why.0))?;
+                }
                 ("timelimit", Some(word.to_owned()))
             }
             "time_limit" => ("timelimit", count()?),
@@ -333,7 +356,38 @@ fn words(members: &[(String, Value)]) -> Result<Words, Failure> {
             // An empty one takes it away.
             "comment" => ("comment", value.as_str().map(str::to_owned)),
             "reservation" => ("reservationname", value.as_str().map(str::to_owned)),
+            "licenses" => match value {
+                Value::Null => ("licenses", None),
+                Value::String(word) => ("licenses", Some(word.clone())),
+                Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => {
+                    return Err(Failure::bad("licenses is not a string"));
+                }
+            },
             "begin_time" => ("starttime", values::instant(value, name)?),
+            "deadline" => match value {
+                Value::String(word) => ("deadline", Some(word.clone())),
+                Value::Null
+                | Value::Bool(_)
+                | Value::Number(_)
+                | Value::Array(_)
+                | Value::Object(_) => match values::set(value, name)? {
+                    None => ("deadline", None),
+                    Some(0) => ("deadline", Some("0".to_owned())),
+                    Some(at) if at > 0 => ("deadline", Some(format!("uts{at}"))),
+                    Some(_) => return Err(Failure::bad("deadline is negative")),
+                },
+            },
+            "switches" => match value {
+                Value::String(word) => ("switches", Some(word.clone())),
+                Value::Null
+                | Value::Bool(_)
+                | Value::Number(_)
+                | Value::Array(_)
+                | Value::Object(_) => ("switches", nonneg()?),
+            },
+            "array_task_throttle" => ("arraytaskthrottle", nonneg()?),
+            "core_specification" => ("corespec", nonneg()?),
+            "thread_specification" => ("threadspec", nonneg()?),
             "dependency" => ("dependency", value.as_str().map(str::to_owned)),
             "partition" => {
                 if value.as_str().is_some_and(crate::glob::magic) {
@@ -361,6 +415,20 @@ pub(super) fn update(call: &mut Call, j: &mut Json) -> Result<(), Failure> {
     if words.is_empty() && hold.is_none() {
         return Err(Failure::bad("No changes specified"));
     }
+    let limit = if words
+        .iter()
+        .any(|(key, value)| *key == "timelimit" && is_relative_time(value))
+    {
+        let filter = JobFilter {
+            jobs: vec![sel.clone()],
+            ..JobFilter::default()
+        };
+        let view = call.way.ctl().and_then(|c| c.jobs(filter));
+        let view = view.map_err(during(UPDATE))?;
+        view.jobs.first().map_or(Span(0), |job| job.limit)
+    } else {
+        Span(0)
+    };
     let now = text::now();
     let changes: Result<Vec<_>, _> = words
         .iter()
@@ -370,7 +438,7 @@ pub(super) fn update(call: &mut Call, j: &mut Json) -> Result<(), Failure> {
                 value,
                 word: key,
             };
-            update::change(&pair, Span(0), now)
+            update::change(&pair, limit, now)
         })
         .collect();
     let changes = changes.map_err(Failure::bad)?;
@@ -408,4 +476,141 @@ pub(super) fn update(call: &mut Call, j: &mut Json) -> Result<(), Failure> {
         });
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use purr_core::msg::JobChange;
+    use purr_core::specialization::Request as SpecRequest;
+    use purr_core::time::Time;
+    use purr_net::json;
+
+    use super::*;
+
+    fn parse_changes(body: &str, limit: Span) -> Result<Vec<JobChange>, Failure> {
+        let Value::Object(members) =
+            json::parse(body.as_bytes()).map_err(|e| Failure::bad(e.to_string()))?
+        else {
+            return Err(Failure::bad("expected object"));
+        };
+        let (parsed, _) = words(&values::once(members))?;
+        let now = Time::from_secs(1_700_000_000);
+        parsed
+            .iter()
+            .map(|(key, value)| {
+                let pair = Pair {
+                    key: (*key).to_owned(),
+                    value,
+                    word: key,
+                };
+                update::change(&pair, limit, now).map_err(Failure::bad)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn extended_update_fields_map_to_controller_changes() {
+        let limit = Span::from_mins(30);
+        assert_eq!(
+            parse_changes(r#"{"licenses":"solver:2"}"#, limit).ok(),
+            Some(vec![JobChange::Licenses(Some("solver:2".into()))])
+        );
+        assert_eq!(
+            parse_changes(r#"{"licenses":""}"#, limit).ok(),
+            Some(vec![JobChange::Licenses(None)])
+        );
+        assert_eq!(
+            parse_changes(r#"{"deadline":1800000000}"#, limit).ok(),
+            Some(vec![JobChange::Deadline(Some(Time::from_secs(
+                1_800_000_000
+            )))])
+        );
+        assert_eq!(
+            parse_changes(r#"{"deadline":0}"#, limit).ok(),
+            Some(vec![JobChange::Deadline(None)])
+        );
+        assert_eq!(
+            parse_changes(r#"{"deadline":""}"#, limit).ok(),
+            Some(vec![JobChange::Deadline(None)])
+        );
+        assert_eq!(
+            parse_changes(r#"{"deadline":{"set":true,"number":1800000100}}"#, limit).ok(),
+            Some(vec![JobChange::Deadline(Some(Time::from_secs(
+                1_800_000_100
+            )))])
+        );
+        assert_eq!(
+            parse_changes(r#"{"switches":"2@10:00"}"#, limit).ok(),
+            Some(vec![JobChange::Switches(Some((
+                2,
+                Some(Span::from_mins(10))
+            )))])
+        );
+        assert_eq!(
+            parse_changes(r#"{"switches":3}"#, limit).ok(),
+            Some(vec![JobChange::Switches(Some((3, None)))])
+        );
+        assert_eq!(
+            parse_changes(r#"{"switches":0}"#, limit).ok(),
+            Some(vec![JobChange::Switches(None)])
+        );
+        assert_eq!(
+            parse_changes(r#"{"array_task_throttle":4}"#, limit).ok(),
+            Some(vec![JobChange::Throttle(4)])
+        );
+        assert_eq!(
+            parse_changes(r#"{"array_task_throttle":0}"#, limit).ok(),
+            Some(vec![JobChange::Throttle(0)])
+        );
+        assert_eq!(
+            parse_changes(r#"{"core_specification":2}"#, limit).ok(),
+            Some(vec![JobChange::Specialization(SpecRequest::Cores(2))])
+        );
+        assert_eq!(
+            parse_changes(r#"{"thread_specification":4}"#, limit).ok(),
+            Some(vec![JobChange::Specialization(SpecRequest::Threads(4))])
+        );
+        assert_eq!(
+            parse_changes(r#"{"time_limit":"+15"}"#, limit).ok(),
+            Some(vec![JobChange::Limit(Span::from_mins(45))])
+        );
+        assert_eq!(
+            parse_changes(r#"{"time_limit":"-10"}"#, limit).ok(),
+            Some(vec![JobChange::Limit(Span::from_mins(20))])
+        );
+        assert_eq!(
+            parse_changes(r#"{"time_limit":"+1h30m"}"#, limit).ok(),
+            Some(vec![JobChange::Limit(Span::from_mins(120))])
+        );
+        assert_eq!(
+            parse_changes(r#"{"time_limit":"-1"}"#, limit).ok(),
+            Some(vec![JobChange::Limit(Span::UNLIMITED)])
+        );
+        assert_eq!(
+            parse_changes(r#"{"time_limit":"+15"}"#, Span::UNLIMITED).ok(),
+            Some(vec![JobChange::Limit(Span::UNLIMITED)])
+        );
+    }
+
+    #[test]
+    fn invalid_extended_update_fields_are_rejected() {
+        let limit = Span::from_mins(30);
+        for bad in [
+            r#"{"licenses":123}"#,
+            r#"{"deadline":-5}"#,
+            r#"{"deadline":{"infinite":true}}"#,
+            r#"{"switches":-1}"#,
+            r#"{"switches":{"infinite":true}}"#,
+            r#"{"switches":"bad"}"#,
+            r#"{"array_task_throttle":-1}"#,
+            r#"{"core_specification":-1}"#,
+            r#"{"thread_specification":-1}"#,
+            r#"{"time_limit":"+"}"#,
+            r#"{"time_limit":"++10"}"#,
+            r#"{"time_limit":"+1000000000000"}"#,
+        ] {
+            let err = parse_changes(bad, limit).err();
+            assert_eq!(err.map(|f| f.status), Some(400), "{bad}");
+        }
+    }
 }

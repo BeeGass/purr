@@ -47,7 +47,8 @@ fn exchange(message: &ClientMsg) -> Result<(Box<Artifact>, Option<Vec<u8>>), Str
         | Reply::Service(_)
         | Reply::Sweep(_)
         | Reply::Dispatch(_)
-        | Reply::Federation(_) => Err("unexpected artifact reply".into()),
+        | Reply::Federation(_)
+        | Reply::TriggerSet(_) => Err("unexpected artifact reply".into()),
     }
 }
 

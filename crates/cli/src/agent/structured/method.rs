@@ -35,6 +35,8 @@ pub(crate) fn method(msg: &ClientMsg) -> &'static str {
             Query::Report(_) => "report",
             Query::Accounting => "accounting",
             Query::Bundle(_) => "bundle",
+            Query::Crontab(_) => "crontab",
+            Query::Triggers(_) => "triggers",
         },
         ClientMsg::Reconfigure | ClientMsg::DetailedControl(ControlOperation::Reconfigure) => {
             "reconfigure"
@@ -126,5 +128,9 @@ fn request(request: &Request) -> &'static str {
             Action::Permit { .. } => "federation_permit",
             Action::Fence(_) => "federation_fence",
         },
+        Request::SetCrontab(_) => "set_crontab",
+        Request::RemoveCrontab(_) => "remove_crontab",
+        Request::SetTrigger(_) => "set_trigger",
+        Request::ClearTrigger(_) => "clear_trigger",
     }
 }

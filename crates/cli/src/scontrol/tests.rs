@@ -1,6 +1,6 @@
 use super::*;
 
-use super::control::selections;
+use super::control::{requeue_options, selections};
 use super::update::{Pair, change};
 use crate::facts::fixture::{self, NOW};
 use crate::facts::{self, Facts, People};
@@ -203,6 +203,41 @@ fn typed_lines_keep_quoted_blanks() {
             "x="
         ])
     );
+}
+
+#[test]
+fn requeue_options_accept_state_incomplete_and_reject_other_states() {
+    let args = owned(&["state=Incomplete", "42"]);
+    assert_eq!(requeue_options("requeue", &args), Ok((true, &args[1..])));
+    let upper = owned(&["STATE=INCOMPLETE", "42"]);
+    assert_eq!(
+        requeue_options("requeuehold", &upper),
+        Ok((true, &upper[1..]))
+    );
+    let bare = owned(&["incomplete", "42"]);
+    assert_eq!(requeue_options("requeue", &bare), Ok((true, &bare[1..])));
+    let plain = owned(&["42"]);
+    assert_eq!(requeue_options("requeue", &plain), Ok((false, &plain[..])));
+    let special = owned(&["state=SpecialExit", "42"]);
+    assert_eq!(
+        requeue_options("requeue", &special),
+        Err(
+            "scontrol: error: state=SpecialExit: unsupported state filter (only state=Incomplete is supported)"
+                .into()
+        )
+    );
+    let empty = owned(&["state=", "42"]);
+    assert_eq!(
+        requeue_options("requeue", &empty),
+        Err(
+            "scontrol: error: state=: unsupported state filter (only state=Incomplete is supported)"
+                .into()
+        )
+    );
+    let mixed = owned(&["state=Incomplete", "state=SpecialExit", "42"]);
+    assert!(requeue_options("requeue", &mixed).is_err());
+    let hold = owned(&["state=Incomplete", "42"]);
+    assert_eq!(requeue_options("hold", &hold), Ok((false, &hold[..])));
 }
 
 #[test]

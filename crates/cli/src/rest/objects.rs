@@ -4,8 +4,9 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use purr_core::cluster::PartitionConfig;
+use purr_core::cluster::{PartitionConfig, PartitionState};
 use purr_core::msg::{ErrorCode, NodeTarget, Reply, Request};
+use purr_core::topology::{Plugin, Topology};
 use purr_core::view::{Answer, ClusterView, NodeView, Query};
 use purr_net::ClientMsg;
 use purr_net::json::Value;
@@ -257,6 +258,123 @@ pub(super) fn partition(call: &mut Call, j: &mut Json) -> Result<(), Failure> {
     Ok(())
 }
 
+fn partition_state(members: &[(String, Value)]) -> Result<PartitionState, Failure> {
+    let mut state = None;
+    for (field, value) in members {
+        match field.as_str() {
+            "state" => {
+                let words = values::list(value, field)?;
+                state = match words.as_slice() {
+                    [] => None,
+                    [one] => Some(match one.to_ascii_uppercase().as_str() {
+                        "UP" => PartitionState::Up,
+                        "DOWN" => PartitionState::Down,
+                        "DRAIN" => PartitionState::Drain,
+                        "INACTIVE" => PartitionState::Inactive,
+                        _ => {
+                            let why = "the states to ask for are UP, DOWN, DRAIN and INACTIVE";
+                            return Err(Failure::new(400, ErrorCode::Invalid.text(), why, UPDATE));
+                        }
+                    }),
+                    _ => {
+                        let why = "the states to ask for are UP, DOWN, DRAIN and INACTIVE";
+                        return Err(Failure::new(400, ErrorCode::Invalid.text(), why, UPDATE));
+                    }
+                };
+            }
+            other => {
+                let why = format!("Update of this parameter is not supported: {other}");
+                return Err(Failure::bad(why));
+            }
+        }
+    }
+    state.ok_or_else(|| Failure::bad("No changes specified"))
+}
+
+pub(super) fn update_partition(call: &mut Call, _j: &mut Json) -> Result<(), Failure> {
+    let name = argument(call);
+    if name.is_empty() {
+        let code = ErrorCode::InvalidPartition;
+        return Err(Failure::new(
+            400,
+            code.text(),
+            "no partition is named",
+            UPDATE,
+        ));
+    }
+    if crate::glob::magic(name) {
+        return Err(Failure::bad(
+            "HTTP changes require explicit partition names",
+        ));
+    }
+    let state = partition_state(&call.object()?)?;
+    let request = Request::UpdatePartition {
+        name: name.to_owned(),
+        state,
+    };
+    match changed(call, request, UPDATE)?.into_iter().next() {
+        Some((_, why)) => Err(Failure::refused(&why, UPDATE)),
+        None => Ok(()),
+    }
+}
+
+fn write_topology(j: &mut Json, topology: &Topology) {
+    let block = match topology.plugin {
+        Plugin::Block => true,
+        Plugin::Flat | Plugin::Tree => false,
+    };
+    let size = |level: usize| topology.block_sizes.get(level).copied().unwrap_or(0);
+    let mut index = 0_usize;
+    j.arr("topology", |j| {
+        for unit in &topology.units {
+            j.obj("", |j| {
+                if block {
+                    j.str("BlockName", &unit.name);
+                    j.raw("BlockIndex", index);
+                    j.raw("BlockSize", size(0));
+                } else {
+                    j.str("SwitchName", &unit.name);
+                    j.raw("Level", unit.level);
+                    j.raw("LinkSpeed", unit.link_speed);
+                }
+                j.strs("Nodes", unit.nodes.iter().map(String::as_str));
+                if !unit.switches.is_empty() {
+                    j.strs("Switches", unit.switches.iter().map(String::as_str));
+                }
+            });
+            index += 1;
+        }
+        if block {
+            for level in 1..topology.block_sizes.len() {
+                let width = topology.blocks_in(level);
+                for base in topology.units.chunks(width) {
+                    let names: Vec<&str> = base.iter().map(|u| u.name.as_str()).collect();
+                    let nodes = base.iter().flat_map(|u| u.nodes.iter().map(String::as_str));
+                    j.obj("", |j| {
+                        j.str("AggregatedBlock", &purr_core::hostlist::compress(&names));
+                        j.raw("BlockIndex", index);
+                        j.raw("BlockSize", size(level));
+                        j.strs("Nodes", nodes);
+                    });
+                    index += 1;
+                }
+            }
+        }
+    });
+}
+
+pub(super) fn topology(call: &mut Call, j: &mut Json) -> Result<(), Failure> {
+    const SOURCE: &str = "slurm_load_topo";
+    let config = call
+        .way
+        .ctl()
+        .and_then(crate::ctl::Controller::config)
+        .map_err(during(SOURCE))?;
+    call.cluster.clone_from(&config.name);
+    write_topology(j, &config.topology);
+    Ok(())
+}
+
 /// The `reservations` member, with those that `wanted` picks.
 fn write_reservations(j: &mut Json, view: &ClusterView, wanted: impl Fn(&str) -> bool) {
     j.arr("reservations", |j| {
@@ -291,7 +409,7 @@ pub(super) fn reservation(call: &mut Call, j: &mut Json) -> Result<(), Failure> 
 }
 
 /// The key of `scontrol` for each field of a `reservation_desc_msg`.
-const RESERVATION_KEYS: &[(&str, &str)] = &[
+pub(super) const RESERVATION_KEYS: &[(&str, &str)] = &[
     ("accounts", "Accounts"),
     ("burst_buffer", "BurstBuffer"),
     ("comment", "Comment"),
@@ -345,6 +463,25 @@ fn reservation_words(call: &mut Call, members: &[(String, Value)]) -> Result<Vec
     Ok(words)
 }
 
+/// Whether a field of this name is parsed as part of a `reservation_desc_msg`.
+#[cfg(test)]
+pub(super) fn reads_reservation(name: &str, value: &Value) -> bool {
+    let mut call = Call {
+        way: super::auth::Way::new(super::auth::Proof::Kernel(purr_core::spec::Cred {
+            uid: 0,
+            gid: 0,
+            groups: Vec::new(),
+        })),
+        args: Vec::new(),
+        params: Vec::new(),
+        body: Vec::new(),
+        warnings: Vec::new(),
+        cluster: String::new(),
+    };
+    let members = [(name.to_owned(), value.clone())];
+    reservation_words(&mut call, &members).is_ok() && call.warnings.is_empty()
+}
+
 /// Creates the reservation, or changes the one of its name. Returns the name.
 fn create_or_change(call: &mut Call, members: &[(String, Value)]) -> Result<String, Failure> {
     let words = reservation_words(call, members)?;
@@ -378,7 +515,8 @@ fn create_or_change(call: &mut Call, members: &[(String, Value)]) -> Result<Stri
         | Reply::Sweep(_)
         | Reply::Dispatch(_)
         | Reply::Federation(_)
-        | Reply::Artifact(_, _) => Err(Failure::lost(&CtlError::Unexpected, RESERVE)),
+        | Reply::Artifact(_, _)
+        | Reply::TriggerSet(_) => Err(Failure::lost(&CtlError::Unexpected, RESERVE)),
     }
 }
 
@@ -443,4 +581,137 @@ pub(super) fn reconfigure(call: &mut Call, _j: &mut Json) -> Result<(), Failure>
         let status = if denied { 403 } else { 500 };
         Failure::new(status, &why, why.clone(), SOURCE)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use purr_core::topology::Unit;
+    use purr_net::json;
+
+    use super::*;
+
+    fn unit(name: &str, level: u32, nodes: &[&str], below: &[&str]) -> Unit {
+        let owned = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect();
+        Unit {
+            name: name.into(),
+            nodes: owned(nodes),
+            switches: owned(below),
+            level,
+            link_speed: 100,
+        }
+    }
+
+    fn parsed(text: &str) -> Result<Vec<(String, Value)>, String> {
+        match json::parse(text.as_bytes()).map_err(|e| e.to_string())? {
+            Value::Object(members) => Ok(values::once(members)),
+            other => Err(format!("expected object: {other:?}")),
+        }
+    }
+
+    #[test]
+    fn partition_state_accepts_all_states_and_rejects_invalid_requests() {
+        for (body, expected) in [
+            (r#"{"state":["UP"]}"#, PartitionState::Up),
+            (r#"{"state":["DOWN"]}"#, PartitionState::Down),
+            (r#"{"state":["DRAIN"]}"#, PartitionState::Drain),
+            (r#"{"state":["INACTIVE"]}"#, PartitionState::Inactive),
+            (r#"{"state":"drain"}"#, PartitionState::Drain),
+        ] {
+            let members = parsed(body).ok();
+            assert_eq!(
+                members.as_deref().and_then(|m| partition_state(m).ok()),
+                Some(expected),
+                "{body}"
+            );
+        }
+        for bad in [
+            "{}",
+            r#"{"state":[]}"#,
+            r#"{"state":null}"#,
+            r#"{"state":["BOGUS"]}"#,
+            r#"{"state":["UP","DOWN"]}"#,
+            r#"{"max_time":10}"#,
+        ] {
+            let members = parsed(bad).ok();
+            let status = members
+                .as_deref()
+                .and_then(|m| partition_state(m).err())
+                .map(|f| f.status);
+            assert_eq!(status, Some(400), "{bad}");
+        }
+    }
+
+    #[test]
+    fn topology_document_matches_flat_tree_and_block_layouts() {
+        let flat = Json::document(|j| write_topology(j, &Topology::default()));
+        let flat_val = json::parse(flat.as_bytes()).ok();
+        let flat_items = flat_val
+            .as_ref()
+            .and_then(|v| v.get("topology"))
+            .and_then(Value::as_array);
+        assert_eq!(flat_items.map(<[purr_net::json::Value]>::len), Some(0));
+
+        let tree = Topology {
+            plugin: Plugin::Tree,
+            units: vec![
+                unit("s1", 0, &["n1", "n2"], &[]),
+                unit("top", 1, &["n1", "n2"], &["s1"]),
+            ],
+            ..Topology::default()
+        };
+        let tree_doc = Json::document(|j| write_topology(j, &tree));
+        let tree_val = json::parse(tree_doc.as_bytes()).ok();
+        let items = tree_val
+            .as_ref()
+            .and_then(|v| v.get("topology"))
+            .and_then(Value::as_array);
+        assert_eq!(items.map(<[purr_net::json::Value]>::len), Some(2));
+        let top = items.and_then(|a| a.get(1));
+        assert_eq!(
+            top.and_then(|v| v.get("SwitchName"))
+                .and_then(Value::as_str),
+            Some("top")
+        );
+        assert_eq!(
+            top.and_then(|v| v.get("Level")).and_then(Value::as_i64),
+            Some(1)
+        );
+        assert_eq!(
+            top.and_then(|v| v.get("LinkSpeed")).and_then(Value::as_i64),
+            Some(100)
+        );
+        assert!(top.and_then(|v| v.get("Switches")).is_some());
+
+        let block = Topology {
+            plugin: Plugin::Block,
+            block_sizes: vec![2, 4],
+            units: vec![
+                unit("b1", 0, &["n1", "n2"], &[]),
+                unit("b2", 0, &["n3", "n4"], &[]),
+            ],
+            ..Topology::default()
+        };
+        let block_doc = Json::document(|j| write_topology(j, &block));
+        let block_val = json::parse(block_doc.as_bytes()).ok();
+        let items = block_val
+            .as_ref()
+            .and_then(|v| v.get("topology"))
+            .and_then(Value::as_array);
+        assert_eq!(items.map(<[purr_net::json::Value]>::len), Some(3));
+        let agg = items.and_then(|a| a.get(2));
+        assert_eq!(
+            agg.and_then(|v| v.get("AggregatedBlock"))
+                .and_then(Value::as_str),
+            Some("b[1-2]")
+        );
+        assert_eq!(
+            agg.and_then(|v| v.get("BlockIndex"))
+                .and_then(Value::as_i64),
+            Some(2)
+        );
+        assert_eq!(
+            agg.and_then(|v| v.get("BlockSize")).and_then(Value::as_i64),
+            Some(4)
+        );
+    }
 }

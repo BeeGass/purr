@@ -74,7 +74,8 @@ fn submit(args: &[String]) -> Result<i32, Halt> {
         | Reply::Sweep(_)
         | Reply::Dispatch(_)
         | Reply::Federation(_)
-        | Reply::Artifact(_, _) => return Err(CMD.fail("unexpected group reply")),
+        | Reply::Artifact(_, _)
+        | Reply::TriggerSet(_) => return Err(CMD.fail("unexpected group reply")),
     };
     for JobId(id) in (Group { first, count }).jobs() {
         plugins::submitted(CMD, JobId(id), None);

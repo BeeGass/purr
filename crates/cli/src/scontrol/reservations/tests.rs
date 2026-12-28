@@ -32,6 +32,7 @@ fn course() -> Reservation {
         gids: Vec::new(),
         maintenance: false,
         licenses: Vec::new(),
+        ..Reservation::default()
     }
 }
 
@@ -106,25 +107,67 @@ fn a_change_adds_and_takes_away() {
     assert!(both(&spec, Some(&old)));
     let spec = request("users= groups=0", Some(&old)).unwrap();
     assert!(!both(&spec, Some(&old)));
+    // Element-level +/- edits preserve order and interleave cleanly.
+    let spec = request("users=+1000,-root nodes=+n3,-n1", Some(&old)).unwrap();
+    assert_eq!(spec.uids, Some(vec![1000]));
+    assert_eq!(spec.nodes, Some(vec!["n2".into(), "n3".into()]));
+    let spec = request("users=-root", Some(&old)).unwrap();
+    assert_eq!(spec.uids, Some(Vec::new()));
+    let mut with_group = course();
+    with_group.uids.clear();
+    with_group.gids = vec![0];
+    let spec = request("groups=+100,-0", Some(&with_group)).unwrap();
+    assert_eq!(spec.gids, Some(vec![100]));
+    let spec = request("nodes=+n[3,4],-n[1-2]", Some(&old)).unwrap();
+    assert_eq!(spec.nodes, Some(vec!["n3".into(), "n4".into()]));
+}
+
+#[test]
+fn element_level_node_patterns_still_require_glob_consent() {
+    let view = cluster();
+    let resolve = |terms: &str, glob: bool| {
+        let line = format!("reservation=class start=now duration=1h users=+root {terms}");
+        super::request(&words(&line), false, &view, glob)
+    };
+    assert!(resolve("nodes=+n*,-n2", false).is_err());
+    let spec = resolve("nodes=+n*,-n2", true).unwrap();
+    assert_eq!(spec.nodes, Some(vec!["n1".into()]));
+    assert_eq!(spec.uids, Some(vec![0]));
 }
 
 #[test]
 fn what_cannot_be_done_is_refused_by_name() {
     for (line, said) in [
-        ("accounts=physics", "Accounts is not supported by purr"),
+        ("burstbuffer=x", "BurstBuffer is not supported by purr"),
         ("corecnt=4", "CoreCnt is not supported by purr"),
         ("tres=cpu=4", "TRES is not supported by purr"),
-        ("users=-root", "Users=-name is not supported by purr"),
         ("skip", "Skip is not supported by purr"),
+        ("users=-", "Invalid user: -"),
+        ("groups=+", "Invalid group: +"),
+        ("nodes=+ALL", "Nodes=ALL must be used alone"),
+        ("nodes=++n1", "Invalid node name ++n1"),
         (
-            "nodes=+n1",
-            "Nodes=+name and -name are not supported by purr, use Nodes+= and Nodes-=",
+            "users=+1000,root",
+            "Cannot mix plain and +/- entries in users=+1000,root",
+        ),
+        (
+            "nodes=+n1,n2",
+            "Cannot mix plain and +/- entries in nodes=+n1,n2",
+        ),
+        (
+            "users+=-root",
+            "Cannot combine +=/-= with +/- prefix in users+=-root",
+        ),
+        (
+            "nodes-=-n1",
+            "Cannot combine +=/-= with +/- prefix in nodes-=-n1",
         ),
         ("flags=magnetic", "Flags=MAGNETIC is not supported by purr"),
         (
-            "flags=purge_comp=10",
-            "Flags=PURGE_COMP=10 is not supported by purr",
+            "flags=purge_comp=unlimited",
+            "Error parsing flags PURGE_COMP=UNLIMITED",
         ),
+        ("flags=-purge_comp=10", "Error parsing flags PURGE_COMP=10"),
         ("flags=nope", "Error parsing flags NOPE"),
         (
             "flags=daily,weekly",
@@ -227,4 +270,92 @@ fn a_program_reads_one_object() {
         NOW + 3600 + 3 * 3600,
     );
     assert_eq!(text, expected);
+}
+
+#[test]
+fn metadata_access_and_lifecycle_fields_round_trip() {
+    let view = cluster();
+    let spec = request(
+        "reservation=meta start=now duration=1h nodes=n1 \
+         comment=maint_window accounts=Physics,Chem allowedpartitions=main \
+         qos=High features=gpu,nvme flags=no_hold_jobs_after,purge_comp=10",
+        None,
+    )
+    .unwrap();
+    assert_eq!(spec.comment, Some(Some("maint_window".into())));
+    assert_eq!(spec.accounts, Some(vec!["physics".into(), "chem".into()]));
+    assert_eq!(spec.allowed_partitions, Some(vec!["main".into()]));
+    assert_eq!(spec.qos, Some(Some("high".into())));
+    assert_eq!(spec.features, Some(vec!["gpu".into(), "nvme".into()]));
+    assert_eq!(spec.no_hold_jobs_after, Some(true));
+    assert_eq!(spec.purge_comp, Some(Some(Span::from_mins(10))));
+    assert_eq!(complete(&spec, false), Ok(()));
+
+    let res = Reservation {
+        name: "meta".into(),
+        period: Period {
+            from: at(0),
+            until: at(3600),
+            every: None,
+        },
+        nodes: vec!["n1".into()],
+        comment: Some("maint_window".into()),
+        accounts: vec!["physics".into(), "chem".into()],
+        allowed_partitions: vec!["main".into()],
+        qos: Some("high".into()),
+        features: vec!["gpu".into(), "nvme".into()],
+        no_hold_jobs_after: true,
+        purge_comp: Some(Span::from_mins(10)),
+        ..Reservation::default()
+    };
+    let updated = request(
+        "accounts-=chem features+=ib comment= qos= flags=-no_hold_jobs_after,-purge_comp",
+        Some(&res),
+    )
+    .unwrap();
+    assert_eq!(updated.accounts, Some(vec!["physics".into()]));
+    assert_eq!(
+        updated.features,
+        Some(vec!["gpu".into(), "nvme".into(), "ib".into()])
+    );
+    assert_eq!(updated.comment, Some(None));
+    assert_eq!(updated.qos, Some(None));
+    assert_eq!(updated.no_hold_jobs_after, Some(false));
+    assert_eq!(updated.purge_comp, Some(None));
+
+    let default_purge = request("flags=purge_comp", Some(&res)).unwrap();
+    assert_eq!(default_purge.purge_comp, Some(Some(Span::from_mins(5))));
+    let secs_purge = request("flags=purge_comp=90s", Some(&res)).unwrap();
+    assert_eq!(secs_purge.purge_comp, Some(Some(Span::from_secs(90))));
+
+    let lines = record(&res, &view);
+    assert!(lines[1].contains("Features=gpu,nvme"), "{}", lines[1]);
+    assert!(
+        lines[1].contains("Flags=NO_HOLD_JOBS_AFTER,PURGE_COMP=10"),
+        "{}",
+        lines[1]
+    );
+    assert_eq!(lines[3], "AllowedPartitions=main QOS=high");
+    assert!(lines[4].contains("Accounts=physics,chem"), "{}", lines[4]);
+    assert_eq!(lines[5], "MaxStartDelay=(null) Comment=maint_window");
+
+    let doc = Json::shaped(true, |j| json(j, &res, &view));
+    for expected in [
+        "\"accounts\":\"physics,chem\"",
+        "\"allowed_partitions\":\"main\"",
+        "\"comment\":\"maint_window\"",
+        "\"features\":\"gpu,nvme\"",
+        "\"flags\":[\"NO_HOLD_JOBS_AFTER\",\"PURGE_COMP=10\"]",
+        "\"purge_completed\":{\"time\":{\"set\":true,\"infinite\":false,\"number\":600}}",
+        "\"qos\":\"high\"",
+    ] {
+        assert!(doc.contains(expected), "{expected} in {doc}");
+    }
+    let bad_part = super::request(
+        &words("reservation=meta start=now duration=1h nodes=n1 allowedpartitions=missing"),
+        false,
+        &view,
+        false,
+    );
+    assert_eq!(bad_part, Err(Unmade::Refused(ErrorCode::InvalidPartition)));
 }

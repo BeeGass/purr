@@ -331,7 +331,9 @@ impl Scontrol {
             | Answer::Report(_)
             | Answer::Accounting(_)
             | Answer::Bundle(_)
-            | Answer::ConfigFile(_, _, _) => Err(CtlError::Unexpected),
+            | Answer::ConfigFile(_, _, _)
+            | Answer::Crontab(_)
+            | Answer::Triggers(_) => Err(CtlError::Unexpected),
         };
         let Some((host, started)) = self.ask(call, ping) else {
             return;

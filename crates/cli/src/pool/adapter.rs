@@ -5,7 +5,23 @@ use std::io::{self, BufRead, Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, Stdio};
 
-use super::{CMD, MAX_LINE, MAX_OUTPUT};
+use super::{CMD, MAX_LINE, MAX_OUTPUT, zeroize_string, zeroize_vec};
+
+struct SecretBytes(Vec<u8>);
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        zeroize_vec(&mut self.0);
+    }
+}
+
+struct SecretString(String);
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.0);
+    }
+}
 
 /// On Linux a killed client cannot leave a launcher and its idle job behind.
 pub(super) fn launch(args: &[String]) -> i32 {
@@ -37,23 +53,24 @@ fn raw(argv: &[String]) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "READY 1")?;
     stdout.flush()?;
-    let mut header = String::new();
-    let n = input.by_ref().take(160).read_line(&mut header)?;
+    let mut header = SecretString(String::new());
+    let n = input.by_ref().take(160).read_line(&mut header.0)?;
     if n == 0 {
         return Ok(());
     }
-    let words = header.split_ascii_whitespace().collect::<Vec<_>>();
+    let words = header.0.split_ascii_whitespace().collect::<Vec<_>>();
     let ["CALL", number, bytes] = words.as_slice() else {
         return Err(io::Error::other("expected a request"));
     };
     let id = number.parse::<u64>().map_err(io::Error::other)?;
     let count = bytes.parse::<usize>().map_err(io::Error::other)?;
+    drop(header);
     if count > MAX_LINE {
         return Err(io::Error::other("request too long"));
     }
-    let mut payload = vec![0; count];
-    input.read_exact(&mut payload)?;
-    payload.push(b'\n');
+    let mut payload = SecretBytes(vec![0; count]);
+    input.read_exact(&mut payload.0)?;
+    payload.0.push(b'\n');
     let mut child = Command::new(&argv[0])
         .args(&argv[1..])
         .env("PURR_POOL_REQUEST", id.to_string())
@@ -62,10 +79,16 @@ fn raw(argv: &[String]) -> io::Result<()> {
         .spawn()?;
     let mut sink = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
     let source = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
-    let writer = std::thread::spawn(move || sink.write_all(&payload));
-    let mut data = Vec::new();
-    source.take(MAX_OUTPUT as u64 + 1).read_to_end(&mut data)?;
-    if data.len() > MAX_OUTPUT {
+    let writer = std::thread::spawn(move || {
+        let written = sink.write_all(&payload.0);
+        drop(payload);
+        written
+    });
+    let mut data = SecretBytes(Vec::new());
+    source
+        .take(MAX_OUTPUT as u64 + 1)
+        .read_to_end(&mut data.0)?;
+    if data.0.len() > MAX_OUTPUT {
         // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort kill on oversized output before returning Err
         let _ = child.kill();
         // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reap on oversized output before returning Err
@@ -83,8 +106,8 @@ fn raw(argv: &[String]) -> io::Result<()> {
     let code = exit
         .code()
         .unwrap_or_else(|| 128 + exit.signal().unwrap_or(0));
-    writeln!(stdout, "RESULT {id} {code} {}", data.len())?;
-    stdout.write_all(&data)?;
+    writeln!(stdout, "RESULT {id} {code} {}", data.0.len())?;
+    stdout.write_all(&data.0)?;
     stdout.flush()
 }
 

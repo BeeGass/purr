@@ -24,6 +24,32 @@ pub(super) fn selections(item: &str) -> Option<Vec<JobSel>> {
     }
 }
 
+/// Parses leading options for `requeue` and `requeuehold`.
+pub(super) fn requeue_options<'a>(
+    verb: &str,
+    mut words: &'a [String],
+) -> Result<(bool, &'a [String]), String> {
+    let mut incomplete = false;
+    while let (true, [first, rest @ ..]) = (verb.starts_with("requeue"), words) {
+        let option = first.to_ascii_lowercase();
+        if option == "incomplete" {
+            incomplete = true;
+        } else if let Some(state) = option.strip_prefix("state=") {
+            if state == "incomplete" {
+                incomplete = true;
+            } else {
+                return Err(format!(
+                    "scontrol: error: {first}: unsupported state filter (only state=Incomplete is supported)"
+                ));
+            }
+        } else {
+            break;
+        }
+        words = rest;
+    }
+    Ok((incomplete, words))
+}
+
 impl Scontrol {
     /// `reconfigure` and `shutdown`.
     pub(super) fn order(&mut self, call: &str, message: &ClientMsg) {
@@ -36,19 +62,11 @@ impl Scontrol {
     }
 
     /// `hold` and its relatives.
-    pub(super) fn control(&mut self, verb: &str, mut words: &[String]) {
-        let mut incomplete = false;
-        while let (true, [first, rest @ ..]) = (verb.starts_with("requeue"), words) {
-            let option = first.to_ascii_lowercase();
-            if option == "incomplete" {
-                incomplete = true;
-            } else if option.starts_with("state=") {
-                return self.fail(format_args!("scontrol: error: {first}: not supported"));
-            } else {
-                break;
-            }
-            words = rest;
-        }
+    pub(super) fn control(&mut self, verb: &str, words: &[String]) {
+        let (incomplete, words) = match requeue_options(verb, words) {
+            Ok(parsed) => parsed,
+            Err(why) => return self.fail(why),
+        };
         if words.is_empty() {
             return self.fail(format_args!("too few arguments for keyword:{verb}"));
         }

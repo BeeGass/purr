@@ -88,6 +88,27 @@ const JOB: &[Field] = &[
     ("wckey", "s"),
 ];
 
+const RESERVATION: &[Field] = &[
+    ("accounts", "S"),
+    ("burst_buffer", "s"),
+    ("comment", "s"),
+    ("core_count", "n"),
+    ("duration", "n"),
+    ("end_time", "n"),
+    ("features", "s"),
+    ("flags", "S"),
+    ("groups", "S"),
+    ("licenses", "s"),
+    ("max_start_delay", "n"),
+    ("name", "s"),
+    ("node_count", "n"),
+    ("node_list", "S"),
+    ("partition", "s"),
+    ("start_time", "n"),
+    ("tres", "s"),
+    ("users", "S"),
+];
+
 const SCHEMAS: &[(&str, &[Field])] = &[
     ("job_desc_msg", JOB),
     (
@@ -120,21 +141,8 @@ const SCHEMAS: &[(&str, &[Field])] = &[
         "update_node_msg",
         &[("name", "S"), ("reason", "s"), ("state", "S")],
     ),
-    (
-        "reservation_desc_msg",
-        &[
-            ("duration", "n"),
-            ("end_time", "n"),
-            ("flags", "S"),
-            ("groups", "S"),
-            ("name", "s"),
-            ("node_count", "n"),
-            ("node_list", "S"),
-            ("partition", "s"),
-            ("start_time", "n"),
-            ("users", "S"),
-        ],
-    ),
+    ("update_partition_msg", &[("state", "S")]),
+    ("reservation_desc_msg", RESERVATION),
     (
         "reservation_mod_req",
         &[("reservations", "[reservation_desc_msg")],
@@ -395,6 +403,28 @@ mod tests {
                 _ => Value::Number("1".into()),
             };
             assert!(super::super::submit::reads(name, &value), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_listed_field_of_a_reservation_is_read() {
+        for (name, of) in RESERVATION {
+            let value = match *of {
+                "s" => Value::String("x".into()),
+                "S" => Value::Array(vec![Value::String("x".into())]),
+                "b" => Value::Bool(true),
+                _ => Value::Number("1".into()),
+            };
+            assert!(
+                super::super::objects::reads_reservation(name, &value),
+                "{name}"
+            );
+        }
+        for &(name, _) in super::super::objects::RESERVATION_KEYS {
+            assert!(
+                RESERVATION.iter().any(|(field, _)| *field == name),
+                "{name}"
+            );
         }
     }
 }

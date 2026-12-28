@@ -63,6 +63,11 @@ fn added(subject: Subject, items: &[Item]) -> Result<Added, String> {
             | Key::Count(_)
             | Key::Tres(_)
             | Key::One(..)
+            | Key::Server
+            | Key::ServerType
+            | Key::ResourceCount
+            | Key::Allowed
+            | Key::Type
             | Key::Format => setting(&mut out.settings, &item.key, item)?,
         }
     }
@@ -120,6 +125,13 @@ pub(super) fn condition(subject: Subject, filter: &mut Filter, item: &Item) -> R
             filter.admin = settings.admin;
         }
         Key::Qos if subject == Subject::Qos => filter.names.extend(given()),
+        Key::Server if subject == Subject::Resource => filter.servers.extend(given()),
+        Key::ServerType if subject == Subject::Resource => filter.server_types.extend(given()),
+        Key::Type if subject == Subject::Resource => {
+            let mut settings = Settings::default();
+            setting(&mut settings, "type", item)?;
+            filter.resource_type = settings.resource_type;
+        }
         Key::Qos
         | Key::DefaultQos
         | Key::NewName
@@ -137,6 +149,11 @@ pub(super) fn condition(subject: Subject, filter: &mut Filter, item: &Item) -> R
         | Key::Count(_)
         | Key::Tres(_)
         | Key::One(..)
+        | Key::Server
+        | Key::ServerType
+        | Key::ResourceCount
+        | Key::Allowed
+        | Key::Type
         | Key::Format => return Err(format!("Unknown condition: {}={}", item.key, item.value)),
     }
     Ok(())
@@ -149,8 +166,20 @@ fn entity(subject: Subject) -> Option<Entity> {
         Subject::Qos => Entity::Qos,
         Subject::Cluster => Entity::Cluster,
         Subject::Coordinator => Entity::Coordinator,
+        Subject::Resource => Entity::Resource,
         Subject::Association | Subject::Problem | Subject::Tres | Subject::Other(_) => return None,
     })
+}
+
+/// Returns the single cluster name explicitly requested by `add resource ... cluster=NAME`.
+pub(super) fn add_resource_cluster(verb: Verb, subject: Subject, items: &[Item]) -> Option<String> {
+    if verb != Verb::Add || subject != Subject::Resource {
+        return None;
+    }
+    added(subject, items)
+        .ok()
+        .filter(|add| add.clusters.len() == 1)
+        .and_then(|add| add.clusters.into_iter().next())
 }
 
 /// What a command asks for.
@@ -190,6 +219,12 @@ pub(super) fn operation(verb: Verb, subject: Subject, items: &[Item]) -> Result<
                     accounts,
                     users: names,
                 },
+                Subject::Resource => {
+                    if clusters.len() > 1 {
+                        return Err("purr keeps the resources of its own cluster only".to_owned());
+                    }
+                    Op::AddResources { names, settings }
+                }
                 Subject::Association | Subject::Problem | Subject::Tres | Subject::Other(_) => {
                     return Err(unsupported());
                 }
@@ -200,7 +235,7 @@ pub(super) fn operation(verb: Verb, subject: Subject, items: &[Item]) -> Result<
             Op::Modify {
                 entity: entity(subject).ok_or_else(unsupported)?,
                 filter,
-                settings,
+                settings: Box::new(settings),
             }
         }
         Verb::Delete => {
@@ -433,6 +468,25 @@ fn added_report(cluster: &str, op: &Op, outcome: &Outcome) -> String {
             section(&mut out, " Adding Coordinator User(s)", users);
             section(&mut out, " To Account(s) and all sub-accounts", accounts);
         }
+        Op::AddResources { settings, .. } => {
+            section(&mut out, " Adding Resource(s)", &outcome.names);
+            if !outcome.names.is_empty() {
+                out.push_str(" Settings\n");
+                if let Some(server) = &settings.server {
+                    let _ = writeln!(out, "  Server          = {server}");
+                }
+                if let Some(server_type) = &settings.server_type {
+                    let _ = writeln!(out, "  ServerType      = {server_type}");
+                }
+                if let Some(description) = &settings.description {
+                    let _ = writeln!(out, "  Description     = {description}");
+                }
+                let count = settings.count.flatten().unwrap_or(0);
+                let allowed = settings.allowed.flatten().unwrap_or(100);
+                let _ = writeln!(out, "  Count           = {count}");
+                let _ = writeln!(out, "  PercentAllowed  = {allowed}");
+            }
+        }
         _ => {}
     }
     out
@@ -458,11 +512,17 @@ fn modified_report(cluster: &str, op: &Op, outcome: &Outcome) -> String {
                 || settings.admin.is_some()
                 || settings.new_name.is_some()
         }
-        Entity::Qos | Entity::Cluster | Entity::Coordinator => false,
+        Entity::Qos | Entity::Cluster | Entity::Coordinator | Entity::Resource => false,
     };
     match entity {
         Entity::Qos => {
             out.push_str(" Modified qos...\n");
+            for name in &outcome.names {
+                let _ = writeln!(out, "  {name}");
+            }
+        }
+        Entity::Resource => {
+            out.push_str(" Modified resources...\n");
             for name in &outcome.names {
                 let _ = writeln!(out, "  {name}");
             }
@@ -478,9 +538,11 @@ fn modified_report(cluster: &str, op: &Op, outcome: &Outcome) -> String {
         Entity::Account | Entity::User | Entity::Coordinator => {
             let (records, lines) = match entity {
                 Entity::Account => (" Modified accounts...", " Modified account associations..."),
-                Entity::User | Entity::Qos | Entity::Cluster | Entity::Coordinator => {
-                    (" Modified users...", " Modified user associations...")
-                }
+                Entity::User
+                | Entity::Qos
+                | Entity::Cluster
+                | Entity::Coordinator
+                | Entity::Resource => (" Modified users...", " Modified user associations..."),
             };
             if about_record {
                 section(&mut out, records, &outcome.names);
@@ -550,6 +612,7 @@ fn removed_report(cluster: &str, op: &Op, outcome: &Outcome) -> String {
                 }
             }
         }
+        Entity::Resource => section(&mut out, " Deleting resource(s)...", &outcome.names),
     }
     let nothing = outcome.names.is_empty() && outcome.assocs.is_empty();
     if nothing && *entity != Entity::Coordinator {
@@ -581,10 +644,20 @@ pub(super) fn refused(why: &str) -> String {
 
 /// Does what `add`, `modify` or `delete` asked for, after a question unless `-i` was given.
 /// Returns the exit status.
-pub(super) fn run(session: &mut Session, op: &Op) -> i32 {
+pub(super) fn run(session: &mut Session, op: &Op, expected_cluster: Option<&str>) -> i32 {
     if session.readonly {
         eprintln!("sacctmgr: error: Can't change anything with --readonly");
         return 1;
+    }
+    if let Some(target) = expected_cluster {
+        let cluster = match Session::config() {
+            Ok(cfg) => cfg.name,
+            Err(status) => return status,
+        };
+        if target != cluster {
+            eprintln!(" purr keeps the resources of its own cluster only, and this is {cluster}");
+            return 1;
+        }
     }
     if let Op::Modify { filter, .. } = op
         && filter.is_empty()
@@ -626,7 +699,8 @@ pub(super) fn run(session: &mut Session, op: &Op) -> i32 {
         | Op::AddQos { .. }
         | Op::AddCluster(_)
         | Op::AddCoordinators { .. }
-        | Op::Load { .. } => added_report(&cluster, op, &outcome),
+        | Op::Load { .. }
+        | Op::AddResources { .. } => added_report(&cluster, op, &outcome),
     };
     crate::emit(&report);
     if nothing {

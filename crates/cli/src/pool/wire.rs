@@ -1,7 +1,7 @@
 //! Bounded, deadline-aware pipes. No ready or reset frame may block a slot
 //! after its allowance, even if the backend neither reads nor writes.
 
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -9,10 +9,17 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 
+use super::{zeroize_bytes, zeroize_string, zeroize_vec};
+
+const RX_BUF_SIZE: usize = 4096;
+
 pub(super) struct Wire {
     child: Child,
     input: Option<ChildStdin>,
-    output: BufReader<ChildStdout>,
+    output: ChildStdout,
+    rx_buf: Vec<u8>,
+    rx_pos: usize,
+    rx_len: usize,
 }
 
 fn nonblocking(fd: &impl AsFd) -> Result<(), String> {
@@ -49,10 +56,13 @@ impl Wire {
         let this = Self {
             child,
             input: Some(input),
-            output: BufReader::new(output),
+            output,
+            rx_buf: vec![0; RX_BUF_SIZE],
+            rx_pos: 0,
+            rx_len: 0,
         };
         nonblocking(this.input.as_ref().ok_or("no worker input")?)?;
-        nonblocking(this.output.get_ref())?;
+        nonblocking(&this.output)?;
         Ok(this)
     }
 
@@ -80,14 +90,41 @@ impl Wire {
             if Instant::now() >= deadline {
                 return Err("pool worker timed out".into());
             }
-            match self.output.read(bytes) {
-                Ok(0) => return Err("worker closed its output".into()),
-                Ok(n) => bytes = &mut bytes[n..],
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    wait(self.output.get_ref(), PollFlags::IN, deadline)?;
+            if self.rx_pos < self.rx_len {
+                let take = (self.rx_len - self.rx_pos).min(bytes.len());
+                bytes[..take].copy_from_slice(&self.rx_buf[self.rx_pos..self.rx_pos + take]);
+                self.rx_pos += take;
+                bytes = &mut bytes[take..];
+                if self.rx_pos == self.rx_len {
+                    zeroize_bytes(&mut self.rx_buf[..self.rx_len]);
+                    self.rx_pos = 0;
+                    self.rx_len = 0;
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e.to_string()),
+                continue;
+            }
+            if bytes.len() >= self.rx_buf.len() {
+                match self.output.read(bytes) {
+                    Ok(0) => return Err("worker closed its output".into()),
+                    Ok(n) => bytes = &mut bytes[n..],
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        wait(&self.output, PollFlags::IN, deadline)?;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+            } else {
+                match self.output.read(&mut self.rx_buf) {
+                    Ok(0) => return Err("worker closed its output".into()),
+                    Ok(n) => {
+                        self.rx_pos = 0;
+                        self.rx_len = n;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        wait(&self.output, PollFlags::IN, deadline)?;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e.to_string()),
+                }
             }
         }
         Ok(())
@@ -97,19 +134,24 @@ impl Wire {
         let mut line = String::new();
         for _ in 0..160 {
             let mut byte = [0];
-            self.read(&mut byte, deadline)?;
+            if let Err(e) = self.read(&mut byte, deadline) {
+                zeroize_string(&mut line);
+                return Err(e);
+            }
             if byte[0] == b'\n' {
                 return Ok(line);
             }
             if !(32..127).contains(&byte[0]) {
+                zeroize_string(&mut line);
                 return Err("invalid pool protocol header".into());
             }
             line.push(char::from(byte[0]));
         }
+        zeroize_string(&mut line);
         Err("oversize pool protocol header".into())
     }
 
-    pub(super) fn shutdown(mut self, deadline: Instant) -> Result<(), String> {
+    pub(super) fn shutdown(&mut self, deadline: Instant) -> Result<(), String> {
         self.input.take();
         loop {
             if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
@@ -129,6 +171,9 @@ impl Wire {
 
 impl Drop for Wire {
     fn drop(&mut self) {
+        zeroize_vec(&mut self.rx_buf);
+        self.rx_pos = 0;
+        self.rx_len = 0;
         // No failed process is ever reused. Closing its srun links retires
         // the job and lets the shepherd remove the whole cgroup.
         if !matches!(self.child.try_wait(), Ok(Some(_))) {

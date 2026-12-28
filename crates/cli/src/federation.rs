@@ -59,7 +59,8 @@ fn records(ctl: &mut Controller, operation: Action) -> Result<Vec<Record>, Strin
         | Reply::Service(_)
         | Reply::Sweep(_)
         | Reply::Dispatch(_)
-        | Reply::Artifact(..) => Err("unexpected federation reply".into()),
+        | Reply::Artifact(..)
+        | Reply::TriggerSet(_) => Err("unexpected federation reply".into()),
     }
 }
 
@@ -77,7 +78,8 @@ fn permit(ctl: &mut Controller, operation: Action) -> Result<Box<Dispatch>, Stri
         | Reply::Service(_)
         | Reply::Sweep(_)
         | Reply::Federation(_)
-        | Reply::Artifact(..) => Err("the home did not authorize the dispatch".into()),
+        | Reply::Artifact(..)
+        | Reply::TriggerSet(_) => Err("the home did not authorize the dispatch".into()),
     }
 }
 
@@ -378,7 +380,8 @@ impl Queue {
             | Reply::Sweep(_)
             | Reply::Dispatch(_)
             | Reply::Federation(_)
-            | Reply::Artifact(..) => Err("unexpected submission reply".into()),
+            | Reply::Artifact(..)
+            | Reply::TriggerSet(_) => Err("unexpected submission reply".into()),
         }
     }
 }

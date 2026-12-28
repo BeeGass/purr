@@ -157,7 +157,8 @@ impl Allocation<'_> {
                 | Reply::Sweep(_)
                 | Reply::Dispatch(_)
                 | Reply::Federation(_)
-                | Reply::Artifact(_, _) => {}
+                | Reply::Artifact(_, _)
+                | Reply::TriggerSet(_) => {}
             }
         }
         Ok((events, over))

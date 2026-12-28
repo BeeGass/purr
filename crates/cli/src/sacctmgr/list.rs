@@ -4,12 +4,17 @@ use std::fmt::Write;
 
 use purr_core::acct::op::Filter;
 use purr_core::acct::{Accounts, Amount, Count, Limits, ROOT, ROOT_ASSOC, Shares, Tres};
+use purr_core::cluster::ClusterConfig;
+use purr_core::reserve::Reservation;
+use purr_core::time::Time;
+use purr_core::view::ClusterView;
 use purr_core::view::accounting::AccountsView;
 
 use super::change::condition;
 use super::fields::{Column, columns};
 use super::words::{Item, Subject};
 use super::{Session, preempt_mode};
+use crate::json::{Json, Num};
 use crate::{limits, text};
 
 const ASSOC: &str = "cluster,account,user,partition,share,priority,grpjobs,grptres,grpsubmit,\
@@ -29,7 +34,460 @@ const QOS: &str = "name,priority,gracetime,preempt,preemptexempttime,preemptmode
 const CLUSTER: &str = "cluster,controlhost,controlport,rpc,share,grpjobs,grptres,grpsubmit,\
     maxjobs,maxtres,maxsubmit,maxwall,qos,defaultqos";
 const TRES: &str = "type,name%15,id";
+const RESOURCE: &str = "name,server,servertype,count,percentallowed,type,description";
 const PROBLEM: &str = "cluster,account,user,problem";
+const RESERVATION_DEFAULT: &str = "cluster,name,tres,nodenames,timestart,timeend,flags";
+const RESERVATION_FIELDS: &[(&str, &str, i32)] = &[
+    ("cluster", "Cluster", 10),
+    ("name", "Name", 15),
+    ("tres", "TRES", 15),
+    ("nodenames", "NodeNames", -15),
+    ("nodecount", "NodeCount", 9),
+    ("timestart", "TimeStart", 19),
+    ("timeend", "TimeEnd", 19),
+    ("flags", "Flags", 15),
+    ("users", "Users", -12),
+    ("groups", "Groups", -12),
+    ("licenses", "Licenses", -12),
+    ("state", "State", 8),
+];
+
+fn matches_glob(wanted: &[String], value: &str) -> bool {
+    wanted.is_empty()
+        || wanted
+            .iter()
+            .any(|pattern| crate::glob::matches(pattern, value, true))
+}
+
+pub(super) fn check_cluster_filter(
+    filter: &Filter,
+    allow_users: bool,
+    subject: &str,
+) -> Result<(), String> {
+    let disallowed = !filter.accounts.is_empty()
+        || !filter.partitions.is_empty()
+        || !filter.parents.is_empty()
+        || !filter.organizations.is_empty()
+        || !filter.descriptions.is_empty()
+        || !filter.default_accounts.is_empty()
+        || filter.admin.is_some()
+        || (!allow_users && !filter.users.is_empty());
+    if disallowed {
+        return Err(format!("Unsupported condition for {subject}"));
+    }
+    Ok(())
+}
+
+/// Active configuration settings as `(key, value)` pairs, matching `scontrol show config`.
+#[must_use]
+pub(super) fn configuration_entries(config: &ClusterConfig) -> Vec<(String, String)> {
+    purr_conf::describe(config, None)
+        .into_iter()
+        .map(|(key, value)| {
+            let value = if key == "AccountingStorageType" {
+                "accounting_storage/purr".to_owned()
+            } else {
+                value
+            };
+            (key, value)
+        })
+        .collect()
+}
+
+/// Filters configuration settings by optional cluster and setting-name patterns.
+#[must_use]
+pub(super) fn filter_configuration(
+    entries: Vec<(String, String)>,
+    filter: &Filter,
+    cluster_name: &str,
+) -> Vec<(String, String)> {
+    if !matches_glob(&filter.clusters, cluster_name) {
+        return Vec::new();
+    }
+    entries
+        .into_iter()
+        .filter(|(key, _)| matches_glob(&filter.names, key))
+        .collect()
+}
+
+/// Renders `sacctmgr show configuration` as aligned text or parsable rows.
+#[must_use]
+pub(super) fn format_configuration(
+    entries: &[(String, String)],
+    now: Time,
+    header: bool,
+    parsable: Option<bool>,
+) -> String {
+    if let Some(trailing) = parsable {
+        let rows: Vec<Vec<String>> = entries
+            .iter()
+            .map(|(key, value)| vec![text::safe(key).into_owned(), text::safe(value).into_owned()])
+            .collect();
+        return table(
+            &[("Setting", -23), ("Value", -20)],
+            &rows,
+            header,
+            Some(trailing),
+        );
+    }
+    let mut out = String::new();
+    if header {
+        let _ = writeln!(out, "Configuration data as of {}", text::timestamp(now));
+    }
+    for (key, value) in entries {
+        let _ = writeln!(out, "{:<23} = {}", text::safe(key), text::safe(value));
+    }
+    out
+}
+
+/// Renders `sacctmgr --json show configuration` as a lossless array of key/value pairs.
+#[must_use]
+pub(super) fn format_configuration_json(
+    entries: &[(String, String)],
+    now: Time,
+    cluster_name: &str,
+    command: &[&str],
+) -> String {
+    Json::document(|j| {
+        j.arr("configuration", |j| {
+            for (key, value) in entries {
+                j.obj("", |j| {
+                    j.str("name", key);
+                    j.str("value", value);
+                });
+            }
+        });
+        j.num("last_update", Num::from(Some(now.secs())));
+        j.trailer(command, cluster_name);
+    })
+}
+
+/// Reads reservation `format=name,name%width,...` columns.
+///
+/// # Errors
+/// Returns an error if a column name is unknown, ambiguous, or has an invalid width.
+pub(super) fn reservation_columns(
+    format: Option<&str>,
+) -> Result<Vec<(&'static str, &'static str, i32)>, String> {
+    let spec = format.unwrap_or(RESERVATION_DEFAULT);
+    spec.split(',')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let (name, width) = match part.split_once('%') {
+                Some((name, raw)) => {
+                    let parsed = raw
+                        .parse::<i32>()
+                        .map_err(|_| format!("Invalid width '{raw}' for field '{name}'"))?;
+                    (name, Some(parsed))
+                }
+                None => (part, None),
+            };
+            let needle = name.to_ascii_lowercase();
+            let exact = RESERVATION_FIELDS.iter().find(|f| f.0 == needle);
+            let found = if let Some(field) = exact {
+                *field
+            } else {
+                let mut found = RESERVATION_FIELDS
+                    .iter()
+                    .filter(|f| f.0.starts_with(&needle));
+                let first = found
+                    .next()
+                    .filter(|_| !needle.is_empty())
+                    .ok_or_else(|| format!("Unknown field '{name}'"))?;
+                if found.next().is_some() {
+                    return Err(format!("Ambiguous field '{name}'"));
+                }
+                *first
+            };
+            Ok((found.0, found.1, width.unwrap_or(found.2)))
+        })
+        .collect()
+}
+
+/// Filters reservations by optional cluster, name, and user conditions.
+#[must_use]
+pub(super) fn filter_reservations<'a>(
+    cluster: &'a ClusterView,
+    filter: &Filter,
+) -> Vec<&'a Reservation> {
+    if !matches_glob(&filter.clusters, &cluster.name) {
+        return Vec::new();
+    }
+    cluster
+        .reservations
+        .iter()
+        .filter(|reservation| {
+            if !matches_glob(&filter.names, &reservation.name) {
+                return false;
+            }
+            if filter.users.is_empty() {
+                return true;
+            }
+            reservation.uids.iter().any(|uid| {
+                let decimal = uid.to_string();
+                let resolved = purr_sys::user::by_uid(*uid).map(|u| u.name);
+                matches_glob(&filter.users, resolved.as_deref().unwrap_or(&decimal))
+                    || matches_glob(&filter.users, &decimal)
+            })
+        })
+        .collect()
+}
+
+fn reservation_flags(reservation: &Reservation) -> Vec<&'static str> {
+    let repeat = reservation.period.every.and_then(|every| match every.0 {
+        3_600_000 => Some("HOURLY"),
+        86_400_000 => Some("DAILY"),
+        604_800_000 => Some("WEEKLY"),
+        _ => None, // exhaustive-ok: matching i64 repeat period in milliseconds; custom periods omit named flag
+    });
+    reservation
+        .maintenance
+        .then_some("MAINT")
+        .into_iter()
+        .chain(repeat)
+        .chain(reservation.nodes.is_empty().then_some("ANY_NODES"))
+        .collect()
+}
+
+fn reservation_cpus(cluster: &ClusterView, reservation: &Reservation) -> u32 {
+    cluster
+        .nodes
+        .iter()
+        .filter(|n| reservation.nodes.contains(&n.config.name))
+        .map(|n| n.config.cpus())
+        .fold(0_u32, u32::saturating_add)
+}
+
+fn reservation_ids(ids: &[u32], lookup: impl Fn(u32) -> Option<String>) -> String {
+    ids.iter()
+        .map(|id| lookup(*id).unwrap_or_else(|| id.to_string()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn reservation_licenses(reservation: &Reservation) -> String {
+    reservation
+        .licenses
+        .iter()
+        .map(|(name, count)| format!("{name}:{count}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Renders one column of a reservation row.
+#[must_use]
+pub(super) fn reservation_value(
+    cluster: &ClusterView,
+    reservation: &Reservation,
+    field: &str,
+) -> String {
+    let next = reservation.period.next(cluster.now);
+    match field {
+        "cluster" => cluster.name.clone(),
+        "name" => reservation.name.clone(),
+        "tres" if reservation.nodes.is_empty() => String::new(),
+        "tres" => format!("cpu={}", reservation_cpus(cluster, reservation)),
+        "nodenames" => text::node_list(&reservation.nodes),
+        "nodecount" => reservation.nodes.len().to_string(),
+        "timestart" => next.map_or_else(String::new, |(from, _)| text::timestamp(from)),
+        "timeend" => next.map_or_else(String::new, |(_, until)| text::timestamp(until)),
+        "flags" => reservation_flags(reservation).join(","),
+        "users" => reservation_ids(&reservation.uids, |uid| {
+            purr_sys::user::by_uid(uid).map(|u| u.name)
+        }),
+        "groups" => reservation_ids(&reservation.gids, purr_sys::user::group_name),
+        "licenses" => reservation_licenses(reservation),
+        "state" => match next {
+            Some((from, _)) if from <= cluster.now => "ACTIVE".to_owned(),
+            Some(_) => "INACTIVE".to_owned(),
+            None => "EXPIRED".to_owned(),
+        },
+        _ => String::new(), // exhaustive-ok: matching &str column name; unknown fields render empty
+    }
+}
+
+/// Renders `sacctmgr --json show reservations`, reusing `scontrol`'s reservation JSON schema.
+#[must_use]
+pub(super) fn format_reservations_json(
+    cluster: &ClusterView,
+    selected: &[&Reservation],
+    command: &[&str],
+) -> String {
+    Json::document(|j| {
+        j.arr("reservations", |j| {
+            for reservation in selected {
+                j.obj("", |j| {
+                    crate::scontrol::reservations::json(j, reservation, cluster);
+                });
+            }
+        });
+        j.num("last_update", Num::from(Some(cluster.now.secs())));
+        j.trailer(command, &cluster.name);
+    })
+}
+
+fn json_entity(subject: Subject) -> Option<&'static str> {
+    match subject {
+        Subject::Association => Some("associations"),
+        Subject::Account => Some("accounts"),
+        Subject::User => Some("users"),
+        Subject::Qos => Some("qos"),
+        Subject::Cluster => Some("clusters"),
+        Subject::Resource => Some("resources"),
+        Subject::Tres => Some("tres"),
+        Subject::Problem => Some("problems"),
+        Subject::Other("configuration") => Some("configuration"),
+        Subject::Other("reservation") => Some("reservations"),
+        Subject::Coordinator | Subject::Other(_) => None,
+    }
+}
+
+fn show_name(subject: Subject) -> &'static str {
+    match subject {
+        Subject::Association => "association",
+        Subject::Account => "account",
+        Subject::User => "user",
+        Subject::Qos => "qos",
+        Subject::Cluster => "cluster",
+        Subject::Resource => "resource",
+        Subject::Tres => "tres",
+        Subject::Problem => "problem",
+        Subject::Other("configuration") => "configuration",
+        Subject::Other("reservation") => "reservations",
+        Subject::Coordinator | Subject::Other(_) => "",
+    }
+}
+
+/// Renders a table-backed `sacctmgr --json show` document.
+#[must_use]
+pub(super) fn format_json_rows(
+    entity: &str,
+    fields: &[&str],
+    lines: &[Vec<String>],
+    command: &[&str],
+    cluster: &str,
+) -> String {
+    Json::document(|j| {
+        j.arr(entity, |j| {
+            for line in lines {
+                j.obj("", |j| {
+                    for (name, cell) in fields.iter().copied().zip(line) {
+                        if matches!(
+                            name,
+                            "id" | "parentid"
+                                | "controlport"
+                                | "rpc"
+                                | "nodecount"
+                                | "count"
+                                | "percentallowed"
+                        ) && let Ok(number) = cell.parse::<u64>()
+                        {
+                            j.raw(name, number);
+                        } else {
+                            j.str(name, cell);
+                        }
+                    }
+                });
+            }
+        });
+        j.trailer(command, cluster);
+    })
+}
+
+fn run_configuration(session: &Session, items: &[Item]) -> i32 {
+    let shown = match read(Subject::Other("configuration"), items, false) {
+        Ok(shown) => shown,
+        Err(why) => {
+            eprintln!(" {why}");
+            return 1;
+        }
+    };
+    if shown.format.is_some() {
+        eprintln!(" format= is not supported for configuration");
+        return 1;
+    }
+    if let Err(why) = check_cluster_filter(&shown.filter, false, "configuration") {
+        eprintln!(" {why}");
+        return 1;
+    }
+    let Ok(config) = Session::config() else {
+        return 1;
+    };
+    let cluster_name = config.name.clone();
+    let entries =
+        filter_configuration(configuration_entries(&config), &shown.filter, &cluster_name);
+    let now = text::now();
+    let out = if session.json {
+        format_configuration_json(
+            &entries,
+            now,
+            &cluster_name,
+            &["sacctmgr", "show", "configuration"],
+        )
+    } else {
+        format_configuration(&entries, now, session.header, session.parsable)
+    };
+    crate::emit(&out);
+    0
+}
+
+fn run_reservations(session: &Session, items: &[Item]) -> i32 {
+    let shown = match read(Subject::Other("reservation"), items, false) {
+        Ok(shown) => shown,
+        Err(why) => {
+            eprintln!(" {why}");
+            return 1;
+        }
+    };
+    if let Err(why) = check_cluster_filter(&shown.filter, true, "reservations") {
+        eprintln!(" {why}");
+        return 1;
+    }
+    let columns = if session.json {
+        if shown.format.is_some() {
+            eprintln!(" format= is not supported with --json for reservations");
+            return 1;
+        }
+        Vec::new()
+    } else {
+        match reservation_columns(shown.format.as_deref()) {
+            Ok(columns) => columns,
+            Err(why) => {
+                eprintln!("{why}");
+                return 1;
+            }
+        }
+    };
+    let Ok(cluster) = Session::cluster() else {
+        return 1;
+    };
+    let selected = filter_reservations(&cluster, &shown.filter);
+    if session.json {
+        let out =
+            format_reservations_json(&cluster, &selected, &["sacctmgr", "show", "reservations"]);
+        crate::emit(&out);
+        return 0;
+    }
+    let rows: Vec<Vec<String>> = selected
+        .iter()
+        .map(|reservation| {
+            columns
+                .iter()
+                .map(|(name, _, _)| {
+                    let raw = reservation_value(&cluster, reservation, name);
+                    if session.parsable.is_some() {
+                        text::safe(&raw).into_owned()
+                    } else {
+                        raw
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let headers: Vec<(&str, i32)> = columns.iter().map(|(_, h, w)| (*h, *w)).collect();
+    crate::emit(&table(&headers, &rows, session.header, session.parsable));
+    0
+}
 
 /// What `show` was asked for besides conditions.
 // GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal display flags (with_assoc, with_coord, tree, raw_qos)
@@ -105,6 +563,7 @@ enum Row<'a> {
     },
     Qos(u32),
     Cluster,
+    Resource(&'a purr_core::acct::Resource),
     Tres(&'a str, usize),
     Problem {
         account: &'a str,
@@ -243,6 +702,24 @@ fn rows<'a>(view: &'a AccountsView, subject: Subject, shown: &Shown) -> Vec<Row<
             let here = among(&filter.names, &view.cluster);
             here.then_some(Row::Cluster).into_iter().collect()
         }
+        Subject::Resource => db
+            .resources()
+            .iter()
+            .filter(|(key, r)| {
+                (filter.names.is_empty()
+                    || crate::glob::any(&filter.names, key)
+                    || crate::glob::any(&filter.names, &r.name))
+                    && among(&filter.servers, r.server.as_deref().unwrap_or_default())
+                    && among(
+                        &filter.server_types,
+                        r.server_type.as_deref().unwrap_or_default(),
+                    )
+                    && among(&filter.descriptions, &r.description)
+                    && among(&filter.clusters, &view.cluster)
+                    && filter.resource_type.is_none_or(|t| t == r.kind)
+            })
+            .map(|(_, r)| Row::Resource(r))
+            .collect(),
         Subject::Tres => (view.tres.iter().enumerate())
             .filter(|(_, name)| among(&filter.names, name))
             .map(|(i, name)| Row::Tres(name, i))
@@ -486,6 +963,17 @@ fn value(session: &Session, view: &AccountsView, row: &Row<'_>, field: &str, raw
             }
             _ => association(view, ROOT_ASSOC, field, raw), // exhaustive-ok: matching &str column name; remaining fields delegate to association()
         },
+        Row::Resource(r) => match field {
+            "cluster" => view.cluster.clone(),
+            "name" => r.name.clone(),
+            "server" => r.server.clone().unwrap_or_default(),
+            "servertype" => r.server_type.clone().unwrap_or_default(),
+            "count" => r.count.to_string(),
+            "percentallowed" => r.allowed.to_string(),
+            "type" => r.kind.name().to_owned(),
+            "description" => r.description.clone(),
+            _ => String::new(), // exhaustive-ok: matching &str column name; unknown fields render empty
+        },
         Row::Tres(name, position) => {
             let (kind, own) = name.split_once('/').unwrap_or((name, ""));
             match field {
@@ -561,6 +1049,20 @@ pub(crate) fn table(
 
 /// `show` and `list`. Returns the exit status.
 pub(super) fn run(session: &mut Session, subject: Subject, items: &[Item]) -> i32 {
+    match subject {
+        Subject::Other("configuration") => return run_configuration(session, items),
+        Subject::Other("reservation") => return run_reservations(session, items),
+        Subject::Account
+        | Subject::Association
+        | Subject::Cluster
+        | Subject::Coordinator
+        | Subject::Problem
+        | Subject::Qos
+        | Subject::Resource
+        | Subject::Tres
+        | Subject::User
+        | Subject::Other(_) => {}
+    }
     let with_assoc = session.associations && matches!(subject, Subject::Account | Subject::User);
     let shown = match read(subject, items, with_assoc) {
         Ok(shown) => shown,
@@ -584,12 +1086,14 @@ pub(super) fn run(session: &mut Session, subject: Subject, items: &[Item]) -> i3
         Subject::User => format!("{USER}{coordinators}"),
         Subject::Qos => QOS.to_owned(),
         Subject::Cluster => CLUSTER.to_owned(),
+        Subject::Resource => RESOURCE.to_owned(),
         Subject::Tres => TRES.to_owned(),
         Subject::Problem => PROBLEM.to_owned(),
         Subject::Coordinator => {
             eprintln!(
                 "No valid entity in list command\nInput line must include \"Account\", \
-                 \"Association\", \"Cluster\", \"Problem\", \"QOS\", \"TRES\" or \"User\""
+                 \"Association\", \"Cluster\", \"Configuration\", \"Problem\", \"QOS\", \
+                 \"Reservations\", \"Resource\", \"TRES\" or \"User\""
             );
             return 1;
         }
@@ -622,7 +1126,7 @@ pub(super) fn run(session: &mut Session, subject: Subject, items: &[Item]) -> i3
     if subject == Subject::Cluster && !session.load_cluster() {
         return 1;
     }
-    session.tree = shown.tree;
+    session.tree = shown.tree && !session.json;
     let lines: Vec<Vec<String>> = rows(&view, subject, &shown)
         .iter()
         .map(|row| {
@@ -631,7 +1135,43 @@ pub(super) fn run(session: &mut Session, subject: Subject, items: &[Item]) -> i3
                 .collect()
         })
         .collect();
+    if session.json {
+        let Some(entity) = json_entity(subject) else {
+            eprintln!("sacctmgr: error: --json is not supported for this entity");
+            return 1;
+        };
+        let fields: Vec<&str> = listed.iter().map(|c| c.field.name).collect();
+        let command = ["sacctmgr", "show", show_name(subject)];
+        crate::emit(&format_json_rows(
+            entity,
+            &fields,
+            &lines,
+            &command,
+            &view.cluster,
+        ));
+        return 0;
+    }
     let headers: Vec<(&str, i32)> = listed.iter().map(|c| (c.field.header, c.width)).collect();
     crate::emit(&table(&headers, &lines, session.header, session.parsable));
     0
+}
+
+#[cfg(test)]
+pub(super) fn render_for_test(
+    session: &Session,
+    view: &AccountsView,
+    subject: Subject,
+    items: &[Item],
+    listed: &[Column],
+) -> Result<Vec<Vec<String>>, String> {
+    let shown = read(subject, items, false)?;
+    Ok(rows(view, subject, &shown)
+        .iter()
+        .map(|row| {
+            listed
+                .iter()
+                .map(|c| value(session, view, row, c.field.name, shown.raw_qos))
+                .collect()
+        })
+        .collect())
 }

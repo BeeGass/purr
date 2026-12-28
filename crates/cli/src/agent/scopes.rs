@@ -136,7 +136,8 @@ fn ask(request: Request) -> Result<(), Error> {
         | Reply::Sweep(_)
         | Reply::Dispatch(_)
         | Reply::Federation(_)
-        | Reply::Artifact(..) => Err(Error::from(&CtlError::Unexpected)),
+        | Reply::Artifact(..)
+        | Reply::TriggerSet(_) => Err(Error::from(&CtlError::Unexpected)),
     }
 }
 

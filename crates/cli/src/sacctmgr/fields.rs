@@ -24,6 +24,7 @@ fields! {
     "controlhost", "ControlHost", 15;
     "controlport", "ControlPort", 12;
     "coordinators", "Coord Accounts", 20;
+    "count", "Count", 8;
     "defaultaccount", "Def Acct", 10;
     "defaultqos", "Def QOS", 9;
     "defaultwckey", "Def WCKey", 10;
@@ -77,6 +78,7 @@ fields! {
     "parentid", "ParentID", 8;
     "parentname", "ParentName", 10;
     "partition", "Partition", 10;
+    "percentallowed", "PercentAllowed", 14;
     "preempt", "Preempt", 10;
     "preemptexempttime", "PreemptExemptTime", 19;
     "preemptmode", "PreemptMode", 11;
@@ -85,6 +87,8 @@ fields! {
     "qos", "QOS", 20;
     "qosraw", "QOS_RAW", 10;
     "rpc", "RPC", 5;
+    "server", "Server", 12;
+    "servertype", "ServerType", 10;
     "share", "Share", 9;
     "tres", "TRES", 20;
     "type", "Type", 8;
@@ -97,6 +101,7 @@ fields! {
 const ALIASES: &[(&str, &str)] = &[
     ("acct", "account"),
     ("admin", "adminlevel"),
+    ("allowed", "percentallowed"),
     ("defqos", "defaultqos"),
     ("fairshare", "share"),
     ("grpsubmitjobs", "grpsubmit"),

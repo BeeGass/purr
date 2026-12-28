@@ -43,7 +43,8 @@ impl Client {
             | Reply::Service(_)
             | Reply::Dispatch(_)
             | Reply::Federation(_)
-            | Reply::Artifact(_, _) => Err(CtlError::Unexpected),
+            | Reply::Artifact(_, _)
+            | Reply::TriggerSet(_) => Err(CtlError::Unexpected),
         }
     }
 

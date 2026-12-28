@@ -162,6 +162,13 @@ pub(super) const ROUTES: &[Route] = &[
         objects::partition,
         "one partition",
     ),
+    post(
+        "partition/{partition_name}",
+        objects::update_partition,
+        "update_partition_msg",
+        "change a partition's state",
+    ),
+    get("topology", objects::topology, "network topology"),
     get("reservations", objects::reservations, "all reservations"),
     post(
         "reservations",
@@ -232,11 +239,44 @@ pub(super) const ROUTES: &[Route] = &[
         "trackable resources",
         accounting::TRES,
     ),
+    catalog(
+        "clusters",
+        accounting::clusters,
+        "clusters",
+        accounting::CLUSTER,
+    ),
+    catalog(
+        "cluster/{cluster_name}",
+        accounting::clusters,
+        "one cluster",
+        accounting::CLUSTER,
+    ),
+    catalog("users", accounting::users, "users", accounting::USER),
+    catalog(
+        "user/{user_name}",
+        accounting::users,
+        "one user",
+        accounting::USER,
+    ),
+    catalog(
+        "config",
+        accounting::config,
+        "accounting configuration",
+        &[],
+    ),
     get(
         "reconfigure",
         objects::reconfigure,
         "read the configuration again",
     ),
+    Route {
+        method: "POST",
+        ..get(
+            "reconfigure",
+            objects::reconfigure,
+            "read the configuration again",
+        )
+    },
     Route {
         db: true,
         query: &history::QUERY,

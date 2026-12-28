@@ -57,6 +57,8 @@ Open a shell alongside a live task as its owner. Rank defaults to zero.
 When several numbered steps have that rank, select one with --step.
 The shell uses the target's Purr bindings and ends when the task exits.
 --exact requires the same live step cgroup, namespaces, root and directory.
+For rootless OCI steps, --exact discovers and pins the container init child
+directly through the kernel and enters its PID and container namespaces.
 Unsupported runtime or identity changes cause refusal without a fallback.
 ";
     run_shell(args, "sdebug", USAGE, Some(0))
@@ -495,7 +497,8 @@ fn new_job(
         | Reply::Sweep(_)
         | Reply::Dispatch(_)
         | Reply::Federation(_)
-        | Reply::Artifact(_, _) => Err(cmd.fail("Unexpected message received")),
+        | Reply::Artifact(_, _)
+        | Reply::TriggerSet(_) => Err(cmd.fail("Unexpected message received")),
     }
 }
 

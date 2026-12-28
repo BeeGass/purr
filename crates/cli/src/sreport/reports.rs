@@ -1,5 +1,6 @@
 //! The tables of each report.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use purr_core::view::accounting::{AccountsView, Held, ReportView};
@@ -8,7 +9,7 @@ use super::{Asked, Report, Unit, banner, unit_line};
 use crate::sacctmgr::{table, tree};
 
 /// A column: the name `format=` knows it by, its header and width.
-type Column = (&'static str, String, i32);
+type Column = (Cow<'static, str>, String, i32);
 
 /// The login name and full name of a user.
 fn person(uid: u32) -> (String, String) {
@@ -33,7 +34,7 @@ fn written(asked: &Asked, columns: Vec<Column>, rows: &[Vec<String>]) -> Result<
                 let name = name.to_ascii_lowercase();
                 let found = columns
                     .iter()
-                    .position(|c| c.0 == name)
+                    .position(|c| c.0.as_ref() == name.as_str())
                     .or_else(|| columns.iter().position(|c| c.0.starts_with(&name)))
                     .ok_or(format!("Unknown field '{one}'"))?;
                 Ok((found, width.parse().unwrap_or(columns[found].2)))
@@ -56,7 +57,7 @@ fn written(asked: &Asked, columns: Vec<Column>, rows: &[Vec<String>]) -> Result<
 }
 
 fn column(name: &'static str, header: &str, width: i32) -> Column {
-    (name, header.to_owned(), width)
+    (Cow::Borrowed(name), header.to_owned(), width)
 }
 
 /// The amounts of one resource, by its position in the view.
@@ -107,20 +108,29 @@ fn utilization(
         .map(|name| {
             let at = position(view, name);
             let reported = capacity(view, at);
-            let allocated: u64 = view.held.iter().map(|h| of(h, at)).sum();
-            let allocated = allocated.min(reported);
+            let allocated: u64 = view
+                .held
+                .iter()
+                .fold(0_u64, |acc, h| acc.saturating_add(of(h, at)))
+                .min(reported);
+            let rem = reported.saturating_sub(allocated);
+            let down = view.down.get(at).copied().unwrap_or(0).min(rem);
+            let rem = rem.saturating_sub(down);
+            let plnd_down = view.plnd_down.get(at).copied().unwrap_or(0).min(rem);
+            let rem = rem.saturating_sub(plnd_down);
+            let planned = view.planned.get(at).copied().unwrap_or(0).min(rem);
+            let idle = rem.saturating_sub(planned);
             let mut row = vec![view.cluster.clone()];
             if wide {
                 row.push(name.clone());
             }
-            // Node states are not kept, so no time counts as down or planned.
             let show = |seconds| asked.unit.show(seconds, reported);
             row.extend([
                 show(allocated),
-                show(0),
-                show(0),
-                show(reported - allocated),
-                show(0),
+                show(down),
+                show(plnd_down),
+                show(idle),
+                show(planned),
                 show(reported),
             ]);
             row
@@ -307,44 +317,66 @@ fn by_user(
     columns.push(column("used", "Used", 8));
     columns.push(column("energy", "Energy", 8));
     let first = tres.first().map_or(0, |t| position(view, t));
-    let mut held: Vec<(&Held, String, String)> = chosen(asked, view, accounts)
-        .into_iter()
-        .map(|h| {
-            let (login, proper) = person(h.uid);
-            (h, login, proper)
-        })
-        .collect();
+    let mut held: Vec<(Cow<'_, [u64]>, String, String, String)> = if asked.group {
+        let mut by_uid: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+        for h in chosen(asked, view, accounts) {
+            let sums = by_uid.entry(h.uid).or_default();
+            if sums.len() < h.seconds.len() {
+                sums.resize(h.seconds.len(), 0);
+            }
+            for (sum, &secs) in sums.iter_mut().zip(&h.seconds) {
+                *sum = sum.saturating_add(secs);
+            }
+        }
+        by_uid
+            .into_iter()
+            .map(|(uid, seconds)| {
+                let (login, proper) = person(uid);
+                (Cow::Owned(seconds), login, proper, String::new())
+            })
+            .collect()
+    } else {
+        chosen(asked, view, accounts)
+            .into_iter()
+            .map(|h| {
+                let (login, proper) = person(h.uid);
+                (
+                    Cow::Borrowed(h.seconds.as_slice()),
+                    login,
+                    proper,
+                    h.account.clone(),
+                )
+            })
+            .collect()
+    };
+    let at_slice = |seconds: &[u64], at: usize| seconds.get(at).copied().unwrap_or(0);
     held.sort_by(|a, b| {
-        let used = of(b.0, first).cmp(&of(a.0, first));
-        used.then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.0.account.cmp(&b.0.account))
+        let used = at_slice(&b.0, first).cmp(&at_slice(&a.0, first));
+        used.then_with(|| a.1.cmp(&b.1)).then_with(|| a.3.cmp(&b.3))
     });
     if asked.report == Report::TopUsage {
         held.truncate(asked.top);
     }
     let mut rows = Vec::new();
-    for (held, login, proper) in held {
+    for (seconds, login, proper, account) in held {
         for resource in tres {
             let at = position(view, resource);
             let mut row = vec![
                 view.cluster.clone(),
                 login.clone(),
                 proper.clone(),
-                held.account.clone(),
+                account.clone(),
             ];
             if multi {
                 row.push(resource.clone());
             }
-            row.push(asked.unit.show(of(held, at), capacity(view, at)));
+            row.push(asked.unit.show(at_slice(&seconds, at), capacity(view, at)));
             row.push("0".to_owned());
             rows.push(row);
         }
     }
     (columns, rows)
 }
-
-/// The names `format=` knows size classes by.
-const SIZE_CLASSES: [&str; 8] = ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"];
 
 fn job_sizes(
     asked: &Asked,
@@ -362,7 +394,7 @@ fn job_sizes(
             Some(&next) => format!("{low}-{} CPUs", next.saturating_sub(1)),
             None => format!(">= {low} CPUs"),
         };
-        columns.push((SIZE_CLASSES[class.min(SIZE_CLASSES.len() - 1)], header, 13));
+        columns.push((Cow::Owned(format!("s{class}")), header, 13));
     }
     columns.push(column("total", "Total Count", 11));
     columns.push(column("percent", "% of cluster", 12));

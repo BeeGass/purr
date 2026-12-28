@@ -113,6 +113,14 @@ fn answer(j: &mut Json, a: &Answer) -> &'static str {
             j.str("syntax", if *unified { "toml" } else { "slurm.conf" });
             "export_config"
         }
+        Answer::Crontab(raw) => {
+            j.raw("present", raw.is_some());
+            "crontab"
+        }
+        Answer::Triggers(items) => {
+            j.raw("count", items.len());
+            "triggers"
+        }
         Answer::Config(c) => {
             j.str("cluster", &c.name);
             j.raw("nodes", c.nodes.len());
@@ -393,6 +401,10 @@ fn record(j: &mut Json, sink: &mut Sink, method: &'static str, message: &ServerM
                 j.raw("rows", info.rows);
                 j.str("sha256", &info.sha256);
                 "artifact"
+            }
+            Reply::TriggerSet(id) => {
+                j.raw("trigger_id", id.0);
+                "trigger_set"
             }
             Reply::Accounted(result) => {
                 match result {

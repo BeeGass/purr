@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use purr_core::acct::op::Op;
 use purr_core::acct::{Outcome, PreemptMode, Preempted};
+use purr_core::cluster::ClusterConfig;
 use purr_core::msg::{Reply, Request};
 use purr_core::view::accounting::AccountsView;
-use purr_core::view::{Answer, Query};
+use purr_core::view::{Answer, ClusterView, Query};
 
 use crate::ctl::Controller;
 use crate::text;
@@ -32,14 +33,15 @@ sacctmgr [OPTIONS] [COMMAND]
   -P, --parsable2     the same without the one at the end
   -r, --readonly      change nothing
   -s, --associations  show associations with accounts and users
+      --json          JSON output for show commands
   -Q, --quiet         no messages
   -V, --version       the version
   -h, --help          this text
 Commands:
-  add|create      account|user|qos|coordinator|cluster ...
-  delete|remove   account|user|qos|coordinator|cluster where ...
-  modify          account|user|qos|cluster where ... set ...
-  show|list       account|association|cluster|qos|tres|user|problem [where ...] [format=...]
+  add|create      account|user|qos|coordinator|cluster|resource ...
+  delete|remove   account|user|qos|coordinator|cluster|resource where ...
+  modify          account|user|qos|cluster|resource where ... set ...
+  show|list       account|association|cluster|configuration|problem|qos|reservations|resource|tres|user [where ...] [format=...]
   dump CLUSTER    [file=NAME]
   load FILE       [clean] [cluster=NAME]
 Without a command, commands are read from standard input.
@@ -62,7 +64,7 @@ pub(crate) fn preempt_mode(mode: PreemptMode) -> String {
 }
 
 /// What the options say, and what is learnt of the cluster along the way.
-// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal CLI/session flags (immediate, header, associations, readonly, interactive, tree)
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal CLI/session flags (immediate, header, associations, readonly, interactive, tree, json)
 #[derive(Debug, Default)]
 struct Session {
     immediate: bool,
@@ -75,6 +77,8 @@ struct Session {
     interactive: bool,
     /// The account column is indented by depth.
     tree: bool,
+    /// Emit JSON for `show` commands.
+    json: bool,
     nodes: Vec<String>,
     cluster_tres: Vec<(String, u64)>,
 }
@@ -129,24 +133,34 @@ impl Session {
             | Reply::Sweep(_)
             | Reply::Dispatch(_)
             | Reply::Federation(_)
-            | Reply::Artifact(_, _) => {
+            | Reply::Artifact(_, _)
+            | Reply::TriggerSet(_) => {
                 eprintln!("sacctmgr: error: Unexpected message received");
                 Err(1)
             }
         }
     }
 
+    /// The active cluster configuration, via `Query::Config`.
+    fn config() -> Result<Box<ClusterConfig>, i32> {
+        Self::connect()?.config().map_err(|why| {
+            eprintln!("sacctmgr: error: {why}");
+            1
+        })
+    }
+
+    /// Nodes, partitions and reservations, via `Query::Cluster`.
+    fn cluster() -> Result<ClusterView, i32> {
+        Self::connect()?.cluster().map_err(|why| {
+            eprintln!("sacctmgr: error: {why}");
+            1
+        })
+    }
+
     /// Takes in what `show cluster` needs besides the accounts.
     fn load_cluster(&mut self) -> bool {
-        let Ok(mut controller) = Self::connect() else {
+        let Ok(cluster) = Self::cluster() else {
             return false;
-        };
-        let cluster = match controller.cluster() {
-            Ok(view) => view,
-            Err(why) => {
-                eprintln!("sacctmgr: error: {why}");
-                return false;
-            }
         };
         self.nodes = cluster
             .nodes
@@ -259,7 +273,11 @@ fn options(session: &mut Session, args: Vec<String>) -> Result<Vec<String>, Stri
             "--verbose" => "v",
             "--version" => "V",
             "--help" | "--usage" => "h",
-            "--json" | "--yaml" => return Err(format!("{arg} is not supported")),
+            "--json" => {
+                session.json = true;
+                continue;
+            }
+            "--yaml" => return Err("--yaml is not supported, use --json".to_owned()),
             _ if arg.starts_with("--") => return Err(format!("unrecognized option '{arg}'")),
             _ => &arg[1..],
         };
@@ -295,6 +313,10 @@ fn command(session: &mut Session, words: &[String]) -> Flow {
         eprintln!("invalid keyword: {first}");
         return Flow::Status(1);
     };
+    if session.json && !matches!(verb, Verb::Show | Verb::Help | Verb::Version | Verb::Quit) {
+        eprintln!("sacctmgr: error: --json is only supported for show commands");
+        return Flow::Status(1);
+    }
     match verb {
         Verb::Help => {
             crate::emit(HELP);
@@ -311,10 +333,14 @@ fn command(session: &mut Session, words: &[String]) -> Flow {
     }
     let subject = rest.first().and_then(|w| words::subject(w));
     let Some(subject) = subject else {
-        eprintln!(
-            "No valid entity in {first} command\nInput line must include \"Account\", \
-             \"Association\", \"Cluster\", \"Coordinator\", \"QOS\", \"TRES\" or \"User\""
-        );
+        let valid = if verb == Verb::Show {
+            "\"Account\", \"Association\", \"Cluster\", \"Configuration\", \"Problem\", \
+             \"QOS\", \"Reservations\", \"Resource\", \"TRES\" or \"User\""
+        } else {
+            "\"Account\", \"Association\", \"Cluster\", \"Coordinator\", \"QOS\", \"Resource\", \
+             \"TRES\" or \"User\""
+        };
+        eprintln!("No valid entity in {first} command\nInput line must include {valid}");
         return Flow::Status(1);
     };
     let items = words::items(rest.get(1..).unwrap_or_default());
@@ -325,8 +351,9 @@ fn command(session: &mut Session, words: &[String]) -> Flow {
         eprintln!("sacctmgr: error: purr keeps no wckeys");
         return Flow::Status(1);
     }
+    let expected_cluster = change::add_resource_cluster(verb, subject, &items);
     match change::operation(verb, subject, &items) {
-        Ok(op) => Flow::Status(change::run(session, &op)),
+        Ok(op) => Flow::Status(change::run(session, &op, expected_cluster.as_deref())),
         Err(why) => {
             eprintln!(" {why}");
             Flow::Status(1)

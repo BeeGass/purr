@@ -18,7 +18,7 @@ Usage: sreport [OPTIONS] REPORT_TYPE REPORT [CONDITIONS]
   -n, --noheader       no header
   -p, --parsable       output delimited by '|', with one at the end
   -P, --parsable2      the same without the one at the end
-  -t, --tres=format    Seconds, Minutes, Hours, Percent, SecPer, MinPer or HourPer
+  -t, --time=format    Seconds, Minutes, Hours, Percent, SecPer, MinPer or HourPer
   -T, --tres=list      the resources, cpu by default, or ALL
   -M, --cluster=name   the cluster to ask
   -h, --help           this text
@@ -99,7 +99,7 @@ impl Unit {
 }
 
 /// What the command line asks for.
-// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal CLI flags (header, tree, flat, job_counts)
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal CLI flags (header, tree, flat, job_counts, group)
 #[derive(Debug, Default)]
 pub(crate) struct Asked {
     pub(crate) report: Report,
@@ -113,6 +113,7 @@ pub(crate) struct Asked {
     pub(crate) tree: bool,
     pub(crate) flat: bool,
     pub(crate) job_counts: bool,
+    pub(crate) group: bool,
     pub(crate) sizes: Vec<u32>,
     pub(crate) top: usize,
     start: Option<Time>,
@@ -131,24 +132,47 @@ pub(crate) enum Report {
     Reservations,
 }
 
+const REPORTS: &[(&str, &str, Report)] = &[
+    ("cluster", "utilization", Report::Utilization),
+    ("cluster", "accountutilizationbyuser", Report::AccountByUser),
+    ("cluster", "userutilizationbyaccount", Report::UserByAccount),
+    ("job", "sizesbyaccount", Report::JobSizes),
+    ("user", "topusage", Report::TopUsage),
+    ("reservation", "utilization", Report::Reservations),
+];
+
+const WCKEY_REPORTS: &[(&str, &str)] = &[
+    ("cluster", "wckeyutilizationbyuser"),
+    ("cluster", "userutilizationbywckey"),
+    ("job", "sizesbyaccountandwckey"),
+    ("job", "sizesbywckey"),
+];
+
+fn fits(full: &str, word: &str) -> bool {
+    !word.is_empty() && full.starts_with(word)
+}
+
 /// The report two words name, each of which may be cut short.
 fn report(kind: &str, name: &str) -> Option<Report> {
     let kind = kind.to_ascii_lowercase();
     let name = name.to_ascii_lowercase();
-    let fits = |full: &str, word: &str| !word.is_empty() && full.starts_with(word);
-    let all = [
-        ("cluster", "utilization", Report::Utilization),
-        ("cluster", "accountutilizationbyuser", Report::AccountByUser),
-        ("cluster", "userutilizationbyaccount", Report::UserByAccount),
-        ("job", "sizesbyaccount", Report::JobSizes),
-        ("user", "topusage", Report::TopUsage),
-        ("reservation", "utilization", Report::Reservations),
-    ];
-    let mut found = all
+    let mut found = REPORTS
         .iter()
         .filter(|(k, n, _)| fits(k, &kind) && fits(n, &name));
     let first = found.next()?.2;
     found.next().is_none().then_some(first)
+}
+
+/// True if the two words uniquely name a WCKey report that purr does not keep.
+fn is_wckey_report(kind: &str, name: &str) -> bool {
+    let kind = kind.to_ascii_lowercase();
+    let name = name.to_ascii_lowercase();
+    !REPORTS
+        .iter()
+        .any(|(k, n, _)| fits(k, &kind) && fits(n, &name))
+        && WCKEY_REPORTS
+            .iter()
+            .any(|(k, n)| fits(k, &kind) && fits(n, &name))
 }
 
 fn parse(args: Vec<String>, now: Time) -> Result<Asked, String> {
@@ -186,7 +210,7 @@ fn parse(args: Vec<String>, now: Time) -> Result<Asked, String> {
             "n" | "noheader" => asked.header = false,
             "p" | "parsable" => asked.parsable = Some(true),
             "P" | "parsable2" => asked.parsable = Some(false),
-            "t" => {
+            "t" | "time" => {
                 let word = value()?;
                 asked.unit = Unit::named(&word).ok_or(format!("Invalid time format: {word}"))?;
             }
@@ -203,7 +227,11 @@ fn parse(args: Vec<String>, now: Time) -> Result<Asked, String> {
     let (Some(kind), Some(name)) = (words.next(), words.next()) else {
         return Err("Need a report type and a report".to_owned());
     };
-    asked.report = report(&kind, &name).ok_or(format!("Unknown report: {kind} {name}"))?;
+    asked.report = match report(&kind, &name) {
+        Some(report) => report,
+        None if is_wckey_report(&kind, &name) => return Err("purr keeps no wckeys".to_owned()),
+        None => return Err(format!("Unknown report: {kind} {name}")),
+    };
     for word in words {
         condition(&mut asked, &word, now)?;
     }
@@ -227,6 +255,7 @@ fn condition(asked: &mut Asked, word: &str, now: Time) -> Result<(), String> {
         () if is("tree") => asked.tree = true,
         () if is("flatview") => asked.flat = true,
         () if is("printjobcount") => asked.job_counts = true,
+        () if key == "group" => asked.group = true,
         () if is("grouping") => {
             asked.sizes = items(Some(value))
                 .map(|v| v.parse().map_err(|_| format!("Bad grouping: {value}")))
@@ -234,7 +263,7 @@ fn condition(asked: &mut Asked, word: &str, now: Time) -> Result<(), String> {
             asked.sizes.sort_unstable();
         }
         () if is("topcount") => asked.top = number()?,
-        () if is("all_clusters") || is("group") => {}
+        () if is("all_clusters") => {}
         () => return Err(format!("Unknown condition: {word}")),
     }
     Ok(())

@@ -32,6 +32,7 @@ pub mod sattach;
 pub mod sbcast;
 pub mod scancel;
 pub mod scontrol;
+pub mod scrontab;
 pub mod sdiag;
 pub mod sinfo;
 pub mod sprio;
@@ -39,6 +40,7 @@ pub mod squeue;
 pub mod sreport;
 pub mod sshare;
 pub mod sstat;
+pub mod strigger;
 
 // The REST interface.
 #[cfg(target_os = "linux")]

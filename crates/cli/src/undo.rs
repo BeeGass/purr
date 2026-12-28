@@ -143,7 +143,8 @@ fn undo(cmd: &str, target: &Target, options: &Options) -> Result<i32, CtlError> 
         | Reply::Sweep(_)
         | Reply::Dispatch(_)
         | Reply::Federation(_)
-        | Reply::Artifact(_, _) => return Err(CtlError::Unexpected),
+        | Reply::Artifact(_, _)
+        | Reply::TriggerSet(_) => return Err(CtlError::Unexpected),
     };
     let compact = agent::on() && !options.json;
     if options.json || compact {

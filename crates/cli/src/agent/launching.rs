@@ -78,7 +78,8 @@ fn go(args: &[String]) -> Result<i32, Halt> {
         | Reply::Sweep(_)
         | Reply::Dispatch(_)
         | Reply::Federation(_)
-        | Reply::Artifact(..) => {
+        | Reply::Artifact(..)
+        | Reply::TriggerSet(_) => {
             Error::from(&CtlError::Unexpected).report(None);
             Ok(1)
         }

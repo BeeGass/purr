@@ -103,7 +103,8 @@ fn heard(
         | Reply::Sweep(_)
         | Reply::Dispatch(_)
         | Reply::Federation(_)
-        | Reply::Artifact(..) => {}
+        | Reply::Artifact(..)
+        | Reply::TriggerSet(_) => {}
     }
 }
 

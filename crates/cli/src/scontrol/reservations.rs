@@ -30,6 +30,11 @@ enum Key {
     Partition,
     Flags,
     Licenses,
+    Accounts,
+    AllowedPartitions,
+    Comment,
+    Features,
+    Qos,
     /// One of Slurm's that there is nothing behind here.
     Refused(&'static str),
 }
@@ -47,21 +52,21 @@ const KEYS: &[(&str, Key)] = &[
     ("nodecount", Key::Count),
     ("partitionname", Key::Partition),
     ("flags", Key::Flags),
-    ("accounts", Key::Refused("Accounts")),
-    ("allowedpartitions", Key::Refused("AllowedPartitions")),
+    ("accounts", Key::Accounts),
+    ("allowedpartitions", Key::AllowedPartitions),
     ("burstbuffer", Key::Refused("BurstBuffer")),
-    ("comment", Key::Refused("Comment")),
+    ("comment", Key::Comment),
     ("corecnt", Key::Refused("CoreCnt")),
-    ("features", Key::Refused("Features")),
+    ("features", Key::Features),
     ("licenses", Key::Licenses),
     ("maxstartdelay", Key::Refused("MaxStartDelay")),
-    ("qos", Key::Refused("QOS")),
+    ("qos", Key::Qos),
     ("tres", Key::Refused("TRES")),
     ("watts", Key::Refused("Watts")),
 ];
 
 /// Flags of Slurm's that are not supported.
-const OTHER_FLAGS: &str = "FLEX FORCE_START MAGNETIC NO_HOLD_JOBS_AFTER PART_NODES PURGE_COMP \
+const OTHER_FLAGS: &str = "FLEX FORCE_START MAGNETIC PART_NODES \
                            REPLACE REPLACE_DOWN SPEC_NODES STATIC_ALLOC TIME_FLOAT USER_DELETE";
 
 /// The key a word means: its full name or a beginning that means only one.
@@ -135,6 +140,57 @@ struct Asked {
     partition: Option<String>,
     flags: Vec<(Op, String)>,
     licenses: Option<Vec<(String, u32)>>,
+    comment: Option<String>,
+    accounts: Edit<String>,
+    allowed_partitions: Edit<String>,
+    qos: Option<String>,
+    features: Edit<String>,
+}
+
+/// Splits a list of items into consecutive `Op` runs, supporting element-level `+`/`-` prefixes.
+fn parse_edits<'a, T>(
+    op: Op,
+    word: &str,
+    items: impl IntoIterator<Item = &'a str>,
+    invalid: impl Fn(&str) -> String,
+    mut parse: impl FnMut(&str) -> Result<T, String>,
+) -> Result<Vec<(Op, Vec<T>)>, String> {
+    let mut runs: Vec<(Op, Vec<T>)> = Vec::new();
+    let mut saw_prefixed = false;
+    let mut saw_plain = false;
+    for raw in items {
+        let (item_op, rest, prefixed) = match raw.split_at_checked(1) {
+            Some(("+", rest)) => (Op::Add, rest, true),
+            Some(("-", rest)) => (Op::Remove, rest, true),
+            _ => (op, raw, false), // exhaustive-ok: optional '+'/'-' element prefix
+        };
+        if prefixed {
+            if op != Op::Set {
+                return Err(format!("Cannot combine +=/-= with +/- prefix in {word}"));
+            }
+            if rest.is_empty() || rest.starts_with(['+', '-']) {
+                return Err(invalid(raw));
+            }
+            saw_prefixed = true;
+        } else {
+            saw_plain = true;
+        }
+        let value = parse(rest)?;
+        if let Some((last_op, last)) = runs.last_mut()
+            && *last_op == item_op
+        {
+            last.push(value);
+        } else {
+            runs.push((item_op, vec![value]));
+        }
+    }
+    if op == Op::Set && saw_prefixed && saw_plain {
+        return Err(format!("Cannot mix plain and +/- entries in {word}"));
+    }
+    if runs.is_empty() {
+        runs.push((op, Vec::new()));
+    }
+    Ok(runs)
 }
 
 /// How long a reservation without end lasts, as with Slurm.
@@ -160,7 +216,18 @@ fn read(words: &[String], now: Time) -> Result<Asked, String> {
             let at = grammar::instant(value, now, false);
             at.map_err(|e| e.to_string())
         };
-        if op != Op::Set && !matches!(found, Key::Users | Key::Groups | Key::Nodes | Key::Flags) {
+        if op != Op::Set
+            && !matches!(
+                found,
+                Key::Users
+                    | Key::Groups
+                    | Key::Nodes
+                    | Key::Flags
+                    | Key::Accounts
+                    | Key::AllowedPartitions
+                    | Key::Features
+            )
+        {
             return Err(unknown());
         }
         match found {
@@ -174,10 +241,6 @@ fn read(words: &[String], now: Time) -> Result<Asked, String> {
             Key::Users | Key::Groups => {
                 let users = found == Key::Users;
                 let what = if users { "user" } else { "group" };
-                if listed().any(|v| v.starts_with('-')) {
-                    let key = if users { "Users" } else { "Groups" };
-                    return Err(format!("{key}=-name is not supported by purr"));
-                }
                 let id = |v: &str| {
                     let id = if users {
                         args::uid(v)
@@ -186,32 +249,34 @@ fn read(words: &[String], now: Time) -> Result<Asked, String> {
                     };
                     id.ok_or_else(|| format!("Invalid {what}: {v}"))
                 };
-                let ids = listed().map(id).collect::<Result<_, _>>()?;
+                let runs = parse_edits(op, word, listed(), |v| format!("Invalid {what}: {v}"), id)?;
                 let edit = if users {
                     &mut asked.users
                 } else {
                     &mut asked.groups
                 };
-                edit.0.push((op, ids));
+                edit.0.extend(runs);
             }
             Key::Nodes => {
-                // Slurm also takes `Nodes=+name,-name`.
-                if value.starts_with(['+', '-']) {
-                    return Err("Nodes=+name and -name are not supported by purr, use \
-                                Nodes+= and Nodes-="
-                        .into());
-                }
-                let names = if value.eq_ignore_ascii_case("all") {
-                    vec!["ALL".to_owned()]
+                if value.eq_ignore_ascii_case("all") {
+                    asked.nodes.0.push((op, vec!["ALL".to_owned()]));
                 } else {
                     let bad = || format!("Invalid node name {value}");
                     let names = hostlist::patterns(value, 1 << 16, false).ok_or_else(bad)?;
-                    if names.iter().any(|n| n.eq_ignore_ascii_case("all")) {
-                        return Err("Nodes=ALL must be used alone".into());
-                    }
-                    names
-                };
-                asked.nodes.0.push((op, names));
+                    let runs = parse_edits(
+                        op,
+                        word,
+                        names.iter().map(String::as_str),
+                        |v| format!("Invalid node name {v}"),
+                        |name| {
+                            if name.eq_ignore_ascii_case("all") {
+                                return Err("Nodes=ALL must be used alone".into());
+                            }
+                            Ok(name.to_owned())
+                        },
+                    )?;
+                    asked.nodes.0.extend(runs);
+                }
             }
             Key::Count => {
                 let (number, unit) = match value.strip_suffix(['k', 'K']) {
@@ -238,6 +303,42 @@ fn read(words: &[String], now: Time) -> Result<Asked, String> {
                 });
                 asked.flags.extend(flags);
             }
+            Key::Comment => {
+                asked.comment = Some(value.to_owned());
+            }
+            Key::Accounts => {
+                let runs = parse_edits(
+                    op,
+                    word,
+                    listed(),
+                    |v| format!("Invalid account: {v}"),
+                    |name| Ok(name.to_ascii_lowercase()),
+                )?;
+                asked.accounts.0.extend(runs);
+            }
+            Key::AllowedPartitions => {
+                let runs = parse_edits(
+                    op,
+                    word,
+                    listed(),
+                    |v| format!("Invalid partition: {v}"),
+                    |name| Ok(name.to_owned()),
+                )?;
+                asked.allowed_partitions.0.extend(runs);
+            }
+            Key::Qos => {
+                asked.qos = Some(value.to_ascii_lowercase());
+            }
+            Key::Features => {
+                let runs = parse_edits(
+                    op,
+                    word,
+                    listed(),
+                    |v| format!("Invalid feature: {v}"),
+                    |name| Ok(name.to_owned()),
+                )?;
+                asked.features.0.extend(runs);
+            }
             Key::Refused(key) => return Err(format!("{key} is not supported by purr")),
         }
     }
@@ -263,6 +364,11 @@ fn spec(
         uids: asked.users.apply(&old.uids),
         gids: asked.groups.apply(&old.gids),
         licenses: asked.licenses,
+        comment: asked.comment.map(|c| (!c.is_empty()).then_some(c)),
+        accounts: asked.accounts.apply(&old.accounts),
+        allowed_partitions: asked.allowed_partitions.apply(&old.allowed_partitions),
+        qos: asked.qos.map(|q| (!q.is_empty()).then_some(q)),
+        features: asked.features.apply(&old.features),
         ..ReserveSpec::default()
     };
     let every = |name: &str| {
@@ -275,8 +381,29 @@ fn spec(
             "MAINT" => spec.maintenance = Some(on),
             "IGNORE_JOBS" => spec.ignore_jobs = on,
             "OVERLAP" => spec.overlap = on,
+            "NO_HOLD_JOBS_AFTER" | "NO_HOLD_JOBS_AFTER_END" => spec.no_hold_jobs_after = Some(on),
+            "PURGE_COMP" => spec.purge_comp = Some(on.then(|| Span::from_mins(5))),
             // Seen to by [`complete`].
             "LICENSE_ONLY" | "ANY_NODES" => {}
+            name if name.starts_with("PURGE_COMP=") => {
+                let bad = || format!("Error parsing flags {name}");
+                if !on {
+                    return Err(bad());
+                }
+                let (_, raw_val) = name.split_once('=').ok_or_else(bad)?;
+                let span = if !raw_val.bytes().any(|b| b.is_ascii_alphabetic())
+                    && let Some(mins) = grammar::minute_count(raw_val)
+                {
+                    Span::from_mins(i64::try_from(mins).map_err(|_| bad())?)
+                } else {
+                    let span = grammar::exact(raw_val).map_err(|_| bad())?;
+                    if span.is_unlimited() {
+                        return Err(bad());
+                    }
+                    span
+                };
+                spec.purge_comp = Some(Some(span));
+            }
             name => {
                 let Some(span) = every(name) else {
                     let other = OTHER_FLAGS
@@ -398,6 +525,13 @@ pub(crate) fn request(
         *op != Op::Remove && matches!(flag.as_str(), "LICENSE_ONLY" | "ANY_NODES")
     });
     let spec = spec(asked, current, cluster).map_err(Unmade::Mistaken)?;
+    if spec
+        .allowed_partitions
+        .as_ref()
+        .is_some_and(|list| list.iter().any(|name| !known(name)))
+    {
+        return Err(Unmade::Refused(ErrorCode::InvalidPartition));
+    }
     if both(&spec, current) {
         return Err(if update {
             Unmade::Both
@@ -433,6 +567,17 @@ fn complete(spec: &ReserveSpec, licenses_only: bool) -> Result<(), &'static str>
     let nodes = spec.nodes.is_some() || spec.count.is_some();
     let licenses = spec.licenses.as_ref().is_some_and(|l| !l.is_empty());
     let none = |list: &Option<Vec<u32>>| list.as_ref().is_none_or(Vec::is_empty);
+    let none_str = |list: &Option<Vec<String>>| list.as_ref().is_none_or(Vec::is_empty);
+    let has_qos = spec
+        .qos
+        .as_ref()
+        .and_then(Option::as_deref)
+        .is_some_and(|q| !q.is_empty());
+    let has_access = !none(&spec.uids)
+        || !none(&spec.gids)
+        || !none_str(&spec.accounts)
+        || !none_str(&spec.allowed_partitions)
+        || has_qos;
     if spec.start.is_none() {
         Err("A start time must be given")
     } else if spec.end.is_none() && spec.duration.is_none() {
@@ -443,7 +588,7 @@ fn complete(spec: &ReserveSpec, licenses_only: bool) -> Result<(), &'static str>
         Err("A reservation of licenses alone needs Flags=LICENSE_ONLY")
     } else if !(nodes || licenses && licenses_only) {
         Err("CoreCnt, Nodes, NodeCnt, TRES or Watts must be specified")
-    } else if none(&spec.uids) && none(&spec.gids) {
+    } else if !has_access {
         Err("Either Users/Groups, AllowedPartitions, QOS and/or Accounts must be specified")
     } else {
         Ok(())
@@ -457,12 +602,28 @@ fn repeats(every: Span) -> Option<&'static str> {
 }
 
 /// The flags of a reservation as Slurm writes them.
-fn flags(reservation: &Reservation) -> Vec<&'static str> {
-    let maintenance = reservation.maintenance.then_some("MAINT");
-    let every = reservation.period.every.and_then(repeats);
-    let anywhere = reservation.nodes.is_empty().then_some("ANY_NODES");
-    let all = maintenance.into_iter().chain(every).chain(anywhere);
-    all.collect()
+fn flags(reservation: &Reservation) -> Vec<String> {
+    let mut out = Vec::new();
+    if reservation.maintenance {
+        out.push("MAINT".to_owned());
+    }
+    if let Some(every) = reservation.period.every.and_then(repeats) {
+        out.push(every.to_owned());
+    }
+    if reservation.nodes.is_empty() {
+        out.push("ANY_NODES".to_owned());
+    }
+    if reservation.no_hold_jobs_after {
+        out.push("NO_HOLD_JOBS_AFTER".to_owned());
+    }
+    if let Some(purge) = reservation.purge_comp {
+        if purge.secs() % 60 == 0 {
+            out.push(format!("PURGE_COMP={}", purge.secs() / 60));
+        } else {
+            out.push(format!("PURGE_COMP={}s", purge.secs()));
+        }
+    }
+    out
 }
 
 /// `name:count` of the licences of a reservation.
@@ -494,12 +655,27 @@ fn size(reservation: &Reservation, cluster: &ClusterView) -> (u32, u32) {
     })
 }
 
+fn or_null_opt(opt: Option<&str>) -> &str {
+    opt.filter(|s| !s.is_empty()).unwrap_or("(null)")
+}
+
 /// A reservation as `scontrol show reservation` writes it.
 fn record(reservation: &Reservation, cluster: &ClusterView) -> Vec<String> {
     let at = cluster.now;
     let (from, until) = reservation.period.next(at).unwrap_or_default();
     let (cpus, cores) = size(reservation, cluster);
     let state = if from <= at { "ACTIVE" } else { "INACTIVE" };
+    let or_null_list = |list: &[String]| {
+        if list.is_empty() {
+            "(null)".to_owned()
+        } else {
+            list.join(",")
+        }
+    };
+    let tail = match reservation.comment.as_deref() {
+        Some(comment) if !comment.is_empty() => format!("MaxStartDelay=(null) Comment={comment}"),
+        _ => "MaxStartDelay=(null)".into(), // exhaustive-ok: absent or empty comment omits suffix
+    };
     vec![
         format!(
             "ReservationName={} StartTime={} EndTime={} Duration={}",
@@ -509,13 +685,14 @@ fn record(reservation: &Reservation, cluster: &ClusterView) -> Vec<String> {
             text::long_duration((until - from).secs()),
         ),
         format!(
-            "Nodes={} NodeCnt={} CoreCnt={cores} Features=(null) PartitionName=(null) Flags={}",
+            "Nodes={} NodeCnt={} CoreCnt={cores} Features={} PartitionName=(null) Flags={}",
             if reservation.nodes.is_empty() {
                 "(null)".into()
             } else {
                 text::node_list(&reservation.nodes)
             },
             reservation.nodes.len(),
+            or_null_list(&reservation.features),
             flags(reservation).join(","),
         ),
         if reservation.nodes.is_empty() {
@@ -523,18 +700,23 @@ fn record(reservation: &Reservation, cluster: &ClusterView) -> Vec<String> {
         } else {
             format!("TRES=cpu={cpus}")
         },
-        "AllowedPartitions=(null) QOS=(null)".into(),
         format!(
-            "Users={} Groups={} Accounts=(null) Licenses={} State={state} BurstBuffer=(null)",
+            "AllowedPartitions={} QOS={}",
+            or_null_list(&reservation.allowed_partitions),
+            or_null_opt(reservation.qos.as_deref()),
+        ),
+        format!(
+            "Users={} Groups={} Accounts={} Licenses={} State={state} BurstBuffer=(null)",
             listed(&reservation.uids, user),
             listed(&reservation.gids, purr_sys::user::group_name),
+            or_null_list(&reservation.accounts),
             if reservation.licenses.is_empty() {
                 "(null)".into()
             } else {
                 licenses(reservation)
             },
         ),
-        "MaxStartDelay=(null)".into(),
+        tail,
     ]
 }
 
@@ -548,13 +730,17 @@ pub(crate) fn json(j: &mut Json, reservation: &Reservation, cluster: &ClusterVie
             .unwrap_or_default()
     };
     let at = |t: Time| Num::from(Some(t.secs()));
-    for empty in ["accounts", "burst_buffer"] {
-        j.str(empty, "");
-    }
+    j.str("accounts", &reservation.accounts.join(","));
+    j.str(
+        "allowed_partitions",
+        &reservation.allowed_partitions.join(","),
+    );
+    j.str("burst_buffer", "");
+    j.str("comment", reservation.comment.as_deref().unwrap_or(""));
     j.raw("core_count", cores);
     j.arr("core_specializations", |_| {});
     j.num("end_time", at(until));
-    j.str("features", "");
+    j.str("features", &reservation.features.join(","));
     j.strs("flags", flags(reservation));
     j.str(
         "groups",
@@ -566,7 +752,11 @@ pub(crate) fn json(j: &mut Json, reservation: &Reservation, cluster: &ClusterVie
     j.raw("node_count", reservation.nodes.len());
     j.str("node_list", &text::node_list(&reservation.nodes));
     j.str("partition", "");
-    j.obj("purge_completed", |j| j.num("time", Num::Unset));
+    let purge_time = reservation
+        .purge_comp
+        .map_or(Num::Unset, |span| Num::Is(span.secs()));
+    j.obj("purge_completed", |j| j.num("time", purge_time));
+    j.str("qos", reservation.qos.as_deref().unwrap_or(""));
     j.num("start_time", at(from));
     j.obj("watts", |_| {});
     j.str("tres", &format!("cpu={cpus}"));

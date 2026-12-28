@@ -84,6 +84,8 @@ pub(crate) fn job(id: u32, state: JobState) -> Job {
         work: None,
         trace: None,
         accrual: None,
+        suspend_cause: None,
+        resumed_at: None,
     }
 }
 

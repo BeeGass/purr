@@ -335,7 +335,7 @@ pub(super) fn read(text: &str, cluster: &str, db: &Accounts, clean: bool) -> Res
                     ops.push(Op::Modify {
                         entity: Entity::Cluster,
                         filter: Filter::default(),
-                        settings: given.settings,
+                        settings: Box::new(given.settings),
                     });
                 }
             }

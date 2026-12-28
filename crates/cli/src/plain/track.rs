@@ -360,7 +360,8 @@ pub fn cancel(args: Vec<String>) -> i32 {
         | Reply::Sweep(_)
         | Reply::Dispatch(_)
         | Reply::Federation(_)
-        | Reply::Artifact(_, _) => return failed(CMD, CtlError::Unexpected),
+        | Reply::Artifact(_, _)
+        | Reply::TriggerSet(_) => return failed(CMD, CtlError::Unexpected),
     };
     let mut status = 0;
     for (sel, why) in refused {
