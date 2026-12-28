@@ -8,7 +8,9 @@ FROM ${BASE} AS guest
 ARG EXTRA_PACKAGES=""
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        dbus iproute2 iputils-ping kmod nftables procps systemd systemd-container \
+        dbus dbus-user-session iproute2 iputils-ping kmod libpam-systemd nftables openssh-client \
+        openssh-server openssl \
+        procps systemd systemd-container \
         ${EXTRA_PACKAGES} \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/locale/*
@@ -19,7 +21,7 @@ RUN userdel --remove ubuntu \
         && useradd --create-home --shell /bin/bash --uid "$id" --gid "$id" "$name" || exit 1; \
     done \
     && systemd-machine-id-setup \
-    && systemctl mask getty.target \
+    && systemctl mask getty.target ssh.service ssh.socket \
     && mkdir /in /out /.vmctl
 COPY --chmod=0755 init /init
 
