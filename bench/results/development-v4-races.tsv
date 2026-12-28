@@ -1,0 +1,9 @@
+run	reader	order	p50_us	p95_us	max_us
+1	scan	first	4039	5309	11502
+1	scan	last	4041	5311	11507
+2	indexed	first	4906	10414	17267
+2	indexed	last	4909	10416	17269
+3	indexed	first	4933	15434	35748
+3	indexed	last	4937	15438	35751
+4	scan	first	5189	17591	19366
+4	scan	last	5192	17593	19369

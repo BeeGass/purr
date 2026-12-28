@@ -54,7 +54,7 @@ pub(crate) fn footprint(results: &Results, theme: &'static Theme) -> Result<Stri
                 count(*value)
             };
             canvas.text(left, y + 14.0, Align::Start, Look::Note, system);
-            canvas.bar(start, y, length, 19.0, color);
+            canvas.draw_bar(start, y, length, 19.0, color);
             canvas.text(
                 start + length.max(1.5) + 7.0,
                 y + 14.0,

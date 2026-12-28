@@ -1,0 +1,13 @@
+trace	unrelated_tasks	query_round_ms	direct_hits	load	interval	p50_us	p95_us	p99_us	max_us
+false	0	2868	38069	idle	dispatch	18605	25734	28754	46869
+false	0	2868	38069	concurrent	dispatch	4515	4862	4979	4991
+true	0	3055	36802	idle	dispatch	7360	8983	12306	17413
+true	0	3055	36802	idle	scheduler	2	4	5	17
+true	0	3055	36802	concurrent	dispatch	4123	4606	5003	5043
+true	0	3055	36802	concurrent	scheduler	18	23	25	28
+false	5000	2937	38176	idle	dispatch	8806	13203	15861	18672
+false	5000	2937	38176	concurrent	dispatch	4183	4816	4895	5226
+true	5000	5194	36306	idle	dispatch	11095	33475	39482	39538
+true	5000	5194	36306	idle	scheduler	3	13	20	29
+true	5000	5194	36306	concurrent	dispatch	4433	36257	38523	196700
+true	5000	5194	36306	concurrent	scheduler	20	30	32	35

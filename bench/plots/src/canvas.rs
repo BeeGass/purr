@@ -155,7 +155,7 @@ impl Canvas {
     }
 
     /// A bar that grows to the right from `x`: square there and rounded at its end.
-    pub(crate) fn bar(&mut self, x: f64, y: f64, length: f64, thick: f64, color: &str) {
+    pub(crate) fn draw_bar(&mut self, x: f64, y: f64, length: f64, thick: f64, color: &str) {
         let length = length.max(1.5);
         let r = 4.0_f64.min(length / 2.0);
         let _ = writeln!(

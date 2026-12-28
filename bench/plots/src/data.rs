@@ -34,7 +34,7 @@ impl Results {
             .map_err(|e| Problem(format!("{}: {e}", path.display())))?;
         let cells = |line: &str| line.split('\t').map(str::to_owned).collect::<Vec<_>>();
         let mut lines = text.lines();
-        let names = lines.next().map_or_default(cells);
+        let names = lines.next().map_or_else(Vec::new, cells);
         Ok(Table {
             file: file.to_owned(),
             names,
