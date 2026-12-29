@@ -16,7 +16,7 @@ use purr_core::ids::BlobId;
 
 use crate::blobs::{Blobs, Source, locked};
 use crate::format::{
-    HEAD, HEADER, Kind, OpenFile, create, header, must, note, patiently, random, seal,
+    HEAD, HEADER, Kind, OpenFile, VERSION, create, header, must, note, patiently, random, seal,
 };
 use crate::history::{Appender, Keys};
 use crate::snapshot::{Cut, Task};
@@ -97,6 +97,7 @@ pub(crate) struct Segment {
     /// First ticket it holds.
     pub first: u64,
     pub salt: u32,
+    pub version: u32,
     pub len: u64,
     /// There are zeros up to here.
     pub filled: u64,
@@ -114,6 +115,7 @@ impl Segment {
             file: Arc::new(OpenFile::open(path)?),
             first,
             salt,
+            version: VERSION,
             len: HEADER as u64,
             filled: HEADER as u64,
         })

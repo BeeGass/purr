@@ -21,7 +21,7 @@ pub use client::{
 
 /// Version of the messages. Both ends of a connection must agree, except about what is needed
 /// to upgrade one of them while jobs are running; see `Role` in `purr-net`.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 6;
 
 /// A node as its peers in a job see it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use crate::StoreError;
 use crate::blobs::locked;
 use crate::format::{
-    Frames, HEAD, HEADER, Kind, Next, OpenFile, STATE, create, header, must, note, patiently,
-    random, seal,
+    Frames, HEAD, HEADER, Kind, Next, OpenFile, STATE, VERSION, create, header, must, note,
+    patiently, random, seal,
 };
 
 use super::index::{Keys, Segment, read_index, scan, write_index};
@@ -75,8 +75,11 @@ impl Appender {
                 if size > length {
                     open.truncate(length, sync).map_err(&io)?;
                 }
-                file = Some(Arc::new(open));
-                scan(dir, number)?
+                let segment = scan(dir, number)?;
+                if segment.version == VERSION {
+                    file = Some(Arc::new(open));
+                }
+                segment
             } else if let Some(saved) = read_index(dir, number, size) {
                 saved
             } else {

@@ -29,7 +29,9 @@ use crate::StoreError;
 /// a `deserialize_with` that leaves it at its default when the file being read is older.
 /// Older files are then still read, but not appended to. The committed fixtures show
 /// whether any of this was forgotten.
-const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 6;
+/// The first version whose records can still be decoded.
+const FIRST_VERSION: u32 = 1;
 /// Size of a file header.
 pub(crate) const HEADER: usize = 24;
 /// Size of a frame head.
@@ -93,7 +95,7 @@ fn parse_header(h: &[u8; HEADER], kind: Kind, number: u64) -> Result<u32, String
         return Err("not the expected kind of file".into());
     }
     let version = le32(&h[4..]);
-    if version != VERSION {
+    if !(FIRST_VERSION..=VERSION).contains(&version) {
         return Err(format!("format version {version} is not supported"));
     }
     if le32(&h[20..]) != crc32c::crc32c(&h[..20]) {
@@ -151,6 +153,7 @@ pub(crate) enum Next {
 pub(crate) struct Frames {
     input: BufReader<File>,
     pub salt: u32,
+    pub version: u32,
     /// Where the next frame starts.
     pub pos: u64,
     pub size: u64,
@@ -176,6 +179,7 @@ impl Frames {
         Ok(Self {
             input,
             salt,
+            version: le32(&header[4..]),
             pos: HEADER as u64,
             size,
             body: Vec::new(),
@@ -397,6 +401,25 @@ pub(crate) fn patiently<T>(what: &str, path: &Path, mut write: impl FnMut() -> i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_are_read_through_six_and_written_as_six() {
+        for version in 1..=VERSION {
+            let mut bytes = header(Kind::Log, 7, 3);
+            bytes[4..8].copy_from_slice(&version.to_le_bytes());
+            let crc = crc32c::crc32c(&bytes[..20]);
+            bytes[20..].copy_from_slice(&crc.to_le_bytes());
+            assert!(parse_header(&bytes, Kind::Log, 7).is_ok());
+        }
+        assert_eq!(&header(Kind::Log, 7, 3)[4..8], &VERSION.to_le_bytes());
+        for version in [0, VERSION + 1] {
+            let mut bytes = header(Kind::Log, 7, 3);
+            bytes[4..8].copy_from_slice(&version.to_le_bytes());
+            let crc = crc32c::crc32c(&bytes[..20]);
+            bytes[20..].copy_from_slice(&crc.to_le_bytes());
+            assert!(parse_header(&bytes, Kind::Log, 7).is_err());
+        }
+    }
 
     #[test]
     fn a_full_disk_is_waited_for() {

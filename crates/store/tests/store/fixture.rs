@@ -48,6 +48,13 @@ fn the_committed_fixture_still_decodes() {
     assert_eq!(files(dir.path(), "wal-", ".log").len(), 1);
     assert_eq!(files(dir.path(), "history-", ".idx").len(), 1);
     let (store, state) = open(dir.path(), options(u64::MAX));
+    let versions = file_versions(dir.path(), "wal-", ".log");
+    assert!(
+        versions.contains(&1),
+        "the earlier log is kept for recovery"
+    );
+    assert!(versions.contains(&6), "new events go to a format 6 log");
+    assert_eq!(versions.len(), 2);
     assert_eq!(state.applied, 50);
     assert_eq!(state.node_names, ["n1", "n2"]);
     assert_eq!(state.part_names, ["batch"]);
@@ -126,10 +133,23 @@ fn the_committed_fixture_still_decodes() {
     let ticket = store.commit();
     wait(&store, ticket);
     drop(store);
+    assert_eq!(file_versions(dir.path(), "history-", ".log"), [1, 6]);
     let (store, after) = open(dir.path(), options(u64::MAX));
     assert_eq!(after.applied, 51);
     assert_eq!(after.jobs.get(JobId(2)).expect("job 2").hold, None);
     assert_eq!(stored_records(&store).expect("history").len(), 33);
+}
+
+fn file_versions(dir: &std::path::Path, prefix: &str, suffix: &str) -> Vec<u32> {
+    let mut versions: Vec<u32> = files(dir, prefix, suffix)
+        .iter()
+        .map(|path| {
+            let bytes = fs::read(path).expect("store file");
+            u32::from_le_bytes(bytes[4..8].try_into().expect("format version"))
+        })
+        .collect();
+    versions.sort_unstable();
+    versions
 }
 
 // --- what was written --------------------------------------------------------------------

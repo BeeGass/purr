@@ -17,8 +17,8 @@ use purr_core::state::State;
 use crate::StoreError;
 use crate::blobs::{Place, Source};
 use crate::format::{
-    BLOB, EVENT, Frames, HEAD, HEADER, HISTORY, Kind, Next, OpenFile, create, decode, frame, le64,
-    note, random, split_record, sync_dir, sync_parent,
+    BLOB, EVENT, Frames, HEAD, HEADER, HISTORY, Kind, Next, OpenFile, VERSION, create, decode,
+    frame, le64, note, random, split_record, sync_dir, sync_parent,
 };
 use crate::history::{Appender, Keys};
 use crate::snapshot::{self, Loaded};
@@ -107,8 +107,8 @@ pub(crate) fn recover(dir: &Path, sync: bool, history_limit: u64) -> Result<Reco
     history.append(finished, replay.last);
 
     let log = match newest {
-        Some(log) => log,
-        None => Segment::create(dir, replay.last + 1, sync).map_err(&io)?,
+        Some(log) if log.version == VERSION => log,
+        Some(_) | None => Segment::create(dir, replay.last + 1, sync).map_err(&io)?,
     };
     if sync {
         // What was just read may so far only be in the page cache, and nothing may be acted
@@ -188,6 +188,7 @@ impl Replay {
                 file,
                 first,
                 salt: frames.salt,
+                version: frames.version,
                 len: frames.pos,
                 filled,
             });
