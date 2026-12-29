@@ -315,19 +315,22 @@ arrangement alone.
 ## Upgrades
 
 Daemons are replaced under running jobs, one host after the other, so two versions meet.
-They do not try to understand each other's messages. What never changes is how a connection
-begins: the protocol number, what the connection is for, and the name of a node. That is
-enough to handle the time in between:
+Daemon and step versions do not try to understand each other's messages. Protocol 6 does keep
+the unchanged local-client operations of protocol 1 through 5 working; the same compatibility
+is not promised for future requests or replies. What never changes is how a connection begins:
+the protocol number, what the connection is for, and the name of a node. That is enough to
+handle the time in between:
 
 - A controller refuses a node of another version, but counts it as alive. Its jobs go on; it
   gets no new ones until it has been upgraded.
-- A command of another version is told so.
+- A newer command, or an older operation with a changed message, is told so.
 - The client of an interactive job that was started before says only "I am still here", in
   a form that every version understands, and hears when the job is over.
 - Shepherds are never replaced. The daemon speaks a small, append-only protocol with them.
 
-A new version reads everything an older one has written: records only grow at the end, and
-each file names the version that wrote it.
+A new version reads every supported older format: records only grow at the end, and each file
+names the version that wrote it. Format 6 starts new log and history segments rather than
+appending to a file with an older header.
 
 ## Following the cluster
 

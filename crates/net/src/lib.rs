@@ -27,10 +27,11 @@ use serde::{Deserialize, Serialize};
 
 /// First frame of whoever connects to the controller.
 ///
-/// Different versions refuse each other's messages, but an upgrade must not end running jobs.
-/// So a few things keep their encoding for ever: this frame, [`ServerMsg::WrongVersion`],
-/// `CtlMsg::Refused`, the name at the beginning of [`NodeHello`], and everything about
-/// [`Role::Holder`]. Enums get new variants at the end only.
+/// Daemon versions refuse each other's messages unless an existing job is being kept alive.
+/// Local client messages whose encoding did not change may still be accepted. A few things
+/// keep their encoding for ever: this frame, [`ServerMsg::WrongVersion`], `CtlMsg::Refused`,
+/// the name at the beginning of [`NodeHello`], and everything about [`Role::Holder`]. Enums
+/// get new variants at the end only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     /// [`purr_core::msg::PROTOCOL`] of the sender.

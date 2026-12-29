@@ -5,6 +5,18 @@ purr keeps what people and scripts touch: the commands and their options, what t
 and the meaning of job states and reasons. The reference is Slurm 25.11. It does not speak
 Slurm's network protocol and has no `libslurm`: the two cannot share a cluster.
 
+## Client and store format
+
+Protocol 6 accepts earlier local clients (protocols 1 through 5) only where the request and
+reply have the same encoding. Newer clients, node daemons, steps and protocol extensions are
+not interpreted. During a rolling upgrade, an older node retains its running jobs but receives
+no new work.
+
+The controller writes storage format 6 and reads formats 1 through 6. Recovery preserves old
+log and history files and starts a new segment for further writes, so a partially upgraded
+directory is never used for mixed-format appends. A binary from before format 6 must not be used
+to reopen a migrated store.
+
 `purr check` reads a configuration and lists every setting that is not honoured, and
 whether that matters. An option that cannot be honoured is an error if something else would
 run, or with other resources, and a note otherwise. Only what is inherited in environment variables

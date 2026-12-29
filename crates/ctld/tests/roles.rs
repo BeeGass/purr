@@ -122,6 +122,19 @@ fn a_newer_client_with_a_role_of_its_own_learns_the_version() {
 }
 
 #[test]
+fn a_local_client_of_an_earlier_protocol_can_use_unchanged_requests() {
+    let cluster = Cluster::start();
+    for protocol in 1..PROTOCOL {
+        let mut older = say_hello(&cluster, protocol, Role::Client);
+        older.send(&ClientMsg::ResetStats).unwrap();
+        assert!(matches!(
+            older.recv::<ServerMsg>().unwrap(),
+            Some(ServerMsg::Done(Ok(())))
+        ));
+    }
+}
+
+#[test]
 fn a_client_is_passed_on_to_the_daemon_of_a_node() {
     // The node daemon's socket, behind the tunnel of its host.
     let host = tempfile::tempdir().unwrap();

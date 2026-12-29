@@ -229,5 +229,17 @@ Jobs keep running while daemons are replaced, and so do sessions of `srun`.
 - Commands of another version than the controller say so and end. Sessions of `srun` and `salloc`
   that were started before go on.
 
-A controller reads the state of any older version, but an older one cannot read what a newer one
-has written. To be able to go back, copy the state directory before an upgrade.
+Protocol 6 accepts protocol 1 through 5 local client messages and answers for the operations
+whose wire representation did not change. Node daemons and step connections still have to agree
+on protocol 6; an older node can keep jobs it already has but gets no new work. A newer client is
+refused by an older controller.
+
+A format 6 controller reads stores written in formats 1 through 6, including finished-job
+history. It writes a new log and history segment instead of appending format 6 records to an
+older segment. The old files remain usable for recovery until a later snapshot replaces them.
+An older controller cannot read a format 6 store. To be able to go back, stop the controller and
+copy `<StateSaveLocation>/purr` before the first start of the upgraded version.
+
+The state directory and the program are the upgrade unit: do not copy only the newest log or mix
+directories from different controllers. Installation and package rollout do not change the
+stored format; the controller creates it on first use.

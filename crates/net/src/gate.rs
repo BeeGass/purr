@@ -142,7 +142,12 @@ fn pass(client: &Arc<UnixStream>, way: &Way) {
     let Ok((protocol, _)) = postcard::take_from_bytes::<u32>(&body) else {
         return;
     };
-    if protocol != PROTOCOL {
+    // Protocol 6 kept every client message and answer used by the earlier local
+    // commands. Let those clients through the local gate; node and step protocols
+    // still have to agree.
+    let compatible_client = (1..=PROTOCOL).contains(&protocol)
+        && decoded::<Hello>(&body).is_some_and(|hello| hello.role == Role::Client);
+    if protocol != PROTOCOL && !compatible_client {
         let answer = ServerMsg::WrongVersion {
             protocol: PROTOCOL,
             version: env!("CARGO_PKG_VERSION").into(),
