@@ -172,3 +172,15 @@ fn requests_that_cannot_be_met_are_refused() {
     assert_eq!(over.needs("a:4"), Ok(vec![vec![(0, 4)]]));
     assert!(over.needs("c").is_err());
 }
+
+#[test]
+fn stretch_overdue_stops_at_or_past_far_time() {
+    let mut pool = pool();
+    pool.take(JobId(1), &[(0, 1)], Time(0), Time(10));
+    pool.stretch_overdue(Time::FAR);
+    pool.stretch_overdue(Time(i64::MAX));
+    assert_eq!(pool.overdue(Time::FAR), Some(JobId(1)));
+    pool.stretch_overdue(Time::FAR - Span(1));
+    assert_eq!(pool.overdue(Time::FAR - Span(1)), None);
+    assert_eq!(pool.overdue(Time::FAR), Some(JobId(1)));
+}

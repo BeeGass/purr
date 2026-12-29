@@ -376,3 +376,27 @@ fn a_guest_keeps_its_licences_until_it_is_done() {
     assert_eq!(w.state(other), RUNNING);
     assert_eq!(w.state(again), SHORT);
 }
+
+#[test]
+fn test_submit_with_far_begin_does_not_hang_with_held_licenses() {
+    let mut w = world(1, &[("tool", 1)]);
+    let running = w.submit(licensed("tool", 1, 10));
+    assert_eq!(w.state(running), RUNNING);
+
+    for begin in [Time::FAR, Time(i64::MAX)] {
+        let mut probe = plain(1, 5);
+        probe.begin = Some(begin);
+        let reply = w.ask(USER, Request::TestSubmit(Box::new(probe)));
+        assert!(
+            matches!(&reply, Reply::Refused(err) if err.code == ErrorCode::NodeConfig),
+            "{begin:?}: {reply:?}"
+        );
+    }
+
+    // One millisecond before `Time::FAR`, `now + INSTANT` still advances past `now`.
+    let mut just_before = plain(1, 5);
+    just_before.begin = Some(Time::FAR - Span(1));
+    let reply = w.ask(USER, Request::TestSubmit(Box::new(just_before)));
+    assert!(matches!(reply, Reply::Estimate { .. }), "{reply:?}");
+    assert_eq!(w.state(running), RUNNING);
+}
