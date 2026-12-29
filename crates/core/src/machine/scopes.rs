@@ -135,7 +135,13 @@ impl Rate {
 
 /// What is left of a budget; less than nothing if it is overdrawn.
 fn rest(budget: Option<Span>, spent: Span, promised: Span) -> Option<Span> {
-    budget.map(|b| Span(b.0.saturating_sub(spent.0).saturating_sub(promised.0)))
+    budget.map(|b| {
+        if promised.is_unlimited() {
+            Span(0)
+        } else {
+            Span(b.0.saturating_sub(spent.0).saturating_sub(promised.0))
+        }
+    })
 }
 
 impl Core {
@@ -468,6 +474,7 @@ impl Core {
         replacing: Option<JobId>,
     ) -> Result<(), ApiError> {
         let one = self.rate_of_request(&spec.res);
+        let unpriced = self.has_unpriced_gpu_shares(&spec.res);
         let all = Rate {
             gpu: one.gpu.saturating_mul(count),
             cpus: one.cpus.saturating_mul(count),
@@ -480,6 +487,12 @@ impl Core {
             let (most, spent) = (&scope.limits, scope.spent);
             if most.gpu.is_none() && most.cpu.is_none() {
                 continue;
+            }
+            if most.gpu.is_some() && unpriced {
+                return Err(ApiError::new(
+                    ErrorCode::Gres,
+                    "no positive GPU share rate is configured for this request",
+                ));
             }
             let (_, _, promised) = self.presence.load(uid, path, replacing);
             for (what, left, wanted, held, whole) in [
@@ -620,6 +633,18 @@ impl Core {
         (rate.cpus, rate.gpu)
     }
 
+    fn has_unpriced_gpu_shares(&self, res: &Resources) -> bool {
+        res.gres.iter().any(|g| {
+            g.count > 0
+                && matches!(g.kind.as_str(), "shard" | "mps")
+                && self
+                    .yardstick
+                    .parts
+                    .get(&g.kind)
+                    .is_none_or(|&rate| rate == 0)
+        })
+    }
+
     fn rate_of_request(&self, res: &Resources) -> Rate {
         let nodes = u64::from(res.min_nodes.max(1));
         let tasks = match (res.ntasks, res.ntasks_per_node) {
@@ -696,7 +721,13 @@ impl Core {
         };
         let key = (job.spec.cred.uid, path.clone());
         if job.end.is_none() {
-            let most = self.rate_of(job).over(job.limit);
+            let mut most = self.rate_of(job).over(job.limit);
+            if self.has_unpriced_gpu_shares(&job.spec.res) {
+                // A reload can remove the only share definition while a
+                // promise is outstanding. Reserve all remaining GPU budget
+                // until its cost can be determined or the job ends.
+                most.gpu = Span::UNLIMITED;
+            }
             let what = (job.holds_resources(), most);
             self.presence.jobs.entry(key).or_default().insert(id, what);
         } else if let Some(jobs) = self.presence.jobs.get_mut(&key) {

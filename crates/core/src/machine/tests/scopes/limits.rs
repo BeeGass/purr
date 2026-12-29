@@ -449,6 +449,119 @@ fn nobody_gets_around_a_budget_by_running_a_job_again() {
 }
 
 #[test]
+fn removing_the_last_gpu_cannot_make_a_scoped_retry_free() {
+    for kind in ["shard", "mps"] {
+        let mut cfg = config(1);
+        cfg.gres_types = vec!["gpu".into(), kind.into()];
+        cfg.nodes[0].devices = vec![DeviceConfig {
+            kind: "gpu".into(),
+            model: None,
+            file: None,
+            units: 96,
+            shared_as: Some(kind.into()),
+        }];
+        let mut w = World::with(cfg.clone());
+        w.open(
+            "parent",
+            Limits {
+                gpu: Some(Span(66_383)),
+                ..Limits::default()
+            },
+        );
+        w.open("parent/child", Limits::default());
+        let mut spec = batch(1);
+        spec.limit = Some(Span::from_secs(120));
+        spec.res.gres = vec![GresReq {
+            kind: kind.into(),
+            model: None,
+            count: 47,
+            per: Per::Node,
+        }];
+        let job = w.submit_to("parent/child", spec);
+        w.wait(20);
+        w.done(job);
+        let again = || Request::Requeue {
+            jobs: sel(job),
+            hold: false,
+            incomplete: false,
+        };
+        let before = w.view("parent").unwrap().scope.spent;
+        assert_eq!(failed(&w.ask(USER, again())), Some(ErrorCode::Budget));
+        for missing in [true, false] {
+            let mut unpriced = cfg.clone();
+            if missing {
+                unpriced.nodes[0].devices.clear();
+            } else {
+                // The denominator is too large for a positive rate at
+                // millionths-of-a-GPU precision.
+                unpriced.nodes[0].devices[0].units = 1_000_001;
+            }
+            w.input(Input::Configured(Box::new(unpriced)));
+            assert_eq!(failed(&w.ask(USER, again())), Some(ErrorCode::Gres));
+            w.restart();
+            assert_eq!(failed(&w.ask(USER, again())), Some(ErrorCode::Gres));
+            assert_eq!(w.state(job).0, JobState::Completed);
+            assert_eq!(w.job(job).attempt, 0);
+            let view = w.view("parent").unwrap();
+            assert_eq!(view.promised, Cost::default());
+            assert_eq!(view.scope.spent, before);
+        }
+        w.input(Input::Configured(Box::new(cfg)));
+        assert_eq!(failed(&w.ask(USER, again())), Some(ErrorCode::Budget));
+    }
+}
+
+#[test]
+fn a_held_share_request_without_a_rate_keeps_its_scope_gpu_budget() {
+    let mut cfg = config(1);
+    cfg.gres_types = vec!["gpu".into(), "shard".into(), "network".into()];
+    cfg.nodes[0].devices = vec![DeviceConfig {
+        kind: "gpu".into(),
+        model: None,
+        file: None,
+        units: 96,
+        shared_as: Some("shard".into()),
+    }];
+    cfg.nodes[0].counts = vec![crate::cluster::CountConfig {
+        kind: "network".into(),
+        model: None,
+        count: 1,
+    }];
+    let mut w = World::with(cfg.clone());
+    w.open(
+        "budget",
+        Limits {
+            gpu: Some(Span::from_secs(60)),
+            ..Limits::default()
+        },
+    );
+    let with_gres = |kind: &str, count, seconds| {
+        let mut spec = within("budget", batch(1));
+        spec.limit = Some(Span::from_secs(seconds));
+        spec.res.gres = vec![GresReq {
+            kind: kind.into(),
+            model: None,
+            count,
+            per: Per::Node,
+        }];
+        spec
+    };
+    let held = w.submit(JobSpec {
+        hold: true,
+        ..with_gres("shard", 48, 60)
+    });
+    cfg.nodes[0].devices[0].shared_as = None;
+    w.input(Input::Configured(Box::new(cfg)));
+    let gpu = with_gres("gpu", 1, 30);
+    assert_eq!(w.refuse(gpu.clone()), ErrorCode::Budget);
+    w.restart();
+    assert_eq!(w.refuse(gpu.clone()), ErrorCode::Budget);
+    w.submit(with_gres("network", 1, 30));
+    assert_eq!(w.ask(USER, cancel(held)), OK);
+    w.submit(gpu);
+}
+
+#[test]
 fn a_reservation_that_cut_a_run_short_does_not_make_the_next_one_cheaper() {
     let mut w = World::new();
     let spec = ReserveSpec {
