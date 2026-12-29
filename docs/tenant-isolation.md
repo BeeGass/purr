@@ -141,26 +141,48 @@ fabric policy must refuse activation.
 Revocation is idempotent, including after partial activation, and never
 touches another generation. Remove access, invalidate the registration and
 tear down its network attachments before replying
-`{"message":"revoke GENERATION"}`. The certificate file or namespace may
-already be gone during recovery. Never use a recycled PID as the identity
-of a resource. Keep the generation authorization independent of the job
-filesystem.
+`{"message":"revoke GENERATION"}` (the built-in adapter also emits
+`{"message":"revoke GENERATION already-revoked"}` for duplicate revocations
+and `{"message":"revoke GENERATION stale-ignored"}` when a stale withdrawal
+is ignored without touching a newer active generation). The certificate file
+or namespace may already be gone during recovery. Never use a recycled PID as
+the identity of a resource. Keep the generation authorization independent of
+the job filesystem.
+
+Typed software contracts (`PKeyValue` in `0x0001..=0x7fff`, `PKeyMembership`,
+`FabricKind`, `FabricRequest`, `FabricReply`, and `CredentialWithdrawal` in
+`purr_core::tenant`, plus `FabricProvider`, `CredentialRevoker`,
+`FabricError`, `SubprocessFabricProvider`, and the pure-software reference
+`IbPKeySm` state machine in `purr_node::tenant_fabric`) define the extension
+seams for external providers and out-of-band revocation while keeping the
+frozen format-5 `Policy` wire and store layout unchanged. Sensitive hook and
+provider paths are redacted in `Debug` output and `redact()` helpers.
 
 **Gateways must check the live generation and expiry and end existing
 sessions on withdrawal.** Certificate validity alone does not revoke a
 copied key. The Linux adapter below supplies a kernel-enforced path to a
-dedicated local gateway. InfiniBand PKeys, external gateway enforcement,
-site-wide traffic controls and remote credential revocation need site integration.
+dedicated local gateway. InfiniBand PKeys (physical OpenSM/RDMA programming),
+external gateway enforcement, site-wide traffic controls, hardware-backed
+KMS/HSM issuance, and remote/multi-site credential revocation remain open
+for site integration and hardware testing.
 
-The supervisor unlinks the key and requests withdrawal when ending the
-job, before waiting for its processes. An acknowledgement failure forces
-cleanup. A replacement daemon revokes the interrupted lease and terminates
-any remaining work. It retries unresolved withdrawal before returning the
-node to service. The node blocks new launches on unresolved cleanup.
-Keep the protected spool and the matching site policy available until
-recovery completes. Reusing a numerical ID requires the old cgroup to be
-empty or gone. These guarantees depend on trusted administrators and a
-persistent spool. A shared kernel is still part of the trust boundary.
+The supervisor zeroes and truncates `key.pem` (and `svid.pem` and `batch`
+during cleanup) on tmpfs before unlinking, and requests withdrawal when
+ending the job before waiting for its processes. Protected intent records
+(`tenant-intent-v1`) use a magic-prefixed SHA-256 envelope (still reading
+legacy unchecksummed records) opened with `O_NOFOLLOW | O_NONBLOCK`, `fstat`
+checks, and trailing-byte rejection. UID reservations (`uid-<N>`) enforce
+`fstat` ownership/mode/single-link checks and atomic locked replacement via
+temporary file, `fsync`, and rename. If activation fails and rollback also
+fails, the original activation error is preserved with the rollback error
+attached. An acknowledgement failure forces cleanup. A replacement daemon
+revokes the interrupted lease and terminates any remaining work. It retries
+unresolved withdrawal before returning the node to service. The node blocks
+new launches on unresolved cleanup. Keep the protected spool and the matching
+site policy available until recovery completes. Reusing a numerical ID
+requires the old cgroup to be empty or gone. These guarantees depend on
+trusted administrators and a persistent spool. A shared kernel is still part
+of the trust boundary.
 
 ## Linux tenant gateways
 
@@ -209,13 +231,21 @@ uses addresses 5 and 6. There is no host endpoint. Use a dedicated namespace
 for each gateway so there are no unrelated sockets for these address pairs.
 
 The adapter pins both namespaces, checks the generation and UID reservation,
-installs default-drop input, output and forwarding rules, and enables the
-link last. It allows loopback plus client-initiated TCP exchanges on the
-named gateway ports. A timed set applies to existing connections too.
-Timeouts reserve the full five-second callback budget and can expire up to
-five seconds early. Leases with too little time left are refused. Use a
-stable clock, a dedicated gateway, verified peer certificates and an
-application policy that checks the intended workload identity.
+validates `/usr/bin/nsenter`, `/usr/sbin/ip`, `/usr/sbin/nft`, and
+`/usr/bin/ss` via `purr_plugin::trust::check` before exec with a bounded
+per-command timeout, validates gateway names with `purr_core::tenant::name`,
+installs default-drop input, output and forwarding rules, creates the gateway
+veth peer under a deterministic token-bound temporary name (`pt-<12 hex>`)
+before assigning the `purr-<token>` alias and renaming it to `pu<uid>`, and
+enables the link last. Because `pu<uid>` is never created unaliased, a crash
+between veth creation and alias assignment can be cleaned safely on revoke
+without ever deleting an unaliased or foreign `pu<uid>`. It allows loopback
+plus client-initiated TCP exchanges on the named gateway ports. A timed set
+applies to existing connections too. Timeouts reserve the full five-second
+callback budget and can expire up to five seconds early. Leases with too
+little time left are refused. Use a stable clock, a dedicated gateway,
+verified peer certificates and an application policy that checks the intended
+workload identity.
 
 Withdrawal checks the link alias, removes the link, closes TCP sessions for
 the specific address pair and verifies the result. Missing kernel support
@@ -230,13 +260,24 @@ See [network namespaces](https://man7.org/linux/man-pages/man7/network_namespace
 The [VM tests](../crates/node/tests/node/tenant.rs) build a temporary root
 and authority and perform mutual TLS on isolated loopback. They compare
 namespace identities and Unix IDs, confirm that the interface goes down
-while an old process still exists, exercise a fresh attempt and force
-daemon failure and failed withdrawal. The test fabric is an emulated
-policy. A separate [gateway VM trial](../tests/vm/tenant-fabric.sh) uses
-two namespaces and issuers, overlapping addresses, permitted and forbidden
-live ports, revocation with an existing session, expiry and repeated UIDs.
-There is no production tenant key, external traffic or physical PKey change.
-[Controller tests](../crates/ctld/tests/tokens.rs) cover protected
-scopes and redaction. [Lean](../proof/PurrProofs/Tenant.lean) and
+while an old process still exists, exercise a fresh attempt, force daemon
+failure and failed withdrawal, check symlinked/corrupt intents, and verify
+the software `IbPKeySm` provider and gateway-name validation. Unit tests in
+`crates/node/src/tenant.rs` and `crates/node/src/tenant_fabric.rs` exercise
+SHA-256 intent envelopes, `fstat` reservation checks, atomic locked slot
+writes, activation-error preservation on rollback failure, secret
+zero/truncate-before-unlink, command timeouts, link ownership safety, and
+external `CredentialRevoker` fail-closed polling. The test fabric is an
+emulated policy. A separate [gateway VM trial](../tests/vm/tenant-fabric.sh)
+uses two namespaces and issuers, overlapping addresses, permitted and
+forbidden live ports, revocation with an existing session, stale-revoke and
+duplicate-revoke status lines, crash recovery for a token-bound unaliased
+`pt-<hash>` temp link, unaliased `pu<uid>` ownership refusal, changed
+gateway inode refusal, expiry and repeated UIDs. There is no production
+tenant key, external traffic, physical OpenSM/RDMA PKey programming, or
+multi-site revocation deployment; those hardware and integration checks
+remain open. [Controller tests](../crates/ctld/tests/tokens.rs) cover
+protected scopes, PKey validation, and redaction.
+[Lean](../proof/PurrProofs/Tenant.lean) and
 [TLA+](../proof/tla/Tenant.tla) cover the access predicate and bounded
 lifecycle. They assume trusted issuance and enforcement by the site.

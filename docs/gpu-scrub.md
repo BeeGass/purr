@@ -129,11 +129,42 @@ Every operation must be safe to repeat after an interrupted transaction.
 ## Recovery and checks
 
 The node syncs a checksummed owner record and cleanup intent before the
-first erase. It retains an exclusive transaction lock through the job.
+first erase using temporary-file `sync_all()` before atomic `rename()`,
+followed by an `O_NOFOLLOW | O_DIRECTORY` directory `sync_all()`. Records
+are opened with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and validated via
+`fstat` on the open descriptor before reading (avoiding `symlink_metadata`
+plus `read` TOCTOU races). Symlinks, FIFOs, hardlinks, wrong ownership,
+and group/other-writable modes are rejected.
+
+Enrollment is anchored to the spool `epoch` inode via the
+`user.purr.gpu-scrub-enrolled-v1` extended attribute and stored inside
+`gpu-scrub-binding-v1` and `gpu-scrub-intent-v1`. Deleting all three
+`gpu-scrub-*` files while keeping `epoch` intact therefore fails closed
+with `missing GPU enrollment record` rather than re-enrolling fresh.
+Existing pre-xattr v1 enrollments lacking both the xattr and embedded
+`epoch` field remain readable for backward compatibility until migrated
+offline; an anchored v2 enrollment fails closed if its xattr is stripped
+or mismatched.
+
+Both site executable paths are checked for ownership and trust, opened
+without following a final symlink, metadata-pinned, and SHA-256 hashed
+before execution. (Note: `equipment::driver::program` currently spawns
+by path rather than `execveat` on the pinned descriptor; closing that
+residual path window requires extending `equipment::driver::program`.)
+A successful final verification syncs a matching receipt carrying
+`devices_cleared`, `examined_bytes`, `dirty_bytes`, `clients`,
+`host_mappings`, `erase_elapsed_us`, `verify_elapsed_us`,
+`program_sha256`, `verify_sha256`, and an explicit
+`attestation_scope: "site_program_verified"` (never claiming hardware
+cryptographic attestation) before deleting the intent and syncing the
+spool directory. Process-local counters (`successes`, `dirty_readbacks`,
+`malformed_replies`, `timeouts`, `busy_lock_hits`, `recoveries`) are
+recorded via `ScrubMetrics`.
+
+The node retains an exclusive transaction lock through the job.
 A second lock inherited by the site program prevents overlap with an
-orphaned helper. A successful final verification syncs a matching receipt
-before deleting the intent. These records depend on a root-owned spool
-that other users cannot modify. Their checksums detect damage.
+orphaned helper. These records depend on a root-owned spool that other
+users cannot modify. Their SHA-256 checksums detect damage.
 
 On supervisor loss the daemon keeps the allocation fenced until its
 cgroup is empty and a separate recovery worker finishes. After a restart
@@ -163,7 +194,18 @@ The [VM suite](../tests/vm/gpu-cleanup.sh) exercises two Unix owners,
 private views, forced supervisor loss, interrupted erasure, a live old
 driver, failed readbacks, administrator resume, a mismatched machine ID
 and replacement of a card at an unchanged device number. The
+[node GPU scrub suite](../crates/node/tests/node/gpu_scrub.rs) and unit
+fault-injection tests exercise `binding -> intent`, `intent -> enter`,
+`verify -> live`, multi-card partial `cleaning -> leave` erasure,
+`clear -> receipt`, `receipt -> remove intent`, symlink/FIFO rejection,
+deletion of all three scrub files with `epoch` intact, and executable
+digest mismatch handling. The
 [Lean proof](../proof/PurrProofs/GpuScrub.lean) and
 [TLA+ model](../proof/tla/GpuScrub.tla) concern the admission conditions
 and recovery order. Physical qualification still requires real-card
 fault injection and cross-owner checks for residual data and mappings.
+Similarly, the opt-in tmpfs scratch wipe helper (`Temporary::wipe_dir` /
+`Temporary::wipe_scratch`) is best-effort overwrite/truncate-before-unmount
+only and does **not** guarantee physical RAM erasure against cold-boot
+attacks, DMA, rowhammer, swap/zswap, copy-on-write snapshots, kernel
+copies, or hardware caches.

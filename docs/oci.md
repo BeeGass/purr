@@ -119,12 +119,54 @@ running those requests outside the bundle. Prior job records have no
 OCI field. The legacy direct step grant remains unchanged.
 
 Use `--mpi=none` where a different MPI mode is configured. PTYs, task
-hooks, node plugins, rank shells and exact debugging, HCA binding,
-broadcast, multi-program steps, staged inputs, managed hardware, GRES,
-tenants, pools, services, federated, scoped, grouped and checkpointing
-jobs are outside this profile. A rejected OCI task never falls back to
-running the requested command on the host. The supervisor records the
-runtime's exit status and includes runtime overhead in cgroup accounting.
+hooks, node plugins, non-exact rank shells (`purr shell --rank` and
+`sdebug` without `--exact`), HCA binding, broadcast, multi-program
+steps, staged inputs, managed hardware, GRES, tenants, pools, services,
+federated, scoped, grouped and checkpointing jobs are outside this
+profile. A rejected OCI task never falls back to running the requested
+command on the host. The supervisor records the runtime's exit status
+and includes runtime overhead in cgroup accounting.
+
+`sdebug --exact` supports rootless OCI steps matching this profile
+through the existing `DebugPin`, `DebugRank` and `JoinDebugRank` live
+RPC messages (older shepherds filter OCI tasks out of rank selection
+and fail closed without downgrading to legacy rank shells or host
+execution). The supervisor never reads `work/state/<name>/state.json`,
+never invokes `runc state` and never runs `runc exec`. Instead it
+discovers the single unambiguous container init child exclusively via
+`/proc/<runc_pid>/task/*/children`, pins both `runc` and container init
+with `pidfd_open`, and verifies:
+
+- both processes belong to the non-delegated step `cgroup.procs` and
+  container init is a live thread-group leader whose `PPid` is the
+  pinned `runc` PID and whose `NSpid` ends in `1` at depth `runc + 1`;
+- host-view `Uid`, `Gid`, sorted `Groups` (no root group), zero host
+  capabilities and `NoNewPrivs=1` on both processes;
+- a direct owner-created user namespace (`NS_GET_OWNER_UID == who.uid`,
+  `NS_GET_PARENT == host_userns`) with `uid_map == [0, who.uid, 1]` and
+  `gid_map == [0, who.gid, 1]`;
+- changed `mount`, `pid`, `ipc`, `uts` and `network` namespaces owned by
+  that container user namespace, and an unchanged `time` namespace (with
+  any changed `cgroup` namespace also owned by that user namespace);
+- exact SHA-256 pinning of both processes' `Seccomp`, `Seccomp_filters`,
+  `CapBnd`, `NoNewPrivs`, `root`, `cwd`, `exe`, all eight namespace
+  descriptors, CPU affinity and `cgroup`, plus container init's rlimits,
+  priority and umask.
+
+The shepherd rechecks every 250 ms and kills the debug guard if either
+`runc` or container init exits or mutates. After entering the container
+namespaces and dropping all capabilities, the debug launcher calls
+`clone` after `setns(CLONE_NEWPID)` so the debug command is born inside
+the container PID namespace with matching `/proc`.
+
+Layouts outside this profile remain refused without fallback:
+multi-candidate or zero-child runtimes, nested user namespaces (depth
+greater than 1), changed time namespaces, non-root daemons, root owners,
+scoped or tenant jobs, task hooks, stdio file redirections, more than 8
+concurrent exact debug sessions per node, non-exact shells, arbitrary
+runtimes that do not follow this single-child rootless layout, and
+non-OCI wrappers such as `bundle-exec` (which still debug the wrapper
+process).
 
 ## Trust boundary and checks
 
@@ -146,6 +188,15 @@ The user controls the bundle and its contents at execution time. Two
 processes of one Unix account share that account's authority. This
 profile provides neither immutable image provenance nor a separate
 tenant identity. Do not use a mutable bundle for a trusted site service.
+For `sdebug --exact` inside a container PID namespace, Linux never
+reparents orphans across a PID namespace boundary to an outer subreaper.
+A container-PID-namespace subreaper catches ordinary descendants and
+`setsid()` orphans and terminates the command process group and tracked
+direct children via pidfds before exit, but if that unprivileged
+subreaper is killed externally (for example by the same UID inside the
+container or after the 200 ms hard-stop grace period), surviving
+descendants reparent to container PID 1 until the container exits or is
+cancelled.
 
 `tests/vm/run-oci.sh` copies the runtime, its library and a static guest
 program into a disposable x86-64 VM. Only guest jobs under an ordinary

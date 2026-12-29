@@ -60,12 +60,12 @@ them, [accounts](design/accounts.md) are part of the controller's own state.
 | Slurm | purr | Why |
 |---|---|---|
 | Accounts live in slurmdbd and a database | A change is an event of the controller and in effect when `sacctmgr` returns. Every cluster keeps its own; `sacctmgr dump` and `load` carry them over, also from a slurmdbd | No second daemon and no database |
-| `sacctmgr` also keeps events, federations, resources, reservations, runaway jobs, statistics, transactions and wckeys | It says that purr keeps none | They are slurmdbd's own |
+| `sacctmgr` also keeps events, federations, reservations, runaway jobs, statistics, transactions and wckeys | Keeps single-cluster `resource` licenses; says that purr keeps no events, federations, runaway jobs, statistics, transactions or wckeys | They are slurmdbd's own |
 | Usage decays in steps of `PriorityCalcPeriod` | It is computed for the moment it is asked for; factors and priorities are computed every `PriorityCalcPeriod` | The numbers do not depend on how often anybody looks |
 | A job that waits for minutes of usage is looked at again and again | It starts the moment decay has made room | |
 | `sprio` shows the priority of a job in each partition | One priority for the job, on the row of each partition | purr orders a job by one priority |
 | [`scontrol top`](https://slurm.schedmd.com/scontrol.html) reorders by nice within an owner's queue | One atomic [reorder](commands.md#reorder-pending-jobs) of up to 131,072 movable jobs in one scope and tenant. Unrepresentable orderings and single-job `Modify` hooks cause refusal. | Avoid partial changes, bypassing policy or borrowing priority from another queue |
-| `sreport` knows from the database when nodes were down or reserved | `Down`, `PLND Down` and `Planned` are 0, and `Reported` is what is configured times the period | No history of node states is kept |
+| `sreport` knows from the database when nodes were down or reserved | Persists node and reservation history spans in `nodes-*.log` (`NODE_HISTORY = 6`) and computes `Down`, `PLND Down`, `Planned` and `Idle` with exact conservation against `Reported` | Pre-v6 snapshots retain historical segments without backfill |
 | Energy of jobs | Always 0 | Not measured |
 | `sacctmgr show cluster` gives the controller's address and protocol | They are empty or 0 | There is no database to register with |
 | `sacctmgr load` of the file of another cluster | With `cluster=` and the own cluster's name | A controller keeps one cluster |
@@ -240,11 +240,11 @@ that `sattach` can join them.
 
 Reported by `purr check` or by the command that is asked for it:
 
-- suspension or gang scheduling as a preemption policy, burst buffers
-- licences that a database serves (`sacctmgr add resource`), and `reclaim_licenses`
+- burst buffers (CPU-only `PreemptMode=SUSPEND,GANG` is supported; GPU/device/RAM jobs stay non-suspendable)
+- multi-cluster remote licence servers (single-cluster `sacctmgr add|modify|delete|show resource` and `PreemptParameters=reclaim_licenses` are supported)
 - Slurm's heterogeneous and federation protocols and backup controllers.
   Purr provides [native groups](groups.md) and [site routing](federation.md).
-- the commands `scrontab` and `strigger`
+- timezone-aware `scrontab` schedules (pure-UTC `scrontab` with `ScronParameters=enable` and controller-durable `strigger` with non-root owner drop are supported)
 - identity switches on interactive launches and unrestricted OCI runtime specifications
 - power saving, cloud and dynamic nodes
 - SPANK and Slurm shared libraries, `sview`, X11 forwarding

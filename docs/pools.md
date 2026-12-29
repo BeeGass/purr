@@ -123,10 +123,21 @@ The disposable mode relies on process, mount and cgroup teardown between jobs.
 - `--startup SECONDS` defaults to 60 and includes allocation and warm-up.
   `--timeout SECONDS` defaults to 30 for a call and its reset or cleanup.
 - The client emits `{"event":"ready",...}` once the initial workers are ready.
-  It numbers requests from one. Each `result` includes `id`, `slot`, `job`,
-  `code`, `data` and `elapsed_us`. A `failed` event carries an error and omits
-  the unconfirmed data. Responses may arrive out of order. The client's exit
-  code is nonzero if any request failed.
+  It numbers requests from one. Each `result` includes `id`, `slot`,
+  `slot_kind` (`"cold"`, `"warm"`, or `"replacement"`), `job`, `code`, `data`,
+  `elapsed_us`, and per-phase timings (`launch_us`, `call_us`, `reset_us`,
+  `shutdown_us`). A `failed` event carries the same timing and `slot_kind`
+  fields plus an `error` and omits the unconfirmed data. If launching an idle
+  replacement fails, the client logs to stderr, increments its failure counter,
+  and emits `{"event":"replacement_failed","slot":...,"slot_kind":"replacement","launch_us":...,"replacement_failures":...,"error":...}`
+  instead of silently swallowing the error. Responses may arrive out of order.
+  The client's exit code is nonzero if any request failed.
+- Request payloads, response/output buffers, protocol headers, handshake
+  tokens, and wire receive buffers are zeroized (`fill(0)` + `black_box` +
+  `SeqCst` fence) on drop/retirement in the client, slot, wire, and worker
+  adapter. Note that in-process zeroization does not guarantee physical RAM
+  erasure against cold-boot attacks, DMA, rowhammer, swap/zswap, or kernel
+  copies, nor does the opt-in tmpfs scratch wipe helper (`Temporary::wipe_dir`).
 
 ## Verification and timing
 

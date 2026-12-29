@@ -161,19 +161,22 @@ Below `/slurm/v0.0.44/` (also v0.0.41 to v0.0.46):
 
 | Method | Path | What |
 |---|---|---|
-| GET | `ping`, `diag`, `reconfigure` | |
+| GET | `ping`, `diag` | |
+| GET, POST | `reconfigure` | Read the configuration again |
 | GET | `licenses` | Cluster totals, use, free and reserved counts from `scontrol show licenses --json` |
 | GET | `shares` | The fair-share tree of `sshare`, filtered by `accounts` and `users` |
+| GET | `topology` | Network topology switches or blocks from `scontrol show topology --json` |
 | GET | `jobs`, `job/{job_id}` | The job objects of `scontrol show job --json` |
 | POST | `job/submit` | Submit a batch job |
-| POST | `job/{job_id}` | Change a job: `hold`, `time_limit`, `priority`, `nice`, `name`, `comment`, `partition`, `reservation`, `begin_time`, `dependency`, `requeue` |
+| POST | `job/{job_id}` | Change a job: `hold`, `time_limit` (including relative `+`/`-` adjustments), `priority`, `nice`, `name`, `account`, `qos`, `comment`, `partition`, `reservation`, `begin_time`, `dependency`, `requeue`, `licenses`, `deadline`, `switches`, `array_task_throttle`, `core_specification`, `thread_specification` |
 | DELETE | `job/{job_id}` | Cancel it; `signal=` and `flags=BATCH_JOB` or `FULL_JOB` send a signal |
 | DELETE | `jobs` | Cancel or signal the jobs that a `kill_jobs_msg` picks |
 | GET | `nodes`, `node/{node_name}` | |
 | POST | `nodes`, `node/{node_name}` | `state` (`DRAIN`, `DOWN`, `RESUME`, `UNDRAIN`) and `reason` |
 | GET | `partitions`, `partition/{partition_name}` | `flags=ALL` shows hidden ones too |
+| POST | `partition/{partition_name}` | Change a partition's `state` (`UP`, `DOWN`, `DRAIN`, `INACTIVE`); wildcards are rejected |
 | GET | `reservations`, `reservation/{reservation_name}` | |
-| POST, DELETE | `reservation`, `reservations`, `reservation/{reservation_name}` | As `scontrol create`, `update` and `delete reservation` |
+| POST, DELETE | `reservation`, `reservations`, `reservation/{reservation_name}` | As `scontrol create`, `update` and `delete reservation` (`licenses` is supported; `accounts`, `burst_buffer`, `comment`, `core_count`, `features`, `max_start_delay` and `tres` are listed in `reservation_desc_msg` and rejected as unsupported by `scontrol` reservation parsing) |
 
 Below `/slurmdb/v0.0.44/`: `GET jobs` with `users`, `start_time`, `end_time`, `state`,
 `partition`, `job_name`, `account`, `node`, `groups`, `qos`, `step` and `show_duplicates`, and
@@ -192,12 +195,16 @@ Each reads the controller's current records. The names follow the
 |---|---|
 | `accounts`, `account/{account_name}` | `name`, `account`, `description`, `organization` |
 | `associations`, `association` | `account`, `cluster`, `user`, `partition`, `id`, `qos`, `default_qos`, `parent_account` |
+| `clusters`, `cluster/{cluster_name}` | `name`, `cluster` |
+| `users`, `user/{user_name}` | `name`, `user`, `default_account`, `admin_level` |
 | `qos`, `qos/{qos}` | `name`, `id`, `description`, `preempt_mode` |
 | `tres` | `name`, `type`, `id` |
+| `config` | *(none)* |
 
 Use commas for alternatives within one filter. Different filters must all match.
-`with_assocs=true` includes visible associations in the account records.
-`with_coords=true` lists direct coordinators on accounts the reader manages.
+`with_assocs=true` includes visible associations in account, cluster and user records.
+`with_coords=true` lists direct coordinators on managed accounts, and coordinated accounts
+on visible user records.
 `WithAssociations` and `WithCoordinators` also work. A bad filter or an ambiguous
 `association` gets 400. A single record that is missing or hidden gets 404.
 Writing to these paths gets 405. Change the records with `sacctmgr`.
@@ -209,9 +216,12 @@ curl -s --unix-socket "$R" 'http://localhost/slurm/v0.0.44/shares?accounts=lab&u
     | jq '.shares.shares[] | {name, usage, fairshare}'
 ```
 
-Users see their accounts, their own and the account-level associations, and the QOS
-available to them. Coordinators also see the accounts they manage and the associations
-below them. Operators see all records. TRES names and IDs describe the cluster.
+Users see their accounts, their own user record, their own and the account-level
+associations, and the QOS available to them. Coordinators also see the accounts they
+manage, the users and associations below them, and the QOS available there. Operators
+see all records. `clusters` and `config` expose this controller's single cluster record
+and TRES names/IDs; `config` returns the visibility-filtered snapshot of `clusters`,
+`tres`, `accounts`, `users`, `qos` and `associations`.
 The fair-share calculation uses the whole tree before filtering. `total_shares` sums
 the raw shares of the rows returned. `tres.run_seconds` expresses the remaining
 resource minutes of running jobs in seconds.
