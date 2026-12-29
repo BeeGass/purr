@@ -228,7 +228,7 @@ Jobs keep running while daemons are replaced, and so do sessions of `srun`.
   upgraded gets no new jobs, but those it has go on, and they are not given up as long as its
   daemon keeps calling. The same holds if a node is upgraded first.
 - Sessions of `srun` and `salloc` that were started before the change go on.
-  The protocol 5 controller also accepts a [limited set of local requests](#older-local-clients)
+  The protocol 6 controller also accepts a [limited set of local requests](#older-local-clients)
   from earlier clients.
 
 A controller reads the state of any older version, but an older one cannot read what a newer one
@@ -237,7 +237,7 @@ has written. To be able to go back, copy the state directory before an upgrade.
 ### Older local clients
 
 This development controller accepts the local client greeting for
-protocols 1, 2, 3 and 4. Its [compatibility checks](../crates/ctld/src/previous.rs)
+protocols 1, 2, 3, 4 and 5. Its [compatibility checks](../crates/ctld/src/previous.rs)
 are limited to ordinary untied batch submissions, job and accounting
 history reads, script reads, cluster and configuration reads, ping,
 cancellation, hold and release. The accounting-enabled query is also
@@ -257,7 +257,7 @@ close the connection before a reply can be encoded. The node protocol, peer
 gate and token path still require the current version for new work.
 
 [Process tests](../crates/purr/tests/cluster/upgrades.rs) use the released
-executable and three historical development clients against the current
+executable and four historical development clients against the current
 controller. They cover submission, ordinary and filtered listings, node
 queries, a held array, cancellation and release. These versions do not
 identify arbitrary intermediate builds that used different layouts.

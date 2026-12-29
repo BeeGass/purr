@@ -32,6 +32,7 @@ fn previous_local_clients_can_submit_list_and_cancel_during_an_upgrade() {
         "PURR_V2_VERSION",
         "PURR_V3_VERSION",
         "PURR_V4_VERSION",
+        "PURR_V5_VERSION",
     ] {
         let Some(path) = std::env::var_os(var) else {
             eprintln!("skipped: set {var} for a previous client");

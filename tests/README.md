@@ -9,11 +9,11 @@ needs more is here.
 On Linux with a systemd user session, point the cluster tests at an older purr binary.
 The tests start private daemons and replace them while jobs run. They check a running
 session, jobs on nodes at different versions and a new step in an existing allocation.
-The protocol 5 controller also accepts a restricted set of local requests.
+The protocol 6 controller also accepts a restricted set of local requests.
 The upgrade test checks both IDs with the original client, verifies that an
 unsupported rename leaves the session intact, then finishes both jobs with
-the new controller. Set `PURR_V2_VERSION`, `PURR_V3_VERSION` and `PURR_V4_VERSION` to exercise
-the three other historical local clients as well.
+the new controller. Set `PURR_V2_VERSION`, `PURR_V3_VERSION`, `PURR_V4_VERSION`
+and `PURR_V5_VERSION` to exercise the four other historical local clients as well.
 
 ```bash
 PURR_PREVIOUS_VERSION=/absolute/path/to/old/purr cargo test -p purr --test cluster upgrades::
