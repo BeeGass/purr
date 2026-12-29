@@ -2,15 +2,15 @@
 //! in time.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use purr_core::event::Event;
 use purr_core::ids::{JobId, NodeIdx};
 use purr_core::job::{EndCause, Job, NodeEnd, Reason};
+use purr_core::license;
 use purr_core::machine::Core;
 use purr_core::time::{Span, Time};
 
-use super::{Promise, World};
+use super::{Promise, World, budgets};
 use crate::world::ctl::Ctl;
 
 /// Whether an event may rightly move a promised start: resources go away, or someone
@@ -26,6 +26,7 @@ pub(in crate::world) fn disturbs(event: &Event) -> bool {
             | Event::Changed { .. }
             | Event::Held { .. }
             | Event::Requeued { .. }
+            | Event::Undone { .. }
             | Event::PartitionSet { .. }
             | Event::Reprioritized(_)
             | Event::Reserved(_)
@@ -44,23 +45,20 @@ fn outranks(core: &Core, a: &Job, b: &Job) -> bool {
     (tier(a), a.priority, std::cmp::Reverse(a.id)) > (tier(b), b.priority, std::cmp::Reverse(b.id))
 }
 
-/// The first of the owners that wait for room. One whose nodes are out of service is in nobody's
-/// way.
-fn head_of_queue(core: &Core) -> Option<JobId> {
-    let sched = core.scheduler();
-    let owner = |j: &&Arc<Job>| {
-        let mut parts = j.parts.iter().filter_map(|p| core.part_config(*p));
-        parts.any(|p| !p.sharing.spare)
-    };
-    let waits = |j: &&Arc<Job>| {
-        j.reason.is_for_nodes()
-            && j.reason != Reason::ReqNodeNotAvail
-            && sched.is_queued(j.id)
-            && !sched.is_arriving(j.id)
-    };
-    let all = core.state().jobs.iter().filter(waits).filter(owner);
-    let first = all.reduce(|a, b| if outranks(core, b, a) { b } else { a });
-    first.map(|j| j.id)
+/// The highest-ranked owner placement that waits for room. Evaluate
+/// priority on the eligible partition, since an inaccessible high-tier
+/// partition does not promote the job in another queue.
+pub(super) fn head_of_queue(core: &Core) -> Option<(JobId, u16)> {
+    core.scheduler()
+        .owner_reasons()
+        .filter(|(_, _, reason)| reason.is_for_nodes() && *reason != Reason::ReqNodeNotAvail)
+        .filter_map(|(id, part, _)| {
+            let cfg = core.part_config(part)?;
+            let job = core.state().jobs.get(id)?;
+            Some((id, cfg.priority_tier, job.priority))
+        })
+        .max_by_key(|&(id, tier, priority)| (tier, priority, std::cmp::Reverse(id)))
+        .map(|(id, tier, _)| (id, tier))
 }
 
 /// Why the first waiting job may be past the start it was promised: a job on its nodes is
@@ -75,17 +73,25 @@ fn excused(core: &Core, promise: &Promise, now: Time, patience: Span) -> bool {
         .flat_map(|p| p.nodes.iter().filter_map(|n| st.node(n)))
         .collect();
     let grace = core.config().params.over_time;
+    // Licences are the whole cluster's, so whoever holds one that it wants is in its way.
+    let wanted: BTreeSet<&str> = (job.spec.res.licenses().and_then(license::parse).iter())
+        .flat_map(|l| l.items.iter().map(|i| i.0))
+        .collect();
     st.jobs.iter().filter(|j| j.holds_resources()).any(|j| {
         let there = (j.alloc.iter().flat_map(|a| &a.nodes)).any(|n| nodes.contains(&n.node));
-        // A guest moves the start of an owner only if it takes longer to leave than it may.
-        if j.alloc.as_ref().is_some_and(|a| a.guest) {
-            return there && j.ending.as_ref().is_some_and(|e| now - e.since > patience);
-        }
+        let shares = (j.alloc.iter().flat_map(|a| &a.licenses))
+            .any(|l| wanted.contains(l.0.as_str()) || budgets::takes(core, job, |key| key == l.0));
         let late = j
             .start
             .is_some_and(|s| s + j.suspended_for + j.limit + grace < now);
+        // A guest moves the start of an owner only if it takes longer to leave than it may, or
+        // holds licences past its time, which nobody takes from it.
+        if j.alloc.as_ref().is_some_and(|a| a.guest) {
+            let slow = there && j.ending.as_ref().is_some_and(|e| now - e.since > patience);
+            return slow || shares && (j.ending.is_some() || late);
+        }
         let got_in = j.start.is_some_and(|s| s >= promise.made) && outranks(core, j, job);
-        there && (j.ending.is_some() || j.suspended.is_some() || late || got_in)
+        (there || shares) && (j.ending.is_some() || j.suspended.is_some() || late || got_in)
     })
 }
 
@@ -254,10 +260,29 @@ impl World<'_> {
             let several = job.is_some_and(|j| j.parts.len() > 1);
             several && sched.planned().iter().any(|(job, _)| *job == id)
         };
+        // Licences are not taken back from guests, so one who wants some of theirs may wait
+        // for them to end.
+        let lent: BTreeSet<&str> = (guests.iter())
+            .flat_map(|j| j.alloc.iter().flat_map(|a| &a.licenses))
+            .map(|l| l.0.as_str())
+            .collect();
+        let wants_theirs = |id: JobId| {
+            let job = ctl.core.state().jobs.get(id);
+            let asked = job
+                .and_then(|j| j.spec.res.licenses())
+                .and_then(license::parse);
+            asked.is_some_and(|l| l.items.iter().any(|i| lent.contains(i.0)))
+                || job.is_some_and(|j| budgets::takes(&ctl.core, j, |key| lent.contains(key)))
+        };
         (starts.into_iter())
             .filter(|s| !s.alloc.guest && own(s.job))
+            .filter(|s| !wants_theirs(s.job))
+            .filter(|s| {
+                let tier = ctl.core.part_config(s.part).map(|p| p.priority_tier);
+                let first = tier.is_some_and(|tier| Some((s.job, tier)) == head);
+                sched.is_arriving(s.job) || first && !in_its_own_way(s.job)
+            })
             .map(|s| s.job)
-            .filter(|id| sched.is_arriving(*id) || Some(*id) == head && !in_its_own_way(*id))
             .collect()
     }
 
@@ -271,5 +296,89 @@ impl World<'_> {
             && n.welcomed
             && ctl.link.get(&node) == n.conn.as_ref()
             && wire.is_some_and(|w| !w.cut_to_ctl && !w.cut_to_peer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use purr_core::cluster::{ClusterConfig, NodeConfig, PartitionConfig};
+    use purr_core::ids::ConnId;
+    use purr_core::machine::{Effect, Input};
+    use purr_core::msg::{Hardware, NodeHello, Reply, Request};
+    use purr_core::spec::{Cred, JobSpec, Resources};
+    use purr_core::state::State;
+
+    #[test]
+    fn first_waiting_owner_uses_the_tier_of_an_eligible_entry() {
+        let nodes = vec!["n0".into()];
+        let main = PartitionConfig::simple("main", nodes.clone());
+        let mut debug = PartitionConfig::simple("debug", nodes);
+        debug.priority_tier = 2;
+        debug.max_time = Span::from_secs(120);
+        let mut config = ClusterConfig {
+            nodes: vec![NodeConfig::simple("n0", 2, 1, 4096)],
+            partitions: vec![main, debug],
+            ..ClusterConfig::default()
+        };
+        let now = Time(0);
+        let mut core = Core::new(config.clone(), State::default(), now);
+        core.handle(
+            now,
+            Input::Hello {
+                conn: ConnId(1),
+                hello: Box::new(NodeHello {
+                    name: "n0".into(),
+                    version: String::new(),
+                    epoch: [1; 16],
+                    hardware: Hardware {
+                        sockets: 1,
+                        cores_per_socket: 2,
+                        threads_per_core: 1,
+                        mem_mb: 4096,
+                        ..Hardware::default()
+                    },
+                    running: Vec::new(),
+                    finished: Vec::new(),
+                }),
+            },
+        );
+        let mut submit = |parts: &[&str], cpus, seconds| {
+            core.handle(
+                now,
+                Input::Request {
+                    conn: ConnId(2),
+                    caller: Cred::default().into(),
+                    request: Request::Submit(Box::new(JobSpec {
+                        partitions: parts.iter().map(|p| (*p).into()).collect(),
+                        res: Resources {
+                            ntasks: Some(1),
+                            cpus_per_task: Some(cpus),
+                            ..Resources::default()
+                        },
+                        limit: Some(Span::from_secs(seconds)),
+                        ..JobSpec::default()
+                    })),
+                },
+            );
+            core.settle(now);
+            core.take()
+                .effects
+                .iter()
+                .find_map(|e| match e {
+                    Effect::Reply(ConnId(2), Reply::Submitted { job, .. }) => Some(*job),
+                    _ => None, // exhaustive-ok: guarded submission reply
+                })
+                .unwrap()
+        };
+        submit(&["main"], 2, 300);
+        let earlier = submit(&["main"], 1, 300);
+        let alternate = submit(&["main", "debug"], 1, 300);
+        assert_eq!(head_of_queue(&core), Some((earlier, 1)));
+
+        config.partitions[1].max_time = Span::from_secs(600);
+        core.handle(now, Input::Configured(Box::new(config)));
+        core.settle(now);
+        assert_eq!(head_of_queue(&core), Some((alternate, 2)));
     }
 }

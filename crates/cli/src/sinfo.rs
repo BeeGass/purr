@@ -82,6 +82,7 @@ fn list_once(targets: &[Target], options: &Options, style: &TimeStyle, command: 
 }
 
 /// Runs the command and returns its exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     let flags = args.iter().filter(|a| a.starts_with('-')).cloned();
     let command: Vec<String> = std::iter::once("sinfo".to_owned()).chain(flags).collect();

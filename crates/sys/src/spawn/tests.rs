@@ -20,6 +20,7 @@ fn shell<'a>(script: &str, stdio: [Stream<'a>; 3]) -> Command<'a> {
         // Resource 7 is the number of open files, here as on the wire.
         limits: vec![(7, 64)],
         cpus: Vec::new(),
+        memory: None,
         niceness: None,
         cgroup: None,
         terminal: false,
@@ -30,7 +31,9 @@ fn shell<'a>(script: &str, stdio: [Stream<'a>; 3]) -> Command<'a> {
         read_back: false,
         view: None,
         prolog: None,
+        user_prolog: None,
         announce: None,
+        keep: None,
     }
 }
 
@@ -98,7 +101,7 @@ fn output_in_a_file_is_opened_again_for_reading() {
     let readable = |seen: Vec<Note>| {
         seen.into_iter().find_map(|n| match n {
             Note::Readable(fd) => Some(std::fs::File::from(fd)),
-            _ => None,
+            Note::Stdout(_) | Note::Stderr(_) | Note::Opened | Note::Failed(_, _) => None,
         })
     };
     std::fs::write(&out, "before\n").unwrap();
@@ -255,6 +258,77 @@ fn a_prolog_changes_the_environment_and_speaks() {
 }
 
 #[test]
+fn a_refused_cpu_mask_is_reported_before_the_program_runs() {
+    let mut cmd = shell("exit 7", [null(), null(), null()]);
+    cmd.cpus = vec![65_535];
+    let (seen, code) = run(&cmd);
+    assert_eq!(code, 1);
+    assert!(
+        matches!(seen.last(), Some(Note::Failed(Stage::CpuBind, _))),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn numa_policy_is_applied_only_to_the_child_or_reports_a_kernel_refusal() {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let Some(first) = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Mems_allowed_list:"))
+    else {
+        return;
+    };
+    let node = first
+        .trim()
+        .split(['-', ','])
+        .next()
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let before = std::fs::read_to_string("/proc/self/numa_maps").unwrap_or_default();
+    let policy = |s: &str| s.split_whitespace().nth(1).unwrap_or_default().to_owned();
+    for (how, expected) in [
+        (MemoryPolicy::Bind(vec![node]), format!("bind:{node}")),
+        (MemoryPolicy::Prefer(node), format!("prefer:{node}")),
+        (MemoryPolicy::Local, "local".into()),
+    ] {
+        let (mut read, write) = std::io::pipe().unwrap();
+        let mut cmd = shell(
+            "head -1 /proc/self/numa_maps",
+            [null(), Stream::Fd(write.as_fd()), Stream::Stdout],
+        );
+        cmd.memory = Some(how);
+        let (seen, code) = run(&cmd);
+        if let Some(Note::Failed(Stage::MemBind, e)) = seen.last()
+            && matches!(e.raw_os_error(), Some(libc::EPERM | libc::ENOSYS))
+        {
+            assert_eq!(code, 1);
+            println!("skipped: kernel refused NUMA memory policy: {e}");
+            return;
+        }
+        assert_eq!(code, 0, "{seen:?}");
+        drop(cmd);
+        drop(write);
+        let mut text = String::new();
+        read.read_to_string(&mut text).unwrap();
+        assert_eq!(policy(&text), expected, "{text}");
+    }
+    let after = std::fs::read_to_string("/proc/self/numa_maps").unwrap_or_default();
+    assert_eq!(policy(&before), policy(&after));
+}
+
+#[test]
+fn numa_masks_use_native_words_and_reject_invalid_numbers() {
+    let width = usize::BITS as usize;
+    let (_, mask) = MemoryPolicy::Bind(vec![1, width - 1, width + 1])
+        .prepare()
+        .unwrap();
+    assert_eq!(mask, [2 | (1 << (width - 1)), 2]);
+    assert!(MemoryPolicy::Bind(vec![]).prepare().is_err());
+    assert!(MemoryPolicy::Prefer(usize::MAX).prepare().is_err());
+}
+
+#[test]
 fn niceness_is_taken_and_the_pid_announced() {
     let (mut read, write) = std::io::pipe().unwrap();
     // `nice` without arguments prints what it runs with.
@@ -281,6 +355,8 @@ fn a_child_never_waits_for_a_lock_that_another_thread_held() {
         for _ in 0..4 {
             scope.spawn(|| {
                 while !stop.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                    // spin-bounded: test loop terminates when main thread sets `stop` after <=500 iterations
                     std::process::Command::new("true").status().unwrap();
                 }
             });
@@ -294,6 +370,7 @@ fn a_child_never_waits_for_a_lock_that_another_thread_held() {
                 tv_nsec: 0,
             };
             let done = rustix::event::poll(&mut poll, Some(&patience)).unwrap() > 0;
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort test cleanup SIGKILL; child may have already exited before reap
             let _ = crate::process::kill(child.pid as i32, libc::SIGKILL);
             while crate::process::reap(child.pid).unwrap().is_none() {
                 std::thread::sleep(Duration::from_millis(1));
@@ -320,4 +397,24 @@ fn a_file_that_cannot_be_opened_is_reported() {
             .any(|n| matches!(n, Note::Failed(Stage::Stdout, _))),
         "{seen:?}"
     );
+}
+
+#[test]
+fn a_kept_descriptor_is_the_programs_and_no_other_is() {
+    let (mut read, kept) = std::io::pipe().unwrap();
+    let (_read, other) = std::io::pipe().unwrap();
+    // The number is the same on both sides. A descriptor that is not kept is closed.
+    let script = format!(
+        "echo kept > /proc/self/fd/{}; [ -e /proc/self/fd/{} ] && exit 2; exit 1",
+        kept.as_raw_fd(),
+        other.as_raw_fd()
+    );
+    let mut cmd = shell(&script, [null(), null(), null()]);
+    cmd.keep = Some(kept.as_fd());
+    assert_eq!(run(&cmd).1, 1);
+    drop(cmd);
+    drop(kept);
+    let mut said = String::new();
+    read.read_to_string(&mut said).unwrap();
+    assert_eq!(said, "kept\n");
 }

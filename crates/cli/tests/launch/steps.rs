@@ -47,6 +47,33 @@ fn a_step_inherits_from_its_job() {
     assert_eq!((done.code, done.err.as_str()), (0, ""));
 }
 
+fn a_step_explicitly_without_gres_keeps_only_inherited_cpus() {
+    let site = Site::new();
+    let mut command = step_command(&site, &["--gres=none", "true"]);
+    command
+        .env("SLURM_GPUS", "2")
+        .env("SLURM_CPUS_PER_GPU", "3")
+        .env("SLURM_NTASKS_PER_GPU", "2")
+        .env("SLURM_TRES_PER_TASK", "cpu=1,gres/gpu=2")
+        .env("SLURM_TRES_BIND", "gres/gpu:single:2");
+    let child = Running::quiet(command);
+    let mut node = site.node();
+    let (Knock::Step(request), fds) = node.knock() else {
+        panic!("expected a step");
+    };
+    drop(fds);
+    assert_eq!(request.spec.gres, Some(Vec::new()));
+    assert_eq!(request.spec.cpus_per_task, Some(1));
+    let env = String::from_utf8_lossy(&request.spec.env);
+    assert!(
+        !env.contains("SLURM_TRES_BIND=") && !env.contains("SLURM_CPUS_PER_GPU="),
+        "{env}"
+    );
+    grant(&mut node, 0, 1);
+    node.ended(OK, NodeEnd::Ended);
+    assert_eq!(child.finish().code, 0);
+}
+
 /// The CPUs per task of the step that `srun` asks for.
 fn step_cpus(args: &[&str]) -> Option<u32> {
     let site = Site::new();
@@ -260,6 +287,7 @@ fn a_step_of_a_job_without_this_node_is_not_offered_here() {
 
 tests![
     a_step_inherits_from_its_job,
+    a_step_explicitly_without_gres_keeps_only_inherited_cpus,
     exact_means_one_cpu_per_task_unless_more_are_named,
     a_node_where_the_job_is_over_is_no_launch_failure,
     a_job_over_before_any_task_ran_is_a_launch_failure,

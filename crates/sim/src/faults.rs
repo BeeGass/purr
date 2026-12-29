@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use purr_sim::world;
 
@@ -71,6 +71,7 @@ pub(crate) fn run(args: &[String]) -> Result<bool, String> {
     }
 
     let next = AtomicU64::new(from);
+    let poisoned = AtomicBool::new(false);
     let total = Mutex::new(Total::default());
     let begun = std::time::Instant::now();
     std::thread::scope(|scope| {
@@ -82,13 +83,18 @@ pub(crate) fn run(args: &[String]) -> Result<bool, String> {
                         break;
                     }
                     let outcome = play(seed, None);
-                    if let Ok(mut total) = total.lock() {
-                        total.add(seed, outcome);
-                    }
+                    let Ok(mut total) = total.lock() else {
+                        poisoned.store(true, Ordering::Release);
+                        break;
+                    };
+                    total.add(seed, outcome);
                 }
             });
         }
     });
+    if poisoned.load(Ordering::Acquire) {
+        return Err("fault simulation accumulator lock poisoned".into());
+    }
     let total = total.into_inner().map_err(|e| e.to_string())?;
 
     println!(

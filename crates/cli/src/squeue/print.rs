@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use purr_core::job::{Job, JobState, StepId};
+use purr_core::license;
 use purr_core::time::Time;
 
 use super::columns::{Look, job_value};
@@ -126,36 +127,43 @@ pub(super) fn select<'a>(look: &Look<'a>) -> Vec<Row<'a>> {
         };
         let mut parts = job.parts.iter().filter_map(|p| names.get(p.idx()));
         let same = |wanted: &[String], found: &str| {
-            wanted.is_empty() || wanted.iter().any(|w| w.eq_ignore_ascii_case(found))
+            wanted.is_empty() || wanted.iter().any(|w| crate::glob::matches(w, found, true))
         };
         let elapsed = job.elapsed(now);
         let running = job.state == JobState::Running;
         state
-            && !options.nothing
-            && options
-                .uids
-                .as_ref()
-                .is_none_or(|u| facts.view.asked_for(u, spec.cred.uid))
+            && options.uids.as_ref().is_none_or(|u| {
+                facts.view.asked_for(u, spec.cred.uid)
+                    || !options.user_masks.is_empty()
+                        && crate::glob::any(
+                            &options.user_masks,
+                            &facts.people.user_in(facts.view, spec.cred.uid),
+                        )
+            })
             && !(options.not_me && spec.cred.uid == facts.view.me)
             && (options.partitions.is_empty()
-                || parts.clone().any(|p| options.partitions.contains(p)))
+                || parts
+                    .clone()
+                    .any(|p| crate::glob::any(&options.partitions, p)))
             && (hidden.is_empty() || !parts.all(|p| hidden.contains(&p.as_str())))
             && same(&options.names, &spec.name)
             && same(
                 &options.accounts,
                 spec.account.as_deref().unwrap_or_default(),
             )
+            && same(&options.qos, facts::qos(job))
             && same(
                 &options.reservations,
                 spec.res.reservation.as_deref().unwrap_or_default(),
             )
+            && (options.licenses.is_empty() || asks_for(spec.res.licenses(), &options.licenses))
             && options.over.is_none_or(|t| running && elapsed > t)
             && options.under.is_none_or(|t| running && elapsed < t)
             && (options.nodes.is_empty()
                 || facts
                     .node_names(job)
                     .iter()
-                    .any(|n| options.nodes.iter().any(|w| w == n)))
+                    .any(|n| crate::glob::any(&options.nodes, n)))
     };
     let kept = facts.view.jobs.iter().filter(|j| keep(j));
     let mut rows = facts::rows(kept, !options.array && !options.steps);
@@ -163,6 +171,13 @@ pub(super) fn select<'a>(look: &Look<'a>) -> Vec<Row<'a>> {
         sort_rows(&mut rows, look);
     }
     rows
+}
+
+/// True if a `--licenses` request names one of the licences listed.
+fn asks_for(request: Option<&str>, listed: &[String]) -> bool {
+    let request = request.and_then(license::parse);
+    let mut items = request.iter().flat_map(|r| &r.items);
+    items.any(|(name, _)| crate::glob::any(listed, name))
 }
 
 fn step_lines(rows: &[Row<'_>], look: &Look<'_>, out: &mut String) {
@@ -173,6 +188,9 @@ fn step_lines(rows: &[Row<'_>], look: &Look<'_>, out: &mut String) {
         let holds = matches!(job.state, JobState::Running | JobState::Suspended);
         for step in steps.iter().filter(|s| holds && !s.state.is_final()) {
             let (id, name) = (step.id, &step.name);
+            if !look.options.wants_step(job, id) {
+                continue;
+            }
             look.options.layout.line(out, |column, buffer| {
                 let text: Cow<'_, str> = match column.name {
                     "StepId" => {
@@ -192,11 +210,11 @@ fn step_lines(rows: &[Row<'_>], look: &Look<'_>, out: &mut String) {
                     "TimeLimit" => "UNLIMITED".into(),
                     "NumTasks" => step.tasks.to_string().into(),
                     "NumCPUs" => step.cpus.to_string().into(),
-                    "StepState" => "RUNNING".into(),
+                    "StepState" => step.state.name().into(),
                     "JobId" => job.id.to_string().into(),
                     "TimeUsed" | "Partition" | "UserName" | "UserId" | "StartTime"
                     | "ArrayJobId" | "ArrayTaskId" => job_value(column.name, row, look).0,
-                    _ => "".into(),
+                    _ => "".into(), // exhaustive-ok: matching &str step column name
                 };
                 buffer.push_str(&text);
                 false

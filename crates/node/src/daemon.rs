@@ -2,9 +2,14 @@
 //! orders of the controller and the connections of clients. No run depends on it: it may be
 //! stopped and started while jobs run.
 
+mod adopt;
 mod callers;
 mod controller;
 mod launch;
+mod placement;
+mod probes;
+mod reboot;
+mod relay;
 mod runs;
 
 use std::collections::{BTreeMap, HashMap};
@@ -62,8 +67,14 @@ struct Dying {
     until: Instant,
 }
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (managed, scrub, tenant)
 /// What the daemon knows about a run: one that goes on, or one whose report it keeps.
 struct Record {
+    /// An exclusive hardware owner, including during preparation.
+    managed: bool,
+    /// Uses the exclusive hardware gate with a separate clearance record.
+    scrub: bool,
+    tenant: bool,
     dir: PathBuf,
     facts: Facts,
     /// When the daemon ends the run itself unless its shepherd does, and how often it tried.
@@ -82,12 +93,37 @@ struct Caller {
     since: Instant,
 }
 
+/// True for a knock that names a job which may not exist: it is not waited for long.
+fn names_a_job(knock: &Knock) -> bool {
+    matches!(
+        knock,
+        Knock::Step(_)
+            | Knock::StepWith(..)
+            | Knock::HcaStep(..)
+            | Knock::OciStep(..)
+            | Knock::StepUsage { .. }
+            | Knock::MeasuredSteps(_)
+            | Knock::RankSlots(..)
+            | Knock::RankShell(..)
+            | Knock::JoinRankShell(..)
+            | Knock::DebugPin(..)
+            | Knock::DebugRank(..)
+            | Knock::JoinDebugRank(..)
+            | Knock::Ready(_)
+            | Knock::Processes(_)
+            | Knock::Notify(..)
+            | Knock::Watch { .. }
+            | Knock::File(_)
+            | Knock::Layer { .. }
+    )
+}
+
 impl Caller {
     fn deadline(&self) -> Instant {
         self.since
             + match &self.knock {
                 None => QUIET,
-                Some(Knock::Step(_)) => UNKNOWN,
+                Some(knock) if names_a_job(knock) => UNKNOWN,
                 Some(_) => EARLY,
             }
     }
@@ -112,10 +148,21 @@ struct Daemon {
     link: Option<Endpoint>,
     welcomed: bool,
     params: NodeParams,
+    restart: Option<reboot::Running>,
     retry_at: Instant,
     backoff: Duration,
     vitals_at: Instant,
+    placement_at: Option<Instant>,
+    relays: relay::Relays,
     runs: BTreeMap<Run, Record>,
+    /// At most one preparing or active exclusive owner.
+    hardware_owner: Option<Run>,
+    /// A failed hardware recovery blocks all launches, even ordinary ones.
+    hardware_fault: Option<String>,
+    scrub_enrolled: bool,
+    scrub_recovery: Option<runs::Recovery>,
+    tenant_owner: Option<Run>,
+    tenant_fault: Option<String>,
     shepherds: HashMap<u64, Run>,
     callers: HashMap<u64, Caller>,
     /// Shepherds that have said goodbye and are about to exit.
@@ -124,6 +171,7 @@ struct Daemon {
     /// Run directories to be removed.
     bin: mpsc::Sender<PathBuf>,
     health: Health,
+    probes: probes::Probes,
     /// The runs that hold GPUs.
     tenants: Tenants,
     next: u64,
@@ -210,21 +258,34 @@ impl Daemon {
             }
         }
         spool::guard(&options.spool_dir, uid)?;
+        // A foreign or incomplete enrollment is never a new empty spool.
+        let scrub_enrolled = crate::gpu_scrub::enrolled(&options.spool_dir, &options.name)?;
         if spool::is_new(&options.spool_dir) {
             cgroup::end_unknown(&options.spool_dir);
         }
         let cgroups = cgroup::delegate(&options.name, &options.spool_dir);
-        let topology = hardware::own_topology();
+        let mut topology = hardware::own_topology();
         let mut hardware = hardware::describe(&topology);
         // The site's own meter is only known once the controller has spoken; ours is asked.
-        let (found, slices) = hardware::found_gpus(&topology, None);
+        let (found, slices, io_topology) = hardware::found_gpus(&topology, None);
+        topology.io = std::sync::Arc::new(io_topology);
+        hardware.io_topology = std::sync::Arc::clone(&topology.io);
+        topology.note_gpus(&found);
         hardware.gpus = found;
         let gpus = hardware
             .gpus
             .iter()
             .map(|g| PathBuf::from(&g.file))
             .collect();
-        hardware.gpu_driver = hardware::gpu_driver(Path::new("/sys"), &hardware.gpus);
+        for gpu in &hardware.gpus {
+            let version = hardware::gpu_driver(Path::new("/sys"), std::slice::from_ref(gpu));
+            if !version.is_empty() {
+                if hardware.gpu_driver.is_empty() {
+                    hardware.gpu_driver.clone_from(&version);
+                }
+                hardware.device_drivers.insert(gpu.file.clone(), version);
+            }
+        }
         hardware.booted = spool::boot_time(&options.spool_dir, hardware.booted);
         hardware.enforcement = enforcement(cgroups.as_ref().map(|d| &d.tree), uid == 0);
         // Or the first sign of it is a job that should have been stopped and was not.
@@ -240,7 +301,10 @@ impl Daemon {
         let tree = cgroups.as_ref().map(|d| Group(d.tree.root.clone()));
         let health = Health::new(HEALTH, &options.name, &options.run_dir, tree);
         let mut daemon = Self {
+            scrub_enrolled,
+            scrub_recovery: None,
             health,
+            probes: probes::Probes::default(),
             epoch: spool::epoch(&options.spool_dir)?,
             gpus,
             slices,
@@ -254,10 +318,17 @@ impl Daemon {
             link: None,
             welcomed: false,
             params: NodeParams::default(),
+            restart: None,
             retry_at: Instant::now(),
             backoff: RETRY.0,
             vitals_at: Instant::now(),
+            placement_at: None,
+            relays: relay::Relays::default(),
             runs: BTreeMap::new(),
+            hardware_owner: None,
+            hardware_fault: None,
+            tenant_owner: None,
+            tenant_fault: None,
             shepherds: HashMap::new(),
             callers: HashMap::new(),
             exiting: Vec::new(),
@@ -269,6 +340,51 @@ impl Daemon {
             next: FIRST,
         };
         daemon.recover()?;
+        if let Some(run) = crate::gpu_scrub::pending(&daemon.options.spool_dir)? {
+            if !daemon.scrub_enrolled
+                || daemon.hardware_owner.is_some_and(|r| r != run)
+                || crate::equipment::pending(&daemon.options.spool_dir)?.is_some()
+                || crate::tenant::pending(&daemon.options.spool_dir)?.is_some()
+                || daemon
+                    .runs
+                    .iter()
+                    .any(|(r, record)| record.report.is_none() && (*r != run || !record.scrub))
+            {
+                return Err(io::Error::other(
+                    "ambiguous GPU cleanup ownership at takeover",
+                ));
+            }
+            if daemon.runs.get(&run).is_some_and(|r| r.report.is_none()) {
+                daemon.hardware_owner = Some(run);
+            } else {
+                // No node registration or work until the interrupted
+                // clearance is independently verified on this host.
+                crate::gpu_scrub::recover(&daemon.options.spool_dir, &daemon.options.name, run)?;
+            }
+        }
+        if let Some(run) = crate::equipment::pending(&daemon.options.spool_dir)? {
+            if let Some(record) = daemon.runs.get_mut(&run).filter(|r| r.report.is_none()) {
+                record.managed = true;
+                daemon.hardware_owner = Some(run);
+            } else {
+                // A report may have been written before the daemon could
+                // acknowledge a failed restoration. Recover before registering.
+                crate::equipment::recover(&daemon.options.spool_dir, run)?;
+            }
+        }
+        if let Some(run) = crate::tenant::pending(&daemon.options.spool_dir)? {
+            if let Some(r) = daemon.runs.get_mut(&run).filter(|r| r.report.is_none()) {
+                r.tenant = true;
+                daemon.tenant_owner = Some(run);
+            } else {
+                crate::tenant::recover(&daemon.options.spool_dir, run)?;
+            }
+        }
+        // An old workload loses its admission on a daemon takeover. It
+        // cannot inherit a new generation's network or credentials.
+        if let Some(run) = daemon.tenant_owner {
+            daemon.stop_tenant(run);
+        }
         Ok(daemon)
     }
 
@@ -281,7 +397,11 @@ impl Daemon {
             };
             let dir = entry.path();
             let facts = std::fs::read_to_string(dir.join(spool::RECORD)).unwrap_or_default();
+            let scrub = dir.join(crate::gpu_scrub::MARKER).try_exists()?;
             let mut record = Record {
+                scrub,
+                managed: scrub || dir.join(crate::equipment::MANAGED).try_exists()?,
+                tenant: dir.join(crate::tenant::MARKER).try_exists()?,
                 // With the record damaged only root can talk to the run.
                 facts: Facts::read(&facts).unwrap_or(Facts {
                     owner: u32::MAX,
@@ -295,6 +415,14 @@ impl Daemon {
             };
             let mut gone = false;
             if record.report.is_none() {
+                if record.managed && self.hardware_owner.replace(run).is_some() {
+                    return Err(io::Error::other(
+                        "multiple active hardware owners in the spool",
+                    ));
+                }
+                if record.tenant && self.tenant_owner.replace(run).is_some() {
+                    return Err(io::Error::other("multiple active tenant leases"));
+                }
                 match self.listen_to(run, &record.dir) {
                     Ok(shepherd) => {
                         record.shepherd = Some(shepherd);
@@ -342,7 +470,30 @@ impl Daemon {
         }
     }
 
+    fn stop_tenant(&mut self, run: Run) {
+        if let Err(e) = crate::tenant::interrupt(&self.options.spool_dir, run) {
+            self.tenant_fault = Some(format!("tenant revocation failed: {e}"));
+        }
+        if let Some(record) = self.runs.get_mut(&run) {
+            if let Some(group) = runs::watching(&record.dir).group {
+                Group(group).kill();
+            }
+            record.enforce = Some((Instant::now() + HEEDLESS, 0));
+        }
+        self.order(
+            run,
+            purr_core::msg::CtlMsg::End {
+                run,
+                cause: purr_core::job::EndCause::NodeFail,
+            },
+        );
+    }
+
     fn leave(&mut self) {
+        self.probes.cancel();
+        if let Some(run) = self.tenant_owner {
+            self.stop_tenant(run);
+        }
         self.health.stop();
         let idle = self.runs.values().all(|r| r.report.is_some());
         if let Some(cgroups) = &mut self.cgroups {
@@ -356,12 +507,13 @@ impl Daemon {
         self.exiting
             .retain_mut(|c| matches!(c.try_wait(), Ok(None)));
         self.bury();
+        self.poll_scrub();
         let now = Instant::now();
         let late: Vec<(u64, bool)> = self
             .callers
             .iter()
             .filter(|(_, c)| c.deadline() <= now)
-            .map(|(t, c)| (*t, matches!(c.knock, Some(Knock::Step(_)))))
+            .map(|(t, c)| (*t, c.knock.as_ref().is_some_and(names_a_job)))
             .collect();
         for (token, step) in late {
             if step {
@@ -381,6 +533,10 @@ impl Daemon {
         let words = self.tenants.tick(&self.poller);
         self.act(words);
         self.health.tick(&self.poller, now);
+        self.poll_probes(now);
+        self.poll_restart(now);
+        self.poll_placement(now);
+        self.poll_relays(now);
         if self.welcomed && now >= self.vitals_at {
             self.vitals_at = now + VITALS;
             let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
@@ -402,13 +558,22 @@ impl Daemon {
         let vitals = self.welcomed.then_some(self.vitals_at);
         let gpus = self.tenants.deadline();
         let exiting = (!self.exiting.is_empty()).then(|| now + Duration::from_millis(50));
-        let dying = (!self.dying.is_empty()).then(|| now + Duration::from_millis(5));
+        let dying = (!self.dying.is_empty() || self.scrub_recovery.is_some())
+            .then(|| now + Duration::from_millis(5));
         let callers = self.callers.values().map(Caller::deadline);
         let enforced = self.runs.values().filter_map(|r| r.enforce.map(|e| e.0));
         [retry, vitals, exiting, dying, gpus, self.health.deadline()]
             .into_iter()
             .flatten()
             .chain(callers)
+            .chain(self.probes.deadline())
+            .chain(self.placement_at.filter(|_| self.welcomed))
+            .chain(self.relays.deadline())
+            .chain(
+                self.restart
+                    .as_ref()
+                    .map(|_| now + Duration::from_millis(50)),
+            )
             .chain(enforced)
             .min()
             .map(|t| t.saturating_duration_since(now))

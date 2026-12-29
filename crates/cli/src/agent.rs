@@ -15,6 +15,7 @@ use purr_core::cluster::NodeAdmin;
 use purr_core::ids::JobId;
 use purr_core::job::{Job, Reason};
 use purr_core::msg::{ApiError, ErrorCode, Remedy};
+use purr_core::outcome;
 use purr_core::reserve::Reservation;
 use purr_core::sched::Change;
 use purr_core::scope::Cost;
@@ -28,12 +29,15 @@ use crate::json::Json;
 use crate::{nodes, text};
 
 mod commit;
+pub(crate) mod content;
 mod launching;
 mod scopes;
+pub mod structured;
 
 pub(crate) use commit::head;
 pub(crate) use launching::write;
 pub use scopes::run;
+pub(crate) use scopes::winning_rule;
 
 /// What every object says it is.
 pub(crate) const SCHEMA: &str = "purr/1";
@@ -45,8 +49,19 @@ pub(crate) fn asks(value: &str) -> bool {
     !value.is_empty() && value != "0"
 }
 
+/// Option parsers may use an explicit environment in tests or through plugins.
+pub(crate) fn formatted(value: Option<String>) -> bool {
+    structured::records() || value.as_deref().is_some_and(asks)
+}
+
 /// True if commands answer for programs.
+#[must_use]
 pub fn on() -> bool {
+    configured() || structured::records()
+}
+
+/// The environment explicitly enables agent behavior in addition to formatting.
+pub(crate) fn configured() -> bool {
     std::env::var_os("PURR_AGENT").is_some_and(|v| asks(&v.to_string_lossy()))
 }
 
@@ -73,13 +88,35 @@ pub(crate) fn surrounding_job() -> Option<JobId> {
 /// Set once nothing more is to be said about a failure.
 static TOLD: AtomicBool = AtomicBool::new(false);
 
+/// What plugins of the site have said, for the next object that is written.
+static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Takes note of a line that a plugin has for the user.
+pub(crate) fn note(line: &str) {
+    let mut notes = NOTES.lock().unwrap_or_else(PoisonError::into_inner);
+    notes.push(line.to_owned());
+}
+
+/// The `notes` member of an object, if plugins have said something.
+pub(crate) fn notes(j: &mut Json) {
+    let said = std::mem::take(&mut *NOTES.lock().unwrap_or_else(PoisonError::into_inner));
+    if !said.is_empty() {
+        j.strs("notes", said);
+    }
+}
+
 /// Set once an option asked for Slurm's answer.
 static PLAIN: AtomicBool = AtomicBool::new(false);
+static QUOTE_JSON: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn quote_mode() {
+    QUOTE_JSON.store(true, Ordering::Relaxed);
+}
 
 /// True if what the command says is for a program: [`on`], and no option of the command line
 /// asked for a format of Slurm's.
 pub(crate) fn speaks() -> bool {
-    on() && !PLAIN.load(Ordering::Relaxed)
+    (on() || QUOTE_JSON.load(Ordering::Relaxed)) && !PLAIN.load(Ordering::Relaxed)
 }
 
 /// The last refusal of the controller, to name its code when a command words it itself.
@@ -114,8 +151,8 @@ impl Error {
 
     /// A refusal of the controller; `spec` is the job that was refused, if it was one.
     pub(crate) fn refused(why: &ApiError, spec: Option<&JobSpec>) -> Self {
-        let mut error = Self::new(why.code.name(), why.code.text());
-        error.detail = why.detail.clone().filter(|d| !d.is_empty());
+        let mut error = Self::new(why.code.name(), why.reason());
+        error.detail = crate::ctl::detail(why).map(str::to_owned);
         for remedy in &why.remedies {
             error.suggest(remedy, spec);
         }
@@ -217,6 +254,7 @@ impl Error {
 
     /// Writes the line that says it. `job` is the one it is about.
     pub(crate) fn report(&self, job: Option<&str>) {
+        structured::problem(self);
         TOLD.store(true, Ordering::Relaxed);
         crate::emit(&Json::compact(|j| {
             j.str("schema", SCHEMA);
@@ -227,12 +265,13 @@ impl Error {
                 }
             }
             self.member(j);
+            notes(j);
         }));
     }
 
     /// What a command wrote to standard error, as one error.
     fn said(said: &str, heard: Option<&ApiError>) -> Self {
-        if let Some(refusal) = heard.filter(|h| said.contains(h.code.text())) {
+        if let Some(refusal) = heard.filter(|h| said.contains(h.reason())) {
             return Self::refused(refusal, None);
         }
         let mut lines = said.lines().filter_map(|line| {
@@ -295,9 +334,12 @@ impl Held {
 
     /// Gives standard error back and returns what was written to it since the last time.
     fn end(&self) -> String {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort stderr restoration with no error sink
         let _ = rustix::stdio::dup2_stderr(&self.stderr);
         let (mut said, mut kept) = (Vec::new(), &self.kept);
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort read of scratch stderr capture file
         let _ = kept.rewind().and_then(|()| kept.read_to_end(&mut said));
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort truncate of scratch stderr capture file
         let _ = rustix::fs::ftruncate(kept, 0);
         String::from_utf8_lossy(&said).into_owned()
     }
@@ -319,8 +361,9 @@ pub(crate) fn as_slurm() {
 
 /// Runs a command. For a program, every way it can fail ends in one line on standard output
 /// that says so, and nothing goes to standard error.
+#[must_use]
 pub fn answer(command: impl FnOnce() -> i32) -> i32 {
-    if !on() {
+    if !on() || structured::enabled() {
         return command();
     }
     hold(command)
@@ -328,11 +371,17 @@ pub fn answer(command: impl FnOnce() -> i32) -> i32 {
 
 /// [`answer`], whatever the environment says.
 fn hold(command: impl FnOnce() -> i32) -> i32 {
+    // Explicit agent subcommands can enter here without going through answer.
+    // The JSON dispatcher already owns both output descriptors.
+    if structured::enabled() {
+        return command();
+    }
     let held = Held::begin().ok().map(|held| HELD.get_or_init(|| held));
     if let Some(held) = held {
         // A panic is still to be seen.
         let say = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |panic| {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort stderr restoration inside panic hook
             let _ = rustix::stdio::dup2_stderr(&held.stderr);
             say(panic);
         }));
@@ -349,7 +398,10 @@ fn hold(command: impl FnOnce() -> i32) -> i32 {
 
 /// The line of a command that did what it was asked and has nothing else to say.
 pub(crate) fn ok() {
-    crate::emit("{\"ok\":true}\n");
+    crate::emit(&Json::compact(|j| {
+        j.raw("ok", true);
+        notes(j);
+    }));
 }
 
 // --- jobs and nodes ---------------------------------------------------------------------
@@ -423,6 +475,7 @@ fn gpus(job: &Job, facts: &Facts<'_>, cluster: Option<&ClusterView>) -> f64 {
 
 /// One job, as every command that tells of jobs writes it.
 pub(crate) fn job(j: &mut Json, job: &Job, facts: &Facts<'_>, cluster: Option<&ClusterView>) {
+    crate::work::fields(j, job);
     let (spec, now) = (&job.spec, facts.view.now);
     j.str("schema", SCHEMA);
     j.raw("job", job.id);
@@ -442,9 +495,21 @@ pub(crate) fn job(j: &mut Json, job: &Job, facts: &Facts<'_>, cluster: Option<&C
     given(j, "detail", more.unwrap_or(note));
     given(j, "scope", spec.scope.as_deref().unwrap_or_default());
     given(j, "key", spec.key.as_deref().unwrap_or_default());
-    if !spec.labels.is_empty() {
+    let labels = spec.labels.iter();
+    let mut labels = labels
+        .filter(|l| !l.0.starts_with(outcome::PREFIX))
+        .peekable();
+    if labels.peek().is_some() {
         j.obj("labels", |j| {
-            for (name, value) in &spec.labels {
+            for (name, value) in labels {
+                j.str(name, value);
+            }
+        });
+    }
+    let mut found = outcome::of(&spec.labels).peekable();
+    if found.peek().is_some() {
+        j.obj("outcome", |j| {
+            for (name, value) in found {
                 j.str(name, value);
             }
         });
@@ -457,6 +522,14 @@ pub(crate) fn job(j: &mut Json, job: &Job, facts: &Facts<'_>, cluster: Option<&C
     );
     given(j, "nodes", &facts.node_list(job));
     j.raw("cpus", facts.cpus(job));
+    facts::credits(j, job);
+    if let Some(profile) = job.spec.res.hardware_profile() {
+        j.str("hardware_profile", profile);
+    }
+    crate::phases::json(j, job, &facts.view.names.cluster);
+    for (_, key, n) in facts::declared_capacity(job) {
+        j.raw(key, n);
+    }
     let mem = facts.requested(job).mem_mb;
     if mem > 0 {
         j.raw("mem_mib", mem);
@@ -501,11 +574,16 @@ pub(crate) fn job(j: &mut Json, job: &Job, facts: &Facts<'_>, cluster: Option<&C
 /// What a job took.
 fn used(j: &mut Json, job: &Job, gpus: bool) {
     let usage = job.usage;
-    if usage.user_us + usage.sys_us + usage.max_rss_kb + usage.gpu_us == 0 {
+    if usage.measurements.is_none()
+        && [usage.user_us, usage.sys_us, usage.max_rss_kb, usage.gpu_us]
+            .iter()
+            .all(|u| *u == 0)
+    {
         return;
     }
     let seconds = |us: u64| number(us as f64 / 1e6);
     j.obj("used", |j| {
+        crate::sacct::measurements::json(j, &usage, &job.steps);
         j.raw("cpu_s", seconds(usage.user_us + usage.sys_us));
         j.raw("mem_mib", usage.max_rss_kb / 1024);
         if gpus {
@@ -597,6 +675,10 @@ pub(crate) fn reservation(j: &mut Json, reservation: &Reservation, view: &Cluste
         j.raw("every_s", every.secs());
     }
     j.str("nodes", &text::node_list(&reservation.nodes));
+    if !reservation.licenses.is_empty() {
+        let each = reservation.licenses.iter();
+        j.strs("licenses", each.map(|(name, n)| format!("{name}:{n}")));
+    }
     let users = |uid: &u32| purr_sys::user::by_uid(*uid).map_or(uid.to_string(), |u| u.name);
     let groups = |gid: &u32| purr_sys::user::group_name(*gid).unwrap_or(gid.to_string());
     if !reservation.uids.is_empty() {
@@ -618,12 +700,26 @@ pub(crate) fn quote(
     nodes: &[String],
     cost: Cost,
     left: (Option<Span>, Option<Span>),
+    credits: Option<purr_core::credits::Quote>,
 ) {
     j.str("schema", SCHEMA);
     j.raw("start", start.secs());
     j.raw("wait_s", seconds((start - text::now()).0.max(0)));
     j.str("partition", partition);
     j.str("nodes", &text::node_list(nodes));
+    if let Some(q) = credits {
+        j.obj("credits", |j| {
+            j.raw("rate_per_second", q.price.rate);
+            j.raw("percent", q.price.percent);
+            j.raw("eligible", q.price.eligible.secs());
+            j.raw("per_task", q.price.reserve);
+            j.raw("tasks", q.tasks);
+            j.raw("reservation", q.required);
+            if let Some(n) = q.available {
+                j.raw("available", n);
+            }
+        });
+    }
     j.obj("cost", |j| {
         if cost.gpu.0 > 0 {
             j.raw("gpu_s", seconds(cost.gpu.0));

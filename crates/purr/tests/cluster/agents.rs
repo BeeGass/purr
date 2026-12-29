@@ -4,7 +4,7 @@
 use std::process::{Child, Command};
 use std::time::Duration;
 
-use crate::harness::{Cluster, Said, can_run, is_running};
+use crate::harness::{Cluster, Plan, Said, can_run, is_running};
 
 /// A command of a program in a scope, or in none for an empty name.
 fn program(c: &Cluster, scope: &str, name: &str, args: &[&str]) -> Command {
@@ -43,6 +43,148 @@ impl Drop for Holder {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+#[test]
+fn branch_evidence_survives_restart_without_enabling_phase_tracing() {
+    if !can_run() {
+        return;
+    }
+    let c = Cluster::single();
+    for path in ["study", "study/run"] {
+        agent(&c, "", &["start", path, "--json"]).ok();
+    }
+    let id = c.sbatch(
+        &[
+            "--scope=study/run",
+            "--label=commit=0123456789abcdef0123456789abcdef01234567",
+        ],
+        r#"test -z "${TRACEPARENT:-}" && echo "never export this as a trace attribute" >/dev/null"#,
+    );
+    assert_eq!(c.wait_state(id, &["COMPLETED", "FAILED"]), "COMPLETED");
+    let read = || {
+        c.run("sacct", &["-j", &id.to_string(), "--json", "-X"])
+            .ok()
+    };
+    let verify = |stamp: &str| {
+        for field in [
+            "program_sha256",
+            "script_sha256",
+            "parent_scope_sha256",
+            "branch_sha256",
+            "git_commit",
+        ] {
+            assert!(stamp.contains(field), "missing {field}: {stamp}");
+        }
+        assert!(!stamp.contains("node.setup"));
+    };
+    verify(&read());
+    c.controller.as_ref().unwrap().restart();
+    c.wait("branch record available", |c| {
+        c.run("squeue", &["-h"]).code == 0
+    });
+    verify(&read());
+}
+
+#[test]
+fn outcome_races_wait_for_success_and_the_final_metrics_across_a_restart() {
+    if !can_run() {
+        return;
+    }
+    let c = Cluster::new(Plan {
+        nodes: vec![4, 4],
+        ..Plan::default()
+    });
+    agent(
+        &c,
+        "",
+        &[
+            "start",
+            "race",
+            "--win-if",
+            "score.ge.10",
+            "--win-if=stage.eq.done",
+            "--json",
+        ],
+    )
+    .ok();
+    let shown = || agent(&c, "", &["show", "race"]).ok();
+    let rule = r#""win_if":"score.ge.10:stage.eq.done""#;
+    assert!(shown().contains(rule));
+    let submit = |script| c.sbatch(&["--scope=race"], script);
+    let slow = submit("sleep 60");
+    c.wait_state(slow, &["RUNNING"]);
+    let wait = c.sbatch(&["--scope=race", "--hold"], "exit 1");
+    for (script, state) in [
+        ("true", "COMPLETED"),
+        (r#"echo score=100 > "$PURR_OUTCOME""#, "COMPLETED"),
+        ("purr outcome score=NaN stage=done", "COMPLETED"),
+        ("purr outcome score=100 stage=done; exit 7", "FAILED"),
+        (
+            r#"purr outcome score=100 stage=done && echo score=1 > "$PURR_OUTCOME""#,
+            "COMPLETED",
+        ),
+    ] {
+        c.wait_state(submit(script), &[state]);
+        assert!(!shown().contains(r#""ended""#), "{script}");
+        assert_eq!(c.shown(slow, "JobState"), "RUNNING");
+    }
+    let script = "purr outcome score=10 stage=done || exit 7
+echo yes > ready
+while [ ! -e go ]; do sleep 0.1; done";
+    let winner = submit(script);
+    c.wait_file("ready", "yes");
+    assert_eq!(c.shown(slow, "JobState"), "RUNNING");
+    assert_eq!(c.shown(wait, "JobState"), "PENDING");
+    c.controller.as_ref().unwrap().restart();
+    c.wait("the controller recovered", |c| {
+        c.run("squeue", &["-h"]).code == 0
+    });
+    let active = shown();
+    assert!(
+        active.contains(rule) && !active.contains(r#""ended""#),
+        "{active}"
+    );
+    assert_eq!(c.shown(slow, "JobState"), "RUNNING");
+    std::fs::write(c.path("go"), "").unwrap();
+    c.wait_state(winner, &["COMPLETED"]);
+    c.wait_state(wait, &["CANCELLED"]);
+    c.wait_state(slow, &["CANCELLED"]);
+    let won = shown();
+    assert_eq!(member(&won, "job"), winner.to_string());
+    assert_eq!(member(&won, "why"), "WON");
+    c.controller.as_ref().unwrap().restart();
+    c.wait("the winner recovered", |c| {
+        c.run("squeue", &["-h"]).code == 0
+    });
+    assert_eq!(member(&shown(), "job"), winner.to_string());
+}
+
+#[test]
+fn outcome_races_refuse_malformed_or_preloaded_results() {
+    if !can_run() {
+        return;
+    }
+    let c = Cluster::single();
+    for invalid in ["score.lt.NaN", "loss<1", "a.eq.ok:", "score.ge.fast"] {
+        let reply = agent(&c, "", &["start", "race", "--json", "--win-if", invalid]);
+        assert_ne!(reply.code, 0, "{reply:?}");
+        assert_eq!(member(&reply.out, "code"), "INVALID");
+    }
+    agent(
+        &c,
+        "",
+        &["start", "race", "--win-if", "score.ge.10", "--json"],
+    )
+    .ok();
+    let refused = agent(
+        &c,
+        "race",
+        &["run", "--label=outcome.score=99", "--", "true"],
+    );
+    assert_ne!(refused.code, 0, "{refused:?}");
+    assert_eq!(member(&refused.out, "code"), "INVALID");
+    assert_eq!(c.run("sacct", &["-X", "-n", "-o", "JobID"]).ok(), "");
 }
 
 #[test]

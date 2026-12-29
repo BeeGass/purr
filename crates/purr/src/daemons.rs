@@ -6,12 +6,15 @@
 mod roles;
 mod tunnels;
 
-use std::os::unix::fs::DirBuilderExt;
+use std::fs::Permissions;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use purr_conf::Loaded;
+use purr_conf::{DaemonConfig, Loaded, Notice};
 use purr_net::paths;
 use purr_net::poll::{Poller, Waker};
+use purr_plugin::listing;
 use rustix::process::Signal;
 
 use tunnels::{Keys, Trust, read_again, tunnel, ways_out};
@@ -23,7 +26,7 @@ pub(crate) use tunnels::carry;
 #[cfg(target_os = "linux")]
 pub(crate) const HELP: &str = "\
 usage: purr daemon|ctld|noded|login [OPTION]...
-  --config=FILE     slurm.conf; if not given that of $SLURM_CONF, or /etc/slurm/slurm.conf. A
+  --config=FILE     a .toml document or slurm.conf. Defaults to $SLURM_CONF or /etc/slurm/slurm.conf. A
                     daemon without any makes this machine a cluster of one node. For `login` on
                     a host of no cluster it is a purr.conf, see docs/installation.md
   --name=NODE       the node that this is, if its name is not that of the host
@@ -37,7 +40,7 @@ is one.
 #[cfg(target_os = "macos")]
 pub(crate) const HELP: &str = "\
 usage: purr login [OPTION]...
-  --config=FILE     purr.conf or slurm.conf; if not given the first that there is of
+  --config=FILE     a .toml document, purr.conf or slurm.conf. Defaults to the first available of
                     $SLURM_CONF, /etc/slurm/slurm.conf, /etc/purr/purr.conf and
                     ~/.config/purr/purr.conf
   --run-dir=DIR     where the sockets are; commands find them there with $PURR_RUN_DIR
@@ -105,6 +108,94 @@ pub(crate) fn load(path: Option<&Path>) -> Result<Loaded, String> {
     }
 }
 
+/// Reads the configuration for a daemon run by `me`.
+///
+/// An ordinary user who tries purr beside an installed Slurm does so with the site's file. The
+/// programs in it are not for them: an epilog may end every process of the user whose job is
+/// over, or tell others about it. They run if the daemon belongs to root or the file's
+/// `SlurmUser`, or if the file is the user's own. Nor are the site's log and directories.
+fn load_for(me: u32, path: Option<&Path>) -> Result<Loaded, String> {
+    let mut loaded = load(path)?;
+    let owner = |path: &Path| std::fs::metadata(path).map(|m| m.uid());
+    let of_site = me == 0 || slurm_user(&loaded.daemon).is_some_and(|(uid, _)| uid == me);
+    let foreign = |path: &&Path| !of_site && owner(path).is_ok_and(|uid| uid != me);
+    let Some(path) = path.filter(foreign) else {
+        return Ok(loaded);
+    };
+    let usual = DaemonConfig::default();
+    loaded.daemon.ctld_log = None;
+    loaded.daemon.state_dir = usual.state_dir;
+    loaded.daemon.spool_dir = usual.spool_dir;
+    loaded.daemon.jwt = None;
+    let params = &mut loaded.cluster.params;
+    let mut left_out = Vec::new();
+    for (key, programs) in [
+        ("PrologSlurmctld", &mut params.ctld_prolog),
+        ("EpilogSlurmctld", &mut params.ctld_epilog),
+        ("Prolog", &mut params.node.prolog),
+        ("Epilog", &mut params.node.epilog),
+    ] {
+        if !std::mem::take(programs).is_empty() {
+            left_out.push(key);
+        }
+    }
+    if params.node.health_check.take().is_some() {
+        left_out.push("HealthCheckProgram");
+    }
+    params.node.plugins.clear();
+    if !std::mem::take(&mut params.plugins).is_empty() {
+        left_out.push("Plugin");
+    }
+    if !left_out.is_empty() {
+        loaded.notices.push(Notice {
+            place: path.display().to_string(),
+            key: left_out.join(", "),
+            text: "not run, since the file belongs to somebody else; start the daemon with a copy \
+                   of your own (--config) if you want that"
+                .into(),
+            severe: false,
+        });
+    }
+    Ok(loaded)
+}
+
+/// Leaves in the run directory which plugins the commands of this host have to do with, or takes
+/// away what an earlier configuration left there.
+fn list_plugins(run_dir: &Path, loaded: &Loaded) -> Result<(), String> {
+    let file = run_dir.join(listing::FILE);
+    let done = match listing::write(&loaded.cluster.params.plugins) {
+        Some(list) => {
+            // All at once, for everybody to read.
+            let new = file.with_extension("new");
+            std::fs::write(&new, list)
+                .and_then(|()| std::fs::set_permissions(&new, Permissions::from_mode(0o644)))
+                .and_then(|()| std::fs::rename(&new, &file))
+        }
+        None => match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    };
+    done.map_err(|e| {
+        let file = file.display();
+        format!("{file}: {e}; the commands do not take part in the configured plugins")
+    })
+}
+
+/// `SlurmUser` and their group, if the file names one who exists here.
+fn slurm_user(daemon: &DaemonConfig) -> Option<(u32, u32)> {
+    let name = daemon.slurm_user.as_deref()?;
+    let user = purr_sys::user::by_name(name);
+    let user = user.or_else(|| purr_sys::user::by_uid(name.parse().ok()?));
+    user.map(|u| (u.uid, u.gid))
+}
+
+fn warn(done: Result<(), String>) {
+    if let Err(why) = done {
+        eprintln!("purr: warning: {why}");
+    }
+}
+
 /// The run directory, made if it does not exist yet. Kept absolute: hooks and jobs are
 /// given it and run elsewhere.
 fn run_directory(given: Option<PathBuf>) -> Result<PathBuf, String> {
@@ -158,7 +249,8 @@ fn wait_for_end(signals: &Waker, over: impl Fn() -> bool, reload: impl Fn()) -> 
 pub(crate) fn login(args: &[String]) -> Result<(), String> {
     let args = parse(args)?;
     let path = args.config.clone().or_else(purr_conf::find_for_login);
-    let loaded = load(path.as_deref())?;
+    let me = rustix::process::geteuid().as_raw();
+    let loaded = load_for(me, path.as_deref())?;
     let alone = loaded.cluster.nodes.is_empty();
     if alone && loaded.daemon.peers.iter().all(|p| p.controller.is_none()) {
         return Err(
@@ -176,9 +268,15 @@ pub(crate) fn login(args: &[String]) -> Result<(), String> {
     let signals = signal_waker()?;
     let tunnel = tunnel(&keys, &loaded, &run_dir)?;
     ways_out(&tunnel, &keys, &loaded, &run_dir)?;
+    warn(list_plugins(&run_dir, &loaded));
     purr_sys::os::sd_notify("READY=1");
     let trust = Trust::of(&loaded.daemon);
-    let reload = || read_again(path.as_deref(), Some(&tunnel), &trust);
+    let reload = || {
+        read_again(path.as_deref(), Some(&tunnel), &trust);
+        if let Ok(loaded) = load_for(me, path.as_deref()) {
+            warn(list_plugins(&run_dir, &loaded));
+        }
+    };
     wait_for_end(&signals, || false, reload)
 }
 

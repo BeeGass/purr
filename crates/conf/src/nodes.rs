@@ -9,7 +9,7 @@ use purr_sys::user;
 
 use crate::load::{Builder, Field, list};
 use crate::syntax::{Line, Place};
-use crate::{ConfError, grammar, settings};
+use crate::{ConfError, accounting, grammar, settings};
 
 /// Slurm's own limit, and well past anything this has to handle.
 const MAX_NODES: usize = 65_536;
@@ -101,7 +101,7 @@ fn topology(b: &mut Builder, set: &Settings, place: &Place) -> Result<[u16; 3], 
     if let Some(f) = set.get("cpus").or_else(|| set.get("procs")) {
         let in_cores = sockets.saturating_mul(cores);
         let n = cpus.unwrap_or_default();
-        if n == in_cores {
+        if !b.strict && n == in_cores {
             // Only whole cores are to be handed out.
             t = 1;
         } else if n != in_cores.saturating_mul(t) {
@@ -151,6 +151,8 @@ fn admin(f: Field<'_>, b: &mut Builder) -> Result<NodeAdmin, ConfError> {
     Ok(match f.text.to_ascii_uppercase().as_str() {
         "UNKNOWN" | "IDLE" => NodeAdmin::Up,
         "DOWN" => NodeAdmin::Down,
+        "SOAK" => NodeAdmin::Soak,
+        "QUARANTINE" => NodeAdmin::Quarantine,
         "DRAIN" | "FAIL" | "FAILING" => NodeAdmin::Drain,
         "FUTURE" | "CLOUD" => {
             let why = "future and cloud nodes are not supported; the node is down";
@@ -159,6 +161,75 @@ fn admin(f: Field<'_>, b: &mut Builder) -> Result<NodeAdmin, ConfError> {
         }
         _ => return Err(f.wrong()),
     })
+}
+
+/// Resolve abstract logical CPU IDs to distinct physical cores. Retain
+/// list order for a job that overrides the size of the site's reservation.
+fn specialized(
+    s: &Settings,
+    node: &NodeConfig,
+    first: bool,
+    place: &Place,
+) -> Result<Vec<u32>, ConfError> {
+    let (count, list) = (s.get("corespeccount"), s.get("cpuspeclist"));
+    if count.is_none() && list.is_none() {
+        return Ok(Vec::new());
+    }
+    if count.is_some() && list.is_some() {
+        return Err(place.error("CoreSpecCount and CpuSpecList are mutually exclusive"));
+    }
+    let threads = u32::from(node.threads_per_core);
+    let total = node
+        .cores()
+        .checked_mul(threads)
+        .filter(|n| *n <= 65_536)
+        .ok_or_else(|| {
+            place.error("CPU specialization needs at most 65536 logical processors per node")
+        })?;
+    let mut cores = Vec::new();
+    if let Some(f) = count {
+        let n: u32 = f.number()?;
+        if n >= node.cores() {
+            return Err(f.wrong());
+        }
+        for rank in 0..n {
+            cores.push(
+                purr_core::specialization::core_at(
+                    node.sockets,
+                    node.cores_per_socket,
+                    first,
+                    rank,
+                )
+                .ok_or_else(|| f.wrong())?,
+            );
+        }
+    }
+    if let Some(f) = list {
+        let mut seen = HashSet::new();
+        let mut expanded = 0u32;
+        for span in f.text.split(',') {
+            let (a, b) = span.split_once('-').unwrap_or((span, span));
+            let lower = a.parse::<u32>().map_err(|_| f.wrong())?;
+            let upper = b.parse::<u32>().map_err(|_| f.wrong())?;
+            if upper >= total || lower > upper {
+                return Err(f.wrong());
+            }
+            expanded = expanded.saturating_add(upper - lower + 1);
+            if expanded > 65_536 {
+                return Err(f.wrong());
+            }
+            for cpu in lower..=upper {
+                let core = cpu / threads;
+                if seen.insert(core) {
+                    cores.push(core);
+                }
+            }
+        }
+        if cores.len() >= node.cores() as usize {
+            return Err(f.wrong());
+        }
+    }
+    Ok(cores)
 }
 
 /// Everything a `NodeName` line says about each of its nodes.
@@ -170,18 +241,21 @@ fn node(b: &mut Builder, s: &Settings, place: &Place) -> Result<Node, ConfError>
         config.cores_per_socket,
         config.threads_per_core,
     ) = (sockets, cores_per_socket, threads_per_core);
+    config.specialized = specialized(s, &config, b.cluster.params.spec_cores_first, place)?;
     let mut gres = Vec::new();
     let mut held_back = 0;
     let mut memory = None;
     for (key, f) in s.fields() {
         match key {
-            "realmemory" => memory = Some(f.number::<u64>()?),
+            "realmemory" => memory = Some(f.mib()?),
             "memspeclimit" => {
-                held_back = f.number()?;
-                let why = "this much of RealMemory is not offered to jobs";
-                b.notice(f.place, f.key, false, why);
+                held_back = f.mib()?;
+                if !b.strict {
+                    let why = "this much of RealMemory is not offered to jobs";
+                    b.notice(f.place, f.key, false, why);
+                }
             }
-            "tmpdisk" => config.tmp_mb = f.number()?,
+            "tmpdisk" => config.tmp_mb = f.mib()?,
             "weight" => config.weight = f.number()?,
             "features" | "feature" => config.features = list(f.text),
             "gres" => gres = node_gres(b, f)?,
@@ -189,7 +263,8 @@ fn node(b: &mut Builder, s: &Settings, place: &Place) -> Result<Node, ConfError>
             "reason" => config.reason = Some(f.text.to_owned()),
             // Read elsewhere.
             "nodename" | "nodehostname" | "nodeaddr" | "port" | "cpus" | "procs" | "boards"
-            | "sockets" | "socketsperboard" | "corespersocket" | "threadspercore" => {}
+            | "sockets" | "socketsperboard" | "corespersocket" | "threadspercore"
+            | "corespeccount" | "cpuspeclist" => {}
             _ => {
                 let (severe, text) = settings::node(key);
                 b.notice(f.place, f.key, severe, text);
@@ -200,7 +275,15 @@ fn node(b: &mut Builder, s: &Settings, place: &Place) -> Result<Node, ConfError>
         let why = "not set; the node is taken to have 1 MB";
         b.notice(place, "RealMemory", true, why);
     }
-    config.mem_mb = memory.unwrap_or(1).saturating_sub(held_back);
+    config.mem_mb = if b.strict {
+        let declared = s.count("cpus")?.or(s.count("procs")?);
+        purr_core::cluster::node_capacity(
+            [sockets, cores_per_socket, threads_per_core],
+            declared, memory.unwrap_or(0), held_back,
+        ).ok_or_else(|| place.error("CPU count must match the layout and fit u32, and RealMemory must exceed MemSpecLimit"))?
+    } else {
+        memory.unwrap_or(1).saturating_sub(held_back)
+    };
     Ok(Node {
         config,
         gres,
@@ -215,6 +298,9 @@ pub(crate) fn read(b: &mut Builder, lines: &[Line], down: &[Line]) -> Result<Vec
         let name_field = s
             .get("nodename")
             .ok_or_else(|| place.error("no node name"))?;
+        if hostlist::magic(name_field.text) {
+            return Err(place.error("NodeName declares nodes and cannot use wildcards"));
+        }
         let names_list = expand(name_field)?;
         // A name, host name, address or port for each node, or one for all of them.
         let each = |key: &str, otherwise: &[String]| -> Result<Vec<String>, ConfError> {
@@ -271,6 +357,11 @@ fn down_nodes(b: &mut Builder, line: &Line, nodes: &mut [Node]) -> Result<(), Co
     let Some(names) = s.get("downnodes") else {
         return Ok(());
     };
+    if hostlist::magic(names.text) {
+        return Err(names
+            .place
+            .error("DownNodes requires explicit node names or ranges"));
+    }
     let state = s.get("state").map(|f| admin(f, b)).transpose()?;
     let reason = s.get("reason").map(|f| f.text.to_owned());
     for name in expand(names)? {
@@ -294,21 +385,26 @@ fn members(
     if f.text.eq_ignore_ascii_case("ALL") {
         return Ok(nodes.iter().map(|n| n.name.clone()).collect());
     }
-    let known: HashSet<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
-    let mut out = Vec::new();
-    for item in hostlist::split(f.text) {
-        let names = match sets.get(item) {
-            Some(set) => set.clone(),
-            None => hostlist::expand(item).ok_or_else(|| f.wrong())?,
-        };
-        if let Some(stranger) = names.iter().find(|n| !known.contains(n.as_str())) {
-            return Err(f.place.error(format!("{}: no node \"{stranger}\"", f.key)));
-        }
-        out.extend(names);
-    }
-    // Overlapping sets name a node more than once.
+    let inventory: Vec<_> = nodes.iter().map(|n| n.name.as_str()).collect();
+    let known: HashSet<_> = inventory.iter().copied().collect();
     let mut seen = HashSet::new();
-    out.retain(|name| seen.insert(name.clone()));
+    let mut out = Vec::new();
+    for item in hostlist::patterns(f.text, MAX_NODES, false).ok_or_else(|| f.wrong())? {
+        if let Some(set) = sets.get(&item) {
+            for name in set {
+                if seen.insert(name.clone()) {
+                    out.push(name.clone());
+                }
+            }
+        } else if !hostlist::magic(&item) && !known.contains(item.as_str()) {
+            return Err(f.place.error(format!("{}: no node \"{item}\"", f.key)));
+        } else if seen.insert(item.clone()) {
+            out.push(item);
+        }
+    }
+    if out.iter().any(|name| hostlist::magic(name)) {
+        return hostlist::resolve("node", &out, &inventory).map_err(|why| f.place.error(why));
+    }
     Ok(out)
 }
 
@@ -320,11 +416,29 @@ fn node_sets(b: &mut Builder, lines: &[Line]) -> Result<BTreeMap<String, Vec<Str
         let Some(name) = s.get("nodeset").map(|f| f.text.to_owned()) else {
             continue;
         };
-        let mut names = s.get("nodes").map(expand).transpose()?.unwrap_or_default();
+        let mut names = s
+            .get("nodes")
+            .map(|f| members(f, &b.cluster.nodes, &BTreeMap::new()))
+            .transpose()?
+            .unwrap_or_default();
         if let Some(feature) = s.get("feature") {
             let with = |n: &&NodeConfig| n.features.iter().any(|x| x == feature.text);
             let found = b.cluster.nodes.iter().filter(with);
             names.extend(found.map(|n| n.name.clone()));
+        }
+        if b.strict {
+            if sets.contains_key(&name) {
+                return Err(line.place.error(format!("duplicate NodeSet {name}")));
+            }
+            if names.is_empty()
+                || names
+                    .iter()
+                    .any(|n| !b.cluster.nodes.iter().any(|known| n == &known.name))
+            {
+                return Err(line
+                    .place
+                    .error(format!("NodeSet {name} must name existing nodes")));
+            }
         }
         sets.insert(name, names);
     }
@@ -332,6 +446,17 @@ fn node_sets(b: &mut Builder, lines: &[Line]) -> Result<BTreeMap<String, Vec<Str
 }
 
 /// `AllowGroups`, as group ids. Nobody, rather than everybody, if none of them exists.
+/// The names of accounts or QOS, which are kept in lower case; `nothing` stands for none.
+fn names(f: Field<'_>, nothing: &str) -> Vec<String> {
+    if f.text.eq_ignore_ascii_case(nothing) {
+        return Vec::new();
+    }
+    list(f.text)
+        .iter()
+        .map(|n| n.to_ascii_lowercase())
+        .collect()
+}
+
 fn groups(b: &mut Builder, f: Field<'_>) -> Vec<u32> {
     if f.text.eq_ignore_ascii_case("ALL") {
         return Vec::new();
@@ -356,6 +481,8 @@ fn partition(
     sets: &BTreeMap<String, Vec<String>>,
 ) -> Result<PartitionConfig, ConfError> {
     let mut p = PartitionConfig::simple(name, Vec::new());
+    p.preempt = b.cluster.params.preempt_mode;
+    p.preempt_gang = b.cluster.params.preempt_gang;
     p.default = false;
     for (key, f) in s.fields() {
         let unlimited =
@@ -379,6 +506,11 @@ fn partition(
             "defmempercpu" => Builder::mem(&mut p.def_mem, f, MemReq::PerCpu)?,
             "defmempernode" => Builder::mem(&mut p.def_mem, f, MemReq::PerNode)?,
             "defmempergpu" => Builder::mem(&mut p.def_mem, f, MemReq::PerGpu)?,
+            "defcpupergpu" => {
+                let n: u32 = f.number()?;
+                p.def_cpu_per_gpu = (n > 0).then_some(n);
+            }
+            "overtimelimit" => p.over_time = Some(f.over_time()?),
             "maxmempercpu" => Builder::mem(&mut p.max_mem, f, MemReq::PerCpu)?,
             "maxmempernode" => Builder::mem(&mut p.max_mem, f, MemReq::PerNode)?,
             "minnodes" => p.min_nodes = f.number()?,
@@ -387,6 +519,12 @@ fn partition(
             // The setting the next two replaced.
             "priority" => (p.priority_tier, p.priority_factor) = (f.number()?, f.number()?),
             "prioritytier" => p.priority_tier = f.number()?,
+            "preemptmode" => {
+                let (mode, gang) = f.preempt_mode()?;
+                p.preempt = mode;
+                p.preempt_gang = gang;
+            }
+            "gracetime" => p.preempt_grace = f.seconds()?,
             "priorityjobfactor" => p.priority_factor = f.number()?,
             "oversubscribe" | "shared" => {
                 let mode = f.text.split(':').next().unwrap_or_default();
@@ -404,13 +542,23 @@ fn partition(
             "hidden" => p.hidden = f.flag()?,
             "rootonly" => p.root_only = f.flag()?,
             "reqresv" => p.require_reservation = f.flag()?,
+            "lln" => p.lln = f.flag()?,
             "allowgroups" => p.allow_gids = groups(b, f),
+            "allowaccounts" => p.allow_accounts = names(f, "ALL"),
+            "denyaccounts" => p.deny_accounts = names(f, "NONE"),
+            "allowqos" => p.allow_qos = names(f, "ALL"),
+            "denyqos" => p.deny_qos = names(f, "NONE"),
+            "qos" => p.qos = names(f, "N/A").into_iter().next(),
+            "tresbillingweights" => p.billing_weights = accounting::billing_weights(f)?,
             _ => {
                 if let Some((severe, text)) = settings::partition(f.key, f.text) {
                     b.notice(f.place, f.key, severe, text);
                 }
             }
         }
+    }
+    if b.cluster.params.preempt_type == purr_core::cluster::PreemptType::None {
+        p.preempt = purr_core::cluster::Disposition::Off;
     }
     if let (Some(f), Some(default)) = (s.get("defaulttime"), p.default_time)
         && default > p.max_time
@@ -428,6 +576,9 @@ pub(crate) fn partitions(
     let sets = node_sets(b, set_lines)?;
     let mut out: Vec<PartitionConfig> = Vec::new();
     with_defaults(lines, |name, s, place| {
+        if hostlist::magic(name) {
+            return Err(place.error("PartitionName declares a partition and cannot use wildcards"));
+        }
         if out.iter().any(|p| p.name == name) {
             b.notice(place, name, true, "configured twice; the first line counts");
             return Ok(());
@@ -435,6 +586,9 @@ pub(crate) fn partitions(
         let p = partition(b, name, s, &sets)?;
         // The last partition marked as the default is it.
         if p.default {
+            if b.strict && out.iter().any(|other| other.default) {
+                return Err(place.error("only one partition can be the default"));
+            }
             for other in &mut out {
                 other.default = false;
             }

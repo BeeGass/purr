@@ -7,22 +7,81 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
-use purr_core::cluster::ClusterConfig;
+use purr_core::cluster::{ClusterConfig, Params};
 use purr_core::ids::{JobId, PartIdx};
-use purr_core::job::{Exit, Job, JobState, Reason, Step, StepId, Usage};
+use purr_core::job::{Exit, Hold, Job, JobState, Reason, Step, StepId, Usage};
 use purr_core::msg::JobSel;
+use purr_core::outcome;
 use purr_core::spec::{DepTerm, JobKind};
-use purr_core::time::Time;
+use purr_core::time::{Span, Time};
 use purr_core::view::JobsView;
 
 use crate::text;
 
 mod resources;
 
-pub use resources::{Asked, Tres, gres_per, tres_per_task};
+pub use resources::{Asked, Tres, dimension, gres_per, topology, tres_per_task};
+
+/// Per-package GPU counts. Totals are already included in requested TRES.
+pub(crate) fn tres_per_socket(job: &Job) -> String {
+    job.spec
+        .res
+        .socket_gpus()
+        .map(|g| format!("gres/gpu:{g}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 /// Slurm's only quality of service on a cluster that does not define any.
 pub const QOS: &str = "normal";
+
+/// The quality of service of a job.
+#[must_use]
+pub fn qos(job: &Job) -> &str {
+    job.spec.qos.as_deref().unwrap_or(QOS)
+}
+
+/// The association a job is charged to, zero without one.
+#[must_use]
+pub fn association(job: &Job) -> u32 {
+    let held = job.alloc.as_ref().map_or(0, |a| a.assoc);
+    if held == 0 { job.spec.assoc } else { held }
+}
+
+/// The accepted terms of this attempt. A completed record has the debit
+/// and refund even after the operator changes prices or disables credits.
+pub(crate) fn credits(j: &mut crate::json::Json, job: &Job) {
+    let Some(price) = job.spec.price() else {
+        return;
+    };
+    j.obj("credits", |j| {
+        j.raw("spot", job.spec.credit_order().spot);
+        j.raw("rate_per_second", price.rate);
+        j.raw("reservation", price.reserve);
+        if let Some(end) = job.end {
+            let debit = price.debit(job.elapsed(end));
+            j.raw("spent", debit);
+            j.raw("refund", price.reserve - debit);
+        }
+    });
+}
+
+/// Optional capacity requests, counted once across the entire allocation.
+/// Preserve the existing text and JSON of jobs without a declaration.
+pub(crate) fn declared_capacity(
+    job: &Job,
+) -> impl Iterator<Item = (&'static str, &'static str, u32)> {
+    let demand = job.spec.res.budget();
+    [
+        ("PowerWatts", "power_watts", demand.watts),
+        ("IOMiBps", "io_mibps", demand.io_mibps),
+        ("NetworkMbps", "network_mbps", demand.network_mbps),
+        ("MetadataOps", "metadata_ops", demand.metadata_ops),
+        ("NvmeMiB", "nvme_mib", demand.nvme_mib),
+    ]
+    .into_iter()
+    .filter(|(_, _, value)| *value > 0)
+}
 
 /// Names of users and groups, each looked up once.
 #[derive(Debug, Default)]
@@ -33,12 +92,14 @@ pub struct People {
 
 impl People {
     /// The login name of a user of one of these jobs. Another cluster says itself who they are.
+    #[must_use]
     pub fn user_in(&self, view: &JobsView, uid: u32) -> Arc<str> {
         let named = view.users.iter().find(|(known, _)| *known == uid);
         named.map_or_else(|| self.user(uid), |(_, name)| name.as_str().into())
     }
 
     /// The login name of a user, or the number if there is none.
+    #[must_use]
     pub fn user(&self, uid: u32) -> Arc<str> {
         let find = || purr_sys::user::by_uid(uid).map_or_else(|| uid.to_string(), |u| u.name);
         Arc::clone(
@@ -50,6 +111,7 @@ impl People {
     }
 
     /// The name of a group, or the number if there is none.
+    #[must_use]
     pub fn group(&self, gid: u32) -> Arc<str> {
         let find = || purr_sys::user::group_name(gid).unwrap_or_else(|| gid.to_string());
         Arc::clone(
@@ -78,6 +140,8 @@ impl People {
 pub fn state(job: &Job) -> (&'static str, &'static str) {
     if job.ending.is_some() {
         ("COMPLETING", "CG")
+    } else if special_exit(job) {
+        ("SPECIAL_EXIT", "SE")
     } else if requeue_held(job) {
         ("REQUEUE_HOLD", "RH")
     } else {
@@ -85,9 +149,14 @@ pub fn state(job: &Job) -> (&'static str, &'static str) {
     }
 }
 
-/// Waiting after `requeuehold`.
+/// Waiting for the owner's release after a configured batch exit.
+pub fn special_exit(job: &Job) -> bool {
+    job.state == JobState::Pending && job.hold == Some(Hold::SpecialExit)
+}
+
+/// Waiting after `requeuehold` or after exhausting automatic retries.
 pub fn requeue_held(job: &Job) -> bool {
-    job.state == JobState::Pending && job.attempt > 0 && job.hold.is_some()
+    job.state == JobState::Pending && job.attempt > 0 && job.hold.is_some() && !special_exit(job)
 }
 
 /// The base state followed by its flags, as JSON documents list them.
@@ -95,6 +164,8 @@ pub fn state_list(job: &Job) -> Vec<&'static str> {
     let mut list = vec![job.state.name()];
     if job.ending.is_some() {
         list.push("COMPLETING");
+    } else if special_exit(job) {
+        list.push("SPECIAL_EXIT");
     } else if requeue_held(job) {
         list.push("REQUEUE_HOLD");
     }
@@ -112,6 +183,14 @@ pub fn reason(job: &Job) -> &str {
 /// The priority as Slurm reports it: zero for a held job.
 pub fn priority(job: &Job) -> u32 {
     if job.hold.is_some() { 0 } else { job.priority }
+}
+
+/// `LicensesAlloc`: what a job holds, as `foo:3;bar:1`.
+pub fn licenses_held(job: &Job) -> Option<String> {
+    let held = job.alloc.as_ref().map(|a| a.licenses.as_slice())?;
+    let each = held.iter().map(|(name, n)| format!("{name}:{n}"));
+    let all = each.collect::<Vec<_>>().join(";");
+    (!all.is_empty()).then_some(all)
 }
 
 /// The command line of a job: the script and its arguments, what `srun` was given, or the
@@ -309,6 +388,16 @@ impl<'a> Facts<'a> {
         self.node_names(job).first().copied()
     }
 
+    /// `--switches`: the most leaf switches, and the longest the job waits for that.
+    pub fn switches(&self, job: &Job) -> Option<(u32, Span)> {
+        let (most, wait) = job.spec.res.switches()?;
+        let limit = |c: &ClusterConfig| c.params.max_switch_wait;
+        let longest = self
+            .config
+            .map_or_else(|| Params::default().max_switch_wait, limit);
+        Some((most, wait.map_or(longest, |wait| wait.min(longest))))
+    }
+
     /// The array limit on tasks running at once.
     pub fn throttle(&self, job: &Job) -> Option<u32> {
         let base = job.array?.base;
@@ -389,25 +478,26 @@ impl<'a> Facts<'a> {
     /// The conditions of `--dependency` that do not hold, as squeue and scontrol print them.
     pub fn dependency(&self, job: &Job) -> String {
         let shown = self.unmet(job).into_iter().map(|unmet| {
-            let (kind, delay) = match unmet.term {
-                DepTerm::After(_, delay) => ("after", delay.secs() / 60),
-                DepTerm::AfterAny(_) => ("afterany", 0),
-                DepTerm::AfterOk(_) => ("afterok", 0),
-                DepTerm::AfterNotOk(_) => ("afternotok", 0),
-                DepTerm::AfterCorr(_) => ("aftercorr", 0),
+            let (kind, after) = match unmet.term {
+                DepTerm::After(_, delay) if delay.secs() >= 60 => {
+                    ("after", format!("+{}", delay.secs() / 60))
+                }
+                DepTerm::After(..) => ("after", String::new()),
+                DepTerm::AfterAny(_) => ("afterany", String::new()),
+                DepTerm::AfterOk(_) => ("afterok", String::new()),
+                DepTerm::AfterNotOk(_) => ("afternotok", String::new()),
+                DepTerm::AfterCorr(_) => ("aftercorr", String::new()),
+                DepTerm::AfterIf(_, conditions) => {
+                    ("afterif", format!(":{}", outcome::written(conditions)))
+                }
                 DepTerm::Singleton => return "singleton(unfulfilled)".to_owned(),
-            };
-            let delay = if delay > 0 {
-                format!("+{delay}")
-            } else {
-                String::new()
             };
             let how = if unmet.failed {
                 "failed"
             } else {
                 "unfulfilled"
             };
-            format!("{kind}:{}{delay}({how})", unmet.on)
+            format!("{kind}:{}{after}({how})", unmet.on)
         });
         let any = job.spec.dependency.as_ref().is_some_and(|d| !d.all);
         shown.collect::<Vec<_>>().join(if any { "?" } else { "," })
@@ -437,7 +527,8 @@ impl<'a> Facts<'a> {
                 | DepTerm::AfterAny(t)
                 | DepTerm::AfterOk(t)
                 | DepTerm::AfterNotOk(t)
-                | DepTerm::AfterCorr(t) => *t,
+                | DepTerm::AfterCorr(t)
+                | DepTerm::AfterIf(t, _) => *t,
                 DepTerm::Singleton => {
                     let (on, failed) = (String::new(), false);
                     unmet.push(Unmet { term, on, failed });
@@ -446,6 +537,7 @@ impl<'a> Facts<'a> {
             };
             let (mut known, mut array) = (false, false);
             let (mut started, mut over, mut succeeded) = (true, true, true);
+            let mut found = true;
             let meant = |j: &Job| target.task.is_none() || j.array.map(|a| a.task) == target.task;
             for other in self.members(target.job).filter(|j| meant(j)) {
                 known = true;
@@ -453,11 +545,16 @@ impl<'a> Facts<'a> {
                 started &= other.start.is_some() || other.state.is_final();
                 over &= other.state.is_final();
                 succeeded &= !other.state.is_final() || other.state == JobState::Completed;
+                if let DepTerm::AfterIf(_, conditions) = term {
+                    let meets = conditions.iter().all(|c| c.holds(&other.spec.labels));
+                    found &= !other.state.is_final() || meets;
+                }
             }
             let (met, failed) = match term {
                 DepTerm::After(..) => (started, false),
                 DepTerm::AfterAny(_) => (over, false),
                 DepTerm::AfterNotOk(_) => (over && !succeeded, over && succeeded),
+                DepTerm::AfterIf(..) => (over && succeeded && found, !succeeded || !found),
                 _ => (over && succeeded, !succeeded),
             };
             if known && met {

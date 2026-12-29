@@ -2,18 +2,30 @@
 
 use std::collections::BTreeSet;
 
-use super::{Caller, Core, SHORTEST, Timer};
+use super::{Caller, Core, Effect, SHORTEST, Timer};
 use crate::cluster::PartitionConfig;
 use crate::event::Event;
 use crate::ids::{JobId, NodeIdx};
 use crate::job::{EndCause, Job, JobState};
-use crate::msg::{ApiError, ErrorCode, ReserveSpec};
+use crate::msg::{ApiError, ErrorCode, JobChange, ReserveSpec};
+use crate::node_history::{HistoryEntry, ResvSpan};
 use crate::reserve::{Period, Reservation};
 use crate::sched::Holder;
-use crate::time::Span;
+use crate::time::{Span, Time};
 
 fn invalid<T>(why: impl Into<String>) -> Result<T, ApiError> {
     Err(ApiError::new(ErrorCode::Reservation, why))
+}
+
+fn normalize_lower(list: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in list {
+        let lower = item.to_ascii_lowercase();
+        if !lower.is_empty() && !out.contains(&lower) {
+            out.push(lower);
+        }
+    }
+    out
 }
 
 impl Core {
@@ -46,13 +58,70 @@ impl Core {
         new.uids = spec.uids.clone().unwrap_or(new.uids);
         new.gids = spec.gids.clone().unwrap_or(new.gids);
         new.maintenance = spec.maintenance.unwrap_or(new.maintenance);
-        if new.uids.is_empty() && new.gids.is_empty() {
-            return invalid("say whom it is for: Users or Groups");
+        if let Some(comment) = &spec.comment {
+            let cleaned = comment.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if let Some(text) = cleaned
+                && (text.len() > 1024 || text.chars().any(char::is_control))
+            {
+                return invalid("comment is too long or contains control characters");
+            }
+            new.comment = cleaned.map(str::to_owned);
         }
+        if let Some(accounts) = &spec.accounts {
+            new.accounts = normalize_lower(accounts);
+        }
+        if let Some(partitions) = &spec.allowed_partitions {
+            let mut out = Vec::new();
+            for part in partitions {
+                if !self.parts.iter().flatten().any(|p| p.name == *part) {
+                    return Err(ErrorCode::InvalidPartition.into());
+                }
+                if !out.contains(part) {
+                    out.push(part.clone());
+                }
+            }
+            new.allowed_partitions = out;
+        }
+        if let Some(qos) = &spec.qos {
+            new.qos = qos
+                .as_deref()
+                .map(|q| q.trim().to_ascii_lowercase())
+                .filter(|q| !q.is_empty());
+        }
+        if let Some(features) = &spec.features {
+            let mut out = Vec::new();
+            for feature in features {
+                if !feature.is_empty() && !out.contains(feature) {
+                    out.push(feature.clone());
+                }
+            }
+            new.features = out;
+        }
+        new.no_hold_jobs_after = spec.no_hold_jobs_after.unwrap_or(new.no_hold_jobs_after);
+        if let Some(purge) = spec.purge_comp {
+            if purge.is_some_and(|span| span.0 < 0 || span.is_unlimited()) {
+                return invalid("Purge_Comp duration must be non-negative and finite");
+            }
+            new.purge_comp = purge;
+        }
+        let has_access = !new.uids.is_empty()
+            || !new.gids.is_empty()
+            || !new.accounts.is_empty()
+            || !new.allowed_partitions.is_empty()
+            || new.qos.is_some();
+        if !has_access {
+            return invalid(
+                "say whom it is for: Users, Groups, Accounts, AllowedPartitions or QOS",
+            );
+        }
+        if let Some(licenses) = &spec.licenses {
+            new.licenses.clone_from(licenses);
+        }
+        self.check_licenses(&new)?;
         if let Some(nodes) = self.nodes_for(spec, &new)? {
             new.nodes = nodes;
         }
-        if new.nodes.is_empty() {
+        if new.nodes.is_empty() && new.licenses.is_empty() {
             return invalid("say which nodes: Nodes or NodeCnt");
         }
         let name = new.name.clone();
@@ -60,6 +129,30 @@ impl Core {
         // It may begin right now.
         self.turn_reservations();
         Ok(name)
+    }
+
+    /// Refuses to reserve licences that the cluster does not have, or more of them than it has,
+    /// together with other reservations of the same time.
+    fn check_licenses(&self, new: &Reservation) -> Result<(), ApiError> {
+        let dynamic = self.st.accounts.effective_licenses();
+        for (name, count) in &new.licenses {
+            let total = self
+                .cfg
+                .params
+                .licenses
+                .iter()
+                .find(|l| l.0 == *name)
+                .map(|l| l.1)
+                .or_else(|| dynamic.iter().find(|(k, _)| k == name).map(|(_, c)| *c));
+            let others = self.st.reservations.values();
+            let others = others.filter(|r| r.name != new.name && r.period.meets(&new.period));
+            let taken = others.flat_map(|r| &r.licenses).filter(|l| l.0 == *name);
+            let taken = taken.fold(*count, |sum, l| sum.saturating_add(l.1));
+            if total.is_none_or(|cap| taken > cap) {
+                return Err(ErrorCode::License.into());
+            }
+        }
+        Ok(())
     }
 
     /// A name after the first user, as Slurm makes them up.
@@ -102,6 +195,15 @@ impl Core {
         new: &Reservation,
     ) -> Result<Option<Vec<String>>, ApiError> {
         let busy = |why: String| Err(ApiError::new(ErrorCode::ReservationBusy, why));
+        let has_features = |node: &str| {
+            if new.features.is_empty() {
+                return true;
+            }
+            self.node_ids
+                .get(node)
+                .and_then(|&idx| self.node_config(idx))
+                .is_some_and(|cfg| new.features.iter().all(|f| cfg.features.contains(f)))
+        };
         if let Some(count) = spec.count.filter(|_| spec.nodes.is_none()) {
             let part = |p: &&PartitionConfig| spec.partition.as_ref().is_none_or(|n| *n == p.name);
             let Some(part) = self.parts.iter().flatten().find(part) else {
@@ -110,7 +212,7 @@ impl Core {
             let free = part
                 .nodes
                 .iter()
-                .filter(|n| self.in_the_way(n, spec, new).is_none());
+                .filter(|n| has_features(n.as_str()) && self.in_the_way(n, spec, new).is_none());
             let mut free: Vec<String> = free.cloned().collect();
             if free.len() < count as usize {
                 return busy(format!("only {} nodes are free then", free.len()));
@@ -124,6 +226,12 @@ impl Core {
             let node = self.node_ids.get(*name).copied();
             if node.is_none_or(|n| self.node_config(n).is_none()) {
                 return Err(ApiError::new(ErrorCode::InvalidNodeName, (*name).clone()));
+            }
+            if !has_features(name.as_str()) {
+                return Err(ApiError::new(
+                    ErrorCode::Feature,
+                    format!("{name} lacks required features"),
+                ));
             }
             if let Some(why) = self.in_the_way(name, spec, new) {
                 return busy(format!("{name}: {why}"));
@@ -174,20 +282,81 @@ impl Core {
             let why = format!("job {id} is running in it");
             return Err(ApiError::new(ErrorCode::ReservationBusy, why));
         }
+        self.record_reservation_span(name);
         self.emit(Event::Unreserved(name.to_owned()));
         self.rebuild();
         Ok(())
     }
 
+    fn record_reservation_span(&mut self, name: &str) {
+        let Some(r) = self.st.reservations.get(name) else {
+            return;
+        };
+        let (start, end) = match r.period.next(self.now) {
+            Some((from, until)) if from < self.now => (from, self.now.min(until)),
+            Some(_) => return,
+            None => (r.period.from, r.period.until),
+        };
+        if end > start {
+            self.effect(Effect::NodeHistory(Box::new(HistoryEntry::Reservation(
+                ResvSpan {
+                    name: r.name.clone(),
+                    start,
+                    end,
+                    nodes: r.nodes.clone(),
+                },
+            ))));
+        }
+    }
+
     /// Checks that a user's job can use a reservation.
-    pub(super) fn may_use_reservation(&self, who: &Caller, name: &str) -> Result<(), ApiError> {
+    pub(super) fn may_use_reservation(
+        &self,
+        who: &Caller,
+        name: &str,
+        part: &str,
+        account: Option<&str>,
+        qos: Option<&str>,
+    ) -> Result<(), ApiError> {
         let Some(r) = self.st.reservations.get(name) else {
             return invalid(name);
         };
-        let member = |g: &u32| *g == who.cred.gid || who.cred.groups.contains(g);
-        let named = r.uids.contains(&who.cred.uid) || r.gids.iter().any(member);
-        if !named && !self.is_operator(who) {
+        if self.is_operator(who) {
+            return Ok(());
+        }
+        if !r.allowed_partitions.is_empty() && !r.allowed_partitions.iter().any(|p| p == part) {
             return Err(ApiError::new(ErrorCode::ReservationAccess, name));
+        }
+        if !r.uids.is_empty() || !r.gids.is_empty() {
+            let member = |g: &u32| *g == who.cred.gid || who.cred.groups.contains(g);
+            let named = r.uids.contains(&who.cred.uid) || r.gids.iter().any(member);
+            if !named {
+                return Err(ApiError::new(ErrorCode::ReservationAccess, name));
+            }
+        }
+        if !r.accounts.is_empty() {
+            let allowed = account.is_some_and(|acct| {
+                let lower = acct.to_ascii_lowercase();
+                if self.acct.on
+                    && let Some(at) = self.st.accounts.account_assoc(&lower)
+                {
+                    return self
+                        .st
+                        .accounts
+                        .path(at)
+                        .any(|(_, a)| r.accounts.contains(&a.account));
+                }
+                r.accounts.contains(&lower)
+            });
+            if !allowed {
+                return Err(ApiError::new(ErrorCode::ReservationAccess, name));
+            }
+        }
+        if let Some(req_qos) = &r.qos {
+            let allowed = qos.is_some_and(|q| q.eq_ignore_ascii_case(req_qos));
+            if !allowed {
+                return Err(ApiError::new(ErrorCode::ReservationAccess, name));
+            }
         }
         Ok(())
     }
@@ -208,14 +377,86 @@ impl Core {
         if self.st.reservations.is_empty() {
             return;
         }
-        let over = |r: &&Reservation| r.period.next(self.now).is_none();
-        let over = self.st.reservations.values().filter(over);
-        let over: Vec<String> = over.map(|r| r.name.clone()).collect();
-        for name in over {
+        let over: Vec<(String, bool)> = self
+            .st
+            .reservations
+            .values()
+            .filter(|r| r.period.next(self.now).is_none())
+            .map(|r| (r.name.clone(), r.no_hold_jobs_after))
+            .collect();
+        let mut purged: Vec<String> = Vec::new();
+        let mut next_purge: Option<Time> = None;
+        for r in self.st.reservations.values() {
+            let Some((from, until)) = r.period.next(self.now) else {
+                continue;
+            };
+            if from > self.now {
+                continue;
+            }
+            let Some(grace) = r.purge_comp else {
+                continue;
+            };
+            let mut has_active = false;
+            let mut last_end: Option<Time> = None;
+            for job in self.st.jobs.iter() {
+                if job.spec.res.reservation.as_deref() != Some(r.name.as_str()) {
+                    continue;
+                }
+                if job.end.is_none() {
+                    has_active = true;
+                    break;
+                }
+                if let Some(ended) = job.end
+                    && ended >= from
+                {
+                    last_end = Some(last_end.map_or(ended, |prev| prev.max(ended)));
+                }
+            }
+            if !has_active && let Some(ended) = last_end {
+                let purge_at = ended + grace;
+                if self.now >= purge_at {
+                    purged.push(r.name.clone());
+                } else if purge_at < until {
+                    next_purge = Some(next_purge.map_or(purge_at, |t| t.min(purge_at)));
+                }
+            }
+        }
+        let mut release_jobs: Vec<JobId> = Vec::new();
+        for (name, no_hold) in &over {
+            if *no_hold {
+                release_jobs.extend(
+                    self.st
+                        .jobs
+                        .iter()
+                        .filter(|j| {
+                            j.state == JobState::Pending
+                                && j.end.is_none()
+                                && j.spec.res.reservation.as_deref() == Some(name.as_str())
+                        })
+                        .map(|j| j.id),
+                );
+            }
+        }
+        for (name, _) in over {
+            self.record_reservation_span(&name);
             self.emit(Event::Unreserved(name));
+        }
+        for name in purged {
+            self.record_reservation_span(&name);
+            self.emit(Event::Unreserved(name));
+        }
+        for &id in &release_jobs {
+            self.emit(Event::Changed {
+                job: id,
+                change: JobChange::Reservation(None),
+                parts: None,
+            });
         }
         // Nobody keeps a place that they were given under other circumstances.
         self.rebuild();
+        for id in release_jobs {
+            self.refresh(id);
+        }
         // Guests leave what is kept for others now.
         let on = self
             .st
@@ -238,7 +479,10 @@ impl Core {
             }
         }
         let turns = self.st.reservations.values();
-        let next = turns.filter_map(|r| r.period.turn(self.now)).min();
+        let next = turns
+            .filter_map(|r| r.period.turn(self.now))
+            .chain(next_purge)
+            .min();
         if let Some(at) = next {
             self.timer(at, Timer::Reservations);
         }
@@ -255,6 +499,8 @@ impl Core {
                 period: r.period,
                 nodes: nodes.into(),
                 maintenance: r.maintenance,
+                anywhere: r.nodes.is_empty(),
+                licenses: r.licenses.clone(),
             }
         });
         all.collect()

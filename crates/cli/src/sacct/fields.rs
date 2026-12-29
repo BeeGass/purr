@@ -1,11 +1,13 @@
 //! The fields `sacct` can print, and what each says about a job or one of its steps.
 
+use std::collections::BTreeMap;
+
 use purr_core::job::{JobState, Step, StepId, Usage};
 use purr_core::spec::JobKind;
 use purr_core::time::Time;
 
 use super::options::Options;
-use crate::facts::{self, Facts, QOS, Row, Stream, Tres};
+use crate::facts::{self, Facts, Row, Stream, Tres};
 use crate::text::{self, TimeStyle};
 
 /// Every field and its default width, in the order of `--helpformat` and `-o ALL`.
@@ -13,7 +15,7 @@ const FIELDS: &str = "Account:10 AdminComment:15 AllocCPUS:10 AllocNodes:10 Allo
 AssocID:7 AveCPU:10 AveCPUFreq:10 AveDiskRead:14 AveDiskWrite:14 AvePages:10 AveRSS:10 \
 AveVMSize:10 BlockID:16 Cluster:10 Comment:14 Constraints:19 ConsumedEnergy:14 \
 ConsumedEnergyRaw:17 Container:19 CPUTime:10 CPUTimeRAW:10 DBIndex:21 DerivedExitCode:15 \
-Elapsed:10 ElapsedRaw:10 Eligible:19 End:19 ExitCode:8 Extra:14 FailedNode:8 Flags:19 GID:6 \
+Elapsed:10 ElapsedRaw:10 Eligible:19 AccrueTime:19 AccruedSeconds:14 End:19 ExitCode:8 Extra:14 FailedNode:8 Flags:19 GID:6 \
 Group:9 JobID:12 JobIDRaw:12 JobName:10 Layout:9 Licenses:10 MaxDiskRead:12 \
 MaxDiskReadNode:15 MaxDiskReadTask:15 MaxDiskWrite:12 MaxDiskWriteNode:16 \
 MaxDiskWriteTask:16 MaxPages:8 MaxPagesNode:12 MaxPagesTask:14 MaxRSS:10 MaxRSSNode:10 \
@@ -39,14 +41,17 @@ pub(super) struct Field {
 }
 
 pub(super) fn all_fields() -> impl Iterator<Item = Field> {
-    FIELDS.split_whitespace().filter_map(|f| {
-        let (name, width) = f.split_once(':')?;
-        Some(Field {
-            name,
-            width: width.parse().ok()?,
-            right: !matches!(name, "JobID" | "JobIDRaw" | "DBIndex"),
+    FIELDS
+        .split_whitespace()
+        .filter_map(|f| {
+            let (name, width) = f.split_once(':')?;
+            Some(Field {
+                name,
+                width: width.parse().ok()?,
+                right: !matches!(name, "JobID" | "JobIDRaw" | "DBIndex"),
+            })
         })
-    })
+        .chain(super::measurements::fields())
 }
 
 /// `name[%[-]width]`: the first field whose name starts so, in any case.
@@ -75,6 +80,8 @@ pub(super) struct Line<'a> {
     pub(super) step: Option<&'a Step>,
     pub(super) options: &'a Options,
     pub(super) style: &'a TimeStyle,
+    /// The numbers of the QOS of the job's cluster.
+    pub(super) qos_ids: Option<&'a BTreeMap<String, u32>>,
 }
 
 impl Line<'_> {
@@ -128,12 +135,13 @@ impl Line<'_> {
         }
     }
 
-    /// The usage of a step; for the job, of all its steps.
+    /// The job cgroup includes child steps. Earlier versions used the sum of
+    /// their CPU counters when displaying jobs with recorded steps.
     pub(super) fn usage(&self) -> Usage {
         let job = self.row.job;
         match self.step {
             Some(s) => s.usage,
-            None if job.steps.is_empty() => job.usage,
+            None if job.steps.is_empty() || job.usage.measurements.is_some() => job.usage,
             None => job
                 .steps
                 .iter()
@@ -194,6 +202,11 @@ impl Line<'_> {
         let waited = |times: i64| self.planned().map(|p| p * times);
         match name {
             "Comment" => spec.comment.clone().unwrap_or_default(),
+            "Container" => spec
+                .oci
+                .as_ref()
+                .map(|b| b.path.clone())
+                .unwrap_or_default(),
             "Constraints" => {
                 let constraint = spec.res.constraint.as_ref().map(ToString::to_string);
                 constraint.unwrap_or_default()
@@ -205,6 +218,7 @@ impl Line<'_> {
             "Partition" => facts.partitions(job),
             // A job here names one, so it is both what was asked for and what it ran in.
             "Reservation" | "ReqReservation" => spec.res.reservation.clone().unwrap_or_default(),
+            "Licenses" => spec.res.licenses().unwrap_or_default().to_owned(),
             "Planned" => waited(1).map(text::long_duration).unwrap_or_default(),
             "PlannedCPU" => {
                 let cpus = facts.asked(job).cpus.into();
@@ -215,8 +229,16 @@ impl Line<'_> {
                 waited(cpus).map(|p| p.to_string()).unwrap_or_default()
             }
             "Priority" => facts::priority(job).to_string(),
-            "QOS" => QOS.to_owned(),
-            "QOSRAW" => "1".to_owned(),
+            "QOS" => facts::qos(job).to_owned(),
+            "QOSRAW" => {
+                let name = facts::qos(job);
+                let known = self.qos_ids.and_then(|ids| ids.get(name));
+                let normal = (name == facts::QOS).then_some(1);
+                known
+                    .copied()
+                    .or(normal)
+                    .map_or_else(String::new, |id| id.to_string())
+            }
             "Reason" if job.alloc.is_some() => "None".to_owned(),
             "Reason" => job.reason.name().to_owned(),
             "ReqMem" => self.memory(facts.requested(job).mem_mb, 2),
@@ -271,21 +293,24 @@ impl Line<'_> {
         }
     }
 
-    /// GPU memory at its peak (MB) and GPU use (percent of the run, summed over GPUs). The
-    /// node measures a job as a whole, so the step that did the work carries the figures: the
-    /// batch script, or the first step of `srun`.
-    pub(super) fn gpu_usage(&self, step: &Step) -> Option<(u64, u64)> {
+    /// Direct per-step GPU observations where available. Only historical
+    /// records used the batch or first step to stand for the whole job.
+    pub(super) fn gpu_usage(&self, step: &Step) -> Option<(u64, Option<u64>)> {
+        if let Some(measurements) = step.usage.measurements {
+            let gpu = measurements.gpu?;
+            return Some((step.usage.gpu_mem_mb, gpu.average().map(u64::from)));
+        }
         let job = self.row.job;
         let held = self.facts.held(job.alloc.as_ref()?);
         let mut kinds = held.gres.keys();
         let gpus = kinds.any(|k| k.starts_with("gres/gpu") || k == "gres/shard");
         let first = match job.spec.kind {
             JobKind::Batch => StepId::Batch,
-            _ => StepId::Num(0),
+            JobKind::Run | JobKind::Alloc => StepId::Num(0),
         };
         let ran = job.elapsed(self.facts.view.now).0.unsigned_abs();
         let busy = (job.usage.gpu_us / 10).checked_div(ran).unwrap_or(0);
-        (gpus && step.id == first).then_some((job.usage.gpu_mem_mb, busy))
+        (gpus && step.id == first).then_some((job.usage.gpu_mem_mb, Some(busy)))
     }
 
     /// `cpu=00:00:05,fs/disk=0.13M,gres/gpumem=1G,gres/gpuutil=25,mem=3M`, as Slurm names
@@ -305,7 +330,9 @@ impl Line<'_> {
         ];
         if let Some((peak, busy)) = self.gpu_usage(step) {
             items.push(format!("gres/gpumem={}", self.memory(peak, 2)));
-            items.push(format!("gres/gpuutil={busy}"));
+            if let Some(busy) = busy {
+                items.push(format!("gres/gpuutil={busy}"));
+            }
         }
         // A peak is one task's, so it is no average or total of several.
         if tasks == 1 || field.ends_with("Max") {
@@ -338,22 +365,26 @@ impl Line<'_> {
                 };
                 match self.step {
                     Some(s) => {
-                        let part = Tres {
+                        let mut part = Tres {
                             cpu: s.cpus.into(),
                             node: s.nodes.into(),
                             ..held
                         };
+                        // Licences are the job's, not its steps'.
+                        part.gres.retain(|name, _| !name.starts_with("license/"));
                         self.tres(&part, false)
                     }
                     None => self.tres(&held, true),
                 }
             }
-            "AssocID" | "ConsumedEnergy" | "ConsumedEnergyRaw" => "0".to_owned(),
+            "AssocID" => facts::association(job).to_string(),
             "Cluster" => facts.view.names.cluster.clone(),
             "CPUTime" => text::long_duration(cpu_seconds()),
             "CPUTimeRAW" => cpu_seconds().to_string(),
             "Elapsed" => text::long_duration(self.elapsed()),
             "ElapsedRaw" => self.elapsed().to_string(),
+            "AccrueTime" => self.stamp(job.accrue_time()),
+            "AccruedSeconds" => job.accrued(facts.view.now).secs().to_string(),
             "Eligible" => self.stamp(
                 self.step
                     .map_or_else(|| facts.eligible(job), |s| Some(s.start)),
@@ -403,10 +434,18 @@ impl Line<'_> {
             "SystemCPU" => text::cpu_time(self.usage().sys_us),
             "UserCPU" => text::cpu_time(self.usage().user_us),
             "TotalCPU" => text::cpu_time(self.usage().user_us + self.usage().sys_us),
-            _ => match self.step {
-                Some(step) => self.step_field(name, step),
-                None => self.job_field(name),
-            },
+            _ => {
+                let usage = self.step.map_or(&job.usage, |s| &s.usage);
+                let steps = if self.step.is_some() {
+                    &[][..]
+                } else {
+                    &job.steps
+                };
+                super::measurements::column(name, usage, steps).unwrap_or_else(|| match self.step {
+                    Some(step) => self.step_field(name, step),
+                    None => self.job_field(name),
+                })
+            }
         }
     }
 }

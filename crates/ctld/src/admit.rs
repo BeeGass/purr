@@ -6,9 +6,12 @@ use std::collections::HashSet;
 use std::hash::Hash;
 
 use purr_core::msg::{JobChange, JobSel, Request};
+use purr_core::outcome::{self, Condition};
 use purr_core::spec::{Constraint, DepTerm, Dependency, JobKind, JobSpec};
 use purr_core::state::State;
 use purr_core::view::Query;
+
+mod accounts;
 
 /// Names of jobs, accounts, partitions, nodes, hosts, resources and features.
 const NAME: usize = 1024;
@@ -24,9 +27,8 @@ const FEW: usize = 64;
 const CONSTRAINT: usize = 256;
 /// Nodes in `--nodelist` or `--exclude`.
 const NODES: usize = 1 << 16;
-/// Conditions of a dependency, and how many of them all tasks of an array may wait for
-/// between them: each is looked at again whenever one of the jobs it names moves.
-const TERMS: usize = 10_000;
+/// How many conditions all tasks of an array may wait for between them. Each is
+/// looked at again whenever one of the jobs it names moves.
 const WAITS: usize = 100_000;
 /// Jobs one request may name: `scancel` names every task it means by itself.
 const NAMED: usize = 1 << 17;
@@ -56,6 +58,8 @@ const TAIL: u32 = 64 << 10;
 const RESERVATION: usize = 64;
 /// Users or groups that a reservation is for.
 const MEMBERS: usize = 4096;
+/// Operations of a file that `sacctmgr load` sends.
+const LOADED: usize = 1 << 17;
 
 type Check = Result<(), String>;
 
@@ -108,23 +112,65 @@ fn constraint(part: &Constraint, left: &mut usize) -> Check {
         Constraint::All(parts) | Constraint::Any(parts) => {
             parts.iter().try_for_each(|p| constraint(p, left))
         }
-        Constraint::Not(part) => constraint(part, left),
+        Constraint::Not(part) | Constraint::Count(part, _) => constraint(part, left),
+        Constraint::OneOf(parts) => parts.iter().try_for_each(|p| constraint(p, left)),
     }
 }
 
 /// `tasks`: how many jobs will wait for these conditions.
 fn dependency(dependency: &mut Dependency, tasks: usize) -> Check {
-    at_most(dependency.terms.len(), TERMS, "dependencies")?;
-    once(&mut dependency.terms, |term| match *term {
-        DepTerm::After(t, delay) => (0_u8, t.job.0, t.task, delay.0),
-        DepTerm::AfterAny(t) => (1, t.job.0, t.task, 0),
-        DepTerm::AfterOk(t) => (2, t.job.0, t.task, 0),
-        DepTerm::AfterNotOk(t) => (3, t.job.0, t.task, 0),
-        DepTerm::AfterCorr(t) => (4, t.job.0, t.task, 0),
-        DepTerm::Singleton => (5, 0, None, 0),
+    at_most(
+        dependency.terms.len(),
+        Dependency::MAX_TERMS,
+        "dependencies",
+    )?;
+    once(&mut dependency.terms, |term| {
+        let (kind, job, task, delay) = match term {
+            DepTerm::After(t, delay) => (0_u8, t.job.0, t.task, delay.0),
+            DepTerm::AfterAny(t) => (1, t.job.0, t.task, 0),
+            DepTerm::AfterOk(t) => (2, t.job.0, t.task, 0),
+            DepTerm::AfterNotOk(t) => (3, t.job.0, t.task, 0),
+            DepTerm::AfterCorr(t) => (4, t.job.0, t.task, 0),
+            DepTerm::Singleton => (5, 0, None, 0),
+            DepTerm::AfterIf(t, _) => (6, t.job.0, t.task, 0),
+        };
+        let conditions = match term {
+            DepTerm::AfterIf(_, conditions) => outcome::written(conditions),
+            DepTerm::After(_, _)
+            | DepTerm::AfterAny(_)
+            | DepTerm::AfterOk(_)
+            | DepTerm::AfterNotOk(_)
+            | DepTerm::AfterCorr(_)
+            | DepTerm::Singleton => String::new(),
+        };
+        (kind, job, task, delay, conditions)
     });
+    for term in &dependency.terms {
+        if let DepTerm::AfterIf(_, conditions) = term {
+            at_most(conditions.len(), outcome::MOST, "conditions on one job")?;
+            let fine =
+                |c: &Condition| outcome::valid_key(&c.key) && c.value.len() <= outcome::VALUE;
+            if !conditions.iter().all(fine) {
+                return Err("a condition is not NAME.OP.VALUE".to_owned());
+            }
+        }
+    }
     let waits = dependency.terms.len().saturating_mul(tasks.max(1));
     at_most(waits, WAITS, "dependencies for an array of this size")
+}
+
+fn outcomes(entries: &[(String, String)]) -> Check {
+    at_most(entries.len(), outcome::MOST, "outcomes")?;
+    let fine = |(key, value): &(String, String)| {
+        outcome::valid_key(key)
+            && value.len() <= outcome::VALUE
+            && !value.contains(char::is_control)
+    };
+    if entries.iter().all(fine) {
+        Ok(())
+    } else {
+        Err("an outcome is not a name and a value".to_owned())
+    }
 }
 
 fn reservation_name(name: Option<&str>) -> Check {
@@ -248,9 +294,15 @@ fn selectors(sels: &[JobSel], most: usize, st: &State) -> Result<usize, String> 
 /// names will cost.
 pub(crate) fn request(request: &mut Request, st: &State) -> Result<usize, String> {
     match request {
+        Request::Top(jobs) => {
+            let work = selectors(jobs, NAMED, st)?.saturating_add(st.jobs.len());
+            at_most(work, LOOKUPS, "jobs to look through")?;
+            Ok(work)
+        }
         Request::Cancel { jobs, .. }
         | Request::Hold { jobs, .. }
         | Request::Release(jobs)
+        | Request::Undo(jobs)
         | Request::Requeue { jobs, .. }
         | Request::Suspend { jobs, .. } => selectors(jobs, NAMED, st),
         Request::Update { jobs, changes } => {
@@ -263,9 +315,30 @@ pub(crate) fn request(request: &mut Request, st: &State) -> Result<usize, String
                 JobChange::Partitions(names) => partitions(names),
                 JobChange::Reservation(name) => reservation_name(name.as_deref()),
                 JobChange::Dependency(Some(d)) => dependency(d, tasks),
-                _ => Ok(()),
+                JobChange::Outcome(entries) => outcomes(entries),
+                JobChange::Limit(_)
+                | JobChange::Priority(_)
+                | JobChange::Nice(_)
+                | JobChange::Comment(None)
+                | JobChange::Begin(_)
+                | JobChange::Dependency(None)
+                | JobChange::Requeue(_)
+                | JobChange::Throttle(_)
+                | JobChange::Account { .. }
+                | JobChange::Qos(_)
+                | JobChange::Licenses(_)
+                | JobChange::Switches(_)
+                | JobChange::Deadline(_)
+                | JobChange::Specialization(_) => Ok(()),
             })?;
             Ok(cost)
+        }
+        Request::Reboot(nodes, order) => {
+            hosts(nodes)?;
+            if let Some(r) = order {
+                text(&r.reason, COMMENT, "reason")?;
+            }
+            Ok(0)
         }
         Request::UpdateNode { nodes, reason, .. } => {
             hosts(nodes)?;
@@ -291,14 +364,44 @@ pub(crate) fn request(request: &mut Request, st: &State) -> Result<usize, String
         Request::Unreserve(name) => reservation_name(Some(name)).map(|()| 0),
         Request::OpenScope { path, limits } => {
             scope_path(path)?;
+            limits.race.check()?;
             partitions(&mut limits.partitions).map(|()| 0)
         }
         Request::EndScope(path) | Request::ResumeScope(path) => scope_path(path).map(|()| 0),
-        Request::Submit(_)
+        Request::Account { op, .. } => accounts::operation(op).map(|()| 0),
+        Request::Service(_, command) => {
+            if let purr_core::service::Command::Save(_, _, saved) = command {
+                text(&saved.id, purr_core::work::MAX_ID, "checkpoint identifier")?;
+            }
+            Ok(purr_core::service::MAX as usize)
+        }
+        Request::Sweep { op, .. } => {
+            if let purr_core::sweep::Operation::Open(plan) = op {
+                at_most(
+                    plan.array.ranges.len(),
+                    purr_core::sweep::MAX_RANGES,
+                    "sweep ranges",
+                )?;
+            }
+            Ok(0)
+        }
+        Request::Work { update, .. } => {
+            if let purr_core::work::Update::Checkpoint(id) = update {
+                text(id, purr_core::work::MAX_ID, "checkpoint identifier")?;
+            }
+            Ok(1)
+        }
+        Request::Federation(_) => Ok(1),
+        Request::Group(_)
+        | Request::Submit(_)
         | Request::TestSubmit(_)
         | Request::Watch(_)
         | Request::Reattach(_)
-        | Request::Relinquish { .. } => Ok(0),
+        | Request::Relinquish { .. }
+        | Request::SetCrontab(_)
+        | Request::RemoveCrontab(_)
+        | Request::SetTrigger(_)
+        | Request::ClearTrigger(_) => Ok(0),
     }
 }
 
@@ -333,10 +436,18 @@ pub(crate) fn query(query: &Query, st: &State) -> Check {
         }
         Query::Cluster
         | Query::Config
+        | Query::ExportConfig
         | Query::Stats
         | Query::Script(_)
+        | Query::Bundle(_)
         | Query::Ping
-        | Query::Explain(_) => Ok(()),
+        | Query::Accounts
+        | Query::Priorities
+        | Query::Accounting
+        | Query::Explain(_)
+        | Query::Crontab(_)
+        | Query::Triggers(_) => Ok(()),
         Query::Scopes(f) => optional_scope(f.within.as_deref()),
+        Query::Report(f) => at_most(f.sizes.len(), MEMBERS, "job sizes"),
     }
 }

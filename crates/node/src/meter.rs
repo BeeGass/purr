@@ -6,11 +6,13 @@
 //! ```text
 //! gpu /dev/nvidia0 memory 97887 used 2338 busy 37 temp 65 clock 2100
 //! use /dev/nvidia0 pid 12345 used 1800 busy 30
+//! use /dev/nvidia0 pid 12346 used 250 busy 10 sm 16 hbm 37 tensor 5 pcie 12 nvlink 48
 //! end
 //! ```
 //!
 //! Memory is in MiB, `busy` is the percentage of the last second in which kernels ran, `clock`
-//! the core clock in MHz. A line may lack what the driver cannot tell. A `gpu` line may also
+//! the core clock in MHz. The extra activity samples on a `use` line are optional
+//! percentages for pairing. A whole-card line can include cumulative energy_mj. A line may lack what the driver cannot tell. A `gpu` line may also
 //! say `slowed` (heat or a power limit slows the card down) and `blind` (the driver cannot
 //! tell what single processes compute). `--describe` writes once what only a driver knows:
 //!
@@ -67,6 +69,8 @@ pub(crate) struct MeterCard {
     pub(crate) temp: u8,
     /// Core clock in MHz.
     pub(crate) clock: u32,
+    /// Cumulative energy in millijoules, whole devices only.
+    pub(crate) energy_mj: Option<u64>,
     /// Heat or a power limit slows it down.
     pub(crate) slowed: bool,
     /// The driver cannot tell what single processes compute.
@@ -84,6 +88,12 @@ pub(crate) struct MeterUse {
     pub(crate) used_mb: u64,
     /// Percentage of the last second in which its kernels ran, if known.
     pub(crate) busy: Option<u8>,
+    /// Optional per-process activity percentages reported by a site meter.
+    pub(crate) sm: Option<u8>,
+    pub(crate) memory: Option<u8>,
+    pub(crate) tensor: Option<u8>,
+    pub(crate) pcie: Option<u8>,
+    pub(crate) nvlink: Option<u8>,
 }
 
 /// What a meter said about one second.
@@ -122,8 +132,10 @@ pub(crate) struct SliceOf {
 
 /// The `meter` mode of the binary: without arguments it writes a sample every second until
 /// nobody reads them any more or its parent is gone.
+#[must_use]
 pub fn main(args: Vec<String>) -> i32 {
     // A driver can hold us up for good; the daemon's death ends us even then.
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort parent-death signal setup
     let _ = rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL));
     let parent = rustix::process::getppid();
     let describe = match args.as_slice() {
@@ -174,6 +186,7 @@ fn report(source: &mut Source, parent: Option<rustix::process::Pid>) -> io::Resu
 enum Source {
     Nvidia(Nvidia),
     Kernel(Kernel),
+    Both(Nvidia, Kernel),
 }
 
 /// The number of an NVIDIA device file.
@@ -184,18 +197,30 @@ fn minor(file: &Path) -> Option<u32> {
 
 impl Source {
     fn open(dev: &Path, sys: &Path, proc: &Path) -> io::Result<Self> {
-        let files = hardware::gpus_in(dev, sys);
-        if files.iter().any(|f| minor(f).is_some()) {
-            Nvidia::open(files, dev, proc).map(Self::Nvidia)
-        } else {
-            Ok(Self::Kernel(Kernel::open(files, sys, proc)))
+        let (cuda, drm): (Vec<_>, Vec<_>) = hardware::gpus_in(dev, sys)
+            .into_iter()
+            .partition(|f| minor(f).is_some());
+        if cuda.is_empty() {
+            return Ok(Self::Kernel(Kernel::open(drm, sys, proc)));
         }
+        let driver = Nvidia::open(cuda, dev, proc)?;
+        if drm.is_empty() {
+            return Ok(Self::Nvidia(driver));
+        }
+        Ok(Self::Both(driver, Kernel::open(drm, sys, proc)))
     }
 
     fn sample(&mut self) -> MeterSample {
         match self {
             Self::Nvidia(nvidia) => nvidia.sample(),
             Self::Kernel(kernel) => kernel.sample(Instant::now()),
+            Self::Both(driver, kernel) => {
+                let mut data = driver.sample();
+                let more = kernel.sample(Instant::now());
+                data.cards.extend(more.cards);
+                data.uses.extend(more.uses);
+                data
+            }
         }
     }
 
@@ -205,11 +230,13 @@ impl Source {
         loop {
             let left = next.saturating_duration_since(Instant::now());
             match self {
-                Self::Kernel(kernel) if left > GLANCE => {
+                Self::Kernel(kernel) | Self::Both(_, kernel) if left > GLANCE => {
                     std::thread::sleep(GLANCE);
                     kernel.glance();
                 }
-                _ => return std::thread::sleep(left),
+                Self::Nvidia(_) | Self::Kernel(_) | Self::Both(..) => {
+                    return std::thread::sleep(left);
+                }
             }
         }
     }
@@ -218,6 +245,10 @@ impl Source {
         match self {
             Self::Nvidia(nvidia) => nvidia.describe(out),
             Self::Kernel(kernel) => kernel.describe(out),
+            Self::Both(driver, kernel) => {
+                driver.describe(out);
+                kernel.describe(out);
+            }
         }
     }
 }

@@ -61,17 +61,21 @@ fn profile(name: &str) -> String {
 }
 
 /// The latest measurement of each process.
-fn newest(computed: &[nvml::Computed]) -> BTreeMap<u32, u32> {
-    let mut latest: BTreeMap<u32, (u64, u32)> = BTreeMap::new();
+fn newest(computed: &[nvml::Computed]) -> BTreeMap<u32, (u32, Option<u8>)> {
+    let mut latest: BTreeMap<u32, (u64, u32, Option<u8>)> = BTreeMap::new();
     for c in computed {
         let entry = latest.entry(c.pid).or_default();
         if c.time_us >= entry.0 {
-            *entry = (c.time_us, c.busy.min(100));
+            *entry = (
+                c.time_us,
+                c.busy.min(100),
+                u8::try_from(c.memory).ok().filter(|m| *m <= 100),
+            );
         }
     }
     latest
         .into_iter()
-        .map(|(pid, (_, busy))| (pid, busy))
+        .map(|(pid, (_, busy, memory))| (pid, (busy, memory)))
         .collect()
 }
 
@@ -150,6 +154,7 @@ impl Nvidia {
                 busy: None,
                 temp,
                 clock,
+                energy_mj: None,
                 slowed,
                 blind: true,
             });
@@ -158,6 +163,7 @@ impl Nvidia {
                 pid,
                 used_mb: bytes.unwrap_or(0) >> 20,
                 busy: None,
+                ..MeterUse::default()
             });
             into.uses.extend(uses);
         }
@@ -173,7 +179,7 @@ impl Nvidia {
         // The figure for the whole device covers only the latest moments, while each process
         // has had its last second measured.
         let busy = match &computed {
-            Some(by_pid) => Some(by_pid.values().sum::<u32>().min(100) as u8),
+            Some(by_pid) => Some(by_pid.values().map(|v| v.0).sum::<u32>().min(100) as u8),
             None => nvml.utilization(gpu).map(|b| b.min(100) as u8),
         };
         into.cards.push(MeterCard {
@@ -183,16 +189,19 @@ impl Nvidia {
             busy,
             temp: nvml.temperature(gpu).map_or(0, |t| t.min(255) as u8),
             clock: nvml.clock(gpu).unwrap_or(0),
+            energy_mj: nvml.energy_mj(gpu),
             slowed: slowed(nvml.clock_reasons(gpu).unwrap_or(0), busy),
             blind: computed.is_none(),
         });
         for (pid, bytes) in processes {
-            let of = |c: &BTreeMap<u32, u32>| c.get(&pid).map_or(0, |b| *b as u8);
+            let latest = computed.as_ref().and_then(|m| m.get(&pid));
             into.uses.push(MeterUse {
                 file: file.to_owned(),
                 pid,
                 used_mb: bytes.unwrap_or(0) >> 20,
-                busy: computed.as_ref().map(of),
+                busy: computed.as_ref().map(|_| latest.map_or(0, |s| s.0 as u8)),
+                memory: latest.and_then(|s| s.1),
+                ..MeterUse::default()
             });
         }
     }
@@ -310,9 +319,17 @@ mod tests {
 
     #[test]
     fn the_latest_measurement_of_each_process_counts() {
-        let at = |pid, time_us, busy| nvml::Computed { pid, time_us, busy };
+        let at = |pid, time_us, busy| nvml::Computed {
+            pid,
+            time_us,
+            busy,
+            memory: if pid == 2 { u32::MAX } else { busy },
+        };
         let computed = [at(1, 20, 30), at(2, 10, 250), at(1, 10, 90)];
-        assert_eq!(newest(&computed), BTreeMap::from([(1, 30), (2, 100)]));
+        assert_eq!(
+            newest(&computed),
+            BTreeMap::from([(1, (30, Some(30))), (2, (100, None))])
+        );
     }
 
     #[test]

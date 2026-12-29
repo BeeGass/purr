@@ -23,6 +23,8 @@ pub(crate) const REPORT: &str = "report";
 pub(crate) const SOCKET: &str = "sock";
 /// The batch script.
 pub(crate) const SCRIPT: &str = "slurm_script";
+/// What the job records about its results, on its first node.
+pub(crate) const OUTCOME: &str = "outcome";
 /// What the shepherd had to say about itself.
 pub(crate) const LOG: &str = "shepherd.log";
 /// What a daemon needs to know about the run, in text.
@@ -60,20 +62,27 @@ pub(crate) fn guard(dir: &Path, uid: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Creates a file that only its owner can read.
+/// Creates a file that only its owner can read, without following a symlink.
 pub(crate) fn create(path: &Path, mode: u32) -> io::Result<File> {
     File::options()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
 }
 
 /// Writes a file so that it is either wholly there or not at all.
+/// Syncs the temporary file before renaming so the target never appears empty
+/// after a crash; callers that require directory-entry durability follow up
+/// with [`sync_dir`].
 pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let partial = path.with_extension("tmp");
-    create(&partial, 0o600)?.write_all(bytes)?;
+    let mut file = create(&partial, 0o600)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
     std::fs::rename(&partial, path)
 }
 
@@ -82,9 +91,22 @@ pub(crate) fn load<T: DeserializeOwned>(path: &Path) -> Option<T> {
     postcard::from_bytes(&std::fs::read(path).ok()?).ok()
 }
 
-/// Makes a file or a directory's entries durable.
+/// Makes a regular file's contents durable without following a final symlink.
 fn sync(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?
+        .sync_all()
+}
+
+/// Makes a directory's entries durable without following a final symlink.
+pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(path)?
+        .sync_all()
 }
 
 /// The file with the identity of the spool.
@@ -111,7 +133,7 @@ pub(crate) fn epoch(spool: &Path) -> io::Result<[u8; 16]> {
     }
     create(&path, 0o644)?.write_all(&epoch)?;
     sync(&path)?;
-    sync(spool)?;
+    sync_dir(spool)?;
     Ok(epoch)
 }
 
@@ -129,6 +151,7 @@ pub(crate) fn boot_time(spool: &Path, now: Time) -> Time {
         }
         _ => {
             // Without the file the value is merely less stable.
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort boot timestamp cache write
             let _ = std::fs::write(&path, format!("{id} {}\n", now.secs()));
             now
         }
@@ -198,6 +221,33 @@ mod tests {
         let at = Time::from_secs(1000);
         assert_eq!(boot_time(dir.path(), at), at);
         assert_eq!(boot_time(dir.path(), Time::from_secs(1001)), at);
+    }
+
+    #[test]
+    fn write_syncs_and_replaces_without_leaving_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("record");
+        write(&target, b"first").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+        assert!(!target.with_extension("tmp").exists());
+        write(&target, b"second-payload").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second-payload");
+        assert!(!target.with_extension("tmp").exists());
+        sync_dir(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn sync_dir_rejects_symlinks_and_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        sync_dir(&real).unwrap();
+        assert!(sync_dir(&link).is_err());
+        assert!(sync_dir(&file).is_err());
     }
 
     #[test]

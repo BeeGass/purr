@@ -98,6 +98,9 @@ pub(crate) fn count<'a>(
         let length = length + u64::from(job.spec.tail);
         size.descriptions = size.descriptions.saturating_add(length);
         files.extend(job.spec.script.into_iter().chain([job.spec.env]));
+        if let Some(work) = &job.work {
+            files.extend(work.artifacts.iter().map(|a| a.blob));
+        }
     }
     size.files = files.into_iter().map(file).sum();
     size

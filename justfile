@@ -27,6 +27,11 @@ model:
 # Tests that need root, inside a throwaway virtual machine.
 vm:
     tests/vm/run-tests.sh
+    bash tests/vm/run-policy.sh
+    bash tests/vm/run-gpu-mode.sh
+    bash tests/vm/run-sockets.sh
+    bash tests/vm/run-specialization.sh
+    bash tests/vm/run-oci.sh
 
 # Draw the figures of the documentation from the measurements in bench/results.
 figures:

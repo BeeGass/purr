@@ -40,6 +40,7 @@ pub struct Json {
 
 impl Json {
     /// [`Self::compact`] if `compact`, else [`Self::document`].
+    #[must_use]
     pub fn shaped(compact: bool, members: impl FnOnce(&mut Self)) -> String {
         if compact {
             Self::compact(members)
@@ -50,6 +51,7 @@ impl Json {
 
     /// A document that is one object, on one line and with nothing that JSON does not ask for:
     /// for programs, which pay for every character.
+    #[must_use]
     pub fn compact(members: impl FnOnce(&mut Self)) -> String {
         let mut json = Self {
             flat: true,
@@ -62,6 +64,7 @@ impl Json {
     }
 
     /// A document that is one object.
+    #[must_use]
     pub fn document(members: impl FnOnce(&mut Self)) -> String {
         let mut json = Self::default();
         json.nest('{', '}', members);
@@ -70,6 +73,7 @@ impl Json {
     }
 
     /// An object on a line of its own.
+    #[must_use]
     pub fn line(members: impl FnOnce(&mut Self)) -> String {
         let mut json = Self {
             flat: true,
@@ -206,24 +210,34 @@ impl Json {
         });
     }
 
-    /// The `meta`, `errors` and `warnings` members that close every document.
+    /// The `meta`, `errors` and `warnings` members that close every document of a command.
     pub fn trailer(&mut self, command: &[&str], cluster: &str) {
         let user = purr_sys::user::by_uid(rustix::process::getuid().as_raw());
         let gid = rustix::process::getgid().as_raw();
-        let group = purr_sys::user::group_name(gid).unwrap_or_default();
+        self.close(&Closing {
+            user: &user.map(|u| u.name).unwrap_or_default(),
+            group: &purr_sys::user::group_name(gid).unwrap_or_default(),
+            command,
+            cluster,
+            ..Closing::default()
+        });
+    }
+
+    /// The same for a document that is made for somebody else.
+    pub fn close(&mut self, closing: &Closing<'_>) {
         self.obj("meta", |j| {
             j.obj("plugin", |j| {
-                j.str("type", "");
+                j.str("type", closing.kind);
                 j.str("name", "");
                 j.str("data_parser", PARSER);
                 j.str("accounting_storage", "");
             });
             j.obj("client", |j| {
-                j.str("source", "");
-                j.str("user", &user.map(|u| u.name).unwrap_or_default());
-                j.str("group", &group);
+                j.str("source", closing.source);
+                j.str("user", closing.user);
+                j.str("group", closing.group);
             });
-            j.strs("command", command);
+            j.strs("command", closing.command);
             j.obj("slurm", |j| {
                 j.obj("version", |j| {
                     j.str("major", env!("CARGO_PKG_VERSION_MAJOR"));
@@ -231,12 +245,61 @@ impl Json {
                     j.str("minor", env!("CARGO_PKG_VERSION_MINOR"));
                 });
                 j.str("release", env!("CARGO_PKG_VERSION"));
-                j.str("cluster", cluster);
+                j.str("cluster", closing.cluster);
             });
         });
-        self.arr("errors", |_| {});
-        self.arr("warnings", |_| {});
+        self.arr("errors", |j| {
+            for remark in closing.errors {
+                j.obj("", |j| {
+                    j.str("description", &remark.description);
+                    // Slurm's numbers are not part of what it documents.
+                    j.raw("error_number", -1);
+                    j.str("error", &remark.error);
+                    j.str("source", &remark.source);
+                });
+            }
+        });
+        self.arr("warnings", |j| {
+            for remark in closing.warnings {
+                j.obj("", |j| {
+                    j.str("description", &remark.description);
+                    j.str("source", &remark.source);
+                });
+            }
+        });
     }
+}
+
+/// One entry of `errors` or `warnings`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Remark {
+    /// What went wrong, in full.
+    pub description: String,
+    /// Slurm's short text for an error; warnings have none.
+    pub error: String,
+    /// Where it was seen.
+    pub source: String,
+}
+
+/// Who asked, what was run and what went wrong: the members that close a document.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Closing<'a> {
+    /// `meta.plugin.type`.
+    pub kind: &'a str,
+    /// Where the request came from.
+    pub source: &'a str,
+    /// Whose it is, and their primary group.
+    pub user: &'a str,
+    /// The group of that user.
+    pub group: &'a str,
+    /// What was run.
+    pub command: &'a [&'a str],
+    /// The cluster that answered.
+    pub cluster: &'a str,
+    /// What failed.
+    pub errors: &'a [Remark],
+    /// What did not fail but should be known.
+    pub warnings: &'a [Remark],
 }
 
 #[cfg(test)]

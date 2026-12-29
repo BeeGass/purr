@@ -23,6 +23,10 @@ tests!(
     ending_the_job_ends_its_steps,
     a_step_of_a_job_that_is_not_here_is_refused,
     tasks_are_bound_to_the_cpus_of_cpu_bind,
+    a_bad_binding_starts_no_task_and_keeps_no_share,
+    tasks_set_memory_policy_and_report_their_bindings,
+    a_step_inherits_its_shards_but_an_explicit_empty_request_hides_them,
+    one_cpu_steps_stay_disjoint_even_on_sibling_threads,
 );
 
 /// The CPUs of a list such as `0-1,16`.
@@ -85,6 +89,15 @@ fn tasks_are_bound_to_the_cpus_of_cpu_bind() {
     let (none, ..) = bound("quiet,none");
     assert_eq!(none.map(|l| cpus(&l)), [mine.clone(), mine.clone()]);
 
+    let assigned: BTreeSet<_> = by_itself.iter().flatten().copied().collect();
+    for mode in ["sockets", "ldoms", "rank_ldom"] {
+        let (sets, errors, outcome) = bound(mode);
+        assert!(errors.is_empty(), "{errors}");
+        for set in sets {
+            let cpus = cpus(&set);
+            assert!(!cpus.is_empty() && cpus.is_subset(&assigned), "{outcome}");
+        }
+    }
     let one = *by_itself[1].first().unwrap();
     let (mapped, errors, _) = bound(&format!("verbose,map_cpu:{one}"));
     assert_eq!(mapped.map(|l| cpus(&l)), [[one].into(), [one].into()]);
@@ -124,6 +137,141 @@ fn tasks_are_bound_to_the_cpus_of_cpu_bind() {
         );
     }
     release(&mut node, &job);
+}
+
+fn a_step_inherits_its_shards_but_an_explicit_empty_request_hides_them() {
+    use crate::fixture::fake_gpu;
+    use purr_core::ids::GresIdx;
+    use purr_core::job::DeviceAlloc;
+    use purr_core::spec::{GresReq, Per};
+    let ctl = Ctl::new();
+    let mut node = ctl.node("n1");
+    let mut job = Job::new(&node, JobKind::Alloc);
+    job.info.gres_names = vec!["gpu".into(), "shard".into()];
+    job.info.peers[0].devices = vec![fake_gpu(10)];
+    job.alloc()[0].devices = vec![DeviceAlloc {
+        kind: GresIdx(1),
+        device: 0,
+        units: 4,
+    }];
+    job.launch(&mut node);
+    let shards = |count| {
+        Some(vec![GresReq {
+            kind: "shard".into(),
+            model: None,
+            count,
+            per: Per::Node,
+        }])
+    };
+    let invoke = |gres| {
+        let mut spec = step(
+            "echo \"${CUDA_VISIBLE_DEVICES-unset}|${SLURM_STEP_GPUS-unset}|${SLURM_SHARDS_ON_NODE-unset}|${SLURM_JOB_GPUS-unset}\"",
+            &job.work(),
+        );
+        spec.gres = gres;
+        ask(&node, &job, spec).finish()
+    };
+    assert_eq!(invoke(None).text(false), "0|0|4|0\n");
+    assert_eq!(invoke(shards(2)).text(false), "0|0|2|0\n");
+    assert!(invoke(shards(5)).refused.is_some());
+    assert_eq!(invoke(Some(Vec::new())).text(false), "|unset|unset|0\n");
+    release(&mut node, &job);
+}
+
+fn one_cpu_steps_stay_disjoint_even_on_sibling_threads() {
+    let ctl = Ctl::new();
+    let mut node = ctl.node("n1");
+    let mut job = Job::new(&node, JobKind::Alloc);
+    let threads = core_cpus(&node);
+    if threads == 1 {
+        let hw = &node.hello.hardware;
+        if u32::from(hw.sockets) * u32::from(hw.cores_per_socket) < 2 {
+            println!("skipped: needs two CPUs");
+            return;
+        }
+        job.alloc()[0].cores = [0, 1].into_iter().collect();
+        job.alloc()[0].cpus = 2;
+    }
+    job.launch(&mut node);
+    for kind in ["", "none", "cores"] {
+        let mut spec = step(
+            "sed -n 's/^Cpus_allowed_list:\\t//p' /proc/self/status; sleep 0.2",
+            &job.work(),
+        );
+        spec.ntasks = Some(1);
+        spec.cpus_per_task = Some(1);
+        spec.env
+            .extend_from_slice(format!("SLURM_CPU_BIND={kind}\0").as_bytes());
+        let mut first = ask(&node, &job, spec.clone());
+        first.wait_for(|msg| *msg == FromStep::Started);
+        let second = ask(&node, &job, spec).finish();
+        let first = first.finish();
+        assert!(!second.waited, "{second:?}");
+        let a = cpus(&first.text(false));
+        let b = cpus(&second.text(false));
+        assert_eq!((a.len(), b.len()), (1, 1), "{kind}: {first:?} {second:?}");
+        assert!(a.is_disjoint(&b), "{kind}: {first:?} {second:?}");
+    }
+    release(&mut node, &job);
+}
+
+fn a_bad_binding_starts_no_task_and_keeps_no_share() {
+    let ctl = Ctl::new();
+    let mut node = ctl.node("n1");
+    let job = allocation(&mut node);
+    for (name, value, reason) in [
+        ("SLURM_MEM_BIND", "map_mem:65535", "NUMA memory node"),
+        ("SLURM_TRES_BIND", "gres/gpu:map:0", "GPU 0"),
+        ("SLURM_CPU_BIND", "map_ldom:65535", "CPU domain"),
+    ] {
+        let mut spec = step("echo should-not-run > started", &job.work());
+        spec.env
+            .extend_from_slice(format!("{name}={value}\0").as_bytes());
+        let refused = ask(&node, &job, spec).finish();
+        assert!(
+            refused
+                .refused
+                .as_deref()
+                .is_some_and(|s| s.contains(reason)),
+            "{refused:?}"
+        );
+        assert!(!job.work().join("started").exists());
+    }
+    let ordinary = ask(&node, &job, step("echo okay", &job.work())).finish();
+    assert_eq!(ordinary.text(false), "okay\n", "{ordinary:?}");
+    release(&mut node, &job);
+}
+
+fn tasks_set_memory_policy_and_report_their_bindings() {
+    let ctl = Ctl::new();
+    let mut node = ctl.node("n1");
+    let job = allocation(&mut node);
+    let mut spec = step(
+        "echo $SLURM_MEM_BIND_TYPE $SLURM_MEM_BIND_VERBOSE $SLURM_CPU_BIND_TYPE $SLURM_CPU_BIND_LIST; \
+         head -1 /proc/self/numa_maps | cut -d' ' -f2",
+        &job.work(),
+    );
+    spec.env
+        .extend_from_slice(b"SLURM_MEM_BIND=verbose,local\0SLURM_CPU_BIND=verbose,sockets\0");
+    let out = ask(&node, &job, spec).finish();
+    release(&mut node, &job);
+    let errors = out.text(true);
+    if errors.contains("cannot bind task memory")
+        && (errors.contains("Operation not permitted")
+            || errors.contains("Function not implemented"))
+    {
+        println!("skipped: kernel refused NUMA memory policy: {errors}");
+        return;
+    }
+    assert!(
+        out.text(false).starts_with("local verbose mask_cpu: 0x"),
+        "{out:?}"
+    );
+    assert!(out.text(false).ends_with("\nlocal\n"), "{out:?}");
+    assert!(
+        errors.contains("cpu-bind=MASK") && errors.contains("mem-bind - n1"),
+        "{errors}"
+    );
 }
 
 /// An allocation of one core, as `salloc` holds it.

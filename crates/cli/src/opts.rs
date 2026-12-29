@@ -43,6 +43,7 @@ impl<T> Opt<T> {
 }
 
 /// Shorthand for tables: an option without a value.
+#[must_use]
 pub const fn flag<T>(long: &'static str, short: Option<char>, id: T) -> Opt<T> {
     let takes = Takes::Nothing;
     Opt {
@@ -55,6 +56,7 @@ pub const fn flag<T>(long: &'static str, short: Option<char>, id: T) -> Opt<T> {
 }
 
 /// Shorthand for tables: an option with a value.
+#[must_use]
 pub const fn value<T>(long: &'static str, short: Option<char>, id: T) -> Opt<T> {
     let takes = Takes::Value;
     Opt {
@@ -67,6 +69,7 @@ pub const fn value<T>(long: &'static str, short: Option<char>, id: T) -> Opt<T> 
 }
 
 /// Shorthand for tables: an option with an optional attached value.
+#[must_use]
 pub const fn maybe<T>(long: &'static str, short: Option<char>, id: T) -> Opt<T> {
     let takes = Takes::Maybe;
     Opt {
@@ -120,6 +123,7 @@ pub struct Reader<'t, T> {
 
 impl<'t, T: Copy> Reader<'t, T> {
     /// Starts reading.
+    #[must_use]
     pub fn new(table: &'t [Opt<T>], order: Order, args: impl IntoIterator<Item = String>) -> Self {
         Self {
             table,
@@ -131,6 +135,7 @@ impl<'t, T: Copy> Reader<'t, T> {
     }
 
     /// What was not read yet.
+    #[must_use]
     pub fn rest(self) -> Vec<String> {
         self.args.into()
     }

@@ -50,8 +50,9 @@ impl Bench {
         let uses = busy.iter().map(|(run, busy)| Use {
             card: 0,
             run: *run,
+            step: None,
             used_mb: 0,
-            busy: *busy,
+            busy: Some(*busy),
         });
         self.sample(0, uses.collect())
     }
@@ -242,8 +243,9 @@ fn the_last_guest_leaves_when_lent_memory_runs_out() {
     let use_of = |run, gb| Use {
         card: 0,
         run: Some(run),
+        step: None,
         used_mb: gb * GB,
-        busy: 0,
+        busy: Some(0),
     };
     let uses = vec![use_of(OWNER, 62), use_of(OTHER, 20), use_of(GUEST, 12)];
     // The owner is new, so nobody computes yet. Whoever has to leave may do so at once.

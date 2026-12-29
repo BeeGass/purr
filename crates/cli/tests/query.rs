@@ -38,6 +38,8 @@ tests![
     an_array_task_asked_for_by_its_id_keeps_it,
     an_unreachable_controller_is_an_error_that_names_itself,
     control_commands_make_the_requests_they_say,
+    scancel_undo_uses_the_restore_request,
+    soak_and_quarantine_are_distinct_administrative_actions,
     several_clusters_are_listed_one_after_the_other,
     an_id_on_two_clusters_is_not_cancelled,
     a_refused_question_shows_the_controllers_words,
@@ -125,6 +127,11 @@ fn job(id: u32, state: JobState) -> Job {
         node_end: NodeEnd::Ended,
         suspended: None,
         suspended_for: Span(0),
+        work: None,
+        trace: None,
+        accrual: None,
+        suspend_cause: None,
+        resumed_at: None,
     }
 }
 
@@ -234,6 +241,7 @@ impl Fake {
             partitions: vec![main],
             gres_types: Vec::new(),
             params: Params::default(),
+            topology: purr_core::topology::Topology::default(),
         }
     }
 
@@ -248,6 +256,9 @@ impl Fake {
                 Answer::History(self.view(&jobs))
             }
             Query::Config => Answer::Config(Box::new(self.config())),
+            Query::ExportConfig => {
+                Answer::ConfigFile("slurm.conf".into(), false, "ClusterName=test\n".into())
+            }
             Query::Cluster => {
                 let config = self.config();
                 let node = NodeView {
@@ -267,6 +278,8 @@ impl Fake {
                     free_mem_mb: 0,
                     load: 0,
                     gpus: None,
+                    health: None,
+                    reboot: None,
                 };
                 Answer::Cluster(ClusterView {
                     reservations: Vec::new(),
@@ -274,9 +287,14 @@ impl Fake {
                     name: self.name.into(),
                     nodes: vec![node],
                     partitions: config.partitions,
+                    licenses: Vec::new(),
                 })
             }
             Query::Stats => Answer::Stats(Box::default()),
+            Query::Accounts => Answer::Accounts(Box::default()),
+            Query::Priorities => Answer::Priorities(Box::default()),
+            Query::Report(_) => Answer::Report(Box::default()),
+            Query::Accounting => Answer::Accounting(false),
             Query::Ping => Answer::Pong {
                 cluster: self.name.into(),
                 version: "0".into(),
@@ -284,6 +302,7 @@ impl Fake {
                 started: Time::from_secs(0),
             },
             Query::Script(_) => Answer::Script(Some(b"#!/bin/sh\n".to_vec())),
+            Query::Bundle(_) => Answer::Bundle(Box::default()),
             Query::News(_) => Answer::News(NewsView::default()),
             Query::Scopes(_) => Answer::Scopes(Time(0), Vec::new()),
             Query::Explain(_) => Answer::Explained(vec![Explanation {
@@ -295,13 +314,35 @@ impl Fake {
                 start: None,
                 after: Vec::new(),
                 changes: Vec::new(),
+                limit: None,
+                licenses: Vec::new(),
+                switches: None,
             }]),
+            Query::Crontab(_) => Answer::Crontab(None),
+            Query::Triggers(_) => Answer::Triggers(Vec::new()),
         }
     }
 
     fn act(&self, request: Request) -> Reply {
         self.requests.lock().unwrap().push(request.clone());
         let sels = match request {
+            Request::Undo(jobs) => {
+                return Reply::Undone {
+                    back: Vec::new(),
+                    failed: jobs
+                        .into_iter()
+                        .map(|sel| {
+                            (
+                                sel,
+                                ApiError::new(
+                                    ErrorCode::JobState,
+                                    "the cancellation is outside UndoWindow",
+                                ),
+                            )
+                        })
+                        .collect(),
+                };
+            }
             Request::Cancel { jobs, .. }
             | Request::Hold { jobs, .. }
             | Request::Release(jobs)
@@ -452,6 +493,47 @@ fn an_unreachable_controller_is_an_error_that_names_itself() {
     let info = run(d, "sinfo");
     assert_eq!((info.status, info.out.as_str()), (1, ""), "{}", info.err);
     assert!(info.err.ends_with(why), "{}", info.err);
+}
+
+fn scancel_undo_uses_the_restore_request() {
+    let (dir, fake) = one_cluster(Vec::new());
+    check(
+        &run(dir.path(), "scancel --undo 7"),
+        1,
+        "",
+        "scancel: error: job 7: the cancellation is outside UndoWindow\n",
+    );
+    assert_eq!(
+        fake.requests(),
+        [Request::Undo(vec![JobSel::job(JobId(7))])]
+    );
+}
+
+fn soak_and_quarantine_are_distinct_administrative_actions() {
+    let (dir, fake) = one_cluster(Vec::new());
+    for command in ["State=QUARANTINE Reason=test", "State=SOAK"] {
+        check(
+            &run(
+                dir.path(),
+                &format!("scontrol update NodeName=n1 {command}"),
+            ),
+            0,
+            "",
+            "",
+        );
+    }
+    let update = |state, reason| Request::UpdateNode {
+        nodes: vec!["n1".into()],
+        state: Some(state),
+        reason,
+    };
+    assert_eq!(
+        fake.requests(),
+        [
+            update(NodeTarget::Quarantine, Some("test".into())),
+            update(NodeTarget::Soak, None),
+        ]
+    );
 }
 
 fn control_commands_make_the_requests_they_say() {

@@ -32,6 +32,7 @@ fn go(args: &[String]) -> Result<i32, Halt> {
     // Nobody but this command wants the result, unless somebody joins it by its key.
     job.spec.tied = true;
     job.spec.tail = job.set.tail.unwrap_or(TAIL);
+    job.prepare_cache()?;
     let limited = job.set.give_up.filter(|t| !t.is_unlimited());
     let until = limited.map(|t| Instant::now() + Duration::from_millis(t.0.max(0) as u64));
     let sbatch::Submitted {
@@ -43,7 +44,7 @@ fn go(args: &[String]) -> Result<i32, Halt> {
     match reply {
         Reply::Submitted { job: id, known, .. } if !job.set.test_only => {
             let done = follow(&mut ctl, &home, id, known, until);
-            done.and_then(|done| report(&mut ctl, done))
+            done.and_then(|done| report(&mut ctl, done, known))
                 .or_else(|error| {
                     error.report(Some(&id.to_string()));
                     Ok(1)
@@ -55,13 +56,30 @@ fn go(args: &[String]) -> Result<i32, Halt> {
             nodes,
             cost,
             left,
+            credits,
             ..
         } if job.set.test_only => {
-            let quote = |j: &mut Json| super::quote(j, start, &partition, &nodes, cost, left);
+            let quote = |j: &mut Json| {
+                super::quote(j, start, &partition, &nodes, cost, left, credits);
+                super::notes(j);
+            };
             crate::emit(&Json::compact(quote));
             Ok(0)
         }
-        _ => {
+        Reply::Submitted { .. }
+        | Reply::Estimate { .. }
+        | Reply::Refused(_)
+        | Reply::Reserved(_)
+        | Reply::Failed(_)
+        | Reply::Event(_)
+        | Reply::Accounted(_)
+        | Reply::Undone { .. }
+        | Reply::Service(_)
+        | Reply::Sweep(_)
+        | Reply::Dispatch(_)
+        | Reply::Federation(_)
+        | Reply::Artifact(..)
+        | Reply::TriggerSet(_) => {
             Error::from(&CtlError::Unexpected).report(None);
             Ok(1)
         }
@@ -85,7 +103,12 @@ fn next(
     }
     match ctl.receive()? {
         ServerMsg::Reply(reply) => Ok(reply),
-        _ => Err(CtlError::Unexpected),
+        ServerMsg::WrongVersion { .. }
+        | ServerMsg::Answer(_)
+        | ServerMsg::Done(_)
+        | ServerMsg::Note(_)
+        | ServerMsg::Token(_)
+        | ServerMsg::SiteDirectory(_) => Err(CtlError::Unexpected),
     }
 }
 
@@ -170,9 +193,10 @@ fn record(ctl: &mut Controller, job: JobId) -> Option<Arc<Job>> {
 }
 
 /// Writes the object about a job that is over and returns its exit status as ours.
-fn report(ctl: &mut Controller, done: Arc<Job>) -> Result<i32, Error> {
+fn report(ctl: &mut Controller, done: Arc<Job>, known: bool) -> Result<i32, Error> {
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort clearing of read timeout; following query reports I/O errors
     let _ = ctl.conn().stream().set_read_timeout(None);
-    write(ctl, &done).map_err(|why| Error::from(&why))?;
+    write_result(ctl, &done, Some(known)).map_err(|why| Error::from(&why))?;
     // The exit status is the job's, and there is nothing more to say about it.
     super::told();
     Ok(status(&done))
@@ -180,6 +204,15 @@ fn report(ctl: &mut Controller, done: Arc<Job>) -> Result<i32, Error> {
 
 /// Writes the object about a job that is over.
 pub(crate) fn write(ctl: &mut Controller, done: &Arc<Job>) -> Result<(), CtlError> {
+    write_result(ctl, done, None)
+}
+
+fn write_result(
+    ctl: &mut Controller,
+    done: &Arc<Job>,
+    known: Option<bool>,
+) -> Result<(), CtlError> {
+    super::structured::ended(done);
     // For the names of partitions and nodes.
     let filter = JobFilter {
         jobs: vec![JobSel::job(done.id)],
@@ -201,9 +234,16 @@ pub(crate) fn write(ctl: &mut Controller, done: &Arc<Job>) -> Result<(), CtlErro
     });
     crate::emit(&Json::compact(|j| {
         super::job(j, done, &facts, cluster.as_ref());
+        if let Some(digest) = done.spec.content_key() {
+            j.str("content_key", digest);
+            if let Some(known) = known {
+                j.raw("shared", known);
+            }
+        }
         if let Some(error) = &ended {
             error.member(j);
         }
+        super::notes(j);
     }));
     Ok(())
 }

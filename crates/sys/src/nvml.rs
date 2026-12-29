@@ -137,6 +137,8 @@ pub struct Computed {
     pub time_us: u64,
     /// Percentage of the driver's sampling period in which its kernels ran.
     pub busy: u32,
+    /// Device-memory activity from the same process sample.
+    pub memory: u32,
 }
 
 /// The other end of an active `NVLink`.
@@ -157,12 +159,14 @@ pub struct Nvml {
     shutdown: Call,
     graphics: Option<Processes>,
     utilization: Option<Answer<Utilization>>,
+    energy_mj: Option<Answer<u64>>,
     samples: Option<Samples>,
     temperature: Option<TemperatureOf>,
     clock: Option<TemperatureOf>,
     reasons: Option<Answer<u64>>,
     name: Option<NameOf>,
     pci: Option<Answer<Pci>>,
+    index: Option<Answer<u32>>,
     mig: Option<ModeOf>,
     slicing: Option<Mig>,
     link_state: Option<LinkState>,
@@ -299,6 +303,7 @@ impl Nvml {
                 c"nvmlDeviceGetUtilizationRates"
             ),
             samples: optional!(library, Samples, c"nvmlDeviceGetProcessUtilization"),
+            energy_mj: optional!(library, Answer<u64>, c"nvmlDeviceGetTotalEnergyConsumption"),
             temperature: optional!(library, TemperatureOf, c"nvmlDeviceGetTemperature"),
             clock: optional!(library, TemperatureOf, c"nvmlDeviceGetClockInfo"),
             reasons: optional!(
@@ -309,6 +314,7 @@ impl Nvml {
             ),
             name: optional!(library, NameOf, c"nvmlDeviceGetName"),
             pci: optional!(library, Answer<Pci>, c"nvmlDeviceGetPciInfo_v3"),
+            index: optional!(library, Answer<u32>, c"nvmlDeviceGetIndex"),
             mig: optional!(library, ModeOf, c"nvmlDeviceGetMigMode"),
             slicing: Self::slicing(library),
             link_state: optional!(library, LinkState, c"nvmlDeviceGetNvLinkState"),
@@ -372,26 +378,37 @@ impl Nvml {
     }
 
     /// Memory in use in bytes, including what the driver keeps for itself.
+    #[must_use]
     pub fn memory_used(&self, gpu: Gpu) -> Option<u64> {
         self.ask(gpu, Some(self.memory)).map(|m| m.used)
     }
 
     /// Percentage of the driver's sampling period in which any kernel ran.
+    #[must_use]
     pub fn utilization(&self, gpu: Gpu) -> Option<u32> {
         self.ask(gpu, self.utilization).map(|u| u.gpu)
     }
 
+    /// Cumulative whole-card energy in millijoules, when supported by the driver.
+    #[must_use]
+    pub fn energy_mj(&self, gpu: Gpu) -> Option<u64> {
+        self.ask(gpu, self.energy_mj)
+    }
+
     /// Why the clocks are held down: see [`POWER_CAP`] and [`SLOWDOWN`].
+    #[must_use]
     pub fn clock_reasons(&self, gpu: Gpu) -> Option<u64> {
         self.ask(gpu, self.reasons)
     }
 
     /// Where the GPU sits on the PCI bus, as the kernel names it.
+    #[must_use]
     pub fn pci_address(&self, gpu: Gpu) -> Option<String> {
         self.ask(gpu, self.pci).map(|p| address(&p))
     }
 
     /// Current clock of the shader processors in MHz.
+    #[must_use]
     pub fn clock(&self, gpu: Gpu) -> Option<u32> {
         let (function, device) = (self.clock?, self.device(gpu)?);
         let mut mhz = 0;
@@ -402,6 +419,7 @@ impl Nvml {
     }
 
     /// Degrees Celsius of the GPU itself.
+    #[must_use]
     pub fn temperature(&self, gpu: Gpu) -> Option<u32> {
         let (function, device) = (self.temperature?, self.device(gpu)?);
         let mut degrees = 0;
@@ -411,6 +429,7 @@ impl Nvml {
     }
 
     /// What the GPU calls itself.
+    #[must_use]
     pub fn name(&self, gpu: Gpu) -> Option<String> {
         text(self.name?, self.device(gpu)?)
     }
@@ -418,6 +437,7 @@ impl Nvml {
     /// The processes with a compute or graphics context on the GPU, each once, with the
     /// memory it holds in bytes where the driver can tell. `None` if the driver does not
     /// answer.
+    #[must_use]
     pub fn processes(&self, gpu: Gpu) -> Option<Vec<(u32, Option<u64>)>> {
         self.processes_of(self.device(gpu)?)
     }
@@ -430,6 +450,7 @@ impl Nvml {
 
     /// The slices of a GPU that MIG has divided; none where it has not, or where the driver
     /// cannot tell.
+    #[must_use]
     pub fn slices(&self, gpu: Gpu) -> Vec<Slice> {
         let (Some(mig), Some(device)) = (self.slicing, self.device(gpu)) else {
             return Vec::new();
@@ -442,16 +463,86 @@ impl Nvml {
         }
         // The places of slices that do not exist answer that there is nothing.
         let places = 0..most.min(MOST_SLICES);
-        places.filter_map(|i| self.slice(mig, device, i)).collect()
+        places
+            .filter_map(|i| self.slice(mig, device, i).ok().flatten())
+            .collect()
     }
 
-    fn slice(&self, mig: Mig, parent: Device, place: u32) -> Option<Slice> {
+    /// Exact inventory for a privileged layout change. Unlike best-effort
+    /// monitoring, never interpret a failed query as an empty device.
+    /// Return the physical card, current management index and MIG devices.
+    /// A management index need not match the kernel device minor.
+    ///
+    /// # Errors
+    /// Returns an error if MIG symbols or inventory queries are unavailable,
+    /// `uuid` does not uniquely match a GPU, MIG is not stably enabled, active
+    /// processes are present, or any slice descriptor is incomplete.
+    pub fn idle_mig(&self, uuid: &str) -> io::Result<(Gpu, u32, Vec<Slice>)> {
+        let missing = || io::Error::other("MIG inventory is unavailable or ambiguous");
+        let mig = self.slicing.ok_or_else(missing)?;
+        let mut cards = self
+            .devices
+            .iter()
+            .filter(|(d, _)| text(mig.uuid, *d).as_deref() == Some(uuid));
+        let &(parent, gpu) = cards.next().ok_or_else(missing)?;
+        if cards.next().is_some()
+            || self
+                .devices
+                .iter()
+                .filter(|(_, g)| g.minor == gpu.minor)
+                .count()
+                != 1
+        {
+            return Err(missing());
+        }
+        let ordinal = self.ask(gpu, self.index).ok_or_else(missing)?;
+        let mode = self.mig.ok_or_else(missing)?;
+        let (mut current, mut pending) = (0, 0);
+        // SAFETY: the device and function are from load and the two
+        // distinct output pointers hold initialized mode values.
+        check(unsafe { mode(parent, &raw mut current, &raw mut pending) })?;
+        if (current, pending) != (1, 1) {
+            return Err(io::Error::other(
+                "MIG must already be enabled without a pending change",
+            ));
+        }
+        for query in [self.processes, self.graphics.ok_or_else(missing)?] {
+            if !list(query, parent).ok_or_else(missing)?.is_empty() {
+                return Err(io::Error::other("the MIG board has active processes"));
+            }
+        }
+        let mut count = 0;
+        // SAFETY: the handle is from load and the output is a valid u32.
+        check(unsafe { (mig.most)(parent, &raw mut count) })?;
+        if !(1..=MOST_SLICES).contains(&count) {
+            return Err(missing());
+        }
+        let mut slices = Vec::new();
+        for index in 0..count {
+            if let Some(slice) = self.slice(mig, parent, index)? {
+                slices.push(slice);
+            }
+        }
+        Ok((gpu, ordinal, slices))
+    }
+
+    fn slice(&self, mig: Mig, parent: Device, place: u32) -> io::Result<Option<Slice>> {
         let mut device: Device = std::ptr::null_mut();
         // SAFETY: a handle from `load` and a valid place for the handle of the slice.
         let found = unsafe { (mig.by_index)(parent, place, &raw mut device) };
-        if found != SUCCESS {
-            return None;
+        if found == NOT_FOUND {
+            return Ok(None);
         }
+        check(found)?;
+        if device.is_null() {
+            return Err(io::Error::other("missing MIG device handle"));
+        }
+        self.describe_slice(mig, device)
+            .map(Some)
+            .ok_or_else(|| io::Error::other("incomplete MIG device descriptor"))
+    }
+
+    fn describe_slice(&self, mig: Mig, device: Device) -> Option<Slice> {
         let number = |function: Answer<u32>| {
             let mut n = 0;
             // SAFETY: the handle just obtained and a valid place for the number.
@@ -475,6 +566,7 @@ impl Nvml {
     }
 
     /// Memory in use on a slice in bytes.
+    #[must_use]
     pub fn slice_used(&self, slice: &Slice) -> Option<u64> {
         let mut memory = Memory::default();
         // SAFETY: a handle of a slice from `slices` and a structure of the expected layout.
@@ -483,6 +575,7 @@ impl Nvml {
     }
 
     /// The processes on a slice, as [`Nvml::processes`] has those of a GPU.
+    #[must_use]
     pub fn slice_processes(&self, slice: &Slice) -> Option<Vec<(u32, Option<u64>)>> {
         self.processes_of(slice.device)
     }
@@ -500,6 +593,7 @@ impl Nvml {
     /// The measurements of single processes after `since_us`. A process that computed is in
     /// them at least once; one that did nothing may or may not be. `None` if the driver cannot
     /// tell what single processes compute.
+    #[must_use]
     pub fn computed(&self, gpu: Gpu, since_us: u64) -> Option<Vec<Computed>> {
         let (function, device) = (self.samples?, self.device(gpu)?);
         if self.divided(device) {
@@ -523,12 +617,14 @@ impl Nvml {
                 pid: s.pid,
                 time_us: s.time_us,
                 busy: s.sm,
+                memory: s.memory,
             });
             return Some(computed.collect());
         }
     }
 
     /// The active `NVLink`s of the GPU.
+    #[must_use]
     pub fn links(&self, gpu: Gpu) -> Vec<Link> {
         let (Some(state), Some(remote), Some(device)) =
             (self.link_state, self.link_pci, self.device(gpu))

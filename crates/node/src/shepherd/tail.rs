@@ -22,6 +22,7 @@ pub(super) fn read(file: File, want: u32) -> io::Result<Tail> {
     let (done, result) = mpsc::sync_channel(1);
     std::thread::Builder::new().spawn(move || {
         // Nobody listens any more if it took too long.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort channel send; caller may have timed out
         let _ = done.send(end_of(&file, want.min(MOST)));
     })?;
     result

@@ -19,7 +19,7 @@ use purr_core::msg::{
 use purr_core::spec::{JobKind, JobSpec};
 use purr_core::time::Span;
 use purr_core::view::{Answer, Query};
-use purr_net::{ClientMsg, Hello, Role, ServerMsg, paths};
+use purr_net::{ClientMsg, ControlOperation, Hello, Role, ServerMsg, paths};
 
 #[test]
 fn a_waiting_job_is_explained() {
@@ -296,12 +296,19 @@ fn strangers_and_guests_get_no_more_than_their_due() {
         answer(guest, &ping),
         ServerMsg::Answer(Answer::Pong { .. })
     ));
-    for order in [ClientMsg::Shutdown, ClientMsg::Reconfigure] {
+    for (order, op) in [
+        (ClientMsg::Shutdown, ControlOperation::Shutdown),
+        (ClientMsg::Reconfigure, ControlOperation::Reconfigure),
+        (ClientMsg::ResetStats, ControlOperation::ResetStats),
+    ] {
         let guest = vouched(&cluster, Role::Client, own, true);
         assert!(
             matches!(answer(guest, &order), ServerMsg::Done(Err(_))),
             "{order:?}"
         );
+        let guest = vouched(&cluster, Role::Client, own, true);
+        let reply = answer(guest, &ClientMsg::DetailedControl(op));
+        assert_eq!(refusal(reply), ErrorCode::AccessDenied);
     }
     let drain = Request::UpdateNode {
         nodes: vec!["n1".into()],
@@ -318,6 +325,61 @@ fn strangers_and_guests_get_no_more_than_their_due() {
         let mut conn = purr_net::Conn::new(vouched(&cluster, Role::Node, uid, guest));
         let refused = conn.recv::<CtlMsg>().unwrap();
         assert!(matches!(refused, Some(CtlMsg::Refused(_))), "{refused:?}");
+    }
+}
+
+#[test]
+fn old_client_capabilities_end_at_the_documented_subset() {
+    let cluster = Cluster::start();
+    let mut current = cluster.client();
+    let mut task = batch("shared");
+    task.hold = true;
+    let id = current.queue_job(task);
+    for version in 1..PROTOCOL {
+        let open = || {
+            let mut conn = purr_net::Conn::connect(&paths::controller(&cluster.run_dir())).unwrap();
+            conn.stream().set_read_timeout(Some(PATIENCE)).unwrap();
+            conn.send(&Hello {
+                protocol: version,
+                role: Role::Client,
+            })
+            .unwrap();
+            conn
+        };
+        let mut old = open();
+        old.send(&ClientMsg::Query(Query::Jobs(
+            purr_core::view::JobFilter::default(),
+        )))
+        .unwrap();
+        let answer = purr_core::format::read_as(version, || old.recv::<ServerMsg>()).unwrap();
+        let Some(ServerMsg::Answer(Answer::Jobs(jobs))) = answer else {
+            panic!("{answer:?}")
+        };
+        assert_eq!(jobs.jobs.len(), 1);
+        assert_eq!(jobs.jobs[0].id, id);
+        for request in [
+            ClientMsg::Reconfigure,
+            ClientMsg::Shutdown,
+            ClientMsg::ResetStats,
+            ClientMsg::Token {
+                token: "unused".into(),
+                user: None,
+            },
+            ClientMsg::Query(Query::Stats),
+        ] {
+            let mut denied = open();
+            denied.send(&request).unwrap();
+            assert!(matches!(
+                denied.recv::<ServerMsg>().unwrap(),
+                Some(ServerMsg::WrongVersion {
+                    protocol: PROTOCOL,
+                    ..
+                })
+            ));
+            assert!(denied.recv::<ServerMsg>().unwrap().is_none());
+        }
+        current.ping();
+        assert_eq!(current.job(id).state, JobState::Pending);
     }
 }
 
@@ -346,6 +408,37 @@ fn other_protocols_and_garbage_are_turned_away() {
         .unwrap();
     assert_eq!(stream.read(&mut [0; 64]).unwrap(), 0, "closed");
     cluster.client().ping();
+}
+
+#[test]
+fn structured_orders_change_only_the_authorized_controllers_state() {
+    let mut cluster = Cluster::start();
+    let mut client = cluster.client();
+    client.queue_job(batch("counted"));
+    let Answer::Stats(stats) = client.query(Query::Stats) else {
+        panic!("stats")
+    };
+    assert_eq!(stats.submitted, 1);
+    client.send(&ClientMsg::DetailedControl(ControlOperation::ResetStats));
+    assert!(matches!(client.recv(), ServerMsg::Done(Ok(()))));
+    let Answer::Stats(stats) = client.query(Query::Stats) else {
+        panic!("stats")
+    };
+    assert_eq!(stats.submitted, 0);
+
+    cluster.settings.lock().unwrap().cluster.name = "reloaded".into();
+    client.send(&ClientMsg::DetailedControl(ControlOperation::Reconfigure));
+    assert!(matches!(client.recv(), ServerMsg::Done(Ok(()))));
+    let Answer::Pong { cluster: name, .. } = client.query(Query::Ping) else {
+        panic!("pong");
+    };
+    assert_eq!(name, "reloaded");
+    client.send(&ClientMsg::DetailedControl(ControlOperation::Shutdown));
+    assert!(matches!(client.recv(), ServerMsg::Done(Ok(()))));
+    until("the controller has stopped", || {
+        cluster.stopped().then_some(())
+    });
+    cluster.stop();
 }
 
 #[test]

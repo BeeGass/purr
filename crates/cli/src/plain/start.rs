@@ -6,16 +6,17 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use purr_conf::grammar;
+use purr_core::hostlist;
 use purr_core::spec::Per;
 use purr_core::view::{Answer, JobFilter, ME, Query};
 
-use crate::args::{Args, items};
+use crate::args::Args;
 use crate::ctl::Controller;
-use crate::launch::{self, Cmd, Given, Halt, Key};
+use crate::launch::{self, Cmd, Given, Halt, Key, plugins};
 use crate::{Stop, agent, sbatch, srun, text};
 
-pub(super) const OPTIONS: &str = "after= begin= clusters=M cpus=c gpu: gpus= help:h mem=m name=J \
-partition=p shards= time=t version:V";
+pub(super) const OPTIONS: &str = "after= begin= clusters=M cpus=c deadline= gpu: gpus= help:h mem=m name=J \
+gpu-sharing= io-mibps= network-mbps= metadata-ops= nvme-mib= dataset= partition=p power-watts= shards= time=t time-min= version:V +indexed-logs: +save-and-yield: +stall-after= +spot: +max-credits= +hca-bind= +hardware-profile=";
 
 macro_rules! options {
     () => {
@@ -26,15 +27,31 @@ What it needs; these three are required
   -m, --mem=SIZE        memory, as in 8G or 512M; a job that uses more is ended
   -t, --time=DURATION   how long it may run, as in 30m, 2h, 1h30m or 2d, counted from its
                         start and not while it waits
+      --time-min=TIME   accept at least this much run time to start earlier
 GPUs
       --gpu, --gpus=N   a whole GPU, or N of them; MODEL:N for those of one model
       --shards=N        N shares of a GPU, so that other jobs can use the rest of it
+      --hca-bind=HOW    closest, verbose,closest or none for IB/RoCE ports
+      --gpu-sharing=CLASS  share for inference, dev, eval or backfill
+Capacity for the whole job
+      --hardware-profile=NAME  site hardware profile on an exclusive partition
+      --power-watts=N   power in watts
+      --io-mibps=N      storage I/O in MiB per second
+      --network-mbps=N  network in megabits per second
+      --metadata-ops=N  storage metadata operations per second
+      --nvme-mib=N      reserved NVMe scratch space in MiB
+      --dataset=TAG     prefer a cached dataset
 When, where and as what
       --begin=TIME      not before 04:30, tomorrow, 2027-01-11T13:00 or now+2h
-      --after=JOBS      once these jobs have succeeded; cancelled if one of them does not
+      --deadline=TIME   latest finish that still allows the job to start
+      --spot            defer until the next cheap UTC window
+      --max-credits=N   upper limit on the credit reservation
+      --after=JOBS      once these jobs or array tasks (12_[1-3]) have succeeded
+                        cancelled if one of them fails
   -p, --partition=NAME  in this partition
   -M, --clusters=NAME   on this cluster
   -J, --name=NAME       what to call it, instead of what the program is called
+      --indexed-logs    retain rank logs of this run or of srun steps in a batch
   -h, --help            this text
 "
     };
@@ -63,6 +80,9 @@ Usage: purr batch --cpus=N --mem=SIZE --time=DURATION [options] [--] COMMAND [AR
 
 Runs a command in a job of its own and prints the id of the job. It has this environment and
 directory and goes on when you log out. What it prints is kept for two weeks: see purr logs.
+
+      --save-and-yield  require a checkpoint to resume after a yield
+      --stall-after=T   request a checkpoint after T without progress
 
 ",
     options!(),
@@ -101,6 +121,9 @@ pub(super) fn read(cmd: Cmd, args: &Args) -> Result<Call, Stop> {
             name,
             "What should it run? A command is missing",
         ));
+    }
+    if cmd != Cmd::Batch && (args.has("save-and-yield") || args.has("stall-after")) {
+        return Err(Stop::error(name, "checkpoint options require purr batch"));
     }
     let typed = options(args).map_err(|why| Stop::error(name, why))?;
     Ok(Call {
@@ -154,10 +177,38 @@ fn options(args: &Args) -> Result<Vec<Given>, String> {
     if let Some(n) = count("cpus")? {
         put(Key::CpusPerTask, n);
     }
+    if let Some(profile) = args.get("hardware-profile") {
+        put(Key::HardwareProfile, profile);
+    }
+    if let Some(value) = args.get("hca-bind") {
+        put(Key::HcaBind, value);
+    }
+    for (name, key) in [
+        ("power-watts", Key::PowerWatts),
+        ("io-mibps", Key::IoMibps),
+        ("network-mbps", Key::NetworkMbps),
+        ("metadata-ops", Key::MetadataOps),
+        ("nvme-mib", Key::NvmeMib),
+        ("dataset", Key::Dataset),
+        ("gpu-sharing", Key::GpuSharing),
+    ] {
+        if let Some(value) = args.get(name) {
+            if grammar::capacity(name, value, false).is_none_or(|n| n == 0) {
+                return Err(format!("invalid --{name} capacity: {value}"));
+            }
+            put(key, value);
+        }
+    }
     let size = |v: &str| grammar::memory_mb(v).is_ok_and(|mb| mb > 0);
     put(Key::Mem, measured("mem", "16G or 512M", &size)?);
     let duration = |v: &str| grammar::duration(v).is_ok();
     put(Key::Time, measured("time", "30m, 2h or 1h30m", &duration)?);
+    if args.has("time-min") {
+        put(
+            Key::TimeMin,
+            measured("time-min", "30m, 2h or 1h30m", &duration)?,
+        );
+    }
 
     match (args.has("gpu"), gpus, count("shards")?) {
         (false, None, None) => {}
@@ -172,12 +223,19 @@ fn options(args: &Args) -> Result<Vec<Given>, String> {
         })?;
         put(Key::Begin, at);
     }
-    let after: Vec<&str> = items(args.get("after")).collect();
+    if let Some(at) = args.get("deadline") {
+        grammar::instant(at, text::now(), false)
+            .map_err(|_| format!("invalid --deadline time {at:?}"))?;
+        put(Key::Deadline, at);
+    }
+    let after = hostlist::split(args.get("after").unwrap_or_default());
     if !after.is_empty() {
         let succeeded = format!("afterok:{}", after.join(":"));
-        if grammar::dependency(&succeeded).is_err() {
-            return Err("--after takes the ids of jobs, as in 12 or 12,15".to_owned());
+        if succeeded.contains('?') {
+            return Err("--after waits for all jobs, use commas between ids".to_owned());
         }
+        grammar::dependency(&succeeded)
+            .map_err(|why| format!("--after takes job ids, as in 12,15 or 12_[1-3]\n{why}"))?;
         put(Key::Dependency, &succeeded);
         // Without this it would wait for ever once one of them has failed.
         put(Key::KillOnInvalidDep, "yes");
@@ -192,6 +250,21 @@ fn options(args: &Args) -> Result<Vec<Given>, String> {
         Key::JobName,
         &called.unwrap_or_else(|| named(&args.operands)),
     );
+    if let Some(after) = args.get("stall-after") {
+        put(Key::StallAfter, after);
+    }
+    if let Some(max) = args.get("max-credits") {
+        put(Key::MaxCredits, max);
+    }
+    if args.has("spot") {
+        typed.push((Key::Spot, None));
+    }
+    if args.has("save-and-yield") {
+        typed.push((Key::SaveAndYield, None));
+    }
+    if args.has("indexed-logs") {
+        typed.push((Key::IndexedLogs, None));
+    }
     Ok(typed)
 }
 
@@ -236,17 +309,45 @@ pub(super) fn named(command: &[String]) -> String {
 
 /// Reads the command line, or says why not and returns the status.
 fn asked(cmd: Cmd, help: &str, args: &[String]) -> Result<(Args, Call), i32> {
-    let read = Args::before_command(cmd.name(), OPTIONS, help, args.to_vec());
-    let read = read.and_then(|args| read_call(cmd, args));
-    read.map_err(|stop| stop.report())
-}
-
-fn read_call(cmd: Cmd, args: Args) -> Result<(Args, Call), Stop> {
-    let call = read(cmd, &args)?;
+    use std::fmt::Write as _;
+    plugins::load(cmd);
+    let mut extra = Vec::new();
+    plugins::add_to(&mut extra);
+    let mut options = crate::args::table(OPTIONS);
+    let mut text = std::borrow::Cow::Borrowed(help);
+    // A site's option must never change the meaning of a built-in one.
+    extra.retain(|site| !options.iter().any(|o| o.long == site.long));
+    for site in &extra {
+        options.push(crate::opts::Opt {
+            long: site.long,
+            short: None,
+            takes: site.takes,
+            id: site.long,
+            own: true,
+        });
+    }
+    if !extra.is_empty() && args.iter().any(|a| a == "-h" || a == "--help") {
+        text.to_mut()
+            .push_str("\nOptions that plugins of this cluster add:\n");
+        for (name, value, description) in plugins::help() {
+            if extra.iter().any(|o| o.long == name) {
+                let suffix = value.map_or_else(String::new, |v| format!("={v}"));
+                let _ = writeln!(text.to_mut(), "      --{name}{suffix}  {description}");
+            }
+        }
+    }
+    let args = Args::before_command_with(cmd.name(), &options, &text, args.to_vec())
+        .map_err(|stop| stop.report())?;
+    let mut call = read(cmd, &args).map_err(|stop| stop.report())?;
+    for site in extra.into_iter().filter(|o| args.has(o.long)) {
+        call.typed
+            .push((site.id, args.get(site.long).map(str::to_owned)));
+    }
     Ok((args, call))
 }
 
 /// `purr run`.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     match asked(Cmd::Run, RUN, &args) {
         Ok((_, call)) => launch::status(srun::launch(Cmd::Run, &call.typed, call.command, &args)),
@@ -255,6 +356,7 @@ pub fn run(args: Vec<String>) -> i32 {
 }
 
 /// `purr batch`.
+#[must_use]
 pub fn batch(args: Vec<String>) -> i32 {
     match asked(Cmd::Batch, BATCH, &args) {
         Ok((read, call)) => launch::status(submit(&read, call, &args)),
@@ -315,6 +417,7 @@ fn sweep(dir: &Path, ctl: &mut Controller) {
     if fresh(&last, Duration::from_hours(24)) || agent::scope().is_some() {
         return;
     }
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort sweep marker update; failure does not block submission
     let _ = std::fs::write(&last, "");
     // One that has printed nothing for two weeks may still be running.
     let filter = JobFilter {

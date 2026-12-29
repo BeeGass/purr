@@ -1,10 +1,12 @@
 //! The connections: taking them in, reading what they say, sending to them and giving them up.
 
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use purr_core::ids::{ConnId, NodeIdx};
+use purr_core::ids::{ConnId, NodeIdx, Run};
 use purr_core::machine::{Caller, Input};
-use purr_core::msg::{ApiError, ErrorCode, NodeHello, NodeMsg, PROTOCOL};
+use purr_core::msg::{ApiError, CtlMsg, ErrorCode, NodeHello, NodeMsg, PROTOCOL};
 use purr_core::spec::Cred;
 use purr_core::view::Query;
 use purr_net::poll::Ready;
@@ -12,8 +14,9 @@ use purr_net::{ClientMsg, Endpoint, Hello, MAX_FRAME, ServerMsg};
 use serde::Serialize;
 
 use crate::reader::TOO_MUCH;
-use crate::requests::{Answers, Asked, refused};
+use crate::requests::{Answers, Asked, OutFrame, refused};
 use crate::shares::TURN;
+use crate::tokens::Shown;
 
 use super::{LISTENER, Server, now};
 
@@ -71,7 +74,9 @@ impl Is {
     }
 }
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (held, closing, trusted, more, ended, confined, visiting, spoke)
 pub(crate) struct Peer {
+    pub(crate) protocol: u32,
     pub(crate) end: Endpoint,
     pub(crate) role: Is,
     /// An answer is owed that does not come from the state machine. Nothing more is decoded
@@ -97,6 +102,17 @@ pub(crate) struct Peer {
     pub(crate) confined: bool,
     /// So far it has done no more than enter a scope. It is sent away when that is over.
     pub(crate) visiting: bool,
+    /// It has sent a message after its greeting; a token comes only before.
+    pub(crate) spoke: bool,
+    /// It speaks for whom a token names, and is bounded like any user, for as long as that token
+    /// holds.
+    pub(crate) by_token: Option<Shown>,
+    /// Runs with an unsent normal-lane control frame on this connection, keeping
+    /// urgent `ScopeEnded` cancellations strictly FIFO behind same-`Run` frames.
+    pub(super) unsent_runs: HashSet<Run>,
+    /// True while an unsent non-run-bound barrier frame (e.g. `Welcome`,
+    /// `Refused`, `Reboot`, `CheckMemory`, or `Probe`) sits on the normal lane.
+    pub(super) unsent_barrier: bool,
 }
 
 /// Whose seat and share a connection takes, and whether that bounds it at all. Another
@@ -113,7 +129,11 @@ fn seat_of(end: &Endpoint, own: u32) -> (u32, bool) {
 fn cost(message: &Incoming, length: usize) -> usize {
     let extra = match message {
         Incoming::Client(m) if matches!(**m, ClientMsg::Query(Query::News(_))) => FOLLOWING,
-        _ => 0,
+        Incoming::Hello(_)
+        | Incoming::Client(_)
+        | Incoming::Node(_)
+        | Incoming::Report(_)
+        | Incoming::Name(_) => 0,
     };
     extra + 1 + (length >> 16)
 }
@@ -138,6 +158,7 @@ impl Server {
                     // away until something is closed or a while has passed.
                     self.log
                         .line(format_args!("cannot accept a connection: {e}"));
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort listener pause on accept error (re-added after 1s)
                     let _ = self.poller.remove(&self.listener);
                     self.paused = Some(Instant::now() + Duration::from_secs(1));
                     return;
@@ -163,6 +184,7 @@ impl Server {
             return;
         }
         let peer = Peer {
+            protocol: PROTOCOL,
             end,
             role: Is::New,
             held: false,
@@ -176,6 +198,10 @@ impl Server {
             ended: false,
             confined: false,
             visiting: false,
+            spoke: false,
+            by_token: None,
+            unsent_runs: HashSet::new(),
+            unsent_barrier: false,
         };
         self.peers.insert(id, peer);
         self.fresh.push_back((Instant::now(), id));
@@ -211,12 +237,35 @@ impl Server {
 
     /// Gives a connection the seat of the user it turns out to belong to, once the tunnel
     /// has said who that is. False if there is none left for them; the connection is gone.
-    fn reseat(&mut self, id: u64) -> bool {
+    pub(crate) fn reseat(&mut self, id: u64) -> bool {
+        let Some(peer) = self.peers.get(&id) else {
+            return false;
+        };
+        // One with a token counts as the user the token names, wherever it comes from.
+        if peer.by_token.is_some() {
+            return true;
+        }
+        let (user, trusted) = seat_of(&peer.end, self.uid);
+        let trusted = trusted && !peer.confined;
+        self.sit(id, user, trusted)
+    }
+
+    /// Has a connection count as the user its token names. Whoever holds a token may be
+    /// anywhere, so it is bounded like any user. False if there is no seat left for them:
+    /// the connection is gone.
+    pub(crate) fn sit_by_token(&mut self, id: u64, uid: u32, shown: Shown) -> bool {
         let Some(peer) = self.peers.get_mut(&id) else {
             return false;
         };
-        let (user, trusted) = seat_of(&peer.end, self.uid);
-        let trusted = trusted && !peer.confined;
+        peer.by_token = Some(shown);
+        self.sit(id, uid, false)
+    }
+
+    /// Moves a connection to the seat and share of `user`, or gives it up if none is left.
+    fn sit(&mut self, id: u64, user: u32, trusted: bool) -> bool {
+        let Some(peer) = self.peers.get_mut(&id) else {
+            return false;
+        };
         if (user, trusted) == (peer.user, peer.trusted) {
             return true;
         }
@@ -267,7 +316,13 @@ impl Server {
             let Some(peer) = self.peers.get_mut(&id) else {
                 return;
             };
-            let over = taken >= TURN || !(peer.trusted || self.shares.may_take(peer.user));
+            let is_client = matches!(peer.role, Is::Client(..));
+            if is_client && self.query_budget.is_none() && self.core.scheduler().is_stale() {
+                self.query_budget = Some(super::QUERY_BUDGET_UNDER_PRESSURE);
+            }
+            let query_paused = is_client && self.query_budget == Some(0) && peer.end.buffered() > 0;
+            let over =
+                taken >= TURN || !(peer.trusted || self.shares.may_take(peer.user)) || query_paused;
             if over && !(peer.held || peer.closing) {
                 // The rest waits for the others to have their turn.
                 peer.more = true;
@@ -287,9 +342,13 @@ impl Server {
                             Ok(Some(protocol)) if protocol != PROTOCOL => {
                                 return self.wrong_version(id);
                             }
-                            _ => Err(e),
+                            _ => Err(e), // exhaustive-ok: Result<Option<u32>, _> guard fallback
                         },
                     },
+                    Is::Client(..) if peer.protocol != PROTOCOL => {
+                        purr_core::format::read_as(peer.protocol, || peer.end.take())
+                            .map(|m| m.map(|m| Incoming::Client(Box::new(m))))
+                    }
                     Is::Client(..) | Is::Foreign | Is::Refused(..) => peer
                         .end
                         .take()
@@ -319,6 +378,11 @@ impl Server {
             match message {
                 Ok(Some(Incoming::Hello(hello))) => self.greet(id, hello),
                 Ok(Some(Incoming::Client(message))) => {
+                    if matches!(&*message, ClientMsg::Query(_))
+                        && let Some(left) = &mut self.query_budget
+                    {
+                        *left = left.saturating_sub(1);
+                    }
                     self.client(id, *message, length, asked, answers);
                 }
                 Ok(Some(Incoming::Node(hello))) => self.node_hello(id, hello),
@@ -331,6 +395,12 @@ impl Server {
                 }
                 Ok(Some(Incoming::Report(message))) => {
                     if let Is::Node(node) = peer.role {
+                        if let purr_core::msg::NodeMsg::CancelSeen(run) = *message {
+                            if self.nodes.get(&node) == Some(&id) {
+                                self.cancels.received(run, node, id);
+                            }
+                            continue;
+                        }
                         let conn = ConnId(id);
                         let input = Input::Node {
                             conn,
@@ -338,6 +408,13 @@ impl Server {
                             msg: *message,
                         };
                         self.handle(input, "node report");
+                        if self.core.decided_race() {
+                            // Persist the race winner and all withdrawals immediately
+                            // rather than waiting behind unrelated peers, resume,
+                            // inbox, expire, or plugin work. `commit()` routes
+                            // `End::Won` batches through `store.commit_urgent()`.
+                            self.commit(Vec::new(), Vec::new());
+                        }
                     }
                 }
                 Ok(None) => {
@@ -353,9 +430,60 @@ impl Server {
     }
 
     pub(crate) fn handle(&mut self, input: Input, kind: &'static str) {
+        // Retire the cache before a writer touches the directory. A detached
+        // copy is needed only while a reader or store snapshot still owns it.
+        self.read_batch = None;
+        let first = self.core.state().next_job;
         let started = Instant::now();
-        self.core.handle(now(), input);
-        self.counters.request(kind, started.elapsed());
+        let at = now();
+        self.core.handle(at, input);
+        let elapsed = started.elapsed();
+        self.counters.request(kind, elapsed);
+        if self.core.decided_race() && self.pending_race.is_none() {
+            self.pending_race = Some(super::RaceTiming {
+                decision_us: u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
+                committed_at: Instant::now(),
+            });
+        }
+        if self.core.config().params.node.trace_phases {
+            let last = self.core.state().next_job;
+            let single_array = last.saturating_sub(first) > 1
+                && self
+                    .core
+                    .state()
+                    .array_ids(purr_core::ids::JobId(first))
+                    .is_some_and(|ids| ids.start == first && ids.end == last);
+            let end = if single_array {
+                first.saturating_add(1)
+            } else {
+                last
+            };
+            for id in first..end {
+                let job_id = purr_core::ids::JobId(id);
+                if id != first
+                    && self
+                        .core
+                        .state()
+                        .jobs
+                        .get(job_id)
+                        .and_then(|j| j.array)
+                        .is_some_and(|a| a.base != job_id)
+                {
+                    continue;
+                }
+                let run = purr_core::ids::Run {
+                    job: job_id,
+                    attempt: 0,
+                };
+                self.core.measure(
+                    run,
+                    purr_core::trace::Kind::Submit,
+                    at,
+                    elapsed.as_micros() as u64,
+                    true,
+                );
+            }
+        }
     }
 
     /// Answers a connection without the state machine, after what it asked before.
@@ -363,14 +491,33 @@ impl Server {
         let Some(peer) = self.peers.get_mut(&id) else {
             return;
         };
-        peer.held = true;
         let mut frame = Vec::new();
         // Never built beyond what can be sent: the tasks of an array all repeat what it was
         // submitted with.
-        if !purr_net::encode_within(message, &mut frame, MAX_FRAME) {
-            purr_net::encode(&refused(ErrorCode::Internal, TOO_MUCH), &mut frame);
+        if !crate::previous::encode(peer.protocol, message, &mut frame) {
+            crate::previous::encode(
+                peer.protocol,
+                &refused(ErrorCode::Internal, TOO_MUCH),
+                &mut frame,
+            );
         }
-        peer.owed = frame.len();
+        self.owe_frame(id, frame, answers);
+    }
+
+    pub(crate) fn owe_frame(&mut self, id: u64, frame: Vec<u8>, answers: &mut Answers) {
+        self.owe_out_frame(id, frame.len(), OutFrame::Owned(frame), answers);
+    }
+
+    pub(crate) fn owe_shared_frame(&mut self, id: u64, frame: Arc<[u8]>, answers: &mut Answers) {
+        self.owe_out_frame(id, frame.len(), OutFrame::Shared(frame), answers);
+    }
+
+    fn owe_out_frame(&mut self, id: u64, len: usize, frame: OutFrame, answers: &mut Answers) {
+        let Some(peer) = self.peers.get_mut(&id) else {
+            return;
+        };
+        peer.held = true;
+        peer.owed = len;
         self.account(id);
         if self.peers.contains_key(&id) {
             answers.push((id, frame));
@@ -388,9 +535,41 @@ impl Server {
         }
     }
 
+    pub(super) fn deliver_shared(&mut self, id: u64, frame: Arc<[u8]>) {
+        if let Some(peer) = self.room(id) {
+            peer.end.queue_shared(frame);
+            (peer.held, peer.owed) = (false, 0);
+            if peer.end.buffered() > 0 {
+                self.resume.push(id);
+            }
+            self.account(id);
+        }
+    }
+
+    #[must_use]
+    pub(super) fn send_urgent_within(&mut self, id: u64, message: &CtlMsg) -> bool {
+        let Some(peer) = self.peers.get_mut(&id) else {
+            return false;
+        };
+        if !peer.end.queue_urgent_within(message, BACKLOG) {
+            return false;
+        }
+        self.dirty.insert(id);
+        self.account(id);
+        true
+    }
+
     pub(crate) fn send<T: Serialize>(&mut self, id: u64, message: &T) {
         if let Some(peer) = self.room(id) {
             peer.end.queue(message);
+            self.account(id);
+        }
+    }
+
+    /// The same flow control as send for a pre-encoded compatibility reply.
+    pub(super) fn send_encoded_reply(&mut self, id: u64, frame: Vec<u8>) {
+        if let Some(peer) = self.room(id) {
+            peer.end.queue_frames(frame);
             self.account(id);
         }
     }
@@ -422,7 +601,10 @@ impl Server {
         match peer.end.flush() {
             Ok(true) if peer.closing => self.drop_peer(id, None),
             Ok(true) => {
+                peer.unsent_runs.clear();
+                peer.unsent_barrier = false;
                 if peer.blocked.take().is_some() {
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort epoll write-interest clear after flush drained
                     let _ = self.poller.set_write(&peer.end, id, false);
                     self.blocked.remove(&id);
                     // There may be more to tell it.
@@ -430,7 +612,12 @@ impl Server {
                 }
             }
             Ok(false) => {
+                if peer.end.backlog().saturating_sub(peer.end.urgent_backlog()) == 0 {
+                    peer.unsent_runs.clear();
+                    peer.unsent_barrier = false;
+                }
                 if peer.blocked.is_none() {
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort epoll write-interest set; stalled timer bounds recovery
                     let _ = self.poller.set_write(&peer.end, id, true);
                     self.blocked.insert(id);
                 }
@@ -448,7 +635,12 @@ impl Server {
     /// Takes a connection out of the loop.
     pub(super) fn forget_peer(&mut self, id: u64) -> Option<Peer> {
         let peer = self.peers.remove(&id)?;
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort fd deregistration before Peer drop closes it
         let _ = self.poller.remove(&peer.end);
+        if peer.held {
+            self.readers.disconnected(id);
+        }
+        self.forget_waiting(id);
         self.seats.free(peer.user);
         self.shares.hold(peer.user, peer.noted, 0);
         self.feed.leave(id);
@@ -463,6 +655,7 @@ impl Server {
         };
         match peer.role {
             Is::Node(node) => {
+                self.cancels.disconnected(id);
                 if self.nodes.get(&node) == Some(&id) {
                     self.nodes.remove(&node);
                     let name = self.node_name(node);
@@ -476,7 +669,7 @@ impl Server {
             Is::Client(..) | Is::Refused(..) | Is::Holder(_) => {
                 self.inbox.push(Input::Closed(ConnId(id)));
             }
-            _ => {}
+            Is::New | Is::Foreign | Is::Arriving | Is::Step(_) | Is::Outdated | Is::TurnedAway => {}
         }
         if let Some(why) = why {
             self.log
@@ -491,8 +684,10 @@ impl Server {
     /// take nothing.
     pub(super) fn expire(&mut self) {
         self.hooks.expire();
+        self.plugins.expire(&self.poller);
         if self.paused.is_some_and(|until| until <= Instant::now()) {
             self.paused = None;
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort listener re-registration after pause window
             let _ = self.poller.add(&self.listener, LISTENER, false);
         }
         while let Some(&(since, id)) = self.fresh.front() {

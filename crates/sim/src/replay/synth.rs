@@ -250,14 +250,17 @@ fn weighted(rng: &mut Rng, choices: &[(u32, u32)]) -> u32 {
 
 impl Site {
     /// The site's machines.
+    #[must_use]
     pub fn cluster(&self) -> Cluster {
         let mut cluster = Cluster::default();
         // The descriptions above are well formed, which a test checks.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=static SITES specs are validated by every_site_can_run_its_own_jobs test
         let _ = cluster.add(self.machines);
         cluster
     }
 
     /// A history of this site with the given days and load.
+    #[must_use]
     pub fn workload(&self, seed: u64, days: u32, load: f64) -> Workload {
         let mut rng = Rng::new(seed);
         let cluster = self.cluster();

@@ -12,6 +12,7 @@ const RUN: Run = Run {
 fn report() -> Report {
     Report {
         run: RUN,
+        trace: None,
         end: NodeEnd::TimeLimit,
         exit: Exit {
             code: 0,
@@ -48,8 +49,8 @@ fn report() -> Report {
     }
 }
 
-/// What the present format of a report file is. A change here breaks reading the files
-/// that running shepherds write: add a new format instead.
+/// What shepherds from before protocol 4 leave in the spool. Fixed bytes also
+/// cover a nested step, its usage, and an output tail after the new fields.
 #[rustfmt::skip]
 const REPORT: &[u8] = &[
     b'p', b'u', b'r', b'r', 1, 7, 0, 0, 0, 1, 0, 0, 0, 1, 0, 15,
@@ -61,7 +62,19 @@ const REPORT: &[u8] = &[
 #[test]
 fn a_report_written_today_can_always_be_read() {
     assert_eq!(decode_report(REPORT), Some(report()));
-    assert_eq!(encode_report(&report()), REPORT);
+    let current = encode_report(&report());
+    assert_eq!(current[4], 2);
+    assert_eq!(decode_report(&current), Some(report()));
+    for (bytes, version) in [(REPORT, 2), (&current[..], 1), (&current[..], 99)] {
+        let mut broken = bytes.to_vec();
+        broken[4] = version;
+        let read = decode_report(&broken).unwrap();
+        assert_eq!(
+            (read.run, read.end, read.exit.signal),
+            (RUN, NodeEnd::TimeLimit, 15)
+        );
+        assert_eq!(read.steps, []);
+    }
 }
 
 #[test]
@@ -137,7 +150,9 @@ fn orders_written_today_can_always_be_read() {
 fn facts_and_the_shepherd_file_read_back() {
     let facts = Facts {
         owner: 1000,
+        gpu_policy: Some("config-1".into()),
         guest: true,
+        cooperative: true,
         came: 1_700_000_000_000,
         cards: vec![HeldCard {
             device: 1,
@@ -145,6 +160,10 @@ fn facts_and_the_shepherd_file_read_back() {
             of: 96,
             file: "/dev/nvidia0".into(),
         }],
+        nodes: vec![
+            ("n1".into(), "10.0.0.1".into()),
+            ("n2".into(), "node two".into()),
+        ],
     };
     assert_eq!(Facts::read(&facts.write()), Some(facts.clone()));
     let newer = format!("{}colour blue\n", facts.write());
@@ -152,11 +171,13 @@ fn facts_and_the_shepherd_file_read_back() {
     assert_eq!(Facts::read("colour blue\n"), None);
     // What an earlier version wrote.
     let old = Facts::read("owner 7\n").unwrap();
+    assert!(!old.cooperative);
     assert_eq!((old.owner, old.guest, old.cards.len()), (7, false, 0));
     let mut watching = Watching {
         pid: 42,
         group: Some("/sys/fs/cgroup/job_1".into()),
         ending: false,
+        measured: true,
     };
     assert_eq!(Watching::read(&watching.write()), watching);
     watching.ending = true;

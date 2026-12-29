@@ -46,6 +46,7 @@ Prints all that is known about a job, waiting, running or over, as JSON. Its sta
 
 /// `purr status`: the document of `scontrol show job --json`, or of `sacct --json` for a job
 /// that is only on record.
+#[must_use]
 pub fn status(args: Vec<String>) -> i32 {
     const CMD: &str = "purr status";
     let read = Args::command(CMD, "clusters=M help:h version:V", STATUS, args, &[]);
@@ -117,6 +118,7 @@ fn ends(home: &Target, ctl: Controller, view: &JobsView) -> Result<BTreeMap<JobI
 }
 
 /// `purr wait`.
+#[must_use]
 pub fn wait(args: Vec<String>) -> i32 {
     const CMD: &str = "purr wait";
     let read = Args::command(CMD, "clusters=M help:h version:V", WAIT, args, &[]);
@@ -173,12 +175,21 @@ pub(crate) fn said(home: &Target, sel: &JobSel) -> String {
 // --- logs -------------------------------------------------------------------------------
 
 const LOGS: &str = "\
-Usage: purr logs [-f] [-e] [-M cluster] JOB
+Usage: purr logs [-f] [-e] [-M cluster] [filters] JOB
 
 Prints what a job in the background has printed, one of purr batch or of sbatch.
 
   -f, --follow   wait for more, and for the job to start, until it is over
   -e, --error    what it wrote to standard error, if that has a file of its own
+
+Use --indexed or any filter to read steps started with --indexed-logs.
+      --step N         one numbered step
+      --rank N         one task rank
+      --node NAME      one node
+      --stream NAME    stdout, stderr or both (default)
+      --severity NAME  trace, debug, info, warn, error, fatal or unknown
+      --grep REGEX     lines matching a regular expression
+      --raw            omit tags and preserve the original bytes
 
 What purr batch started is kept for two weeks after the last word of the job, in
 ~/.local/state/purr/logs. What purr run started has shown it where it was started.
@@ -188,11 +199,16 @@ What purr batch started is kept for two weeks after the last word of the job, in
 const LOOK: Duration = Duration::from_millis(200);
 
 /// `purr logs`.
+#[must_use]
 pub fn logs(args: Vec<String>) -> i32 {
     const CMD: &str = "purr logs";
-    let options = "clusters=M error:e follow:f help:h version:V";
+    let options = "clusters=M error:e follow:f help:h version:V +indexed: +step= +rank= +node= +stream= +severity= +grep= +raw:";
     let read = Args::command(CMD, options, LOGS, args, &[]);
     let args = or_end!(read, |stop: crate::Stop| stop.report());
+    let selection = or_end!(
+        crate::indexed::Selection::parse(&args),
+        |stop: crate::Stop| stop.report()
+    );
     let sel = or_end!(job(CMD, &args), |stop: crate::Stop| stop.report());
     let home = or_end!(cluster(CMD, &args), |status| status);
     let mut ctl = or_end!(home.connect(), |why| failed(CMD, why));
@@ -215,6 +231,16 @@ pub fn logs(args: Vec<String>) -> i32 {
             );
         }
     };
+    if let Some(selection) = selection {
+        if job.spec.cred.uid != view.me {
+            return failed(CMD, "indexed output belongs to the job owner");
+        }
+        return match selection.show(ctl, &home, job, &view.names.cluster) {
+            Ok(()) => 0,
+            Err(e) if e.kind() == ErrorKind::BrokenPipe => 0,
+            Err(e) => failed(CMD, e),
+        };
+    }
     let stream = if args.has("error") {
         Stream::Err
     } else {
@@ -268,7 +294,9 @@ fn read_on(home: &Target, ctl: Controller, job: &Job, path: &Path) -> std::io::R
     let open = job.end.is_none().then_some(id);
     std::thread::spawn(move || {
         let connect = || home.try_connect();
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort job-end watcher; channel signal below wakes reader
         let _ = follow::to_the_end(ctl, &connect, open, |_, _| {});
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=receiver may already have exited on file open error
         let _ = over.send(());
     });
     let (mut file, mut at, mut last) = (None, 0, false);
@@ -306,6 +334,7 @@ not within half a minute.
 ";
 
 /// `purr cancel`.
+#[must_use]
 pub fn cancel(args: Vec<String>) -> i32 {
     const CMD: &str = "purr cancel";
     let read = Args::command(CMD, "clusters=M help:h version:V", CANCEL, args, &[]);
@@ -321,7 +350,18 @@ pub fn cancel(args: Vec<String>) -> i32 {
     let refused = match or_end!(reply, |why| failed(CMD, why)) {
         Reply::Failed(refused) => refused,
         Reply::Refused(why) => return failed(CMD, why),
-        _ => return failed(CMD, CtlError::Unexpected),
+        Reply::Submitted { .. }
+        | Reply::Estimate { .. }
+        | Reply::Reserved(_)
+        | Reply::Event(_)
+        | Reply::Accounted(_)
+        | Reply::Undone { .. }
+        | Reply::Service(_)
+        | Reply::Sweep(_)
+        | Reply::Dispatch(_)
+        | Reply::Federation(_)
+        | Reply::Artifact(_, _)
+        | Reply::TriggerSet(_) => return failed(CMD, CtlError::Unexpected),
     };
     let mut status = 0;
     for (sel, why) in refused {
@@ -329,7 +369,52 @@ pub fn cancel(args: Vec<String>) -> i32 {
             // What was wanted is the case.
             ErrorCode::AlreadyDone => eprintln!("{CMD}: job {sel} is over already"),
             ErrorCode::InvalidJobId => status = unknown(CMD, &sel),
-            _ => status = failed(CMD, format_args!("job {sel}: {why}")),
+            ErrorCode::AccessDenied
+            | ErrorCode::InvalidPartition
+            | ErrorCode::PartitionUnavailable
+            | ErrorCode::PartitionAccess
+            | ErrorCode::NodeConfig
+            | ErrorCode::Memory
+            | ErrorCode::Gres
+            | ErrorCode::InvalidNodeName
+            | ErrorCode::TimeLimit
+            | ErrorCode::NodeCount
+            | ErrorCode::Dependency
+            | ErrorCode::Array
+            | ErrorCode::TooManyJobs
+            | ErrorCode::Pending
+            | ErrorCode::BatchOnly
+            | ErrorCode::NotRequeueable
+            | ErrorCode::NotRunning
+            | ErrorCode::NodeState
+            | ErrorCode::NodeTransition
+            | ErrorCode::JobState
+            | ErrorCode::WrongUser
+            | ErrorCode::Unsupported
+            | ErrorCode::Invalid
+            | ErrorCode::Internal
+            | ErrorCode::Feature
+            | ErrorCode::ScopeUnknown
+            | ErrorCode::ScopeEnded
+            | ErrorCode::ScopeStopped
+            | ErrorCode::Budget
+            | ErrorCode::ScopeJobs
+            | ErrorCode::Rate
+            | ErrorCode::ScopeRequired
+            | ErrorCode::KeyReused
+            | ErrorCode::Reservation
+            | ErrorCode::ReservationAccess
+            | ErrorCode::ReservationBusy
+            | ErrorCode::InvalidAccount
+            | ErrorCode::InvalidQos
+            | ErrorCode::AccountingPolicy
+            | ErrorCode::License
+            | ErrorCode::PreferFeature
+            | ErrorCode::Topology
+            | ErrorCode::Rejected
+            | ErrorCode::Authentication
+            | ErrorCode::InvalidDeadline
+            | ErrorCode::Credits => status = failed(CMD, format_args!("job {sel}: {why}")),
         }
     }
     if status == 0 && agent::on() {

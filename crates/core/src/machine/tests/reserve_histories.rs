@@ -241,6 +241,8 @@ impl Play {
             uids: vec![USER],
             gids: Vec::new(),
             maintenance: plan.maintenance,
+            licenses: Vec::new(),
+            ..Reservation::default()
         };
         let free: Vec<usize> = (0..NODES)
             .filter(|n| !self.objections(&new, plan, *n))

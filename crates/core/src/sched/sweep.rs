@@ -15,7 +15,7 @@ use std::collections::BinaryHeap;
 
 use super::node::View;
 use super::shape::Shape;
-use super::{Scheduler, Time};
+use super::{NodeIdx, Scheduler, Time};
 
 /// How many beginnings and ends of reservations are tried at least once no job begins or ends any
 /// more. Some that come again and again would keep this going for ever.
@@ -53,6 +53,12 @@ pub(super) struct Sweep<'a> {
     others_open: usize,
     others_tasks: u64,
     low: Vec<u32>,
+    /// For each count of the constraint, how many nodes with room count for it.
+    counted: Vec<usize>,
+    /// Which counts each node counts for.
+    counts_for: Vec<u32>,
+    /// Nodes with room enough in number may not do, so they are tried.
+    exact_only: bool,
     /// How much work it is, in nodes looked at.
     looked: &'a mut usize,
 }
@@ -87,10 +93,13 @@ impl<'a> Sweep<'a> {
         let due: Vec<Time> = first.collect();
         let events = (0..).zip(&due).filter(|(_, at)| !at.is_far());
         let events: Vec<_> = events.map(|(node, at)| Reverse((*at, node))).collect();
-        let named = shape
+        // One side of a matching OR may not have a node that the job must use.
+        let named: Option<Vec<usize>> = shape
             .required
             .iter()
-            .filter_map(|n| list.binary_search(n).ok());
+            .map(|n| list.binary_search(n).ok())
+            .collect();
+        let named = named?.into_iter();
         Some(Self {
             scheduler,
             shape,
@@ -110,6 +119,16 @@ impl<'a> Sweep<'a> {
             others_open: 0,
             others_tasks: 0,
             low,
+            exact_only: shape.counted().is_some() || scheduler.fabric.is_joint(shape),
+            counted: vec![0; shape.counted().map_or(0, <[_]>::len)],
+            counts_for: shape.counted().map_or_else(Vec::new, |counts| {
+                let mask = |node: &NodeIdx| {
+                    let terms = (0..).zip(counts);
+                    let terms = terms.filter(|(_, (_, list))| list.binary_search(node).is_ok());
+                    terms.fold(0, |mask, (i, _): (u32, _)| mask | 1 << i)
+                };
+                list.iter().map(mask).collect()
+            }),
             looked,
         })
     }
@@ -127,9 +146,15 @@ impl<'a> Sweep<'a> {
                 self.events.pop();
                 self.look(node);
             }
-            while self.may_fit() {
-                if self.confirm() {
+            if self.exact_only {
+                if self.confirm_exactly() {
                     return Some(at);
+                }
+            } else {
+                while self.may_fit() {
+                    if self.confirm() {
+                        return Some(at);
+                    }
                 }
             }
             turns += 1;
@@ -191,6 +216,13 @@ impl<'a> Sweep<'a> {
             return;
         }
         let (was, is) = (usize::from(old > 0), usize::from(level > 0));
+        if let Some(mask) = self.counts_for.get(at) {
+            for (i, open) in (0..).zip(&mut self.counted) {
+                if mask & (1_u32 << i) != 0 {
+                    *open = *open - was + is;
+                }
+            }
+        }
         let tasks = |sum: u64| sum - u64::from(old) + u64::from(level);
         if !self.named.is_empty() && self.named.contains(&node) {
             self.named_open = self.named_open - was + is;
@@ -279,6 +311,36 @@ impl<'a> Sweep<'a> {
             }
         }
         all
+    }
+
+    /// True if a job that counts, or whose nodes have to go together, fits now. Looks at every
+    /// node with room, since which of them it would use depends on what they are to each other.
+    fn confirm_exactly(&mut self) -> bool {
+        let enough = |s: &Self| {
+            let counts = s.shape.counted().unwrap_or_default();
+            s.may_fit()
+                && counts
+                    .iter()
+                    .zip(&s.counted)
+                    .all(|((n, _), open)| *open >= *n as usize)
+        };
+        if !enough(self) {
+            return false;
+        }
+        for node in 0..self.levels.len() as u32 {
+            if self.levels[node as usize] > 0 {
+                self.holds(node);
+            }
+        }
+        if !enough(self) {
+            return false;
+        }
+        let nodes = self.shape.candidates.iter().zip(&self.levels);
+        let room: Vec<_> = nodes
+            .filter(|(_, level)| **level > 0)
+            .map(|(node, level)| (*node, *level))
+            .collect();
+        self.scheduler.choose(self.shape, &room).is_some()
     }
 
     /// True if a node has what its level says. If not, the level sinks.

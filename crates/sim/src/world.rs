@@ -5,6 +5,7 @@
 //!
 //! One seed decides everything, so a failing history plays again exactly.
 
+mod accounting;
 mod agent;
 mod books;
 mod chaos;
@@ -39,6 +40,7 @@ pub struct Report {
 
 /// Plays the history of `seed`. With `trace`, every step is written there, and the steps
 /// remain even if the state machine panics.
+#[must_use]
 pub fn play(seed: u64, trace: Option<&mut Vec<String>>) -> Report {
     let mut world = World::new(seed, trace);
     world.run();
@@ -183,11 +185,21 @@ struct World<'a> {
 impl<'a> World<'a> {
     fn new(seed: u64, trace: Option<&'a mut Vec<String>>) -> Self {
         let mut rng = Rng::new(seed);
-        let setup = Setup::new(&mut rng);
-        let config = setup::config(&setup, &mut rng);
+        let mut setup = Setup::new(&mut rng);
+        let mut config = setup::config(&setup, &mut rng);
         let nodes = (setup.nodes.iter().enumerate())
             .map(|(i, shape)| node::Node::new(i, *shape, &mut rng))
             .collect();
+        let mut books = Rng::new(seed ^ 0x6163_636f_756e_7473);
+        setup.accounting = books.percent(35);
+        if setup.accounting {
+            accounting::configure(&mut config, &mut books);
+        }
+        // Leave the other histories, including their stream of random numbers, untouched.
+        let mut budgets = Rng::new(seed ^ 0x6275_6467_6574);
+        if budgets.percent(20) {
+            setup::budgets(&mut config, &mut budgets);
+        }
         Self {
             rng,
             now: START,
@@ -248,6 +260,9 @@ impl<'a> World<'a> {
 
     fn boot(&mut self) {
         self.start_ctl();
+        if self.setup.accounting {
+            self.open_accounts();
+        }
         for node in 0..self.nodes.len() {
             let soon = Span(self.rng.range(0, 500));
             self.later(soon, Action::DaemonStart { node, life: 0 });
@@ -452,6 +467,16 @@ impl<'a> World<'a> {
                 }
             }
             _ if !welcomed => self.fail(format!("n{n} got an order before its welcome")),
+            CtlMsg::Seed(..)
+            | CtlMsg::Invite { .. }
+            | CtlMsg::ArmCancel(..)
+            | CtlMsg::SpreadCancel(..)
+            | CtlMsg::Reboot(_) => {
+                self.fail("relay transport is outside the pure controller");
+            }
+            CtlMsg::Probe(_) | CtlMsg::AbortProbe(_) => {
+                self.fail("node qualification needs a probe fixture");
+            }
             CtlMsg::Launch(l) => {
                 self.nodes[n].launch(&l, self.now, &mut self.rng, odds, &mut out);
             }
@@ -463,6 +488,13 @@ impl<'a> World<'a> {
             }
             CtlMsg::Limit { run, limit } => self.nodes[n].set_limit(run, limit, &mut out),
             CtlMsg::Freeze { run, on } => self.nodes[n].freeze(run, on, self.now, &mut out),
+            CtlMsg::CheckMemory(run) => {
+                if !self.nodes[n].procs.contains_key(&run) {
+                    out.push(node::Out::Send(purr_core::msg::NodeMsg::MemoryReleased(
+                        run,
+                    )));
+                }
+            }
             CtlMsg::Confirm(run) => {
                 if !self.nodes[n].confirm(run) {
                     self.fail(format!(
@@ -542,13 +574,27 @@ fn ids(job: JobId, tasks: u32) -> BTreeSet<JobId> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_blocked_partition_does_not_promote_a_backfill_in_the_guest_check() {
+        // The job exceeds the high-tier partition's time limit. Its
+        // lower-tier entry can fit ahead of an owner's plan only without
+        // the additional time needed to reclaim guest resources.
+        let report = play(183_438, None);
+        assert_eq!(report.failure, None);
+    }
+
     /// A sample of the histories that `purr-sim faults` plays by the million.
     #[test]
     fn histories_keep_their_promises() {
+        let mut covered = BTreeSet::new();
         for seed in 0..200 {
             // Shown if the state machine panics, which carries no seed of its own.
             println!("purr-sim faults --seed {seed}");
-            assert_eq!(play(seed, None).failure, None, "seed {seed}");
+            let report = play(seed, None);
+            assert_eq!(report.failure, None, "seed {seed}");
+            covered.extend(report.counts.into_keys());
         }
+        assert!(covered.contains("budgeted starts"));
+        assert!(covered.contains("budget rebindings"));
     }
 }

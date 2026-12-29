@@ -16,6 +16,7 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use purr_core::job::{Oom, Throttling, Usage};
 use purr_net::poll::Poller;
 use rustix::fs::Access;
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,7 @@ const KEEPER_NAME: &CStr = c"purr-keeper";
 /// How long processes that are killed may take to be gone.
 const END_WAIT: Duration = Duration::from_secs(5);
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (memory, cpu, cpuset, pids, io)
 /// Where job cgroups go, and which controllers work there.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Tree {
@@ -78,6 +80,7 @@ fn enable(group: &Path) {
         .filter(|c| have.split_whitespace().any(|h| h == **c))
     {
         // Refused where other processes share the group; what worked is read back.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort controller delegation; actual controllers are read back
         let _ = std::fs::write(group.join("cgroup.subtree_control"), format!("+{c}"));
     }
 }
@@ -167,7 +170,9 @@ fn start_scope(name: &str, note: &Path, user: bool, oom: bool) -> io::Result<(Pa
     match said {
         Ok(Some(line)) if Path::new(&line).starts_with(MOUNT) => Ok((line.into(), keeper)),
         _ => {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort cleanup of failed systemd-run keeper
             let _ = keeper.kill();
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reap of failed systemd-run keeper
             let _ = keeper.wait();
             Err(io::Error::other("systemd-run made no scope"))
         }
@@ -267,7 +272,9 @@ pub(crate) fn end_unknown(spool: &Path) {
 /// `note` is gone and the scope holds nothing else.
 pub(crate) fn keep(note: &Path) -> io::Result<()> {
     // Not to be ended with the terminal or session of whoever started the daemon.
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort setsid; keeper may already be session leader
     let _ = rustix::process::setsid();
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort process name decoration
     let _ = rustix::thread::set_name(KEEPER_NAME);
     let text = std::fs::read_to_string("/proc/self/cgroup")?;
     let own = group_of(Path::new(MOUNT), &text)
@@ -351,9 +358,11 @@ impl Delegation {
             // The scope goes with its last process.
             if idle {
                 for pid in Group(root.join(KEEPER)).pids() {
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort keeper kill; process may already have exited
                     let _ = purr_sys::process::kill(pid as i32, libc::SIGKILL);
                 }
                 if let Some(keeper) = &mut self.keeper {
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reap of stopped keeper child
                     let _ = keeper.wait();
                 }
             }
@@ -362,11 +371,15 @@ impl Delegation {
         if let Some(was) = &self.was {
             // Fails where controllers are in use; the empty group then stays until the unit
             // or session that holds it ends.
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort migration back to original cgroup on release
             let _ = std::fs::write(was.join("cgroup.procs"), "0");
         }
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort empty cgroup removal on release
         let _ = std::fs::remove_dir(root.join(DAEMON));
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort empty cgroup removal on release
         let _ = std::fs::remove_dir(root.join(SHEPHERDS));
         if root.starts_with(MOUNT) && root.ends_with("purr") {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort empty cgroup removal on release
             let _ = std::fs::remove_dir(root);
         }
     }
@@ -415,19 +428,18 @@ pub(crate) struct Group(pub(crate) PathBuf);
 
 /// The value after `key` in a file of lines such as `oom_kill 0`.
 fn field(text: &str, key: &str) -> u64 {
+    counter(text, key).unwrap_or(0)
+}
+
+fn counter(text: &str, key: &str) -> Option<u64> {
     text.lines()
         .find_map(|l| l.strip_prefix(key)?.strip_prefix(' '))
         .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(0)
 }
 
 impl Group {
     fn text(&self, file: &str) -> String {
         std::fs::read_to_string(self.0.join(file)).unwrap_or_default()
-    }
-
-    fn number(&self, file: &str) -> u64 {
-        self.text(file).trim().parse().unwrap_or(0)
     }
 
     pub(crate) fn set(&self, file: &str, value: &str) -> io::Result<()> {
@@ -445,6 +457,7 @@ impl Group {
     /// Gives the groups below this one the controllers of the tree.
     pub(crate) fn share(&self, tree: &Tree) {
         for c in tree.controllers() {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort controller delegation to child cgroups
             let _ = std::fs::write(self.0.join("cgroup.subtree_control"), format!("+{c}"));
         }
     }
@@ -484,6 +497,7 @@ impl Group {
     /// Sends a signal to every process.
     pub(crate) fn signal(&self, signal: i32) {
         for pid in self.pids() {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort signal; process may already have exited
             let _ = purr_sys::process::kill(pid as i32, signal);
         }
     }
@@ -521,17 +535,62 @@ impl Group {
     /// Anonymous and shared memory now in use, in KB.
     pub(crate) fn resident_kb(&self) -> u64 {
         let text = self.text("memory.stat");
-        (field(&text, "anon") + field(&text, "shmem")) / 1024
+        field(&text, "anon").saturating_add(field(&text, "shmem")) / 1024
     }
 
-    /// The most memory ever charged, page cache included, in KB.
-    pub(crate) fn peak_kb(&self) -> u64 {
-        self.number("memory.peak") / 1024
+    /// One read supplies the resident sample and the two disjoint components.
+    /// File already includes shared memory, so never add shmem to it again.
+    pub(crate) fn sample_memory(&self, usage: &mut Usage) -> u64 {
+        let text = self.text("memory.stat");
+        let anon = counter(&text, "anon");
+        if let (Some(anon), Some(file)) = (anon, counter(&text, "file")) {
+            let measured = usage.measurements.get_or_insert_default();
+            measured
+                .memory
+                .get_or_insert_default()
+                .observe(anon / 1024, file / 1024);
+        }
+        anon.unwrap_or(0).saturating_add(field(&text, "shmem")) / 1024
     }
 
-    /// Processes killed for lack of memory.
-    pub(crate) fn oom_kills(&self) -> u64 {
-        field(&self.text("memory.events"), "oom_kill")
+    /// Read the cumulative counters exactly once, before removing the group.
+    /// Parent counters already include the children. Never add the two.
+    pub(crate) fn finish_usage(&self, usage: &mut Usage) -> u64 {
+        self.sample_memory(usage);
+        let measured = usage.measurements.get_or_insert_default();
+        let cpu = self.text("cpu.stat");
+        if let (Some(user), Some(system)) =
+            (counter(&cpu, "user_usec"), counter(&cpu, "system_usec"))
+        {
+            usage.user_us = user;
+            usage.sys_us = system;
+        }
+        if let (Some(periods), Some(throttled), Some(throttled_us)) = (
+            counter(&cpu, "nr_periods"),
+            counter(&cpu, "nr_throttled"),
+            counter(&cpu, "throttled_usec"),
+        ) {
+            measured.cpu = Some(Throttling {
+                nodes: 1,
+                periods,
+                throttled,
+                throttled_us,
+            });
+        }
+        if let Ok(bytes) = self.text("memory.peak").trim().parse::<u64>() {
+            usage.mem_peak_kb = bytes / 1024;
+            measured.charged_peak_kb = Some(usage.mem_peak_kb);
+        }
+        let events = self.text("memory.events");
+        let kills = counter(&events, "oom_kill");
+        if let (Some(events), Some(kills)) = (counter(&events, "oom"), kills) {
+            measured.oom = Some(Oom {
+                nodes: 1,
+                events,
+                kills,
+            });
+        }
+        kills.unwrap_or(0)
     }
 }
 
@@ -547,6 +606,61 @@ mod tests {
         assert_eq!(field("oom_kill_disable 1\noom_kill 3\n", "oom_kill"), 3);
         assert_eq!(field("anon_thp 9\nanon 5\n", "anon"), 5);
         assert_eq!(field(text, "missing"), 0);
+    }
+
+    #[test]
+    fn observations_are_coherent_missing_is_distinct_and_totals_are_not_resampled() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = Group(dir.path().to_owned());
+        let write = |file: &str, text: &str| std::fs::write(dir.path().join(file), text).unwrap();
+        let mut usage = Usage {
+            user_us: 71,
+            ..Usage::default()
+        };
+        assert_eq!(g.finish_usage(&mut usage), 0);
+        assert_eq!(
+            usage.measurements.unwrap(),
+            purr_core::job::Measurements::default()
+        );
+        assert_eq!(usage.user_us, 71);
+        write(
+            "cpu.stat",
+            "user_usec 2\nsystem_usec 3\nnr_periods 22\nnr_throttled 3\nthrottled_usec 5500\n",
+        );
+        write(
+            "memory.stat",
+            "anon_thp 102400\nanon 10240\nfile 2048\nshmem 1024\n",
+        );
+        assert_eq!(g.sample_memory(&mut usage), 11);
+        write("memory.stat", "file 10240\nanon 1024\n");
+        write("memory.peak", "20480\n");
+        write("memory.events", "oom 17\noom_kill 2\noom_group_kill 1\n");
+        assert_eq!(g.finish_usage(&mut usage), 2);
+        let m = usage.measurements.unwrap();
+        assert_eq!((usage.user_us, usage.sys_us, usage.mem_peak_kb), (2, 3, 20));
+        assert_eq!(
+            m.cpu.unwrap(),
+            Throttling {
+                nodes: 1,
+                periods: 22,
+                throttled: 3,
+                throttled_us: 5500
+            }
+        );
+        assert_eq!(
+            m.oom.unwrap(),
+            Oom {
+                nodes: 1,
+                events: 17,
+                kills: 2
+            }
+        );
+        let split = m.memory.unwrap();
+        assert_eq!(
+            (split.samples, split.max_anon_kb, split.max_file_kb),
+            (2, 10, 10)
+        );
+        assert_eq!((split.peak_anon_kb, split.peak_file_kb), (10, 2));
     }
 
     #[test]

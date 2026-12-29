@@ -3,6 +3,15 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Next ticket after a closed range in an offline event segment.
+#[must_use]
+pub fn next_ticket(expected: u64, first: u64, last: u64) -> Option<u64> {
+    if first != expected || last < first {
+        return None;
+    }
+    last.checked_add(1)
+}
+
 use crate::cluster::{NodeAdmin, PartitionState};
 use crate::event::Event;
 use crate::hostlist;
@@ -12,6 +21,13 @@ use crate::msg::JobSel;
 use crate::scope::{self, End};
 use crate::state::State;
 use crate::time::Time;
+
+/// First position after which to send retained changes. A different value
+/// from the follower's cursor signals a gap. See PurrProofs.Journal.
+#[must_use]
+pub fn resume(oldest: u64, latest: u64, seen: u64) -> u64 {
+    seen.max(oldest).min(latest)
+}
 
 /// Something that has happened.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +125,10 @@ pub enum Step {
         /// Why.
         reason: Reason,
     },
+    /// A cancellation was taken back.
+    Restored,
+    /// Progress and checkpoint lifecycle.
+    Work(crate::work::Notice),
 }
 
 /// What a follower wants to hear of. Empty lists do not restrict anything.
@@ -126,6 +146,7 @@ pub struct NewsFilter {
 
 impl NewsFilter {
     /// Whether something is to be told.
+    #[must_use]
     pub fn wants(&self, what: &What) -> bool {
         let mine = |uid: &u32| self.uids.is_empty() || self.uids.contains(uid);
         let inside = |path: Option<&str>| {
@@ -146,7 +167,9 @@ impl NewsFilter {
             What::Scope { uid, path, .. } => {
                 mine(uid) && inside(Some(path)) && self.jobs.is_empty()
             }
-            _ => self.jobs.is_empty() && self.uids.is_empty() && self.scope.is_none(),
+            What::Node { .. } | What::Partition { .. } => {
+                self.jobs.is_empty() && self.uids.is_empty() && self.scope.is_none()
+            }
         }
     }
 }
@@ -165,7 +188,8 @@ pub struct NewsView {
 
 impl What {
     /// What there is to tell about an event, and the event's own time if it has one. `st` is
-    /// the state at any time after it at which its job was still in memory.
+    /// the state immediately after this event, before another can change its job.
+    #[must_use]
     pub fn of(event: &Event, st: &State) -> Option<(Self, Option<Time>)> {
         let (job, step, at) = match event {
             Event::Submitted {
@@ -191,6 +215,9 @@ impl What {
                 (run.job, step, Some(*at))
             }
             Event::Ending { run, cause, at } => (run.job, Step::Ending(*cause), Some(*at)),
+            Event::Work {
+                run, at, notice, ..
+            } => (run.job, Step::Work(*notice), Some(*at)),
             Event::Finished {
                 run,
                 state,
@@ -210,18 +237,20 @@ impl What {
             Event::Requeued { run, hold, at, .. } => {
                 (run.job, Step::Requeued(hold.is_some()), Some(*at))
             }
-            Event::Held { job, hold } => {
+            Event::Undone { run, at } => (run.job, Step::Restored, Some(*at)),
+            Event::Held { job, hold, at } => {
                 let step = if hold.is_some() {
                     Step::Held
                 } else {
                     Step::Released
                 };
-                (*job, step, None)
+                (*job, step, *at)
             }
             Event::Changed { job, .. } => (*job, Step::Changed, None),
-            Event::Suspended { job, at } => (*job, Step::Suspended, Some(*at)),
+            Event::Artifact(item) => (item.run.job, Step::Changed, None),
+            Event::Suspended { job, at, .. } => (*job, Step::Suspended, Some(*at)),
             Event::Resumed { job, at } => (*job, Step::Resumed, Some(*at)),
-            Event::NodeSet { node, status } => {
+            Event::NodeSet { node, status, .. } => {
                 let what = Self::Node {
                     name: st.node_names.get(node.idx())?.clone(),
                     admin: status.admin,
@@ -243,23 +272,41 @@ impl What {
                 return Some((Self::Scope { uid, path, ended }, Some(*at)));
             }
             Event::Named(..)
+            | Event::Service(_)
+            | Event::Sweep { .. }
+            | Event::Phase { .. }
             | Event::NodeDone { .. }
             | Event::NodeSeen { .. }
             | Event::Purged(_)
             | Event::Reprioritized(_)
+            | Event::Accrual(_)
+            | Event::Eligible { .. }
+            | Event::Mail(_)
+            | Event::Reboot(..)
+            | Event::MemoryReleased(..)
             | Event::Layouts(_)
             | Event::ScopeResumed { .. }
             | Event::ScopeSpent { .. }
             | Event::ScopesForgotten { .. }
             | Event::Reserved(_)
-            | Event::Unreserved(_) => return None,
+            | Event::Unreserved(_)
+            | Event::Accounts(_)
+            | Event::GpuProfile { .. }
+            | Event::PowerProfile { .. }
+            | Event::Routed { .. }
+            | Event::Relicensed { .. }
+            | Event::Crontab(_)
+            | Event::Trigger(_)
+            | Event::SuspendUpdated { .. } => return None,
         };
         let known = st.jobs.get(job)?;
         let attempt = match event {
             Event::Started { run, .. }
+            | Event::Work { run, .. }
             | Event::Ending { run, .. }
             | Event::Finished { run, .. }
-            | Event::Requeued { run, .. } => run.attempt,
+            | Event::Requeued { run, .. }
+            | Event::Undone { run, .. } => run.attempt,
             _ => known.attempt,
         };
         let what = Self::Job {

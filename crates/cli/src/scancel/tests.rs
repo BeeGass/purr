@@ -34,6 +34,30 @@ fn ids_name_jobs_tasks_and_steps() {
 }
 
 #[test]
+fn undo_names_jobs_on_one_cluster_and_never_signals_or_filters() {
+    let o = options("--undo 7 9_4 -M home").unwrap();
+    assert!(o.undo);
+    assert_eq!(o.clusters.as_deref(), Some("home"));
+    assert_eq!(o.ids, [named("7").unwrap(), named("9_4").unwrap()]);
+    for bad in [
+        "--undo",
+        "--undo 7.3",
+        "--undo --me",
+        "--undo -s KILL 7",
+        "--undo -b 7",
+        "--undo -i 7",
+        "--undo 7 -t PD",
+    ] {
+        assert!(message(bad).contains("--undo"), "{bad}");
+    }
+    let o = parse(vec!["--undo".into(), "7".into()], &|name| {
+        (name == "SCANCEL_STATE").then(|| "PD".into())
+    })
+    .unwrap();
+    assert!(o.undo && o.filters.said.is_empty());
+}
+
+#[test]
 fn mistakes_are_reported_before_anything_happens() {
     assert_eq!(
         message(""),
@@ -59,15 +83,16 @@ fn missing_things_match_nothing_and_say_so() {
     let o = options("--wckey=w 5").unwrap();
     assert!(o.filters.nothing);
     assert_eq!(o.warnings, ["--wckey=w: there are no wckeys"]);
-    assert!(!options("-q normal").unwrap().filters.nothing);
-    assert!(options("-q high").unwrap().filters.nothing);
+    // Every job has a QOS, so that filter is a real one.
+    assert!(!options("-q high").unwrap().filters.nothing);
 }
 
 #[test]
 fn filters_pick_the_live_jobs_that_match_all_of_them() {
     let mut running = fixture::job(1, JobState::Running);
     fixture::start(&mut running, 1, NOW - 10);
-    let pending = fixture::job(2, JobState::Pending);
+    let mut pending = fixture::job(2, JobState::Pending);
+    std::sync::Arc::make_mut(&mut pending.spec).qos = Some("high".into());
     let done = fixture::job(3, JobState::Completed);
     let view = fixture::view(vec![running, pending, done]);
     let pick = |line: &str| {
@@ -83,6 +108,25 @@ fn filters_pick_the_live_jobs_that_match_all_of_them() {
     assert_eq!(pick("-w n1"), [] as [u32; 0]);
     assert_eq!(pick("-A nobody"), [] as [u32; 0]);
     assert_eq!(pick("-n other"), [] as [u32; 0]);
+    assert_eq!(pick("-q HIGH"), [2]);
+    assert_eq!(pick("-q normal"), [1]);
+    assert_eq!(pick("--glob -q h?gh -p de*,ma?n --name=x[1,2],tr*"), [2]);
+    assert_eq!(pick("--glob -R *"), [] as [u32; 0]);
+    assert!(options("-u *").is_err());
+    assert!(options("-M * 44").is_err());
+    let mine = options("--glob --me --user=login[1,2],worker*").unwrap();
+    assert_eq!(mine.filters.uid, Some(ME));
+    assert_eq!(mine.logins, ["login1", "login2", "worker*"]);
+    for bad in ["--name=tr*", "-p ma?n", "-q h*", "-w n*", "-R *", "-A *"] {
+        assert!(message(bad).contains("--glob"), "{bad}");
+    }
+    for bad in [
+        "--glob -p a,,*",
+        "--glob -w n[1,]",
+        "--glob --name=bad[2-1]",
+    ] {
+        assert!(options(bad).is_err(), "{bad}");
+    }
 }
 
 #[test]

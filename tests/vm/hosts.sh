@@ -11,8 +11,9 @@ set -uo pipefail
 # --- machines -------------------------------------------------------------------------
 
 declare -A address=([ctl]=10.9.0.10 [n1]=10.9.0.11 [n2]=10.9.0.12 [login]=10.9.0.13 [west]=10.9.0.20)
-# The two ports that the guide names, each only where it says it is needed.
-declare -A open=([ctl]=6817 [n1]=6818 [n2]=6818 [login]="" [west]="6817,6818")
+# The two ports that the guide names, each only where it says it is needed, and ssh on the
+# nodes for who logs in to them.
+declare -A open=([ctl]=6817 [n1]="6818,22" [n2]="6818,22" [login]="" [west]="6817,6818")
 net=/m
 root() { echo "$net/$1/root"; }
 
@@ -68,6 +69,7 @@ journals() { # what the daemons said on every machine
         machinectl show "$host" >/dev/null 2>&1 || continue
         echo "--- $host"
         on "$host" root journalctl --no-pager -o cat -u 'purr*' | tail -60
+        on "$host" root journalctl --no-pager -o cat -t purr-adopt | tail -20
     done
 }
 state() { on ctl root sacct -X -n -P -j "$1" -o State | cut -d' ' -f1; }
@@ -160,6 +162,47 @@ hog=$(on login alice sbatch --parsable -w n1 --mem=50M -o hog.out \
 until_true "a greedy job ends" over "$hog"
 same "for its memory" OUT_OF_MEMORY "$(state "$hog")"
 
+# --- logging in with ssh --------------------------------------------------------------
+
+# Nodes are set up as the guide says; alice has a key for herself, and every host knows the
+# keys of the nodes.
+for host in n1 n2; do
+    root=$(root "$host")
+    sed -i '/^@include common-session$/a session required pam_exec.so quiet /usr/local/bin/purr adopt action_adopt_failure=deny action_generic_failure=deny' \
+        "$root/etc/pam.d/sshd"
+    sed -i '/pam_systemd/d' "$root/etc/pam.d/common-session"
+    echo 'account required pam_exec.so quiet /usr/local/bin/purr adopt action_adopt_failure=deny action_generic_failure=deny' \
+        >>"$root/etc/pam.d/sshd"
+    # As a service of the machine: a program started from outside it is in a cgroup that nothing
+    # in the machine can take it from.
+    on "$host" root mkdir -p /run/sshd
+    on "$host" root systemd-run --quiet --unit=test-sshd /usr/sbin/sshd -D \
+        -o PasswordAuthentication=no -o PerSourcePenalties=no
+    until_true "sshd listens on $host" on login root bash -c "exec 3<>/dev/tcp/$host/22"
+done
+for host in n1 n2 login; do
+    sed "s/^/n1,n2 /" /etc/ssh/ssh_host_*_key.pub >"$(root "$host")/etc/ssh/ssh_known_hosts"
+done
+install -d -m 700 -o alice -g alice $net/home/alice/.ssh
+as alice ssh-keygen -q -t ed25519 -N '' -f $net/home/alice/.ssh/id_ed25519
+install -m 600 -o alice -g alice $net/home/alice/.ssh/id_ed25519.pub \
+    $net/home/alice/.ssh/authorized_keys
+
+rc=0
+on login alice ssh -o BatchMode=yes n2 true >/dev/null 2>&1 || rc=$?
+same "who has no job on a node is kept out" 255 "$rc"
+both=$(on login alice sbatch --parsable -N2 -c1 -o both.out --wrap \
+    'sleep 4; ssh -o BatchMode=yes n2 cat /proc/self/cgroup; sleep 40')
+until_true "a job on two nodes runs" running "$both"
+newer=$(on login alice sbatch --parsable -w n2 -c1 -o /dev/null --wrap 'sleep 60')
+until_true "and a newer one on the second" running "$newer"
+PATIENCE=30 until_true "the first has logged in to the second" has $net/home/alice/both.out
+like "a login from a node of a job joins that job" "job_$both/extern" "$(cat $net/home/alice/both.out)"
+like "one from elsewhere joins the newest" "job_$newer/extern" \
+    "$(on login alice ssh -o BatchMode=yes n2 cat /proc/self/cgroup 2>&1)"
+on login alice scancel "$both" "$newer"
+until_true "both are over" nodes_are "n1 idle n2 idle"
+
 # --- daemons come and go --------------------------------------------------------------
 
 on login alice srun -w n1 -c1 sh -c 'echo first; sleep 6; echo last; exit 7' \
@@ -212,13 +255,21 @@ on login alice scancel "$stale"
 
 # --- machines go down -----------------------------------------------------------------
 
-lost=$(on login alice sbatch --parsable --no-requeue -w n2 -c1 -o /dev/null --wrap 'sleep 300')
+lost=$(on login alice sbatch --parsable --no-requeue -w n2 -c1 -o lost.out --wrap 'sleep 299')
 until_true "another job runs on n2" running "$lost"
+# RUNNING is the allocation decision. Interrupt a live task, not setup of
+# its script or output files. The command also identifies this job uniquely.
+until_true "the non-requeueable task reached exec" on n2 root pgrep -x -f 'sleep 299'
 on n2 root systemctl reboot
 until_true "the job of a machine that restarts is started again" \
     sh -c "[ \$(wc -l <$net/home/alice/runs) -eq 2 ]"
 same "and knows that" "n2 n2 1" "$(tr '\n' ' ' <$net/home/alice/runs | sed 's/ *$//; s/  / /g')"
-same "one that must not be is lost" NODE_FAIL "$(state "$lost")"
+lost_state=$(state "$lost")
+if [[ $lost_state != NODE_FAIL ]]; then
+    on ctl root sacct -n -P -j "$lost" -o JobID,State,ExitCode,Reason,Restarts
+    cat "$net/home/alice/lost.out"
+fi
+same "one that must not be is lost" NODE_FAIL "$lost_state"
 
 on ctl root systemctl reboot
 PATIENCE=30 until_true "the controller is back after its restart" on login alice squeue

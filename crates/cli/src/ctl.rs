@@ -1,4 +1,5 @@
 //! Talking to the controller.
+// GUARDRAIL-ALLOW(DESIGN-PARSE-DONT-VALIDATE): owner=API-DESIGN reason=unrelated emptiness checks on query missing list, error detail, and cluster names
 
 use std::fmt;
 use std::io;
@@ -9,10 +10,12 @@ use std::time::{Duration, Instant};
 use purr_core::cluster::ClusterConfig;
 use purr_core::ids::JobId;
 use purr_core::job::Job;
-use purr_core::msg::{ApiError, JobSel, PROTOCOL, Reply, Request};
+use purr_core::msg::{ApiError, ErrorCode, JobSel, PROTOCOL, Reply, Request};
+#[cfg(target_os = "linux")]
+use purr_core::spec::Cred;
 use purr_core::spec::JobSpec;
 use purr_core::view::{Answer, ClusterView, HistoryFilter, JobFilter, JobsView, Query};
-use purr_net::{ClientMsg, Conn, Hello, Role, ServerMsg, paths};
+use purr_net::{ClientMsg, Conn, ControlOperation, Hello, Role, ServerMsg, paths};
 
 use crate::agent;
 
@@ -25,6 +28,7 @@ const START: Duration = Duration::from_secs(1);
 
 /// Why the controller could not be asked.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum CtlError {
     /// It does not answer.
     Unreachable(io::Error),
@@ -66,49 +70,92 @@ impl From<io::Error> for CtlError {
 }
 
 /// A connection to the controller.
+// GUARDRAIL-ALLOW(DA-SECRET-DEBUG): owner=API-AUDIT reason=token_pending is a bool flag, no secret bytes held
 #[derive(Debug)]
 pub struct Controller {
     conn: Conn,
-    home: Target,
-    /// The answer to `Enter` is still to come.
-    entering: bool,
+    /// Where a successor is found, unless the connection was made for somebody else: then
+    /// whoever made it has to make it again, or the successor is spoken to as ourselves.
+    home: Option<Target>,
+    /// Answers to `Token` and `Enter` that are still to come.
+    entering: u8,
+    /// The first pending answer is a token check rather than a scope entry.
+    token_pending: bool,
     /// Why the scope could not be entered, if it could not.
     refused: Option<ApiError>,
+    /// What plugins of the site have to say about what was asked.
+    notes: Vec<String>,
 }
 
 impl Controller {
     /// Connects to the controller of the own cluster.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if connecting to the local controller socket fails.
     pub fn connect() -> Result<Self, CtlError> {
         Target::own().connect()
     }
 
     /// Waits for the next message.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if scope or token entry is refused, the connection drops, the protocol
+    /// version mismatches, or an I/O error occurs.
     pub fn receive(&mut self) -> Result<ServerMsg, CtlError> {
         self.entered()?;
-        self.next()
+        self.next("stream")
     }
 
-    fn next(&mut self) -> Result<ServerMsg, CtlError> {
-        match self.conn.recv()? {
-            Some(ServerMsg::WrongVersion { version, .. }) => Err(CtlError::Version(version)),
-            Some(msg) => {
-                if let ServerMsg::Reply(Reply::Refused(why)) = &msg {
-                    agent::heard(why);
-                }
-                Ok(msg)
+    fn next(&mut self, method: &'static str) -> Result<ServerMsg, CtlError> {
+        loop {
+            let reply = self.conn.recv()?;
+            if let Some(msg) = &reply {
+                agent::structured::rpc(method, msg);
             }
-            None => Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+            return match reply {
+                Some(ServerMsg::Note(line)) => {
+                    self.notes.push(line);
+                    continue;
+                }
+                Some(ServerMsg::WrongVersion { version, .. }) => Err(CtlError::Version(version)),
+                Some(msg) => {
+                    if let ServerMsg::Reply(Reply::Refused(why)) = &msg {
+                        agent::heard(why);
+                    }
+                    Ok(msg)
+                }
+                None => Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+            };
         }
     }
 
-    /// Waits to be let into the scope, if that is still open.
+    /// What plugins of the site have said since the last call.
+    pub(crate) fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
+    }
+
+    /// Waits to be let in with a token and into a scope, if that is still open.
     pub(crate) fn entered(&mut self) -> Result<(), CtlError> {
-        if std::mem::take(&mut self.entering) {
+        while self.entering > 0 {
+            self.entering -= 1;
             self.conn.flush()?;
-            match self.next()? {
+            let method = if std::mem::take(&mut self.token_pending) {
+                "authenticate"
+            } else {
+                "enter_scope"
+            };
+            match self.next(method)? {
                 ServerMsg::Done(Ok(())) => {}
-                ServerMsg::Reply(Reply::Refused(why)) => self.refused = Some(why),
-                _ => return Err(CtlError::Unexpected),
+                ServerMsg::Reply(Reply::Refused(why)) => {
+                    self.refused.get_or_insert(why);
+                }
+                ServerMsg::Done(Err(_))
+                | ServerMsg::Reply(_)
+                | ServerMsg::WrongVersion { .. }
+                | ServerMsg::Answer(_)
+                | ServerMsg::Note(_)
+                | ServerMsg::Token(_)
+                | ServerMsg::SiteDirectory(_) => return Err(CtlError::Unexpected),
             }
         }
         let refused = self.refused.clone();
@@ -116,35 +163,84 @@ impl Controller {
     }
 
     /// Asks a question.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if the exchange fails, the controller refuses the query, or the reply
+    /// is unexpected.
     pub fn ask(&mut self, query: Query) -> Result<Answer, CtlError> {
         let first = self.exchange(&ClientMsg::Query(query))?;
         Self::answered(first)
     }
 
     /// Waits for a further answer to a question that has several.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if receiving fails, the controller refuses the query, or the message is
+    /// not an `Answer`.
     pub fn answer(&mut self) -> Result<Answer, CtlError> {
         let next = self.receive()?;
         Self::answered(next)
     }
 
     /// The jobs in memory that pass `filter`.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::Jobs`.
     pub fn jobs(&mut self, filter: JobFilter) -> Result<JobsView, CtlError> {
         match self.ask(Query::Jobs(filter))? {
             Answer::Jobs(view) => Ok(view),
-            _ => Err(CtlError::Unexpected),
+            Answer::Cluster(_)
+            | Answer::Config(_)
+            | Answer::Stats(_)
+            | Answer::History(_)
+            | Answer::Script(_)
+            | Answer::Pong { .. }
+            | Answer::Explained(_)
+            | Answer::News(_)
+            | Answer::Scopes(..)
+            | Answer::Accounts(_)
+            | Answer::Priorities(_)
+            | Answer::Report(_)
+            | Answer::Accounting(_)
+            | Answer::Bundle(_)
+            | Answer::ConfigFile(..)
+            | Answer::Crontab(_)
+            | Answer::Triggers(_) => Err(CtlError::Unexpected),
         }
     }
 
     /// The recorded jobs that pass `filter`, and those still in memory.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::History`.
     pub fn history(&mut self, filter: HistoryFilter) -> Result<JobsView, CtlError> {
         match self.ask(Query::History(filter))? {
             Answer::History(view) => Ok(view),
-            _ => Err(CtlError::Unexpected),
+            Answer::Jobs(_)
+            | Answer::Cluster(_)
+            | Answer::Config(_)
+            | Answer::Stats(_)
+            | Answer::Script(_)
+            | Answer::Pong { .. }
+            | Answer::Explained(_)
+            | Answer::News(_)
+            | Answer::Scopes(..)
+            | Answer::Accounts(_)
+            | Answer::Priorities(_)
+            | Answer::Report(_)
+            | Answer::Accounting(_)
+            | Answer::Bundle(_)
+            | Answer::ConfigFile(..)
+            | Answer::Crontab(_)
+            | Answer::Triggers(_) => Err(CtlError::Unexpected),
         }
     }
 
     /// The last run of each of these jobs, by id: from memory, or else from the records.
     /// Those that are in neither are just not there.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if querying in-memory jobs or history records fails.
     pub fn look_up(&mut self, jobs: Vec<JobSel>) -> Result<JobsView, CtlError> {
         let filter = JobFilter {
             jobs,
@@ -163,26 +259,101 @@ impl Controller {
     }
 
     /// Nodes and partitions.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::Cluster`.
     pub fn cluster(&mut self) -> Result<ClusterView, CtlError> {
         match self.ask(Query::Cluster)? {
             Answer::Cluster(view) => Ok(view),
-            _ => Err(CtlError::Unexpected),
+            Answer::Jobs(_)
+            | Answer::Config(_)
+            | Answer::Stats(_)
+            | Answer::History(_)
+            | Answer::Script(_)
+            | Answer::Pong { .. }
+            | Answer::Explained(_)
+            | Answer::News(_)
+            | Answer::Scopes(..)
+            | Answer::Accounts(_)
+            | Answer::Priorities(_)
+            | Answer::Report(_)
+            | Answer::Accounting(_)
+            | Answer::Bundle(_)
+            | Answer::ConfigFile(..)
+            | Answer::Crontab(_)
+            | Answer::Triggers(_) => Err(CtlError::Unexpected),
         }
     }
 
     /// The configuration in use.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::Config`.
     pub fn config(&mut self) -> Result<Box<ClusterConfig>, CtlError> {
         match self.ask(Query::Config)? {
             Answer::Config(config) => Ok(config),
-            _ => Err(CtlError::Unexpected),
+            Answer::Jobs(_)
+            | Answer::Cluster(_)
+            | Answer::Stats(_)
+            | Answer::History(_)
+            | Answer::Script(_)
+            | Answer::Pong { .. }
+            | Answer::Explained(_)
+            | Answer::News(_)
+            | Answer::Scopes(..)
+            | Answer::Accounts(_)
+            | Answer::Priorities(_)
+            | Answer::Report(_)
+            | Answer::Accounting(_)
+            | Answer::Bundle(_)
+            | Answer::ConfigFile(..)
+            | Answer::Crontab(_)
+            | Answer::Triggers(_) => Err(CtlError::Unexpected),
         }
     }
 
+    /// A race assertion and its submission must use the same authenticated
+    /// connection. Never reconnect and resend the job without its assertion.
+    pub(crate) fn race_scope(
+        &mut self,
+        path: &str,
+    ) -> Result<Option<purr_core::scope::Scope>, CtlError> {
+        use purr_core::view::{ME, ScopeFilter};
+        self.home = None;
+        let filter = ScopeFilter {
+            uid: Some(ME),
+            within: Some(path.to_owned()),
+        };
+        let Answer::Scopes(_, views) = self.ask(Query::Scopes(filter))? else {
+            return Err(CtlError::Unexpected);
+        };
+        Ok(views.into_iter().find(|v| v.path == path).map(|v| v.scope))
+    }
+
     /// The batch script of a job, if it has one.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::Script`.
     pub fn script(&mut self, job: JobId) -> Result<Option<Vec<u8>>, CtlError> {
         match self.ask(Query::Script(job))? {
             Answer::Script(script) => Ok(script),
-            _ => Err(CtlError::Unexpected),
+            Answer::Jobs(_)
+            | Answer::Cluster(_)
+            | Answer::Config(_)
+            | Answer::Stats(_)
+            | Answer::History(_)
+            | Answer::Pong { .. }
+            | Answer::Explained(_)
+            | Answer::News(_)
+            | Answer::Scopes(..)
+            | Answer::Accounts(_)
+            | Answer::Priorities(_)
+            | Answer::Report(_)
+            | Answer::Accounting(_)
+            | Answer::Bundle(_)
+            | Answer::ConfigFile(..)
+            | Answer::Crontab(_)
+            | Answer::Triggers(_) => Err(CtlError::Unexpected),
         }
     }
 
@@ -190,26 +361,79 @@ impl Controller {
         match message {
             ServerMsg::Answer(answer) => Ok(answer),
             ServerMsg::Reply(Reply::Refused(why)) => Err(CtlError::Refused(why)),
-            _ => Err(CtlError::Unexpected),
+            ServerMsg::Reply(_)
+            | ServerMsg::WrongVersion { .. }
+            | ServerMsg::Done(_)
+            | ServerMsg::Note(_)
+            | ServerMsg::Token(_)
+            | ServerMsg::SiteDirectory(_) => Err(CtlError::Unexpected),
         }
     }
 
     /// Makes a request and returns the direct answer. Further events, if any, follow with
     /// [`Self::receive`].
+    ///
+    /// # Errors
+    /// Returns `CtlError` if the exchange fails or the controller sends a non-`Reply` message.
     pub fn request(&mut self, request: Request) -> Result<Reply, CtlError> {
         self.reply(&ClientMsg::Request(request))
     }
 
+    pub(crate) fn needs_inventory(spec: &JobSpec) -> bool {
+        spec.res
+            .nodelist
+            .iter()
+            .chain(&spec.res.exclude)
+            .chain(&spec.partitions)
+            .any(|n| crate::glob::magic(n))
+    }
+
+    /// Resolve against the chosen controller, under the same credentials as
+    /// the ensuing request. No other cluster or local config provides names.
+    pub(crate) fn resolve_submission(&mut self, spec: &mut JobSpec) -> Result<(), CtlError> {
+        if !Self::needs_inventory(spec) {
+            return Ok(());
+        }
+        let view = self.cluster()?;
+        let names: Vec<_> = view.nodes.iter().map(|n| n.config.name.as_str()).collect();
+        let bad = |why| CtlError::Refused(ApiError::new(ErrorCode::InvalidNodeName, why));
+        for list in [&mut spec.res.nodelist, &mut spec.res.exclude] {
+            if list.iter().any(|n| crate::glob::magic(n)) {
+                *list = crate::glob::resolve(list, &names).map_err(bad)?;
+            }
+        }
+        if spec.partitions.iter().any(|n| crate::glob::magic(n)) {
+            spec.partitions = crate::glob::partitions(&spec.partitions, &view).map_err(|why| {
+                CtlError::Refused(ApiError::new(ErrorCode::InvalidPartition, why))
+            })?;
+        }
+        Ok(())
+    }
+
     /// Submits a job, or only checks it. If it is `strict`, one that could never start because of
     /// the limits of its partitions is refused, and not left waiting as Slurm does.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if inventory glob resolution fails, the exchange fails, or the reply is
+    /// unexpected.
     pub fn submit(
         &mut self,
-        spec: JobSpec,
+        mut spec: JobSpec,
         script: Option<Vec<u8>>,
         env: Vec<u8>,
         (test, strict): (bool, bool),
     ) -> Result<Reply, CtlError> {
+        self.resolve_submission(&mut spec)?;
         let spec = Box::new(spec);
+        if agent::structured::client() {
+            return self.reply(&ClientMsg::DetailedSubmit {
+                spec,
+                script,
+                env,
+                test,
+                strict,
+            });
+        }
         self.reply(&ClientMsg::Submit {
             spec,
             script,
@@ -219,10 +443,31 @@ impl Controller {
         })
     }
 
-    fn reply(&mut self, msg: &ClientMsg) -> Result<Reply, CtlError> {
+    pub(crate) fn reply(&mut self, msg: &ClientMsg) -> Result<Reply, CtlError> {
         match self.exchange(msg)? {
             ServerMsg::Reply(reply) => Ok(reply),
-            _ => Err(CtlError::Unexpected),
+            ServerMsg::WrongVersion { .. }
+            | ServerMsg::Answer(_)
+            | ServerMsg::Done(_)
+            | ServerMsg::Note(_)
+            | ServerMsg::Token(_)
+            | ServerMsg::SiteDirectory(_) => Err(CtlError::Unexpected),
+        }
+    }
+
+    pub(crate) fn directory(
+        &mut self,
+        summaries: bool,
+    ) -> Result<purr_net::sites::Directory, CtlError> {
+        match self.exchange(&ClientMsg::SiteDirectory { summaries })? {
+            ServerMsg::SiteDirectory(view) => Ok(*view),
+            ServerMsg::Reply(Reply::Refused(error)) => Err(CtlError::Refused(error)),
+            ServerMsg::Reply(_)
+            | ServerMsg::WrongVersion { .. }
+            | ServerMsg::Answer(_)
+            | ServerMsg::Done(_)
+            | ServerMsg::Note(_)
+            | ServerMsg::Token(_) => Err(CtlError::Unexpected),
         }
     }
 
@@ -232,15 +477,32 @@ impl Controller {
     /// end, which the kernel tells for one on this host. Then nothing of what was asked has
     /// happened and its successor is asked. A question can be repeated in any case.
     fn exchange(&mut self, msg: &ClientMsg) -> Result<ServerMsg, CtlError> {
+        let guarded = matches!(msg, ClientMsg::DetailedControl(_))
+            || agent::structured::client() && !matches!(msg, ClientMsg::Query(_));
+        let Some(home) = self.home.clone() else {
+            self.entered()?;
+            return self.attempt(msg);
+        };
         if !matches!(msg, ClientMsg::Query(_)) {
             // Nothing is to change before it is clear that this connection is where it
             // should be. Until then nothing was asked, and a successor can be.
-            if matches!(self.entered(), Err(CtlError::Unreachable(_))) {
-                *self = self.home.connect()?;
+            let entry = self.entered();
+            if matches!(entry, Err(CtlError::Unreachable(_))) {
+                *self = home.connect()?;
+            } else if guarded {
+                // A rejected version or malformed greeting consumed the
+                // pending answer. Checking again cannot recover that error.
+                entry?;
             }
             self.entered()?;
         }
         let first = self.attempt(msg);
+        // After sending a structured mutation there is no safe way to tell
+        // whether the controller committed it before the connection closed.
+        // Reconnecting during authentication above is still safe.
+        if guarded {
+            return first;
+        }
         let Err(CtlError::Unreachable(e)) = &first else {
             return first;
         };
@@ -253,28 +515,102 @@ impl Controller {
             e.kind(),
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
         );
-        let unread = closed && self.home.is_own();
+        let unread = closed && home.is_own();
         if late || !unread && !matches!(msg, ClientMsg::Query(_)) {
             return first;
         }
-        *self = self.home.connect()?;
+        *self = home.connect()?;
         self.attempt(msg)
     }
 
     fn attempt(&mut self, msg: &ClientMsg) -> Result<ServerMsg, CtlError> {
-        self.conn.send(msg)?;
-        self.receive()
+        let method = if agent::structured::client() {
+            agent::structured::method(msg)
+        } else {
+            ""
+        };
+        let answer = self.conn.send(msg).map_err(CtlError::from).and_then(|()| {
+            self.entered()?;
+            self.next(method)
+        });
+        if matches!(msg, ClientMsg::DetailedControl(_))
+            && !matches!(
+                answer,
+                Ok(ServerMsg::Done(_) | ServerMsg::Reply(Reply::Refused(_)))
+                    | Err(CtlError::Version(_) | CtlError::Refused(_))
+            )
+        {
+            agent::structured::uncertain_control(method);
+        }
+        answer
     }
 
-    /// Sends `Reconfigure` or `Shutdown`.
+    /// Has a token made.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if the exchange fails, the controller refuses to mint a token, or the
+    /// reply is unexpected.
+    pub fn token(&mut self, ask: &ClientMsg) -> Result<String, CtlError> {
+        match self.exchange(ask)? {
+            ServerMsg::Token(token) => Ok(token),
+            ServerMsg::Reply(Reply::Refused(why)) => Err(CtlError::Refused(why)),
+            ServerMsg::Reply(_)
+            | ServerMsg::WrongVersion { .. }
+            | ServerMsg::Answer(_)
+            | ServerMsg::Done(_)
+            | ServerMsg::Note(_)
+            | ServerMsg::SiteDirectory(_) => Err(CtlError::Unexpected),
+        }
+    }
+
+    /// Sends an administrative order. Opt-in structured refusals are never
+    /// retried as legacy orders, even if the peer closes the connection.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if `msg` is not an administrative operation, the exchange fails, a
+    /// structured request is refused, or the reply is unexpected.
     pub fn command(&mut self, msg: &ClientMsg) -> Result<Result<(), String>, CtlError> {
+        let detailed;
+        let msg = if agent::structured::client() {
+            detailed = ClientMsg::DetailedControl(match msg {
+                ClientMsg::Reconfigure => ControlOperation::Reconfigure,
+                ClientMsg::Shutdown => ControlOperation::Shutdown,
+                ClientMsg::ResetStats => ControlOperation::ResetStats,
+                ClientMsg::DetailedControl(op) => *op,
+                ClientMsg::Submit { .. }
+                | ClientMsg::Request(_)
+                | ClientMsg::Query(_)
+                | ClientMsg::Enter { .. }
+                | ClientMsg::Token { .. }
+                | ClientMsg::MintToken { .. }
+                | ClientMsg::Group(_)
+                | ClientMsg::DetailedSubmit { .. }
+                | ClientMsg::Publish(..)
+                | ClientMsg::Fetch(..)
+                | ClientMsg::SiteDirectory { .. } => return Err(CtlError::Unexpected),
+            });
+            &detailed
+        } else {
+            msg
+        };
         match self.exchange(msg)? {
             ServerMsg::Done(result) => Ok(result),
-            _ => Err(CtlError::Unexpected),
+            ServerMsg::Reply(Reply::Refused(why))
+                if matches!(msg, ClientMsg::DetailedControl(_)) =>
+            {
+                Err(CtlError::Refused(why))
+            }
+            ServerMsg::Reply(_)
+            | ServerMsg::WrongVersion { .. }
+            | ServerMsg::Answer(_)
+            | ServerMsg::Note(_)
+            | ServerMsg::Token(_)
+            | ServerMsg::SiteDirectory(_) => Err(CtlError::Unexpected),
         }
     }
 
     /// The connection, for polling and timeouts.
+    #[must_use]
     pub const fn conn(&self) -> &Conn {
         &self.conn
     }
@@ -286,9 +622,12 @@ pub(crate) fn latest(jobs: &mut Vec<Arc<Job>>) {
     jobs.dedup_by_key(|j| j.id);
 }
 
-/// The explanation the controller added to an error, for a second line after Slurm's text.
+/// The explanation the controller added to an error, for a second line after Slurm's text. The
+/// reason of a plugin's refusal is the text itself.
+#[must_use]
 pub fn detail(e: &ApiError) -> Option<&str> {
-    e.detail.as_deref().filter(|d| !d.is_empty())
+    let worded = e.code == ErrorCode::Rejected;
+    e.detail.as_deref().filter(|d| !worded && !d.is_empty())
 }
 
 /// How long to wait for a controller that did not answer like this, since the first attempt.
@@ -316,6 +655,7 @@ pub struct Target {
 
 impl Target {
     /// The cluster of this host. Its name is not known without asking and left empty.
+    #[must_use]
     pub fn own() -> Self {
         Self {
             name: String::new(),
@@ -324,11 +664,15 @@ impl Target {
     }
 
     /// True for the cluster of this host, whose daemons are reached directly.
+    #[must_use]
     pub fn is_own(&self) -> bool {
         self.socket == Self::own().socket
     }
 
     /// Connects to the controller of this cluster. If it is just being started, waits for it.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if connecting still fails after waiting for restart or startup.
     pub fn connect(&self) -> Result<Controller, CtlError> {
         let asked = Instant::now();
         loop {
@@ -336,39 +680,132 @@ impl Target {
                 Err(why) if asked.elapsed() < patience(&why) => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                connected => return connected,
+                connected => {
+                    if let Err(error) = &connected {
+                        agent::structured::connection_error(error);
+                    }
+                    return connected;
+                }
             }
         }
     }
 
     /// Like [`Self::connect`], but without waiting.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if connecting to the socket or queuing the initial greeting fails.
     pub fn try_connect(&self) -> Result<Controller, CtlError> {
         // Nothing is entered in other clusters.
         let scope = agent::scope().filter(|_| self.is_own());
         self.enter(scope.as_deref())
     }
 
-    /// Connects, and goes into a scope on the way. Whatever is asked first goes out together
-    /// with that, so it takes no round trip more than without.
+    /// Connects, and on the way shows the token of `SLURM_JWT` and goes into a scope. Whatever is
+    /// asked first goes out together with that, so it takes no round trip more than without.
     pub(crate) fn enter(&self, scope: Option<&str>) -> Result<Controller, CtlError> {
         let mut conn = self.greet(Role::Client)?;
+        // As in Slurm, a token that is set is used and has to be good. It was signed with the
+        // key of this cluster, so others are shown none.
+        let token = self.is_own().then(|| std::env::var_os("SLURM_JWT"));
+        let token = token.flatten().map(|token| ClientMsg::Token {
+            token: token.to_string_lossy().into_owned(),
+            user: None,
+        });
+        if let Some(token) = &token {
+            conn.queue(token);
+        }
         if let Some(scope) = scope {
             conn.queue(&ClientMsg::Enter {
                 scope: scope.to_owned(),
                 job: agent::surrounding_job(),
             });
         }
-        Ok(Controller {
+        let answers = u8::from(token.is_some()) + u8::from(scope.is_some());
+        Ok(self.controller(conn, answers, token.is_some()))
+    }
+
+    fn controller(&self, conn: Conn, entering: u8, token_pending: bool) -> Controller {
+        Controller {
             conn,
-            home: self.clone(),
-            entering: scope.is_some(),
+            home: Some(self.clone()),
+            entering,
+            token_pending,
             refused: None,
-        })
+            notes: Vec::new(),
+        }
+    }
+
+    /// Federation work stays on the connection whose roster was verified.
+    /// A new connection must repeat the identity check before any action.
+    pub(crate) fn federation(&self) -> Result<Controller, CtlError> {
+        if agent::scope().is_some() || std::env::var_os("SLURM_JWT").is_some() {
+            return Err(CtlError::Refused(ErrorCode::AccessDenied.into()));
+        }
+        let stream = purr_net::sites::connect_now(&self.socket)?;
+        stream.set_nonblocking(false)?;
+        let mut conn = Conn::new(stream);
+        conn.queue(&Hello {
+            protocol: PROTOCOL,
+            role: Role::Client,
+        });
+        let mut controller = self.controller(conn, 0, false);
+        controller.home = None;
+        Ok(controller)
+    }
+
+    /// Connects for somebody else than this process, as the REST server does: nothing of the
+    /// environment is used, and the connection is never made anew by itself. `vouch` says whom
+    /// it is from, which the controller believes from root and from its own user, and `token`
+    /// whom it speaks for.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if connecting fails or `vouch` requests acting for another user without
+    /// root or controller-user credentials.
+    #[cfg(target_os = "linux")]
+    pub fn connect_for(
+        &self,
+        vouch: Option<Cred>,
+        token: Option<(String, Option<String>)>,
+    ) -> Result<Controller, CtlError> {
+        let asked = Instant::now();
+        let mut conn = loop {
+            match Conn::connect(&self.socket).map_err(CtlError::from) {
+                Err(why) if asked.elapsed() < patience(&why) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                connected => break connected?,
+            }
+        };
+        if let Some(cred) = vouch {
+            let own = rustix::process::geteuid().as_raw();
+            let theirs = rustix::net::sockopt::socket_peercred(conn.stream());
+            if own == 0 || theirs.is_ok_and(|c| c.uid.as_raw() == own) {
+                conn.vouch(cred);
+            } else if cred.uid != own {
+                let why = "only root and the controller's user can speak for others";
+                let why = ApiError::new(ErrorCode::AccessDenied, why);
+                return Err(CtlError::Refused(why));
+            }
+        }
+        conn.queue(&Hello {
+            protocol: PROTOCOL,
+            role: Role::Client,
+        });
+        let entering = u8::from(token.is_some());
+        if let Some((token, user)) = token {
+            conn.queue(&ClientMsg::Token { token, user });
+        }
+        let mut made = self.controller(conn, entering, entering != 0);
+        made.home = None;
+        Ok(made)
     }
 
     /// Connects to the node daemon of a node of this cluster on another host. Whatever is sent
     /// next is for that daemon. The way leads through the gate of this host; another cluster,
     /// or a host without a gate, is reached by way of the controller.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if connecting to the gate or controller or sending `name` fails.
     pub fn node(&self, name: &str) -> io::Result<Conn> {
         if self.is_own() {
             match Conn::connect(&paths::gate(&paths::find_run_dir())) {
@@ -385,6 +822,9 @@ impl Target {
     /// Tells a controller of another version that the client of an interactive job is still
     /// there, and goes on doing so as long as the connection is open. The controller sends one
     /// `bool` at once and another one at the end of the job: whether the job exists.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if connecting, queuing the greeting, or flushing fails.
     pub fn hold(&self, job: JobId) -> io::Result<Conn> {
         let mut conn = self.greet(Role::Holder(job))?;
         conn.flush()?;
@@ -408,6 +848,7 @@ impl Target {
 ///
 /// # Errors
 /// Says which name is not known here and which are.
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves CLI error contract
 pub fn clusters(list: &str) -> Result<Vec<Target>, String> {
     resolve(list, &paths::find_run_dir(), || match Controller::connect()
         .and_then(|mut c| c.ask(Query::Ping))
@@ -415,6 +856,12 @@ pub fn clusters(list: &str) -> Result<Vec<Target>, String> {
         Ok(Answer::Pong { cluster, .. }) => Some(cluster),
         _ => None,
     })
+}
+
+/// Use the identity just verified on the local connection. Missing peer
+/// sockets are handled per site, without a second blocking ping.
+pub(crate) fn federation_targets(own: String) -> Result<Vec<Target>, String> {
+    resolve("all", &paths::find_run_dir(), || Some(own))
 }
 
 fn resolve(
@@ -447,14 +894,23 @@ fn resolve(
         return Ok(known);
     }
     let mut chosen: Vec<Target> = Vec::new();
-    for name in list.split(',').filter(|n| !n.is_empty()) {
-        let Some(target) = known.iter().find(|t| t.name.eq_ignore_ascii_case(name)) else {
+    let patterns = purr_core::hostlist::patterns(list, 10_000, false)
+        .ok_or_else(|| format!("invalid cluster list: {list}"))?;
+    for name in patterns {
+        let mut matched = false;
+        for target in known
+            .iter()
+            .filter(|t| !t.name.is_empty() && crate::glob::matches(&name, &t.name, true))
+        {
+            matched = true;
+            if !chosen.contains(target) {
+                chosen.push(target.clone());
+            }
+        }
+        if !matched {
             let known: Vec<&str> = known.iter().map(|t| t.name.as_str()).collect();
             let known = known.join(", ");
             return Err(format!("No cluster '{name}' is known here, only: {known}"));
-        };
-        if !chosen.contains(target) {
-            chosen.push(target.clone());
         }
     }
     Ok(chosen)

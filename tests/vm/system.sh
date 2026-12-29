@@ -151,6 +151,32 @@ if enforced memory; then
         '[ -z "$(find /sys/fs/cgroup -type d -name "job*" 2>/dev/null)" ]'
 fi
 
+# --- MPI: a server beside the tasks, as their user ------------------------------------
+
+cat >/home/alice/pmi.sh <<'EOF'
+#!/bin/bash
+pmi() { echo "$1" >&$PMI_FD; read -r -u $PMI_FD answer; }
+pmi 'cmd=init pmi_version=1 pmi_subversion=1'
+pmi "cmd=put kvsname=x key=card-$PMI_RANK value=rank$PMI_RANK"
+pmi 'cmd=barrier_in'
+pmi "cmd=get kvsname=x key=card-$(((PMI_RANK + 1) % PMI_SIZE))"
+server=$(pgrep -P $PPID -f '^purr pmi')
+echo "$PMI_RANK ${answer##*value=} $(ps -o user= -p $server)"
+pmi 'cmd=finalize'
+EOF
+chmod 755 /home/alice/pmi.sh
+chown alice: /home/alice/pmi.sh
+same "MPI ranks find each other, beside a server of their own user" \
+    "0 rank1 alice 1 rank0 alice" \
+    "$(as alice srun -n2 --mpi=pmi2 ./pmi.sh | sort | tr '\n' ' ' | sed 's/ $//')"
+if [[ $(srun --mpi=list) == *pmix* ]]; then
+    same "a PMIx server's files are reached by the job's user" "served" \
+        "$(as alice srun --mpi=pmix sh -c 'ls "$PMIX_SERVER_TMPDIR" >/dev/null && echo served')"
+else
+    echo "note: no libpmix here, so PMIx is not tried"
+fi
+until_true "no server is left" sh -c '! pgrep -f "^purr pmi"'
+
 # --- the daemon dies and comes back ---------------------------------------------------
 
 survivor=$(as alice sbatch --parsable -o survivor.out --wrap 'echo begun; sleep 3; echo ended; exit 5')

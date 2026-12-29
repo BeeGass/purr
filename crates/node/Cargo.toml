@@ -10,11 +10,13 @@ publish.workspace = true
 [dependencies]
 purr-core.workspace = true
 purr-net.workspace = true
+purr-plugin.workspace = true
 purr-sys.workspace = true
 libc.workspace = true
 postcard.workspace = true
 rustix.workspace = true
 serde.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

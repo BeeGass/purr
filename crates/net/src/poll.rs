@@ -12,6 +12,7 @@ pub use epoll::{Poller, Waker};
 pub use kqueue::{Poller, Waker};
 
 /// What happened to a watched descriptor.
+// GUARDRAIL-ALLOW(DA-SECRET-DEBUG): owner=API-AUDIT reason=token is a u64 poller registration id, not a secret
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ready {
     /// The number it was registered with.

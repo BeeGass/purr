@@ -116,20 +116,38 @@ fn the_committed_fixture_still_decodes() {
     expected.extend((100..130).map(filler));
     assert_eq!(stored_records(&store).expect("history"), expected);
 
-    // Whoever reads the old files must also be able to go on from them.
+    // Whoever reads the old files must also be able to go on from them, in new files.
     let mut store = store;
     store.append(&Event::Held {
         job: JobId(2),
         hold: None,
+        at: None,
     });
     store.append_history(get(2));
     let ticket = store.commit();
     wait(&store, ticket);
     drop(store);
+    // What the snapshot covers is as it was; what came after it was written anew.
+    let history = "history-000000000001.log";
+    let old = fs::read(fixture().join(history)).expect("there");
+    assert_eq!(fs::read(dir.path().join(history)).expect("kept"), old);
+    assert_eq!(version_of(&dir.path().join(history)), 1);
+    for (name, written) in [("wal-", ".log"), ("history-", ".log")] {
+        assert_eq!(
+            version_of(&newest(dir.path(), name, written)),
+            purr_core::format::VERSION
+        );
+    }
     let (store, after) = open(dir.path(), options(u64::MAX));
     assert_eq!(after.applied, 51);
     assert_eq!(after.jobs.get(JobId(2)).expect("job 2").hold, None);
     assert_eq!(stored_records(&store).expect("history").len(), 33);
+}
+
+/// The format version in the header of a file.
+fn version_of(file: &std::path::Path) -> u32 {
+    let header = fs::read(file).expect("reads");
+    u32::from_le_bytes(header[4..8].try_into().expect("a header"))
 }
 
 // --- what was written --------------------------------------------------------------------
@@ -186,6 +204,7 @@ fn everything(env: BlobId) -> JobSpec {
             nodelist: vec!["n1".into()],
             exclude: vec!["n2".into()],
             reservation: Some("kept".into()),
+            extras: None,
         },
         limit: Some(Span::from_mins(60)),
         stdio: Stdio {
@@ -235,7 +254,7 @@ fn limits() -> Limits {
         rate: Some(4),
         failures: Some(1),
         lease: Some(Span::from_mins(6)),
-        first_wins: true,
+        race: purr_core::scope::Race::FirstSuccess,
         partitions: vec!["batch".into()],
     }
 }
@@ -259,6 +278,8 @@ fn reservation(name: &str) -> Reservation {
         uids: vec![1000],
         gids: vec![100],
         maintenance: true,
+        licenses: Vec::new(),
+        ..Reservation::default()
     }
 }
 
@@ -318,6 +339,7 @@ fn drained() -> NodeStatus {
 fn alloc() -> Arc<Alloc> {
     Arc::new(Alloc {
         nodes: vec![NodeAlloc {
+            application: None,
             node: NodeIdx(0),
             cores: BitSet::first(2),
             cpus: 4,
@@ -336,6 +358,9 @@ fn alloc() -> Arc<Alloc> {
         }],
         guest: true,
         grace: Span(25_000),
+        billing: 0,
+        assoc: 0,
+        licenses: Vec::new(),
     })
 }
 
@@ -351,6 +376,7 @@ fn usage() -> Usage {
         gpu_us: 12,
         gpu_slowed_us: 13,
         gpu_mhz: 14,
+        measurements: None,
     }
 }
 
@@ -410,6 +436,11 @@ fn full_record() -> Job {
         node_end: NodeEnd::ShardLimit,
         suspended: Some(Time(16)),
         suspended_for: Span(17),
+        work: None,
+        trace: None,
+        accrual: None,
+        suspend_cause: None,
+        resumed_at: None,
         spec: Arc::new(everything(BlobId([9; 16]))),
         uncut: Some(Span(18)),
         tail: Some(Arc::new(tail())),
@@ -450,6 +481,8 @@ impl Writer {
 
 fn started(job: u32, cut: Option<Span>) -> Event {
     Event::Started {
+        attachments: Vec::new(),
+        inventory: Vec::new(),
         run: Run {
             job: JobId(job),
             attempt: 0,
@@ -466,6 +499,7 @@ fn done(job: u32) -> Event {
     Event::NodeDone {
         rank: 0,
         report: Box::new(Report {
+            trace: None,
             run: Run {
                 job: JobId(job),
                 attempt: 0,
@@ -513,6 +547,7 @@ fn write_the_fixture() {
     w.event(Event::NodeSet {
         node: NodeIdx(1),
         status: drained(),
+        at: None,
     });
     w.event(Event::PartitionSet {
         part: PartIdx(0),
@@ -552,6 +587,7 @@ fn write_the_fixture() {
     w.event(Event::Suspended {
         job: JobId(4),
         at: Time(13_000),
+        cause: None,
     });
     w.event(Event::Resumed {
         job: JobId(4),
@@ -581,6 +617,7 @@ fn write_the_fixture() {
     w.event(Event::Held {
         job: JobId(2),
         hold: Some(Hold::Admin),
+        at: None,
     });
     w.event(Event::Reprioritized(vec![(JobId(2), 5), (JobId(3), 6)]));
     for id in 100..130 {

@@ -13,14 +13,15 @@ use crate::env::Env;
 
 impl Shepherd {
     /// The environment of the node's prolog and epilog: nothing of the user's.
-    fn hook_env(&self, context: &str) -> Env {
-        const COPIED: [&str; 10] = [
+    pub(super) fn hook_env(&self, context: &str) -> Env {
+        const COPIED: [&str; 11] = [
             "SLURM_JOB_ID",
             "SLURM_JOBID",
             "SLURM_JOB_UID",
             "SLURM_JOB_GID",
             "SLURM_JOB_ACCOUNT",
             "SLURM_JOB_PARTITION",
+            "SLURM_JOB_QOS",
             "SLURM_JOB_NODELIST",
             "SLURM_JOB_NUM_NODES",
             "SLURM_JOB_CPUS_PER_NODE",
@@ -58,22 +59,26 @@ impl Shepherd {
         env
     }
 
-    fn hook(path: &str, env: &Env) -> io::Result<Child> {
+    pub(super) fn hook_variables(env: &Env) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
         let (strings, []) = env.strings([]);
         // The kernel starts nothing with a longer variable, and a job's comment must not keep
         // the site's script from running.
         let fits = strings
             .iter()
             .filter(|s| s.as_bytes_with_nul().len() <= 32 * rustix::param::page_size());
-        let pairs = fits.filter_map(|s| {
+        fits.filter_map(|s| {
             let bytes = s.as_bytes();
             let at = bytes.iter().position(|&b| b == b'=')?;
             let os = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes;
-            Some((os(&bytes[..at]), os(&bytes[at + 1..])))
-        });
+            Some((os(&bytes[..at]).to_owned(), os(&bytes[at + 1..]).to_owned()))
+        })
+        .collect()
+    }
+
+    fn hook(path: &str, env: &Env) -> io::Result<Child> {
         Command::new(path)
             .env_clear()
-            .envs(pairs)
+            .envs(Self::hook_variables(env))
             .current_dir("/")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -86,6 +91,7 @@ impl Shepherd {
             return self.start_job();
         };
         let env = self.hook_env("prolog_slurmd");
+        self.phases.start_prolog();
         let started = Self::hook(&path, &env).and_then(|child| {
             let pid = child.id();
             let raw = rustix::process::Pid::from_raw(pid as i32)
@@ -96,10 +102,13 @@ impl Shepherd {
         });
         match started {
             Ok((pid, token, pidfd)) => self.prolog = Some((pid, token, pidfd, which)),
-            Err(e) => self.fail(
-                NodeEnd::BadNode,
-                format!("cannot run the prolog {path}: {e}"),
-            ),
+            Err(e) => {
+                self.phases.end_prolog(false);
+                self.fail(
+                    NodeEnd::BadNode,
+                    format!("cannot run the prolog {path}: {e}"),
+                );
+            }
         }
     }
 
@@ -108,6 +117,8 @@ impl Shepherd {
             return;
         };
         self.watcher.remove(token, &pidfd);
+        self.phases
+            .end_prolog(exited.code == 0 && exited.signal == 0);
         // One that we killed, because the run is being ended, has not failed.
         if self.ending.is_some() {
             return;
@@ -167,7 +178,9 @@ impl Shepherd {
                     _ => {
                         log(format!("the epilog {path} did not end"));
                         fine = false;
+                        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort kill of timed-out epilog
                         let _ = child.kill();
+                        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reap of killed epilog
                         let _ = child.wait();
                         break;
                     }

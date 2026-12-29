@@ -27,6 +27,7 @@ fn report(to: BorrowedFd<'_>, kind: u8, stage: Stage, error: i32, fd: Option<Bor
         control.push(SendAncillaryMessage::ScmRights(&fds));
     }
     // There is nothing to do if the parent is gone.
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort status sendmsg; nothing to do if parent closed socket
     let _ = sendmsg(
         to,
         &[IoSlice::new(&record)],
@@ -52,7 +53,7 @@ fn words(error: Errno) -> &'static [u8] {
         Errno::NOMEM => b"Cannot allocate memory",
         Errno::TOOBIG => b"Argument list too long",
         Errno::TXTBSY => b"Text file busy",
-        _ => b"error",
+        _ => b"error", // exhaustive-ok: rustix::io::Errno is an external OS errno type
     }
 }
 
@@ -69,7 +70,34 @@ pub(crate) fn complain(before: &[u8], error: Errno, after: &[u8]) {
         IoSlice::new(after),
     ];
     // The exit status says it too.
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort stderr diagnostic writev; exit status also reports failure
     let _ = rustix::io::writev(out, &parts);
+}
+
+/// Runs the prolog that has to succeed. A task that it fails says so and ends.
+fn required_prolog(
+    program: &CStr,
+    env: &mut Vec<*const libc::c_char>,
+    said: &mut prolog::Room,
+    status: BorrowedFd<'_>,
+) {
+    let code = match prolog::run(program, env, said) {
+        Ok(0) => return,
+        Ok(code) => code,
+        Err(e) => fail(status, Stage::Setup, e),
+    };
+    let mut digits = [0_u8; 10];
+    let parts = [
+        IoSlice::new(b"slurmstepd: error: --task-prolog failed status="),
+        IoSlice::new(decimal(code as u32, &mut digits)),
+        IoSlice::new(b"\n"),
+    ];
+    // SAFETY: descriptor 2 is in place.
+    let out = unsafe { BorrowedFd::borrow_raw(2) };
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort stderr diagnostic writev before _exit(1)
+    let _ = rustix::io::writev(out, &parts);
+    // The task says it, so that nothing else has to.
+    exit(1);
 }
 
 pub(super) fn fail(status: BorrowedFd<'_>, stage: Stage, error: Errno) -> ! {
@@ -117,7 +145,7 @@ fn set_limit(resource: u32, soft: u64) {
     unsafe { libc::prlimit64(0, resource as _, &raw const new, std::ptr::null_mut()) };
 }
 
-fn open_file(stream: &Stream<'_>) -> Result<OwnedFd, Errno> {
+fn open_file(stream: &Stream<'_>, read_write: bool) -> Result<OwnedFd, Errno> {
     let mode = Mode::from_raw_mode(0o666);
     match stream {
         Stream::Read(path) => rustix::fs::open(path, OFlags::RDONLY | OFlags::CLOEXEC, mode),
@@ -129,9 +157,15 @@ fn open_file(stream: &Stream<'_>) -> Result<OwnedFd, Errno> {
         } => {
             for dir in dirs {
                 // Existing ones are expected; a real problem shows when the file is opened.
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort mkdir; existing directories are expected and open reports real errors
                 let _ = rustix::fs::mkdir(dir, Mode::from_raw_mode(0o755));
             }
-            let mut flags = OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND | OFlags::CLOEXEC;
+            let access = if read_write {
+                OFlags::RDWR
+            } else {
+                OFlags::WRONLY
+            };
+            let mut flags = access | OFlags::CREATE | OFlags::APPEND | OFlags::CLOEXEC;
             if *truncate {
                 flags |= OFlags::TRUNC;
             }
@@ -145,7 +179,7 @@ fn move_to(target: usize, fd: BorrowedFd<'_>) -> Result<(), Errno> {
     match target {
         0 => rustix::stdio::dup2_stdin(fd),
         1 => rustix::stdio::dup2_stdout(fd),
-        _ => rustix::stdio::dup2_stderr(fd),
+        _ => rustix::stdio::dup2_stderr(fd), // exhaustive-ok: matching usize stdio fd index 0/1/other
     }
 }
 
@@ -153,6 +187,8 @@ fn set_streams(cmd: &Command<'_>, ready: &Prepared, status: BorrowedFd<'_>) {
     const STAGES: [Stage; 3] = [Stage::Stdin, Stage::Stdout, Stage::Stderr];
     for (target, stream) in cmd.stdio.iter().enumerate() {
         let stage = STAGES[target];
+        let tenant_tail =
+            target == 1 && cmd.read_back && cmd.view.is_some_and(|v| v.tenant.is_some());
         let done = match stream {
             Stream::Fd(fd) => {
                 let fd = ready.moved[target].as_ref().map_or(*fd, AsFd::as_fd);
@@ -166,12 +202,17 @@ fn set_streams(cmd: &Command<'_>, ready: &Prepared, status: BorrowedFd<'_>) {
                 }
                 move_to(target, out)
             }
-            file => match open_file(file) {
+            file => match open_file(file, tenant_tail) {
                 Ok(fd) => {
+                    // The tenant root has no procfs. Pass a descriptor opened
+                    // with the task's own access rights to the supervisor.
+                    if tenant_tail && is_regular(fd.as_fd()) {
+                        report(status, READABLE, stage, 0, Some(fd.as_fd()));
+                    }
                     let kind = match target {
                         1 => Some(STDOUT),
                         2 => Some(STDERR),
-                        _ => None,
+                        _ => None, // exhaustive-ok: matching usize stdio fd index 1/2/other
                     };
                     if let Some(kind) = kind {
                         report(status, kind, stage, 0, Some(fd.as_fd()));
@@ -183,10 +224,16 @@ fn set_streams(cmd: &Command<'_>, ready: &Prepared, status: BorrowedFd<'_>) {
                         } if is_regular(fd.as_fd()) => {
                             ready.moved[target].as_ref().map_or(*through, AsFd::as_fd)
                         }
-                        _ => fd.as_fd(),
+                        Stream::Fd(_) | Stream::Read(_) | Stream::Write { .. } | Stream::Stdout => {
+                            fd.as_fd()
+                        }
                     };
                     let moved = move_to(target, program);
                     // Dropping would close it; exec does that for us.
+                    #[expect(
+                        clippy::mem_forget,
+                        reason = "post-fork CLOEXEC fd is closed by exec; dropping would close it early"
+                    )]
                     std::mem::forget(fd);
                     moved
                 }
@@ -197,7 +244,7 @@ fn set_streams(cmd: &Command<'_>, ready: &Prepared, status: BorrowedFd<'_>) {
             fail(status, stage, e);
         }
     }
-    if cmd.read_back {
+    if cmd.read_back && cmd.view.is_none_or(|v| v.tenant.is_none()) {
         read_back(status);
     }
     report(status, OPENED, Stage::Setup, 0, None);
@@ -240,6 +287,7 @@ fn become_user(cmd: &Command<'_>, ready: &Prepared, status: BorrowedFd<'_>) {
 
 /// Dies with the parent. Set after every change of identity, which clears it.
 fn die_with_parent() {
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort PR_SET_PDEATHSIG; cannot report failure without aborting child setup
     let _ = rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL));
 }
 
@@ -262,9 +310,48 @@ fn in_place(cmd: &Command<'_>, ready: &Prepared, status: BorrowedFd<'_>) {
     }
 }
 
-/// The same for a process that runs in a view: the streams are opened outside it, as the
-/// user, then the view is entered and the directory in it.
+/// Temporary storage is already private when streams open. A throwaway
+/// overlay, where requested, must come later so the output files survive.
 fn in_view(cmd: &Command<'_>, view: &View, ready: &Prepared, status: BorrowedFd<'_>) {
+    if let Some(tenant) = &view.tenant {
+        let isolate = || -> Result<(), Errno> {
+            step_into(tenant.network.as_fd(), LinkNameSpaceType::Network)?;
+            step_into(
+                tenant.ipc.as_fd(),
+                LinkNameSpaceType::InterProcessCommunication,
+            )?;
+            step_into(view.mounts.as_fd(), LinkNameSpaceType::Mount)?;
+            rustix::process::chroot(tenant.root.as_c_str())?;
+            rustix::process::chdir(c"/")?;
+            rustix::thread::set_no_new_privs(true)?;
+            rustix::thread::set_thread_groups(&[])?;
+            let uid = Uid::from_raw(tenant.uid);
+            let gid = Gid::from_raw(tenant.uid);
+            rustix::thread::set_thread_res_gid(gid, gid, gid)?;
+            rustix::thread::set_thread_res_uid(uid, uid, uid)?;
+            die_with_parent();
+            rustix::process::chdir(c"/work")
+        };
+        if let Err(e) = isolate() {
+            fail(status, Stage::Setup, e);
+        }
+        return set_streams(cmd, ready, status);
+    }
+    if view.private_tmp
+        && let Some(user) = &view.user
+        && let Err(e) = step_into(user.as_fd(), LinkNameSpaceType::User)
+    {
+        fail(status, Stage::Setup, e);
+    }
+    if view.private_tmp {
+        let first = view.streams.as_ref().unwrap_or(&view.mounts);
+        if let Err(e) = step_into(first.as_fd(), LinkNameSpaceType::Mount) {
+            fail(status, Stage::Setup, e);
+        }
+        if view.streams.is_none() {
+            return in_place(cmd, ready, status);
+        }
+    }
     if let Some(user) = &cmd.user
         && let Err(e) = view::act_for(user, &ready.groups)
     {
@@ -272,8 +359,8 @@ fn in_view(cmd: &Command<'_>, view: &View, ready: &Prepared, status: BorrowedFd<
     }
     die_with_parent();
     set_streams(cmd, ready, status);
-    // The user namespace first: it is what owns the mounts.
-    if let Some(user) = &view.user
+    if !view.private_tmp
+        && let Some(user) = &view.user
         && let Err(e) = step_into(user.as_fd(), LinkNameSpaceType::User)
     {
         fail(status, Stage::Setup, e);
@@ -330,44 +417,41 @@ pub(super) fn enter(cgroup: BorrowedFd<'_>) -> Result<(), Errno> {
     rustix::io::write(&procs, b"0").map(|_| ())
 }
 
-pub(super) fn child(cmd: &Command<'_>, ready: &mut Prepared, status: BorrowedFd<'_>) -> ! {
-    reset_signals();
-    // A session of its own: signals for the parent's terminal or group do not reach it.
-    let _ = rustix::process::setsid();
-    for &(resource, soft) in &cmd.limits {
-        set_limit(resource, soft);
-    }
+/// Affinity is applied only after the child has entered its cgroup.
+fn bind(ready: &Prepared, status: BorrowedFd<'_>) {
     if !ready.cpus.is_empty() {
         let bytes = ready.cpus.len() * size_of::<u64>();
         // SAFETY: the mask is valid for `bytes` bytes.
-        unsafe { libc::syscall(libc::SYS_sched_setaffinity, 0, bytes, ready.cpus.as_ptr()) };
-    }
-    if let Some(nice) = cmd.niceness {
-        // SAFETY: takes numbers only. Refused only for a lower value, which is not asked for.
-        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) };
-    }
-    rustix::process::umask(Mode::from_raw_mode(cmd.umask));
-    // Nothing but the standard streams reaches the program, whatever a library has opened.
-    // SAFETY: only sets a flag on descriptors; older kernels refuse, which changes nothing.
-    unsafe {
-        libc::syscall(
-            libc::SYS_close_range,
-            3_u32,
-            u32::MAX,
-            libc::CLOSE_RANGE_CLOEXEC,
-        );
-    }
-    match cmd.view {
-        None => in_place(cmd, ready, status),
-        Some(view) => in_view(cmd, view, ready, status),
-    }
-    if cmd.terminal {
-        // SAFETY: descriptor 0 is open.
-        let stdin = unsafe { BorrowedFd::borrow_raw(0) };
-        if let Err(e) = rustix::process::ioctl_tiocsctty(stdin) {
-            fail(status, Stage::Setup, e);
+        let result =
+            unsafe { libc::syscall(libc::SYS_sched_setaffinity, 0, bytes, ready.cpus.as_ptr()) };
+        if result < 0 {
+            fail(
+                status,
+                Stage::CpuBind,
+                Errno::from_io_error(&io::Error::last_os_error()).unwrap_or(Errno::INVAL),
+            );
         }
     }
+    if let Some((mode, mask)) = &ready.memory {
+        let nodes = if mask.is_empty() {
+            std::ptr::null()
+        } else {
+            mask.as_ptr()
+        };
+        let bits = mask.len() * usize::BITS as usize;
+        // SAFETY: a native-word mask for exactly `bits` bits or NULL with zero length.
+        let result = unsafe { libc::syscall(libc::SYS_set_mempolicy, *mode, nodes, bits) };
+        if result < 0 {
+            fail(
+                status,
+                Stage::MemBind,
+                Errno::from_io_error(&io::Error::last_os_error()).unwrap_or(Errno::INVAL),
+            );
+        }
+    }
+}
+
+fn temporary_directory(cmd: &Command<'_>, ready: &mut Prepared) {
     if let Some(i) = cmd.tmp_entry
         && let Some(entry) = cmd.env.get(i)
     {
@@ -379,6 +463,7 @@ pub(super) fn child(cmd: &Command<'_>, ready: &mut Prepared, status: BorrowedFd<
         let usable = path
             .and_then(|p| CStr::from_bytes_with_nul(p).ok())
             .is_some_and(|p| {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort TMPDIR mkdir; following access check falls back to /tmp
                 let _ = rustix::fs::mkdir(p, Mode::from_raw_mode(0o755));
                 !p.is_empty() && rustix::fs::access(p, Access::WRITE_OK | Access::EXEC_OK).is_ok()
             });
@@ -386,6 +471,68 @@ pub(super) fn child(cmd: &Command<'_>, ready: &mut Prepared, status: BorrowedFd<
             ready.env[i] = c"TMPDIR=/tmp".as_ptr();
         }
     }
+}
+
+pub(super) fn child(cmd: &Command<'_>, ready: &mut Prepared, status: BorrowedFd<'_>) -> ! {
+    start(cmd, ready, status, None)
+}
+
+pub(super) fn start(
+    cmd: &Command<'_>,
+    ready: &mut Prepared,
+    status: BorrowedFd<'_>,
+    runtime: Option<&super::debug::Runtime>,
+) -> ! {
+    reset_signals();
+    // A session of its own: signals for the parent's terminal or group do not reach it.
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort setsid; child may already lead a session
+    let _ = rustix::process::setsid();
+    for &(resource, soft) in &cmd.limits {
+        set_limit(resource, soft);
+    }
+    bind(ready, status);
+    if let Some(nice) = cmd.niceness {
+        // SAFETY: takes numbers only. Refused only for a lower value, which is not asked for.
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) };
+    }
+    rustix::process::umask(Mode::from_raw_mode(cmd.umask));
+    // Nothing but the standard streams reaches the program, whatever a library has opened.
+    // SAFETY: only sets a flag on descriptors; older kernels refuse, which changes nothing.
+    let closed = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3_u32,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    if let Some(runtime) = runtime {
+        if closed != 0 {
+            fail(status, Stage::Setup, Errno::PERM);
+        }
+        if let Err(e) = runtime.prepare(cmd) {
+            fail(status, Stage::Setup, e);
+        }
+        become_user(cmd, ready, status);
+        if let Err(e) = runtime.enter() {
+            fail(status, Stage::Setup, e);
+        }
+        die_with_parent();
+        set_streams(cmd, ready, status);
+    } else {
+        match cmd.view {
+            None => in_place(cmd, ready, status),
+            Some(view) => in_view(cmd, view, ready, status),
+        }
+    }
+    if cmd.terminal {
+        // SAFETY: descriptor 0 is open.
+        let stdin = unsafe { BorrowedFd::borrow_raw(0) };
+        if let Err(e) = rustix::process::ioctl_tiocsctty(stdin) {
+            fail(status, Stage::Setup, e);
+        }
+    }
+    temporary_directory(cmd, ready);
     let mut pid_text = [0_u8; 64];
     if let Some(i) = cmd.pid_entry
         && let Some(entry) = cmd.env.get(i)
@@ -405,6 +552,7 @@ pub(super) fn child(cmd: &Command<'_>, ready: &mut Prepared, status: BorrowedFd<
         ];
         // SAFETY: descriptor 2 is in place.
         let out = unsafe { BorrowedFd::borrow_raw(2) };
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort pid announcement writev to stderr
         let _ = rustix::io::writev(out, &parts);
     }
     if let Some(program) = cmd.prolog
@@ -413,8 +561,24 @@ pub(super) fn child(cmd: &Command<'_>, ready: &mut Prepared, status: BorrowedFd<
     {
         fail(status, Stage::Setup, e);
     }
+    if let Some(program) = cmd.user_prolog
+        && let Some(said) = &mut ready.user_said
+    {
+        required_prolog(program, &mut ready.env, said, status);
+    }
+    // Only now, so that the prolog does not have it.
+    if let Some(fd) = cmd.keep
+        && let Err(e) = rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::empty())
+    {
+        fail(status, Stage::Setup, e);
+    }
     let mut error = Errno::NOENT;
     for program in &cmd.program {
+        if let Some(runtime) = runtime
+            && !runtime.live()
+        {
+            fail(status, Stage::Setup, Errno::SRCH);
+        }
         // SAFETY: the vectors end with a null pointer, and every string they point to is
         // NUL-terminated and alive.
         unsafe { libc::execve(program.as_ptr(), ready.args.as_ptr(), ready.env.as_ptr()) };
@@ -424,6 +588,7 @@ pub(super) fn child(cmd: &Command<'_>, ready: &mut Prepared, status: BorrowedFd<
             Errno::NOENT | Errno::NOTDIR => {}
             Errno::ACCESS => error = now,
             _ => {
+                // exhaustive-ok: rustix::io::Errno is an external OS errno type
                 complain(&cmd.exec_message, now, b"\n");
                 fail(status, Stage::Exec, now)
             }

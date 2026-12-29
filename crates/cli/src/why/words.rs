@@ -53,12 +53,23 @@ impl World<'_> {
         let mut all = self.cluster.reservations.iter();
         let found = all.find(|r| Some(&r.name) == name);
         let next = found.and_then(|r| r.period.next(now));
-        let least = job.limit.min(Span::from_mins(1));
+        let least = job
+            .spec
+            .res
+            .time_min()
+            .unwrap_or_else(|| job.limit.min(Span::from_mins(1)));
         next.is_some_and(|(from, until)| from <= now && until - from > least && until - now < least)
     }
 
     /// What to say after a time limit that the end of a reservation has cut.
     fn cut(job: &Job) -> String {
+        if let (Some(asked), Some(minimum)) = (job.uncut, job.spec.res.time_min()) {
+            return format!(
+                ", shortened from {} with --time-min {}",
+                text::long_limit(asked),
+                text::long_limit(minimum)
+            );
+        }
         let (Some(asked), Some(name)) = (job.uncut, &job.spec.res.reservation) else {
             return String::new();
         };
@@ -113,6 +124,10 @@ impl World<'_> {
                 };
                 format!("was cancelled{by}{ended}{before}")
             }
+            JobState::Deadline => {
+                let limit = text::long_limit(job.spec.res.time_min().unwrap_or(job.limit));
+                format!("missed its latest start{ended}. It needed {limit} before its deadline")
+            }
             JobState::Timeout if job.reason == Reason::InactiveLimit => {
                 format!("was ended{ended}: it left its GPUs unused for too long")
             }
@@ -137,6 +152,9 @@ impl World<'_> {
     pub(super) fn advice(&self, job: &Job) -> Option<String> {
         let config = self.facts.config?;
         match job.state {
+            JobState::Deadline => {
+                Some("Choose a later --deadline or request a shorter --time.".to_owned())
+            }
             // A longer limit is no cure for these.
             JobState::Timeout if job.reason == Reason::InactiveLimit || job.uncut.is_some() => None,
             JobState::Timeout => {
@@ -160,7 +178,9 @@ impl World<'_> {
                 let (option, had, each, most) = match job.spec.res.mem {
                     Some(MemReq::PerCpu(m)) => ("--mem-per-cpu", m, " for each CPU", u64::MAX),
                     Some(MemReq::PerGpu(m)) => ("--mem-per-gpu", m, " for each GPU", u64::MAX),
-                    _ => ("--mem", held.max()?, "", largest),
+                    None | Some(MemReq::PerNode(_) | MemReq::WholeNode) => {
+                        ("--mem", held.max()?, "", largest)
+                    }
                 };
                 let next = had.saturating_mul(2).min(most);
                 let (size, more) = (text::mem(had), text::mem(next));
@@ -175,7 +195,15 @@ impl World<'_> {
                 let id = self.facts.id_text(&row, 0);
                 Some(format!("What it printed: purr logs {id}"))
             }
-            _ => None,
+            JobState::Pending
+            | JobState::Running
+            | JobState::Suspended
+            | JobState::Completed
+            | JobState::Cancelled
+            | JobState::Failed
+            | JobState::NodeFail
+            | JobState::Preempted
+            | JobState::BootFail => None,
         }
     }
 
@@ -260,6 +288,29 @@ impl World<'_> {
         let config = self.facts.config;
         let partition = config.and_then(|c| c.partitions.iter().find(|p| p.name == part));
         match why {
+            Reason::Limit(_) if e.limit.is_some() => e
+                .limit
+                .as_ref()
+                .map_or_else(String::new, |b| self.limit(job, b)),
+            Reason::AccountNotAllowed => {
+                let account = job.spec.account.as_deref().unwrap_or("none");
+                format!("partition {part} does not take jobs of account {account}")
+            }
+            Reason::QosNotAllowed => {
+                let qos = facts::qos(job);
+                format!("partition {part} does not take jobs of QOS {qos}")
+            }
+            Reason::InvalidAccount => {
+                "the account or association it was submitted with is no longer there".to_owned()
+            }
+            Reason::InvalidQos => {
+                let qos = facts::qos(job);
+                format!("there is no QOS {qos} any more")
+            }
+            Reason::QosUsageThreshold => {
+                let qos = facts::qos(job);
+                format!("its account has used more than the fair share that QOS {qos} asks for")
+            }
             Reason::PartitionDown => format!("partition {part} is down, so nothing starts there"),
             Reason::PartitionInactive => format!("partition {part} is inactive"),
             Reason::PartitionTimeLimit => {
@@ -292,6 +343,22 @@ impl World<'_> {
         }
     }
 
+    /// Which of the licences that a job asks for are not there.
+    fn short_of_licenses(job: &Job, e: &Explanation) -> Option<String> {
+        let each = e.licenses.iter().map(|s| {
+            let (name, wanted, free, total) = (&s.name, s.wanted, s.free, s.total);
+            format!("{wanted} of license {name} ({free} of {total} free now)")
+        });
+        let each: Vec<String> = each.collect();
+        let any = job.spec.res.licenses().is_some_and(|l| l.contains('|'));
+        let which = if any && each.len() > 1 {
+            format!("any one of {}", each.join(", "))
+        } else {
+            each.join(" and ")
+        };
+        (!each.is_empty()).then(|| format!("It waits for licenses: {which}."))
+    }
+
     /// The lines about one partition.
     fn outlook(&self, job: &Job, e: &Explanation) -> Vec<String> {
         let changes = e.changes.iter().filter_map(|c| self.change(job, *c));
@@ -317,6 +384,15 @@ impl World<'_> {
             1 => "1 waiting job is considered before it.".to_owned(),
             n => format!("{n} waiting jobs are considered before it."),
         });
+        lines.extend(Self::short_of_licenses(job, e));
+        if let Some((most, until)) = e.switches {
+            let switches = if most == 1 { "switch" } else { "switches" };
+            let until = self.when(until);
+            lines.push(format!(
+                "There is room now on more than {most} leaf {switches}, which it takes from \
+                 {until}."
+            ));
+        }
         let now = self.facts.view.now;
         let imminent = e.start.as_ref().is_some_and(|(at, _)| *at <= now + SOON);
         match &e.start {

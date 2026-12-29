@@ -62,6 +62,11 @@ pub(crate) fn job(id: u32, attempt: u32, uid: u32, name: &str, end: i64) -> Job 
         node_end: NodeEnd::Ended,
         suspended: None,
         suspended_for: Span(0),
+        work: None,
+        trace: None,
+        accrual: None,
+        suspend_cause: None,
+        resumed_at: None,
     }
 }
 
@@ -239,6 +244,55 @@ fn queries_find_what_a_plain_filter_finds() {
         let (store, _) = open(dir.path(), options(snapshot_after));
         check(&store, &jobs, &mut rng, 200);
     }
+}
+
+#[test]
+fn duplicate_history_preserves_step_and_job_measurements_exactly() {
+    use purr_core::job::{Energy, Measurements, Oom, Step, StepId};
+    let dir = tempdir().expect("a directory");
+    let mut done = job(5, 1, 1000, "accounting", 4500);
+    let counters = |mj| Usage {
+        measurements: Some(Measurements {
+            energy: Some(Energy {
+                mj,
+                observed_us: 33,
+            }),
+            oom: Some(Oom {
+                nodes: 1,
+                events: 0,
+                kills: 0,
+            }),
+            ..Measurements::default()
+        }),
+        ..Usage::default()
+    };
+    done.usage = counters(5000);
+    done.steps = vec![Step {
+        id: StepId::Num(1),
+        name: "a".into(),
+        start: Time(4200),
+        end: Time(4300),
+        exit: Exit::default(),
+        state: JobState::Completed,
+        tasks: 2,
+        cpus: 2,
+        nodes: 1,
+        usage: counters(1111),
+    }];
+    let (mut store, _) = open(dir.path(), options(4096));
+    for _ in 0..2 {
+        store.append_history(&done);
+        let ticket = store.commit();
+        wait(&store, ticket);
+    }
+    drop(store);
+    let (store, _) = open(dir.path(), options(4096));
+    let found = store
+        .history()
+        .query(&HistoryFilter::default(), &names())
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(*found[0], done);
 }
 
 #[test]

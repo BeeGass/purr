@@ -20,6 +20,7 @@ use purr_core::msg::{
 use purr_core::spec::{Cred, MemReq};
 use purr_core::state::State;
 use purr_core::time::{Span, Time};
+use purr_core::topology::Topology;
 use purr_core::view::ScopeFilter;
 
 use crate::rng::Rng;
@@ -48,6 +49,7 @@ pub struct Stats {
     pub slowest: String,
 }
 
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves simulator CLI Result<_, String> contract
 /// Plays one history of `steps` inputs.
 ///
 /// # Errors
@@ -138,12 +140,18 @@ fn config(rng: &mut Rng) -> ClusterConfig {
         max_requeue: rng.below(4) as u32,
         kill_invalid_dep: rng.percent(30),
         max_jobs: *rng.pick(&[50, 2000, 10_000]).unwrap_or(&2000),
+        licenses: vec![
+            ("tool".into(), 4),
+            ("disk".into(), *rng.pick(&[0, 1, u32::MAX]).unwrap_or(&1)),
+        ],
+        allow_zero_lic: rng.percent(20),
         weights: PriorityWeights {
             age: weight(rng),
             job_size: weight(rng),
             partition: weight(rng),
             favor_small: rng.percent(50),
             max_age: Span::from_mins(rng.range(0, 10_000)),
+            ..PriorityWeights::default()
         },
         ..Params::default()
     };
@@ -153,6 +161,7 @@ fn config(rng: &mut Rng) -> ClusterConfig {
         partitions: vec![main, debug, spare, lend, agents, small, kept],
         gres_types: vec!["gpu".into(), "shard".into(), "lic".into()],
         params,
+        topology: Topology::default(),
     }
 }
 
@@ -175,8 +184,10 @@ impl Fuzz {
             trace: std::env::var_os("FUZZ_TRACE").is_some(),
         };
         // Nothing has gone wrong before the first step, and nothing can in it.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=initial empty-state absorb before step 0 cannot fail
         let _ = fuzz.absorb();
         for node in 0..NODES {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=initial node hello registration before step 0 cannot fail
             let _ = fuzz.hello(NodeIdx(node));
         }
         fuzz
@@ -235,7 +246,16 @@ impl Fuzz {
                     self.running.insert((node, run), Some(cause));
                 }
                 Effect::Reply(_, Reply::Submitted { .. }) => self.stats.accepted += 1,
-                _ => {}
+                Effect::Reply(_, _)
+                | Effect::Accept(_, _)
+                | Effect::Refuse(_, _)
+                | Effect::ToNode(_, _)
+                | Effect::History(_)
+                | Effect::Prolog(_)
+                | Effect::Epilog(_)
+                | Effect::Log(_)
+                | Effect::Trigger(_)
+                | Effect::NodeHistory(_) => {}
             }
         }
         Ok(())
@@ -431,11 +451,13 @@ impl Fuzz {
                     uid: self.rng.percent(50).then(|| self.uid()),
                     within: self.rng.percent(50).then(|| self.scope_path()),
                 };
-                self.core.scopes(&filter);
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=fuzz driver exercises scopes() query path
+                let _ = self.core.scopes(&filter);
             }
             _ => {
                 let caller = self.caller();
                 let path = self.scope_path();
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=fuzz query discards authorization result after checking it does not panic
                 let _ = self.core.may_enter(&caller, &path);
             }
         }
@@ -479,7 +501,6 @@ impl Fuzz {
         for (a, b) in replay.jobs.iter().zip(live.jobs.iter()) {
             let mut a = Job::clone(a);
             a.reason = b.reason;
-            a.eligible = b.eligible;
             if a != **b {
                 return Err(format!("the events give {a:?}, the controller has {b:?}"));
             }

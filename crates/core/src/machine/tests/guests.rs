@@ -178,6 +178,23 @@ fn a_guest_makes_room_and_comes_back() {
 
 /// A node does that when GPU memory gets short.
 #[test]
+fn a_later_node_loss_does_not_rewrite_an_interactive_guests_yield() {
+    for end in [NodeEnd::Lost, NodeEnd::BadNode] {
+        let mut cfg = config(2);
+        cfg.partitions[0].sharing.spare = true;
+        let mut w = World::with(cfg);
+        let mut spec = srun(1);
+        spec.res.min_nodes = 2;
+        spec.res.ntasks = Some(2);
+        let guest = w.submit(spec);
+        w.report(1, guest, NodeEnd::Yielded, 0, 15);
+        w.report(0, guest, end, 0, 0);
+        assert_eq!(w.state(guest).0, JobState::Preempted);
+        assert_eq!(w.job(guest).attempt, 0);
+    }
+}
+
+#[test]
 fn a_guest_that_its_node_sends_away_comes_back() {
     let mut w = inn();
     let guest = w.submit(job("spare", 2, 0));

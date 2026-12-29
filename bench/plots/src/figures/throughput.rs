@@ -31,7 +31,7 @@ pub(crate) fn throughput(results: &Results, theme: &'static Theme) -> Result<Str
             count(*rate)
         };
         canvas.text(LEFT - 12.0, y + 14.5, Align::End, Look::Label, name);
-        canvas.bar(LEFT, y, length, 20.0, color);
+        canvas.draw_bar(LEFT, y, length, 20.0, color);
         canvas.text(
             LEFT + length + 10.0,
             y + 14.5,

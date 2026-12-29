@@ -15,13 +15,28 @@ use crate::spec::{JobSpec, MemReq};
 use crate::time::{Span, Time};
 
 pub use client::{
-    ApiError, ErrorCode, JobChange, JobEvent, JobSel, NodeTarget, Remedy, Reply, Request,
-    ReserveSpec, SignalScope,
+    ApiError, Back, ErrorCode, JobChange, JobEvent, JobSel, NodeTarget, Remedy, Reply, Request,
+    ReserveSpec, Restored, SignalScope,
 };
 
-/// Version of the messages. Both ends of a connection must agree, except about what is needed
-/// to upgrade one of them while jobs are running; see `Role` in `purr-net`.
-pub const PROTOCOL: u32 = 1;
+/// Current protocol. Older local clients have a limited set of operations.
+/// Node, peer and direct-step compatibility are separate. See `Role` in `purr-net`.
+pub const PROTOCOL: u32 = 6;
+
+/// Build metadata in the daemon greeting advertises the optional extension.
+/// A controller that does not know the marker still sees a normal version.
+pub const CANCEL_RELAY: &str = "+cancel.1";
+
+/// One opening for an already committed owner cancellation. Never include
+/// it in RunInfo, the run spool, a report or a supervisor message.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelOpening(pub [u8; 32]);
+
+impl std::fmt::Debug for CancelOpening {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CancelOpening(redacted)")
+    }
+}
 
 /// A node as its peers in a job see it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +51,12 @@ pub struct Peer {
     pub port: u16,
     /// Its devices as configured. `DeviceAlloc::device` is a position in this list.
     pub devices: Vec<DeviceConfig>,
+    /// Its switches or block, from the top down, and their kinds, each followed by a dot.
+    #[serde(
+        deserialize_with = "crate::format::since_3",
+        skip_serializing_if = "crate::format::omit_from_grant"
+    )]
+    pub network: (String, String),
 }
 
 /// The array a job belongs to, for its environment.
@@ -84,6 +105,12 @@ pub struct RunInfo {
     pub mem: Option<MemReq>,
     /// What the partition says about guests and idle GPUs.
     pub sharing: Sharing,
+    /// Opaque identifier supplied by the job after saving an earlier attempt.
+    #[serde(
+        deserialize_with = "crate::format::since_3",
+        skip_serializing_if = "crate::format::omit_from_grant"
+    )]
+    pub resume_from: Option<String>,
 }
 
 /// An order to start a run on one node.
@@ -147,6 +174,33 @@ pub enum CtlMsg {
     },
     /// The report about this run is stored; the node may forget it.
     Confirm(Run),
+    /// Execute one stage of a private qualification run.
+    Probe(crate::soak::Probe),
+    /// Stop only this ticket's stress test. Periodic checks continue.
+    AbortProbe(u64),
+    /// The first node gets the batch script and the common payload.
+    Seed(Box<Launch>, u8),
+    /// A relay can supply only bytes authorized on this controller connection.
+    Invite {
+        /// Committed grant.
+        run: Run,
+        /// Destination rank.
+        rank: u32,
+        /// Maximum children.
+        width: u8,
+        /// Digest of the rank-independent grant and environment.
+        digest: [u8; 32],
+    },
+    /// Register a one-use cancellation commitment on this connection only.
+    /// The run, rank and width are those of the preceding launch or invitation.
+    ArmCancel(Run, u32, u8, [u8; 32]),
+    /// The root may forward this value to the allocation. It receives its
+    /// own ordinary End separately, in order on the control connection.
+    SpreadCancel(Run, CancelOpening),
+    /// Run the configured restart or verify the new boot on an idle node.
+    Reboot(Box<crate::reboot::Dispatch>),
+    /// Verify that the physical adapter released a finished allocation.
+    CheckMemory(Run),
 }
 
 /// How a run went on one node.
@@ -166,16 +220,27 @@ pub struct Report {
     pub steps: Vec<Step>,
     /// The end of its output, from the first node, if the job asked for that.
     pub tail: Option<Tail>,
+    /// Bounded native measurements from the supervisor, if enabled.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    pub trace: Option<Box<crate::trace::Trace>>,
 }
 
 impl Report {
     /// About a run that never reached its node and is to be ended for `cause`. A guest that
     /// was to leave has left, and a job whose client has gone has no result to keep.
+    #[must_use]
     pub fn never_ran(run: Run, cause: EndCause) -> Self {
         let end = match cause {
             EndCause::Yield => NodeEnd::Yielded,
             EndCause::ClientGone => NodeEnd::ClientGone,
-            _ => NodeEnd::Ended,
+            EndCause::Done
+            | EndCause::Released(_)
+            | EndCause::Cancelled(_)
+            | EndCause::Requeue { .. }
+            | EndCause::NodeFail
+            | EndCause::GpuIdle
+            | EndCause::ScopeEnded
+            | EndCause::UsageLimit => NodeEnd::Ended,
         };
         Self {
             run,
@@ -187,6 +252,7 @@ impl Report {
 
 /// How strictly a node can hold jobs to their limits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (memory, cores, cpu_time, devices)
 pub struct Enforcement {
     /// Memory is limited by the kernel.
     pub memory: bool,
@@ -227,6 +293,29 @@ pub struct Hardware {
     pub booted: Time,
     /// What the node can enforce.
     pub enforcement: Enforcement,
+    /// PCIe and RDMA evidence, absent on nodes registered before version 4.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    #[serde(skip_serializing_if = "crate::format::before_4")]
+    pub io_topology: Arc<crate::affinity::IoTopology>,
+    /// Per-device driver releases. A mixed host can have several drivers.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub device_drivers: std::collections::BTreeMap<String, String>,
+    /// The node verified the rectangular CPU layout against physical
+    /// package and SMT sibling IDs in its own permitted CPU set.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub socket_topology: bool,
+    /// Linux boot identity, independent of daemon and controller restarts.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub boot_id: String,
 }
 
 impl From<&Hardware> for Machine {
@@ -296,6 +385,29 @@ pub enum NodeMsg {
     },
     /// What the GPUs are doing. Sent every few seconds, and at once when it matters.
     Gpus(Box<GpuReport>),
+    /// Reply to an outstanding qualification probe.
+    Probe(crate::soak::Reply),
+    /// Structured lightweight observation at a node lifecycle boundary.
+    Health(
+        crate::soak::Trigger,
+        Result<crate::soak::Sample, crate::soak::Fault>,
+    ),
+    /// Per-device measurements on nodes with workload pairing enabled.
+    GpuProfiles(Vec<crate::pairing::Observation>),
+    /// A current local report, or withdrawal of a stale or invalid one.
+    Placement(Option<crate::pressure::Sample>),
+    /// The relay was too slow. Reissue the current grant directly.
+    Direct(Run),
+    /// A step launch or collective has crossed a site threshold.
+    Delayed(Run, crate::work::Symptom),
+    /// A node has to evict a cooperative GPU guest immediately.
+    Reclaim(Run),
+    /// The daemon received an authorized relay. Only a Report releases resources.
+    CancelSeen(Run),
+    /// A program failure or the result of startup verification.
+    RebootResult(u64, bool, bool),
+    /// No workload or hardware transaction remains for the named allocation.
+    MemoryReleased(Run),
 }
 
 /// What a node has measured on its GPUs, averaged over the last seconds.
@@ -325,6 +437,9 @@ pub struct GpuState {
     pub temp: u8,
     /// Heat or a power limit slows it down.
     pub slowed: bool,
+    /// The latest measured device clock in MHz, zero if unknown.
+    #[serde(skip_serializing_if = "crate::format::before_4")]
+    pub clock_mhz: u32,
 }
 
 /// What one run does with its GPUs.

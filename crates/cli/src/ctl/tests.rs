@@ -70,6 +70,40 @@ fn greeted(listener: &UnixListener) -> Conn {
 }
 
 #[test]
+fn an_invalid_greeting_cannot_be_followed_by_a_structured_order() {
+    for op in [
+        ControlOperation::Reconfigure,
+        ControlOperation::ResetStats,
+        ControlOperation::Shutdown,
+    ] {
+        for wrong_version in [true, false] {
+            let (_dir, mut ctl, listener) = entering();
+            let request = std::thread::spawn(move || ctl.command(&ClientMsg::DetailedControl(op)));
+            let mut peer = greeted(&listener);
+            peer.stream()
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let bad = if wrong_version {
+                ServerMsg::WrongVersion {
+                    version: "old".into(),
+                    protocol: PROTOCOL - 1,
+                }
+            } else {
+                ServerMsg::Answer(Answer::Script(None))
+            };
+            peer.send(&bad).unwrap();
+            assert!(peer.recv::<ClientMsg>().unwrap().is_none(), "sent {op:?}");
+            let answer = request.join().unwrap();
+            if wrong_version {
+                assert!(matches!(answer, Err(CtlError::Version(_))));
+            } else {
+                assert!(matches!(answer, Err(CtlError::Unexpected)));
+            }
+        }
+    }
+}
+
+#[test]
 fn a_question_goes_out_with_the_scope_and_a_change_after_its_answer() {
     let (_dir, mut ctl, listener) = entering();
     let asking = std::thread::spawn(move || ctl.ask(Query::Ping));
@@ -137,6 +171,9 @@ fn clusters_are_found_by_name_or_all_together() {
     assert_eq!(ask("all").unwrap(), ["alpha", "home", "west"]);
     assert_eq!(ask("west,home,west").unwrap(), ["west", "home"]);
     assert_eq!(ask("West").unwrap(), ["west"]);
+    assert_eq!(ask("W?st,*e*,a*").unwrap(), ["west", "home", "alpha"]);
+    assert!(ask("*,missing*").is_err());
+    assert!(ask("west,,home").is_err());
     let unknown = "No cluster 'moon' is known here, only: alpha, home, west";
     assert_eq!(ask("home,moon"), Err(unknown.into()));
     let own = resolve("home", dir.path(), || Some("home".into())).unwrap();

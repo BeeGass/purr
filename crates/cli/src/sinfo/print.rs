@@ -28,7 +28,7 @@ fn shown(view: &ClusterView, options: &Options) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter(|(_, p)| {
-            let named = options.partitions.contains(&p.name);
+            let named = crate::glob::any(&options.partitions, &p.name);
             if options.partitions.is_empty() {
                 options.all || !nodes::closed(p)
             } else {
@@ -41,7 +41,7 @@ fn shown(view: &ClusterView, options: &Options) -> Vec<usize> {
 
 /// Whether the filters for nodes keep this one.
 fn wanted(node: &NodeView, options: &Options, view: &ClusterView) -> bool {
-    (options.nodes.is_empty() || options.nodes.contains(&node.config.name))
+    (options.nodes.is_empty() || crate::glob::any(&options.nodes, &node.config.name))
         && matches(&options.states, node, view)
         && options.responding.is_none_or(|r| node.responding == r)
 }

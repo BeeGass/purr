@@ -5,10 +5,14 @@ use std::path::Path;
 
 use super::*;
 
+mod budgets;
 mod clusters;
 mod files;
+mod gpu_mode;
+mod gpu_scrub;
 mod hardware;
 mod options;
+mod unified;
 
 fn fixture(name: &str) -> Loaded {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");

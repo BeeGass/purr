@@ -180,6 +180,8 @@ mod tests {
             cpus_per_task: None,
             limit: None,
             overlap: false,
+            extras: std::sync::Arc::default(),
+            programs: None,
         }
     }
 

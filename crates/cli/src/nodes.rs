@@ -22,9 +22,14 @@ pub enum Base {
     Allocated = 3,
     /// Something allocated.
     Mixed = 5,
+    /// Isolated while qualifying.
+    Soak = 6,
+    /// Failed qualification or isolated by an operator.
+    Quarantine = 7,
 }
 
 /// The base state of a node and its flags.
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal Slurm node state flags (drain, completing, busy, planned, silent, reserved, maintenance)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
     /// What it is doing.
@@ -46,6 +51,7 @@ pub struct State {
 }
 
 /// The reservation that is on and holds a node, one for maintenance before others.
+#[must_use]
 pub fn kept<'a>(view: &'a ClusterView, node: &NodeView) -> Option<&'a Reservation> {
     let name = &node.config.name;
     let holds = |r: &&Reservation| r.period.is_on(view.now) && r.nodes.contains(name);
@@ -57,6 +63,7 @@ pub fn kept<'a>(view: &'a ClusterView, node: &NodeView) -> Option<&'a Reservatio
 
 impl State {
     /// Reads the state of a node.
+    #[must_use]
     pub fn of(node: &NodeView) -> Self {
         let held = node
             .alloc_devices
@@ -64,11 +71,15 @@ impl State {
             .chain(&node.alloc_counts)
             .any(|n| *n > 0);
         let busy = node.alloc_cpus > 0 || held;
-        let base = if node.status.admin == NodeAdmin::Down {
+        let base = if node.status.admin == NodeAdmin::Soak {
+            Base::Soak
+        } else if node.status.admin == NodeAdmin::Quarantine {
+            Base::Quarantine
+        } else if node.status.admin == NodeAdmin::Down {
             Base::Down
         } else if node.hardware.is_none() {
             Base::Unknown
-        } else if node.alloc_cpus >= node.config.cpus() && busy {
+        } else if node.alloc_cpus >= node.config.usable_cpus() && busy {
             Base::Allocated
         } else if busy {
             Base::Mixed
@@ -88,6 +99,7 @@ impl State {
     }
 
     /// The state of a node, with what the reservations add to it.
+    #[must_use]
     pub fn in_view(node: &NodeView, view: &ClusterView) -> Self {
         let mut state = Self::of(node);
         if let Some(reservation) = kept(view, node) {
@@ -98,6 +110,7 @@ impl State {
     }
 
     /// The word of sinfo and its marker; `long` picks `%T` over `%t`.
+    #[must_use]
     pub fn word(self, long: bool) -> String {
         let busy = self.busy || self.completing;
         let (short, full) = if self.drain && busy {
@@ -107,6 +120,8 @@ impl State {
         } else {
             match self.base {
                 Base::Down => ("down", "down"),
+                Base::Soak => ("soak", "soak"),
+                Base::Quarantine => ("quar", "quarantine"),
                 Base::Allocated => ("alloc", "allocated"),
                 _ if self.completing => ("comp", "completing"),
                 Base::Idle if self.maintenance => ("maint", "maint"),
@@ -132,10 +147,13 @@ impl State {
     }
 
     /// `BASE` and its flags, as `scontrol show node` and JSON list them.
+    #[must_use]
     pub fn list(self) -> Vec<&'static str> {
         let base = match self.base {
             Base::Unknown => "UNKNOWN",
             Base::Down => "DOWN",
+            Base::Soak => "SOAK",
+            Base::Quarantine => "QUARANTINE",
             Base::Idle => "IDLE",
             Base::Allocated => "ALLOCATED",
             Base::Mixed => "MIXED",
@@ -152,7 +170,14 @@ impl State {
         std::iter::once(base).chain(set).collect()
     }
 
+    /// Whether the node can take no new allocation by administrative policy.
+    #[must_use]
+    pub fn unavailable(self) -> bool {
+        self.drain || matches!(self.base, Base::Down | Base::Soak | Base::Quarantine)
+    }
+
     /// Where the state sorts: flagged states first, then mixed, allocated, idle, down.
+    #[must_use]
     pub fn rank(self) -> u32 {
         let flags = u32::from(self.maintenance) * 16
             + u32::from(self.drain) * 8
@@ -202,6 +227,7 @@ fn affinity(config: &NodeConfig, devices: &[usize]) -> &'static str {
 }
 
 /// `gpu:a100:2(S:0),shard:96(S:0)`, or an empty string.
+#[must_use]
 pub fn gres(config: &NodeConfig) -> String {
     let mut all = Vec::new();
     for (kind, model, devices) in groups(config) {
@@ -232,6 +258,7 @@ fn held(node: &NodeView, config: &DeviceConfig, at: usize) -> (bool, u32) {
 }
 
 /// `gpu:(null):0(IDX:N/A),shard:(null):8(8/96)`.
+#[must_use]
 pub fn gres_used(node: &NodeView) -> String {
     let config = &node.config;
     let mut all = Vec::new();
@@ -271,6 +298,7 @@ pub fn gres_used(node: &NodeView) -> String {
 }
 
 /// `CfgTRES` without the node count.
+#[must_use]
 pub fn configured(config: &NodeConfig) -> Tres {
     let mut tres = Tres {
         cpu: config.cpus().into(),
@@ -295,6 +323,7 @@ pub fn configured(config: &NodeConfig) -> Tres {
 }
 
 /// `AllocTRES`.
+#[must_use]
 pub fn allocated(node: &NodeView) -> Tres {
     let config = &node.config;
     let mut tres = Tres {
@@ -323,15 +352,29 @@ pub fn allocated(node: &NodeView) -> Tres {
 }
 
 /// Hidden partitions and those closed to the user's groups are left out without `--all`.
+#[must_use]
 pub fn closed(partition: &PartitionConfig) -> bool {
     let uid = rustix::process::getuid().as_raw();
+    let mine = || {
+        let mut mine = vec![rustix::process::getgid().as_raw()];
+        let groups = rustix::process::getgroups().unwrap_or_default();
+        mine.extend(groups.iter().map(|g| g.as_raw()));
+        mine
+    };
+    closed_to(partition, uid, mine)
+}
+
+/// Whether the partition is one of those for this user, who is in the groups `gids` gives.
+pub(crate) fn closed_to(
+    partition: &PartitionConfig,
+    uid: u32,
+    gids: impl FnOnce() -> Vec<u32>,
+) -> bool {
     if uid == 0 {
         return false;
     }
     let allowed = || {
-        let mut mine = vec![rustix::process::getgid().as_raw()];
-        let groups = rustix::process::getgroups().unwrap_or_default();
-        mine.extend(groups.iter().map(|g| g.as_raw()));
+        let mine = gids();
         partition.allow_gids.iter().any(|g| mine.contains(g))
     };
     partition.hidden || (!partition.allow_gids.is_empty() && !allowed())
@@ -384,6 +427,8 @@ pub(crate) mod fixture {
             free_mem_mb: 20_000,
             load: 150,
             gpus: None,
+            health: None,
+            reboot: None,
         }
     }
 
@@ -403,6 +448,7 @@ pub(crate) mod fixture {
             nodes: vec![node(0, 4), node(1, 0)],
             partitions,
             reservations: Vec::new(),
+            licenses: Vec::new(),
         }
     }
 }

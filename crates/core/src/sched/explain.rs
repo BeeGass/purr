@@ -8,8 +8,10 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use super::guests::Place;
+use super::ledger::Broken;
 use super::node::{Demand, View};
 use super::queue::Entry;
+use super::shape::ANY_SWITCHES;
 use super::{
     GresIdx, INSTANT, JobId, NodeIdx, PartIdx, Reason, Resources, Scheduler, Span, Time, node,
 };
@@ -55,6 +57,26 @@ pub struct Explanation {
     pub after: Vec<JobId>,
     /// Changes of which any single one would let it start now.
     pub changes: Vec<Change>,
+    /// The limit that holds it, if one does.
+    pub limit: Option<Broken>,
+    /// Licences that it needs and that are not there now.
+    pub licenses: Vec<Shortage>,
+    /// It could start now on more leaf switches than `--switches` asks for, which it does from
+    /// this time on: the number it asks for and that time.
+    pub switches: Option<(u32, Time)>,
+}
+
+/// A licence of which there is less free than a job wants.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shortage {
+    /// Its name.
+    pub name: String,
+    /// How many the job wants.
+    pub wanted: u32,
+    /// How many it could have now.
+    pub free: u32,
+    /// How many the cluster has.
+    pub total: u32,
 }
 
 impl Explanation {
@@ -68,6 +90,9 @@ impl Explanation {
             start: None,
             after: Vec::new(),
             changes: Vec::new(),
+            limit: None,
+            licenses: Vec::new(),
+            switches: None,
         }
     }
 }
@@ -98,6 +123,7 @@ fn largest(most: u64, mut works: impl FnMut(u64) -> bool) -> Option<u64> {
 impl Scheduler {
     /// Explains why a queued job waits, for each partition it could run in. `res`, `limit` and
     /// `one_client` are what it was queued with. Empty if it is not queued.
+    #[must_use]
     pub fn explain(
         &self,
         job: JobId,
@@ -107,7 +133,7 @@ impl Scheduler {
         lookups: Lookups<'_>,
         now: Time,
     ) -> Vec<Explanation> {
-        if let Some((part, nodes)) = self.destination(job) {
+        if let Some((part, nodes)) = self.destination(job, now + INSTANT) {
             // It has its place.
             return vec![Explanation {
                 after: self.leaving(&nodes),
@@ -118,6 +144,7 @@ impl Scheduler {
         let mut left = self.ranks.get(&job).map_or(0, Vec::len);
         let mut s = self.clone();
         s.begin_pass(now);
+        // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=left is self.ranks.get(&job).map_or(0, Vec::len)
         let mut out = Vec::with_capacity(left);
         let mut ahead = HashSet::new();
         // When the jobs planned in this pass would be over.
@@ -133,14 +160,20 @@ impl Scheduler {
             if entry.job == job {
                 left -= 1;
                 let asked = (res, limit, one_client);
+                let own = s.pool.set_aside(job);
                 out.push(s.look_at(&entry, asked, ahead.len(), &planned, lookups, now));
+                s.pool.put_back(job, own);
             }
             let plans = s.pass.starts.len();
             if s.consider(slot, now).is_err() && entry.job != job {
                 ahead.insert(entry.job);
             }
             for (job, at) in &s.pass.starts[plans..] {
-                let stay = s.shapes[entry.shape as usize].stay;
+                let planned_shape = &s.shapes[entry.shape as usize];
+                let mut stay = planned_shape.stay;
+                if let Some(minimum) = planned_shape.minimum() {
+                    stay.limit = minimum + s.grace;
+                }
                 planned.push((*job, stay.until(*at)));
             }
         }
@@ -172,7 +205,8 @@ impl Scheduler {
         lookups: Lookups<'_>,
         now: Time,
     ) -> Explanation {
-        let shape = self.shapes[entry.shape as usize].clone();
+        let mut shape = self.shapes[entry.shape as usize].at(now).into_owned();
+        shape.use_minimum(self.grace);
         let throttle = entry.throttle.and_then(|a| self.throttles.get(&a));
         let throttled = throttle.is_some_and(|(running, max)| running >= max);
         let mut told = Explanation {
@@ -183,8 +217,38 @@ impl Scheduler {
             ahead: ahead as u32,
             ..Explanation::about(shape.part)
         };
+        if now > entry.latest {
+            told.blocked = Some(Reason::Deadline);
+        }
         if told.blocked.is_some() {
             return told;
+        }
+        if let Some(reason) = self.over_limit(entry.profile, entry.shape, now) {
+            told.blocked = Some(reason);
+            told.limit = self.limit_broken(entry.profile, entry.shape, now);
+            // Asking for less may be within the limit.
+            let asked = (shape.part, entry.profile);
+            told.changes = self.changes(asked, res, limit, one_client, lookups, now);
+            return told;
+        }
+        if shape.memory().is_some_and(|m| !self.connected(m)) {
+            told.blocked = Some(Reason::ReqNodeNotAvail);
+            return told;
+        }
+        let licensed = self.licenses_now(&shape, now, Span(0)).is_some();
+        if !licensed {
+            let needed = self.pool.shortage(&shape.licenses, shape.holder(), now);
+            let short = needed
+                .into_iter()
+                .filter(|(_, wanted, free, _)| free < wanted);
+            told.licenses = short
+                .map(|(name, wanted, free, total)| Shortage {
+                    name,
+                    wanted,
+                    free,
+                    total,
+                })
+                .collect();
         }
         if self.absence(entry.shape as usize, now) == Some(Reason::ReqNodeNotAvail) {
             told.blocked = Some(Reason::ReqNodeNotAvail);
@@ -192,36 +256,83 @@ impl Scheduler {
             missing.retain(|n| self.away.binary_search(n).is_ok());
             told.missing = missing;
             // Something smaller may find room on the nodes that are left.
-            told.changes = self.changes(shape.part, res, limit, one_client, lookups, now);
+            let asked = (shape.part, entry.profile);
+            told.changes = self.changes(asked, res, limit, one_client, lookups, now);
             return told;
         }
         let names = |places: Vec<(NodeIdx, Demand)>| -> Vec<NodeIdx> {
             places.into_iter().map(|(n, _)| n).collect()
         };
-        let place = if told.guest {
-            self.place(&shape, View::Guest(now)).map(Place::Free)
+        let bounded = self.bounded_width(&shape, now, shape.stay.until(now));
+        let place = if !licensed {
+            None
+        } else if told.guest {
+            let preferred = self.place_preferred(&shape, entry.profile, now);
+            let places = preferred.or_else(|| self.place(&shape, View::Guest(now)));
+            places.map(Place::Free)
+        } else if let Some(ref shape) = bounded {
+            let preferred = self
+                .place_preferred(shape, entry.profile, now)
+                .map(Place::Free);
+            preferred
+                .or_else(|| self.place_owner(shape, now))
+                .or_else(|| self.place_owner(shape.preferred.as_deref()?, now))
         } else {
-            self.place_owner(&shape, now)
+            None
         };
+        // Whole nodes and rounded CPU counts can cost more than the minimum
+        // checked above. The explanation must agree with the actual start.
+        if entry.profile != 0
+            && let Some(Place::Free(places) | Place::Occupied(places)) = &place
+        {
+            let waits = matches!(place, Some(Place::Occupied(_)));
+            let (alloc, _) = self.allocate(places.clone(), shape.part, waits);
+            if let Err(reason) = self.within_limits(entry.profile, &alloc, &shape, now) {
+                let taken = self.ledger.amounts(&alloc);
+                told.blocked = Some(reason);
+                told.limit = self.ledger.broken(entry.profile, &taken, limit, now);
+                let asked = (shape.part, entry.profile);
+                told.changes = self.changes(asked, res, limit, one_client, lookups, now);
+                return told;
+            }
+        }
         match place {
             Some(Place::Free(places)) => told.start = Some((now, names(places))),
+            Some(Place::Occupied(_)) if now + INSTANT > entry.latest => {}
             Some(Place::Occupied(places)) => {
+                self.make_room(
+                    shape.lends,
+                    places.iter().map(|(n, d)| (*n, d.amount.as_slice())),
+                );
                 let nodes = names(places);
                 told.after = self.leaving(&nodes);
                 told.start = Some((now + INSTANT, nodes));
             }
             None => {
+                if let Some(limit) = shape.layout.switches
+                    && limit.most != ANY_SWITCHES
+                    && !told.guest
+                    && self.has_place(&shape.relaxed(), now)
+                {
+                    told.switches = Some((limit.most, limit.until));
+                }
                 if !told.guest {
-                    let Some((at, _, places)) = self.plan(&shape, now) else {
+                    let Some((at, _, places, _)) =
+                        self.plan(&shape, now).filter(|p| p.0 <= entry.latest)
+                    else {
                         return told;
                     };
                     let nodes = names(places);
                     told.after = self.ending(at, &nodes);
+                    let licensed = self.pool.ending(at, &shape.licenses);
+                    let more: Vec<JobId> = licensed.filter(|j| !told.after.contains(j)).collect();
+                    told.after.extend(more);
                     let before = planned.iter().filter(|(_, end)| *end == at);
                     told.after.extend(before.map(|p| p.0));
                     told.start = Some((at, nodes));
                 }
-                told.changes = self.changes(shape.part, res, limit, one_client, lookups, now);
+                let asked = (shape.part, entry.profile);
+                told.changes = self.changes(asked, res, limit, one_client, lookups, now);
             }
         }
         told
@@ -237,10 +348,10 @@ impl Scheduler {
         ends.map(|(_, job)| *job).filter(here).collect()
     }
 
-    /// Changes of which any single one lets a job start now.
+    /// Changes of which any single one lets a job of a profile start now.
     fn changes(
         &mut self,
-        part: PartIdx,
+        (part, profile): (PartIdx, u32),
         res: &Resources,
         limit: Span,
         one_client: bool,
@@ -248,20 +359,41 @@ impl Scheduler {
         now: Time,
     ) -> Vec<Change> {
         let guest = self.is_spare(part);
+        let over = self.ledger.over(profile);
         single_changes(res, limit, self.largest_memory(), |res, limit| {
-            let shape = self.shape(part, res, limit, one_client, gres, node_name);
+            let shape = self.shape_as(part, res, limit, one_client, over, gres, node_name);
             let shape = shape.ok().filter(|s| s.blocked.is_none());
             shape.is_some_and(|s| {
-                if guest {
-                    self.place(&s, View::Guest(now)).is_some()
-                } else {
-                    self.has_place(&s, now)
+                if self.licenses_now(&s, now, Span(0)).is_none() {
+                    return false;
                 }
+                let Some(s) = self.bounded_width(&s, now, s.stay.until(now)) else {
+                    return false;
+                };
+                if self.place_preferred(&s, profile, now).is_some() {
+                    return true;
+                }
+                let place = if guest {
+                    self.place(&s, View::Guest(now)).map(Place::Free)
+                } else {
+                    self.place_owner(&s, now)
+                };
+                let (places, waits) = match place {
+                    Some(Place::Free(places)) => (places, false),
+                    Some(Place::Occupied(places)) => (places, true),
+                    None => return false,
+                };
+                if profile == 0 {
+                    return true;
+                }
+                let (alloc, _) = self.allocate(places, part, waits);
+                self.within_limits(profile, &alloc, &s, now).is_ok()
             })
         })
     }
 
     /// Changes of which any single one makes a request acceptable in a partition.
+    #[must_use]
     pub fn remedies(
         &self,
         part: PartIdx,

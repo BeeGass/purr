@@ -7,6 +7,7 @@
 
 mod controller;
 mod links;
+mod pmi;
 mod signals;
 mod stdio;
 mod step;
@@ -20,13 +21,14 @@ use std::time::{Duration, Instant};
 use purr_core::ids::JobId;
 use purr_core::job::{Job, JobState};
 use purr_core::msg::{JobSel, Peer, RunInfo};
-use purr_core::step::{Knock, StepRequest, ToStep};
+use purr_core::step::{Extras, Knock, StepRequest, ToStep};
 use purr_net::{Conn, Endpoint, paths};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use rustix::process::Signal;
 use rustix::termios::Termios;
 
+use super::bcast::Bcast;
 use super::streams::{Feed, Output, Tally, stream};
 use crate::ctl::{Controller, Target};
 use crate::launch::{self, Cmd, Halt, Settings, Signals, in_foreground};
@@ -92,6 +94,7 @@ enum Timer {
 }
 
 /// The connection to one node.
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal per-node link flags (fed, started, holder, told)
 struct Link {
     /// Gone once the node said its last word.
     end: Option<Endpoint>,
@@ -100,10 +103,23 @@ struct Link {
     fed: bool,
     /// The node said that its tasks are running.
     started: bool,
+    /// It only keeps a step that has no tasks on it, and says nothing about one.
+    holder: bool,
     /// The node has said all it was going to say.
     told: bool,
+    /// Bytes of standard input that went to it in messages, and how many of them its tasks
+    /// have taken, which it tells for steps with PMI.
+    sent: u64,
+    taken: Option<u64>,
 }
 
+/// What goes with a job or a step beside what asks for it.
+pub(super) struct Beside {
+    pub(super) extras: Extras,
+    pub(super) bcast: Option<Bcast>,
+}
+
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal session flags (over, lost, running, waited, quiet_deaths, capture_failed)
 pub(super) struct Session<'s> {
     cmd: Cmd,
     set: &'s Settings,
@@ -145,9 +161,20 @@ pub(super) struct Session<'s> {
     interrupted: Option<Instant>,
     /// What a node said that had nothing left to start.
     too_late: Option<String>,
+    /// What goes to the nodes beside the request.
+    extras: Extras,
+    /// The link to the first node of the step, which empties the files that several write to.
+    lead: usize,
+    /// What `--bcast` sends to the nodes before their tasks start.
+    bcast: Option<Bcast>,
     /// `srun` ended the tasks itself; their deaths by signal are no news.
     quiet_deaths: bool,
     timers: Vec<(Instant, Timer)>,
+    /// What the nodes of an MPI step have to tell each other.
+    pmi: pmi::Pmi,
+    /// Only allocated when indexed logs were requested.
+    capture: Option<Box<crate::indexed::Capture>>,
+    capture_failed: bool,
 }
 
 impl Drop for Session<'_> {
@@ -218,8 +245,14 @@ impl<'s> Session<'s> {
             terminal: None,
             interrupted: None,
             too_late: None,
+            extras: Extras::default(),
+            lead: 0,
+            bcast: None,
             quiet_deaths: false,
             timers: Vec::new(),
+            pmi: pmi::Pmi::new(set.mpi.unwrap_or_default()),
+            capture: None,
+            capture_failed: false,
         }
     }
 
@@ -231,8 +264,11 @@ impl<'s> Session<'s> {
         home: Target,
         ctl: Controller,
         job: JobId,
+        beside: Beside,
     ) -> Result<i32, Halt> {
         let mut session = Self::new(cmd, set, job, home, Mode::Job, signals);
+        session.extras = beside.extras;
+        session.send_along(beside.bcast);
         session.adopt(ctl);
         // What came along with the answer to the submission.
         session.hear_ctl()?;
@@ -246,6 +282,7 @@ impl<'s> Session<'s> {
         signals: Signals,
         home: Target,
         request: StepRequest,
+        beside: Beside,
     ) -> Result<i32, Halt> {
         let job = request.job;
         let request = Box::new(request);
@@ -255,6 +292,10 @@ impl<'s> Session<'s> {
             refusal: None,
         };
         let mut session = Self::new(cmd, set, job, home, mode, signals);
+        session.extras = beside.extras;
+        // A step waits with its tasks until the program is there.
+        session.extras.held = beside.bcast.is_some();
+        session.send_along(beside.bcast);
         if !session.knock_here()? {
             session.locate(None)?;
         }
@@ -264,12 +305,32 @@ impl<'s> Session<'s> {
     fn run(mut self) -> Result<i32, Halt> {
         loop {
             if let Some(code) = self.done() {
+                if let Some(capture) = self.capture.take() {
+                    if self.links.iter().any(|l| !l.holder && !l.told) {
+                        self.cmd
+                            .complain("indexed log incomplete after losing a node");
+                        self.capture_failed = true;
+                    } else if let Err(e) = capture.finish() {
+                        self.cmd
+                            .complain(&format!("cannot finish indexed log: {e}"));
+                        self.capture_failed = true;
+                    }
+                }
                 return match &self.too_late {
                     // No node says how a task ended: for this command none ever ran.
                     Some(why) if self.tally.exited.is_empty() => {
                         Err(self.cmd.fail(&format!("Application launch failed: {why}")))
                     }
-                    _ => Ok(self.explained(code)),
+                    _ => {
+                        let status = self.explained(code);
+                        if status == 0 && self.capture_failed {
+                            Err(Halt(launch::exit_error()))
+                        } else if !self.tally.exited.is_empty() {
+                            Ok(crate::agent::structured::application_exit(status))
+                        } else {
+                            Ok(status)
+                        }
+                    }
                 };
             }
             self.turn()?;
@@ -305,11 +366,11 @@ impl<'s> Session<'s> {
     }
 
     fn quiet_links(&self) -> bool {
-        self.links.iter().all(|l| l.end.is_none())
+        self.links.iter().all(|l| l.end.is_none() || l.holder)
     }
 
     fn status(&self) -> i32 {
-        let code = self.tally.status();
+        let code = self.pmi.status().unwrap_or_else(|| self.tally.status());
         match self.record.as_ref().map(|r| r.state) {
             Some(JobState::OutOfMemory) => 1,
             Some(JobState::Completed) | None => code,
@@ -322,6 +383,11 @@ impl<'s> Session<'s> {
         }
     }
 
+    fn send_along(&mut self, bcast: Option<Bcast>) {
+        self.extras.program = bcast.as_ref().map(|b| b.program(self.job));
+        self.bcast = bcast;
+    }
+
     fn after(&mut self, timer: Timer, wait: Duration) {
         self.timers.retain(|t| t.1 != timer);
         self.timers.push((Instant::now() + wait, timer));
@@ -330,7 +396,16 @@ impl<'s> Session<'s> {
     /// True if standard input should be read now. For a job of our own that is once the
     /// tasks run: what was read before could be lost with a knock that has to be repeated.
     fn wants_input(&self) -> bool {
-        let fed = |l: &Link| l.end.as_ref().is_none_or(|e| !l.fed || e.backlog() < FULL);
+        // No more goes to a node that says how much is taken than it has room for.
+        let room = |l: &Link| {
+            l.taken
+                .is_none_or(|taken| l.sent.saturating_sub(taken) < FULL as u64)
+        };
+        let fed = |l: &Link| {
+            l.end
+                .as_ref()
+                .is_none_or(|e| !l.fed || e.backlog() < FULL && room(l))
+        };
         let ready = |l: &Link| l.started || l.end.is_none();
         let settled = matches!(self.mode, Mode::Step { .. })
             || self.links.iter().all(ready) && self.timers.iter().all(|t| t.1 != Timer::Reknock);
@@ -420,6 +495,7 @@ impl<'s> Session<'s> {
                 }
             }
         }
+        self.pmi_send();
         self.bound_the_wait();
         self.fire()
     }
@@ -427,7 +503,7 @@ impl<'s> Session<'s> {
     /// Once every node has said how its tasks ended, a controller that was lost is not
     /// waited for long: all that is missing is its word that it knows.
     fn bound_the_wait(&mut self) {
-        let told = !self.links.is_empty() && self.links.iter().all(|l| l.told);
+        let told = !self.links.is_empty() && self.links.iter().all(|l| l.told || l.holder);
         if told && self.lost && self.timers.iter().all(|t| t.1 != Timer::Unconfirmed) {
             self.after(Timer::Unconfirmed, CONFIRM_WAIT);
         }

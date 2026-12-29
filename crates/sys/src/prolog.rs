@@ -38,14 +38,16 @@ pub(crate) fn run(
     prolog: &CStr,
     env: &mut Vec<*const libc::c_char>,
     room: &mut Room,
-) -> Result<(), Errno> {
+) -> Result<i32, Errno> {
     let (read, write) = rustix::pipe::pipe_with(PipeFlags::CLOEXEC)?;
     let pid = fork().map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))?;
     if pid == 0 {
         // The task's input is the task's: the prolog reads nothing.
         if let Ok(null) = rustix::fs::open(c"/dev/null", OFlags::RDONLY, Mode::empty()) {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort stdin redirect to /dev/null before execve
             let _ = rustix::stdio::dup2_stdin(&null);
         }
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort stdout redirect to pipe before execve
         let _ = rustix::stdio::dup2_stdout(&write);
         let args = [prolog.as_ptr(), std::ptr::null()];
         // SAFETY: both vectors end with a null pointer, and every string they point to is
@@ -78,14 +80,25 @@ pub(crate) fn run(
             Err(_) => break,
         }
     }
+    let mut code = 0;
     if let Some(pid) = rustix::process::Pid::from_raw(pid) {
         let wait = || rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty());
-        while matches!(wait(), Err(Errno::INTR)) {}
+        code = loop {
+            match wait() {
+                Err(Errno::INTR) => {}
+                Ok(Some((_, status))) => {
+                    let signalled = || status.terminating_signal().map_or(1, |s| 128 + s);
+                    break status.exit_status().unwrap_or_else(signalled);
+                }
+                // Whatever went wrong there, it did not succeed.
+                _ => break 1,
+            }
+        };
     }
     let end = len + 1;
     room.0[len] = 0;
     apply(&mut room.0[..end], env);
-    Ok(())
+    Ok(code)
 }
 
 /// Removes the variable of this name.
@@ -117,6 +130,7 @@ fn apply(mut text: &mut [u8], env: &mut Vec<*const libc::c_char>) {
         if let Some(said) = line[..end].strip_prefix(b"print ") {
             // SAFETY: standard output is in place when a prolog is run.
             let out = unsafe { BorrowedFd::borrow_raw(1) };
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort writev of TaskProlog print line to stdout
             let _ = rustix::io::writev(out, &[IoSlice::new(said), IoSlice::new(b"\n")]);
         } else if let Some(name) = line[..end].strip_prefix(b"unset ") {
             remove(env, name);

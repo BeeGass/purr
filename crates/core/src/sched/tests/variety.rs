@@ -61,6 +61,8 @@ fn reservations(second: i64) -> Vec<Holder> {
             period,
             nodes: nodes.iter().copied().map(NodeIdx).collect(),
             maintenance: name == "repair",
+            anywhere: false,
+            licenses: Vec::new(),
         }
     };
     vec![
@@ -258,6 +260,7 @@ fn submit(s: &mut Scheduler, id: u32, res: &Resources, limit: i64, priority: u32
         Span(limit),
         false,
         None,
+        Time(0),
         &gres,
         &node_name,
     );
@@ -636,7 +639,8 @@ proptest! {
             };
             let main = PartIdx(0);
             let (gres, names) = (&gres, &node_name);
-            let at = empty.estimate(main, res, Span(*limit), false, gres, names, Time(now));
+            let asked = (main, 0);
+            let at = empty.estimate(asked, res, Span(*limit), false, gres, names, Time(now));
             let expected = if !is_on(res, now, *limit) {
                 Reason::Reservation
             } else if !could_run(&s, res, *limit) {

@@ -102,6 +102,7 @@ struct Running {
     until: i64,
 }
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (timers, blocked, ended, changed)
 pub(super) struct Slurm<'a> {
     cluster: &'a Cluster,
     work: &'a Workload,

@@ -8,12 +8,14 @@ use purr_core::ids::{JobId, Run};
 use purr_core::job::NodeEnd;
 use purr_core::msg::Report;
 use purr_core::spec::Cred;
-use purr_core::step::{FromStep, Knock};
+use purr_core::step::{FromStep, Knock, RunUsage};
 
+use super::runs::watching;
 use super::{Caller, Daemon, log, push};
+use crate::cgroup::Group;
 use crate::proto::ToShepherd;
 
-/// Most connections that have not been passed on yet.
+/// Most connections that have not been passed on yet, which bounds all but root.
 const CALLERS: usize = 256;
 /// Most of those from one user, so that others still get through.
 const CALLERS_OF_ONE: usize = 64;
@@ -29,8 +31,9 @@ impl Daemon {
                 Ok(Some(end)) => {
                     let uid = end.cred().uid;
                     let theirs = self.callers.values().filter(|c| c.end.cred().uid == uid);
-                    if self.callers.len() >= CALLERS || uid != 0 && theirs.count() >= CALLERS_OF_ONE
-                    {
+                    // Root is let in however many wait: a login waits for its answer.
+                    let full = self.callers.len() >= CALLERS || theirs.count() >= CALLERS_OF_ONE;
+                    if uid != 0 && full {
                         continue;
                     }
                     let token = self.token();
@@ -72,26 +75,35 @@ impl Daemon {
             && caller.end.buffered() > AHEAD
         {
             // The shepherd that takes the connection over reads the rest.
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller deregister before shepherd handover
             let _ = self.poller.remove(&caller.end);
         }
     }
 
     fn drop_caller(&mut self, token: u64) {
         if let Some(caller) = self.callers.remove(&token) {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller deregister when dropping caller
             let _ = self.poller.remove(&caller.end);
         }
     }
 
     pub(super) fn refuse(&mut self, token: u64, why: &str) {
+        self.answer(token, &FromStep::Refused(why.to_owned()));
+    }
+
+    /// Says the last thing to a caller and lets it go.
+    pub(super) fn answer(&mut self, token: u64, message: &FromStep) {
         if let Some(mut caller) = self.callers.remove(&token) {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller deregister on final reply
             let _ = self.poller.remove(&caller.end);
-            caller.end.queue(&FromStep::Refused(why.to_owned()));
+            caller.end.queue(message);
             // A short message on a quiet socket; a client that does not take it loses it.
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort flush of final reply to disconnecting caller
             let _ = caller.end.flush();
         }
     }
 
-    fn latest_run(&self, job: JobId) -> Option<Run> {
+    pub(super) fn latest_run(&self, job: JobId) -> Option<Run> {
         let all = Run { job, attempt: 0 }..=Run {
             job,
             attempt: u32::MAX,
@@ -102,20 +114,89 @@ impl Daemon {
     /// The run a knock is about, if this node knows its job.
     fn run_of(&self, knock: &Knock) -> Option<Run> {
         match knock {
-            Knock::Attach(run) => Some(*run),
-            Knock::Join(part) => Some(part.run),
-            Knock::Step(request) => self.latest_run(request.job),
+            Knock::Attach(run)
+            | Knock::AttachWith(run, _)
+            | Knock::Ready(run)
+            | Knock::Processes(run)
+            | Knock::Notify(run, _)
+            | Knock::Layer { run, .. } => Some(*run),
+            Knock::Join(part)
+            | Knock::JoinWith(part, _)
+            | Knock::HcaJoin(part, _)
+            | Knock::OciJoin(part, _, _) => Some(part.run),
+            Knock::Step(request)
+            | Knock::StepWith(request, _)
+            | Knock::HcaStep(request, _)
+            | Knock::OciStep(request, _, _) => self.latest_run(request.job),
+            Knock::RankSlots(run, _) => self.latest_run(run.job),
+            Knock::RankShell(_, _, slot)
+            | Knock::JoinRankShell(_, _, slot)
+            | Knock::DebugPin(slot)
+            | Knock::DebugRank(_, _, slot, _)
+            | Knock::JoinDebugRank(_, _, slot, _) => self.latest_run(slot.run.job),
+            Knock::StepUsage { job, .. }
+            | Knock::MeasuredSteps(job)
+            | Knock::Watch { job, .. }
+            | Knock::Adopt { job, .. } => self.latest_run(*job),
+            Knock::File(file) => self.latest_run(file.job),
+            // The daemon answers these itself.
+            Knock::Usage
+            | Knock::Residents(_)
+            | Knock::Holder { .. }
+            | Knock::Material(..)
+            | Knock::CancelRelay(..) => None,
         }
     }
 
     /// Passes a client on, if the run it wants is here. Otherwise it waits.
     fn route(&mut self, token: u64) {
+        if self.login(token) {
+            return;
+        }
         let Some(caller) = self.callers.get(&token) else {
             return;
         };
         let Some(knock) = &caller.knock else {
             return;
         };
+        if matches!(
+            knock,
+            Knock::DebugPin(..) | Knock::DebugRank(..) | Knock::JoinDebugRank(..)
+        ) && caller.end.is_guest()
+        {
+            return self.refuse(token, "guest sessions cannot debug a rank");
+        }
+        if matches!(knock, Knock::OciStep(..) | Knock::OciJoin(..))
+            && (self.params.oci_runtime.is_none()
+                || !self.params.constrain_cores
+                || !self.params.constrain_ram)
+        {
+            return self.refuse(token, "OCI execution disabled on this node");
+        }
+        if matches!(knock, Knock::Material(..) | Knock::CancelRelay(..)) {
+            let local = caller.end.cred().uid;
+            if (local != 0 && local != self.uid) || caller.end.is_guest() {
+                return self.refuse(token, "untrusted relay");
+            }
+            if matches!(knock, Knock::CancelRelay(..)) && !caller.end.is_vouched() {
+                return self.refuse(token, "cancellation relays require the cluster tunnel");
+            }
+            if let Some(mut caller) = self.callers.remove(&token) {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller deregister on relay message
+                let _ = self.poller.remove(&caller.end);
+                match caller.knock.take() {
+                    Some(Knock::Material(run, bytes)) => self.accept_material(run, &bytes),
+                    Some(Knock::CancelRelay(run, opening)) => {
+                        self.cancel_relay(run, opening, false);
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if matches!(knock, Knock::Usage) {
+            return self.usage(token);
+        }
         let Some(run) = self.run_of(knock) else {
             return;
         };
@@ -141,6 +222,30 @@ impl Daemon {
         }
     }
 
+    /// Answers what the runs of this node use, from their control groups. Those without one
+    /// are left out. Whoever can reach the socket may ask: it is what any process list shows.
+    fn usage(&mut self, token: u64) {
+        let running = self.runs.iter().filter(|(_, r)| r.report.is_none());
+        let used = running.filter_map(|(run, record)| {
+            let group = Group(watching(&record.dir).group?);
+            let (user, system) = group.cpu_us();
+            Some(RunUsage {
+                run: *run,
+                cpu_us: user.saturating_add(system),
+                mem_kb: group.resident_kb(),
+            })
+        });
+        let used = used.collect();
+        if let Some(mut caller) = self.callers.remove(&token) {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller deregister on usage reply
+            let _ = self.poller.remove(&caller.end);
+            caller.end.queue(&FromStep::Usage(used));
+            // It is short, so it fits into the socket at once.
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort flush of short usage reply
+            let _ = caller.end.flush();
+        }
+    }
+
     pub(super) fn serve_callers(&mut self) {
         let waiting: Vec<u64> = self.callers.keys().copied().collect();
         for token in waiting {
@@ -154,9 +259,21 @@ impl Daemon {
             return;
         };
         // Before the descriptor goes elsewhere: the watch would outlive our copy.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller deregister before fd handoff to shepherd
         let _ = self.poller.remove(&caller.end);
         let Some(knock) = caller.knock.take() else {
             return;
+        };
+        let knock = match knock {
+            Knock::MeasuredSteps(job)
+                if self
+                    .runs
+                    .get(&run)
+                    .is_none_or(|r| !watching(&r.dir).measured) =>
+            {
+                Knock::StepUsage { job, over: true }
+            }
+            knock => knock,
         };
         let Some((shepherd_token, shepherd)) =
             self.runs.get_mut(&run).and_then(|r| r.shepherd.as_mut())

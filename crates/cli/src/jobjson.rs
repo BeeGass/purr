@@ -6,26 +6,32 @@ use purr_core::job::{Alloc, DeviceAlloc, Job, JobState, NodeAlloc};
 use purr_core::spec::{JobKind, Per};
 use purr_core::time::Time;
 
-use crate::facts::{self, Facts, QOS, Row, Stream};
+use crate::facts::{self, Facts, Row, Stream};
 use crate::json::{Json, Num};
 use crate::text;
 
 /// The whole document for the rows of each cluster. `command` is what was run.
+#[must_use]
 pub fn document(clusters: &[(Vec<Row<'_>>, Facts<'_>)], command: &[&str]) -> String {
     Json::document(|j| {
-        j.arr("jobs", |j| {
-            for (rows, facts) in clusters {
-                for row in rows {
-                    j.obj("", |j| job(j, row, facts));
-                }
-            }
-        });
+        members(j, clusters);
         let first = clusters.first().map(|c| c.1.view);
-        let now = first.map(|v| v.now.secs());
-        j.num("last_backfill", now);
-        j.num("last_update", now);
         j.trailer(command, first.map_or("", |v| &v.names.cluster));
     })
+}
+
+/// What the document says before it is closed.
+pub(crate) fn members(j: &mut Json, clusters: &[(Vec<Row<'_>>, Facts<'_>)]) {
+    j.arr("jobs", |j| {
+        for (rows, facts) in clusters {
+            for row in rows {
+                j.obj("", |j| job(j, row, facts));
+            }
+        }
+    });
+    let now = clusters.first().map(|c| c.1.view.now.secs());
+    j.num("last_backfill", now);
+    j.num("last_update", now);
 }
 
 /// Seconds since the epoch; zero for an instant that is not known.
@@ -69,6 +75,7 @@ fn flags(job: &Job, dependent: bool) -> Vec<&'static str> {
 
 fn job(j: &mut Json, row: &Row<'_>, facts: &Facts<'_>) {
     let job = row.job;
+    crate::work::fields(j, job);
     let spec = &job.spec;
     let asked = facts.asked(job);
     let user = facts.user(spec.cred.uid);
@@ -87,7 +94,8 @@ fn job(j: &mut Json, row: &Row<'_>, facts: &Facts<'_>) {
         .unwrap_or_else(|| facts.config.is_none_or(|c| c.params.requeue));
 
     j.str("account", spec.account.as_deref().unwrap_or(""));
-    j.num("accrue_time", secs(facts.eligible(job)));
+    j.num("accrue_time", secs(job.accrue_time()));
+    j.raw("accrued_seconds", job.accrued(facts.view.now).secs());
     j.str("admin_comment", "");
     j.str("allocating_node", &spec.submit_host);
     j.num("array_job_id", Some(job.array.map_or(0, |a| a.base.0)));
@@ -95,7 +103,7 @@ fn job(j: &mut Json, row: &Row<'_>, facts: &Facts<'_>) {
     j.num("array_max_tasks", Some(facts.throttle(job).unwrap_or(0)));
     let set = folded.map(|t| text::task_set(t, facts.throttle(job), 0));
     j.str("array_task_string", &set.unwrap_or_default());
-    j.raw("association_id", 0);
+    j.raw("association_id", facts::association(job));
     j.str("batch_features", "");
     j.raw("batch_flag", batch);
     j.str("batch_host", facts.batch_host(job).unwrap_or(""));
@@ -107,12 +115,45 @@ fn job(j: &mut Json, row: &Row<'_>, facts: &Facts<'_>) {
     j.str("cluster_features", "");
     j.str("command", &command);
     j.str("comment", spec.comment.as_deref().unwrap_or(""));
-    j.str("container", "");
-    j.str("container_id", "");
+    j.str(
+        "container",
+        spec.oci.as_ref().map_or("", |b| b.path.as_str()),
+    );
+    j.str(
+        "container_id",
+        spec.oci
+            .as_ref()
+            .and_then(|b| b.id.as_deref())
+            .unwrap_or_default(),
+    );
     j.raw("contiguous", false);
-    j.raw("core_spec", 0);
-    j.raw("thread_spec", 32766);
-    j.num("cores_per_socket", Num::Unset);
+    let specialized = spec.res.specialization();
+    if let Some(r) = specialized {
+        let field = match r {
+            purr_core::specialization::Request::Cores(_) => "core_specification",
+            purr_core::specialization::Request::Threads(_) => "thread_specification",
+        };
+        j.raw(field, r.count());
+    }
+    j.raw(
+        "core_spec",
+        match specialized {
+            Some(purr_core::specialization::Request::Cores(n)) => n,
+            _ => 0,
+        },
+    );
+    j.raw(
+        "thread_spec",
+        match specialized {
+            Some(purr_core::specialization::Request::Threads(n)) => n,
+            _ => 32766,
+        },
+    );
+    let minimum = spec.res.node_minimum();
+    j.num(
+        "cores_per_socket",
+        (minimum.cores > 0).then_some(minimum.cores),
+    );
     j.obj("billable_tres", |j| {
         j.raw("set", held.is_some());
         j.raw("infinite", false);
@@ -125,7 +166,7 @@ fn job(j: &mut Json, row: &Row<'_>, facts: &Facts<'_>) {
     j.num("cpu_frequency_governor", Num::Unset);
     j.str("cpus_per_tres", "");
     j.str("cron", "");
-    j.num("deadline", Some(0));
+    j.num("deadline", secs(spec.deadline));
     j.num("delay_boot", Some(0));
     j.str("dependency", &dependency);
     j.exit("derived_exit_code", facts::derived_exit(job));
@@ -147,9 +188,19 @@ fn job(j: &mut Json, row: &Row<'_>, facts: &Facts<'_>) {
     j.strs("gres_detail", detail.map(|n| gres_detail(n, facts)));
     j.raw("group_id", spec.cred.gid);
     j.str("group_name", &facts.people.group(spec.cred.gid));
-    j.num("het_job_id", Some(0));
-    j.str("het_job_id_set", "");
-    j.num("het_job_offset", Some(0));
+    let group = spec.group;
+    let members = group
+        .into_iter()
+        .flat_map(purr_core::spec::Group::jobs)
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    j.num("het_job_id", Some(group.map_or(0, |g| g.first.0)));
+    j.str("het_job_id_set", &members);
+    j.num(
+        "het_job_offset",
+        Some(group.map_or(0, |g| job.id.0.saturating_sub(g.first.0))),
+    );
     j.raw("job_id", id);
     match &job.alloc {
         // What an srun job was given is in use by its step; a batch script's steps are
@@ -166,10 +217,23 @@ fn job(j: &mut Json, row: &Row<'_>, facts: &Facts<'_>) {
         "last_sched_evaluation",
         secs(job.start.or(Some(facts.view.now))),
     );
-    j.str("licenses", "");
-    j.str("licenses_allocated", "");
-    j.arr("mail_type", |_| {});
-    j.str("mail_user", &user);
+    j.str("licenses", spec.res.licenses().unwrap_or_default());
+    facts::credits(j, job);
+    let licensed = facts::licenses_held(job);
+    j.str("licenses_allocated", &licensed.unwrap_or_default());
+    j.strs(
+        "mail_type",
+        spec.mail
+            .iter()
+            .flat_map(|m| m.events.iter().map(|k| k.name())),
+    );
+    j.str(
+        "mail_user",
+        spec.mail
+            .as_ref()
+            .and_then(|m| m.recipient.as_deref())
+            .unwrap_or(&user),
+    );
     j.num("max_cpus", Some(0));
     j.num("max_nodes", Some(spec.res.max_nodes.unwrap_or(0)));
     j.str("mcs_label", "");
@@ -184,7 +248,13 @@ fn job(j: &mut Json, row: &Row<'_>, facts: &Facts<'_>) {
         "tasks_per_node",
         Some(spec.res.ntasks_per_node.unwrap_or(0)),
     );
-    j.num("tasks_per_socket", Num::Infinite);
+    j.num(
+        "tasks_per_socket",
+        spec.res
+            .socket_placement()
+            .filter(|s| s.tasks > 0)
+            .map_or(Num::Infinite, |s| Num::Is(i64::from(s.tasks))),
+    );
     j.num("tasks_per_board", Some(0));
     j.num("cpus", Some(facts.cpus(job)));
     j.num("node_count", Some(nodes));
@@ -195,7 +265,10 @@ fn job(j: &mut Json, row: &Row<'_>, facts: &Facts<'_>) {
     j.num("memory_per_cpu", per_cpu.then_some(memory));
     j.num("memory_per_node", (!per_cpu).then_some(memory));
     j.num("minimum_cpus_per_node", Some(asked.node_cpus));
-    j.num("minimum_tmp_disk_per_node", Some(0));
+    j.num(
+        "minimum_tmp_disk_per_node",
+        Some(i64::try_from(minimum.tmp_mb).unwrap_or(i64::MAX)),
+    );
     j.obj("power", |j| j.arr("flags", |_| {}));
     j.num("preempt_time", Some(0));
     j.num("preemptable_time", Some(0));
@@ -204,7 +277,7 @@ fn job(j: &mut Json, row: &Row<'_>, facts: &Facts<'_>) {
     j.num("priority", Some(facts::priority(job)));
     j.arr("priority_by_partition", |_| {});
     j.strs("profile", ["NOT_SET"]);
-    j.str("qos", QOS);
+    j.str("qos", facts::qos(job));
     j.raw("reboot", false);
     j.str("required_nodes", &text::node_list(&spec.res.nodelist));
     j.raw("required_switches", 0);
@@ -226,7 +299,10 @@ fn job(j: &mut Json, row: &Row<'_>, facts: &Facts<'_>) {
         j.str("step_id", "entire");
     });
     j.raw("sockets_per_board", 0);
-    j.num("sockets_per_node", Num::Unset);
+    j.num(
+        "sockets_per_node",
+        (minimum.sockets > 0).then_some(minimum.sockets),
+    );
     j.num("start_time", secs(facts.start(job)));
     j.str("state_description", job.note.as_deref().unwrap_or(""));
     j.str("state_reason", job.reason.name());
@@ -247,16 +323,21 @@ fn job(j: &mut Json, row: &Row<'_>, facts: &Facts<'_>) {
     } else {
         j.num("time_limit", Some(job.limit.secs() / 60));
     }
-    j.num("time_minimum", Some(0));
+    j.num(
+        "time_minimum",
+        Some(spec.res.time_min().map_or(0, |m| m.secs() / 60)),
+    );
     j.num(
         "threads_per_core",
-        spec.res.one_thread_per_core.then_some(1),
+        (minimum.threads > 0)
+            .then_some(minimum.threads)
+            .or_else(|| spec.res.one_thread_per_core.then_some(1)),
     );
     j.str("tres_bind", "");
     j.str("tres_freq", "");
     j.str("tres_per_job", &facts::gres_per(job, Per::Job));
     j.str("tres_per_node", &facts::gres_per(job, Per::Node));
-    j.str("tres_per_socket", "");
+    j.str("tres_per_socket", &facts::tres_per_socket(job));
     j.str("tres_per_task", &facts::tres_per_task(job));
     j.str("tres_req_str", &facts.requested(job).listing(true, true));
     let held = held.map(|t| t.listing(true, true));
@@ -266,6 +347,19 @@ fn job(j: &mut Json, row: &Row<'_>, facts: &Facts<'_>) {
     j.raw("maximum_switch_wait_time", 0);
     j.str("wckey", "");
     j.str("current_working_directory", &spec.cwd);
+    if let Some(profile) = job.spec.res.hardware_profile() {
+        j.str("hardware_profile", profile);
+    }
+    if let Some(name) = &spec.tenant {
+        j.str("tenant", name);
+    }
+    crate::phases::json(j, job, &facts.view.names.cluster);
+    if let Some(c) = spec.res.gpu_consent() {
+        j.str("gpu_sharing", c.class.name());
+    }
+    for (_, key, n) in facts::declared_capacity(job) {
+        j.raw(key, n);
+    }
 }
 
 /// `gpu:1(IDX:0)`, or `shard:8(8/96)` for shares: the devices held on one node. Empty when
@@ -324,6 +418,15 @@ fn resources(j: &mut Json, alloc: &Alloc, facts: &Facts<'_>, used: bool) {
                     j.str("name", name);
                     j.obj("cpus", |j| {
                         j.raw("count", node.cpus);
+                        if let Some(app) = &node.application {
+                            j.raw("usable", node.usable_cpus());
+                            j.str(
+                                "application_ids",
+                                &text::number_set(
+                                    &app.iter().map(|c| c as u32).collect::<Vec<_>>(),
+                                ),
+                            );
+                        }
                         j.raw("used", if used { node.cpus } else { 0 });
                     });
                     j.obj("memory", |j| {

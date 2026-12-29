@@ -7,6 +7,9 @@ use std::path::PathBuf;
 use rustix::process::Pid;
 
 /// Fills `bytes` with random bytes from the kernel.
+///
+/// # Errors
+/// Returns an error if `getrandom` fails.
 #[cfg(target_os = "linux")]
 pub fn random(bytes: &mut [u8]) -> io::Result<()> {
     let mut have = 0;
@@ -18,6 +21,9 @@ pub fn random(bytes: &mut [u8]) -> io::Result<()> {
 }
 
 /// Fills `bytes` with random bytes from the kernel.
+///
+/// # Errors
+/// Returns an error if `getentropy` fails.
 #[cfg(target_os = "macos")]
 pub fn random(bytes: &mut [u8]) -> io::Result<()> {
     // It hands out no more than this at once.
@@ -32,6 +38,9 @@ pub fn random(bytes: &mut [u8]) -> io::Result<()> {
 
 /// A file without a name, which holds what is written to it for as long as it is open. It is
 /// in memory.
+///
+/// # Errors
+/// Returns an error if `memfd_create` fails.
 #[cfg(target_os = "linux")]
 pub fn scratch_file(name: &str) -> io::Result<OwnedFd> {
     Ok(rustix::fs::memfd_create(
@@ -42,6 +51,10 @@ pub fn scratch_file(name: &str) -> io::Result<OwnedFd> {
 
 /// A file without a name, which holds what is written to it for as long as it is open. It is
 /// made in `$TMPDIR` and loses its name at once.
+///
+/// # Errors
+/// Returns an error if generating a random name, creating the temporary file,
+/// or unlinking it fails.
 #[cfg(target_os = "macos")]
 pub fn scratch_file(name: &str) -> io::Result<OwnedFd> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -59,17 +72,20 @@ pub fn scratch_file(name: &str) -> io::Result<OwnedFd> {
 /// This program, to be started again: the very one that runs, also after another has been
 /// installed in its place.
 #[cfg(target_os = "linux")]
+#[must_use]
 pub fn this_program() -> PathBuf {
     "/proc/self/exe".into()
 }
 
 /// This program, to be started again.
 #[cfg(target_os = "macos")]
+#[must_use]
 pub fn this_program() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| "purr".into())
 }
 
 /// A path under which an open descriptor of this process can be read.
+#[must_use]
 pub fn descriptor_path(fd: u32) -> String {
     let dir = if cfg!(target_os = "macos") {
         "/dev/fd"
@@ -81,6 +97,9 @@ pub fn descriptor_path(fd: u32) -> String {
 
 /// A descriptor for a process, which need not be a child, that becomes readable when it has
 /// ended. It is only to be polled.
+///
+/// # Errors
+/// Returns an error if `pidfd_open` fails.
 #[cfg(target_os = "linux")]
 pub fn process_end(pid: Pid) -> io::Result<OwnedFd> {
     let flags = rustix::process::PidfdFlags::empty();
@@ -89,6 +108,9 @@ pub fn process_end(pid: Pid) -> io::Result<OwnedFd> {
 
 /// A descriptor for a process, which need not be a child, that becomes readable when it has
 /// ended. It is only to be polled.
+///
+/// # Errors
+/// Returns an error if creating the kqueue or registering exit watching fails.
 #[cfg(target_os = "macos")]
 pub fn process_end(pid: Pid) -> io::Result<OwnedFd> {
     use std::os::fd::AsFd;
@@ -113,6 +135,7 @@ pub fn sd_notify(state: &str) {
         UnixDatagram::unbound()?.send_to_addr(state.as_bytes(), &address)
     };
     // There is no one to tell if this fails.
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=sd_notify is best-effort; there is no recipient to report failure to
     let _ = send();
 }
 

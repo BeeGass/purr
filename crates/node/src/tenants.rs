@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use purr_core::cluster::NodeParams;
 use purr_core::ids::Run;
+use purr_core::job::StepId;
 use purr_core::msg::{GpuReport, GpuUse};
+use purr_core::pairing::{Load, Observation};
 use purr_net::poll::Poller;
 
 use crate::cards::{Act, Card, Cards, Sample, Tenant, Use};
@@ -17,6 +19,8 @@ use crate::daemon::log;
 use crate::meter::{Meter, MeterSample};
 use crate::proto::{CardUse, Facts, ToShepherd, Watching};
 use crate::{cgroup, procfs, spool};
+
+mod accounting;
 
 /// After this long without a measurement nothing is taken to be measured.
 const SILENT: Duration = Duration::from_secs(5);
@@ -32,6 +36,8 @@ pub(crate) enum Word {
     Tell(Run, ToShepherd),
     /// For the controller.
     Report(GpuReport),
+    /// Only measured data attributable to a live process of the run.
+    Profiles(Vec<Observation>),
 }
 
 /// A run that holds GPUs.
@@ -49,6 +55,7 @@ struct Holder {
     totals: Option<GpuUse>,
 }
 
+// GUARDRAIL-ALLOW(DA-SECRET-DEBUG): owner=API-AUDIT reason=token is a u64 poller registration id, not a secret
 #[derive(Debug)]
 pub(crate) struct Tenants {
     /// Units that each device of the node is divided into, by position; zero for the others.
@@ -65,6 +72,8 @@ pub(crate) struct Tenants {
     /// Not before this is a meter started again.
     again: Instant,
     judged: Instant,
+    /// Last unambiguous reading of each cumulative whole-device counter.
+    energy: BTreeMap<u16, accounting::Reading>,
 }
 
 impl Tenants {
@@ -82,6 +91,7 @@ impl Tenants {
             heard: now,
             again: now,
             judged: now,
+            energy: BTreeMap::new(),
         }
     }
 
@@ -102,10 +112,12 @@ impl Tenants {
             self.units.resize(at + 1, 0);
         }
         if self.units[at] != units.max(1) {
+            self.energy.remove(&position);
             self.units[at] = units.max(1);
             self.cards.configure(&self.units, &self.params);
         }
-        if !file.as_os_str().is_empty() {
+        if !file.as_os_str().is_empty() && self.files.get(&position).is_none_or(|f| f != file) {
+            self.energy.remove(&position);
             self.files.insert(position, file.to_owned());
         }
     }
@@ -116,6 +128,9 @@ impl Tenants {
             return;
         }
         for card in &facts.cards {
+            // The node inventory is restated at every launch, including
+            // CPU-only work. Only a new holder changes this card's tenancy.
+            self.energy.remove(&card.device);
             self.device(card.device, card.of, &card.file);
         }
         if self.runs.is_empty() {
@@ -146,7 +161,11 @@ impl Tenants {
 
     /// The run is over.
     pub(crate) fn gone(&mut self, run: Run) {
-        self.runs.remove(&run);
+        if let Some(holder) = self.runs.remove(&run) {
+            for (device, _) in holder.units {
+                self.energy.remove(&device);
+            }
+        }
     }
 
     pub(crate) fn totals(&mut self, run: Run, totals: GpuUse) {
@@ -209,7 +228,10 @@ impl Tenants {
                 let mut words = Vec::new();
                 for sample in samples {
                     self.heard = now;
-                    let sample = self.translate(&sample);
+                    let (sample, profiles) = self.translate(&sample);
+                    if self.params.gpu_pairing {
+                        words.push(Word::Profiles(profiles));
+                    }
                     words.extend(self.judge(now, Some(sample)));
                 }
                 words
@@ -238,13 +260,15 @@ impl Tenants {
     }
 
     pub(crate) fn stop(&mut self, poller: &Poller) {
+        self.energy.clear();
         if let Some(meter) = self.meter.take() {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller deregister when stopping meter
             let _ = poller.remove(meter.as_fd());
         }
     }
 
     /// What the meter says, in terms of the configured devices and of the runs.
-    fn translate(&mut self, sample: &MeterSample) -> Sample {
+    fn translate(&mut self, sample: &MeterSample) -> (Sample, Vec<Observation>) {
         for holder in self.runs.values_mut() {
             // Known once the shepherd has made the group, which it may do late.
             if holder.watching.group.is_none() {
@@ -263,51 +287,85 @@ impl Tenants {
                 used_mb: card.used_mb,
                 temp: card.temp,
                 clock: card.clock,
+                energy_mj: card.energy_mj,
                 slowed: card.slowed,
                 by_process: !card.blind,
             });
         }
-        let mut known: HashMap<u32, Option<Run>> = HashMap::new();
+        let mut known = HashMap::new();
+        let mut measured = BTreeMap::<(Run, u16), Load>::new();
         let uses = sample.uses.iter().filter_map(|u| {
+            let device = position(&u.file)?;
             // One that has exited since holds nothing any more, and counted as nobody's it
             // would stop guests for a while whenever a job ends.
             if !Path::new("/proc").join(u.pid.to_string()).exists() {
+                // Its owner could no longer be checked. This sample is
+                // unusable for attributing the card's energy to one job.
+                if let Some(card) = cards[usize::from(device)].as_mut() {
+                    card.energy_mj = None;
+                }
                 return None;
             }
+            let found = *known.entry(u.pid).or_insert_with(|| self.run_of(u.pid));
+            if self.params.gpu_pairing
+                && let Some((run, _)) = found
+                && let Some(info) =
+                    cards[usize::from(device)].filter(|c| c.by_process && c.mem_mb > 0)
+                && let Some(compute) = u.sm.or(u.busy)
+                && !self.cards.is_frozen(run)
+                && self
+                    .runs
+                    .get(&run)
+                    .is_some_and(|h| !h.leaving && h.units.iter().any(|d| d.0 == device))
+            {
+                let resident = (u.used_mb.saturating_mul(100) / info.mem_mb).min(100) as u8;
+                let load = Load {
+                    compute,
+                    resident,
+                    memory: u.memory,
+                    tensor: u.tensor,
+                    pcie: u.pcie,
+                    nvlink: u.nvlink,
+                };
+                measured.entry((run, device)).or_default().combine(load);
+            }
             Some(Use {
-                card: position(&u.file)?,
-                run: *known.entry(u.pid).or_insert_with(|| self.run_of(u.pid)),
+                card: device,
+                run: found.map(|v| v.0),
+                step: found.and_then(|v| v.1),
                 used_mb: u.used_mb,
-                busy: u.busy.unwrap_or(0),
+                busy: u.busy,
             })
         });
-        Sample {
+        let sample = Sample {
             uses: uses.collect(),
             cards,
-        }
+        };
+        let profiles = measured
+            .into_iter()
+            .map(|((run, device), load)| Observation { run, device, load })
+            .collect();
+        (sample, profiles)
     }
 
     /// The run a process belongs to: its cgroup is that of the job, or a group below it; where
     /// there are no cgroups, it descends from the shepherd.
-    fn run_of(&self, pid: u32) -> Option<Run> {
+    fn run_of(&self, pid: u32) -> Option<(Run, Option<StepId>)> {
         let own = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
         let own = cgroup::group_of(Path::new(cgroup::MOUNT), &own);
-        let by_group = own.and_then(|own| {
-            let mut holders = self.runs.iter();
-            holders.find(|(_, h)| {
-                h.watching
-                    .group
-                    .as_ref()
-                    .is_some_and(|g| own.starts_with(g))
-            })
-        });
-        if let Some((run, _)) = by_group {
-            return Some(*run);
+        if let Some(own) = own {
+            for (run, holder) in &self.runs {
+                if let Some(group) = holder.watching.group.as_ref()
+                    && let Ok(below) = own.strip_prefix(group)
+                {
+                    return Some((*run, accounting::step(below)));
+                }
+            }
         }
         let mut at = pid;
         while at > 1 {
             if let Some((run, _)) = self.runs.iter().find(|(_, h)| h.watching.pid == at) {
-                return Some(*run);
+                return Some((*run, None));
             }
             at = procfs::parent_of(at)?;
         }
@@ -331,10 +389,18 @@ impl Tenants {
             .collect();
         let mut words = Vec::new();
         if let Some(sample) = &sample {
+            let mut energy = self.deltas(now, sample);
             for (run, holder) in &self.runs {
                 let cards = holder.units.iter().map(|&(d, _)| usage(sample, *run, d));
                 words.push(Word::Tell(*run, ToShepherd::GpuUse(cards.collect())));
+                if holder.watching.measured {
+                    let steps = accounting::steps(sample, *run, holder);
+                    let energy = energy.remove(run).unwrap_or_default();
+                    words.push(Word::Tell(*run, ToShepherd::Measurements { steps, energy }));
+                }
             }
+        } else {
+            self.energy.clear();
         }
         for act in self.cards.step(now, sample, &tenants) {
             if let Act::SendAway(run) = act
@@ -377,14 +443,17 @@ fn usage(sample: &Sample, run: Run, device: u16) -> CardUse {
         .uses
         .iter()
         .filter(|u| u.run == Some(run) && u.card == device);
-    let (used_mb, busy) = mine.fold((0, 0_u32), |(used, busy), u| {
-        (used + u.used_mb, busy + u32::from(u.busy))
+    let (used_mb, busy) = mine.fold((0_u64, Some(0_u8)), |(used, busy), u| {
+        (
+            used.saturating_add(u.used_mb),
+            busy.zip(u.busy).map(|(a, b)| a.saturating_add(b).min(100)),
+        )
     });
     CardUse {
         device,
         mem_mb: card.map_or(0, |c| c.mem_mb),
         used_mb,
-        busy: card.filter(|c| c.by_process).map(|_| busy.min(100) as u8),
+        busy: card.filter(|c| c.by_process).and(busy),
         slowed: card.is_some_and(|c| c.slowed),
         clock: card.map_or(0, |c| c.clock),
     }

@@ -7,12 +7,21 @@
 //!
 //! The first frame on a connection to the controller is a [`Hello`].
 
+pub mod bundle;
 mod conn;
+pub mod federation;
 pub mod gate;
+pub mod http;
+pub mod json;
+pub mod layer;
 pub mod paths;
 pub mod poll;
+pub mod relay;
 pub mod seats;
+pub mod sites;
+pub mod sizing;
 pub mod sparing;
+pub mod token;
 pub mod tunnel;
 mod wire;
 
@@ -27,7 +36,8 @@ use serde::{Deserialize, Serialize};
 
 /// First frame of whoever connects to the controller.
 ///
-/// Different versions refuse each other's messages, but an upgrade must not end running jobs.
+/// A controller may support a subset of earlier local client requests.
+/// Refusing an unsupported version must not end running jobs.
 /// So a few things keep their encoding for ever: this frame, [`ServerMsg::WrongVersion`],
 /// `CtlMsg::Refused`, the name at the beginning of [`NodeHello`], and everything about
 /// [`Role::Holder`]. Enums get new variants at the end only.
@@ -56,6 +66,19 @@ pub enum Role {
     /// clients that run another version than the controller. Answered at once by a frame with
     /// one `bool`, whether the job still exists, and by another `false` when it is over.
     Holder(JobId),
+    /// Internal single-response exchange. Does not open a client session.
+    SiteSummary(sites::Probe),
+}
+
+/// One component of a heterogeneous batch submission.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Component {
+    /// Resource and policy requirements.
+    pub spec: Box<JobSpec>,
+    /// Batch script owned by this component.
+    pub script: Vec<u8>,
+    /// Its exported environment.
+    pub env: Vec<u8>,
 }
 
 /// From a client to the controller.
@@ -95,6 +118,63 @@ pub enum ClientMsg {
     },
     /// Count anew what `sdiag` shows. Answered by `Done`.
     ResetStats,
+    /// Speak for the user that a token names, see `docs/design/access.md`. Only as the first
+    /// message of a connection. Answered by `Done`, or by a refusal, after which everything
+    /// else is refused too.
+    Token {
+        /// The token (`SLURM_JWT`).
+        token: String,
+        /// Whom an operator's token is to speak for instead of its own user.
+        user: Option<String>,
+    },
+    /// Make a token. Answered by `ServerMsg::Token`, or by a refusal.
+    MintToken {
+        /// Whom it is to speak for, if not the caller.
+        user: Option<String>,
+        /// For how many seconds it is good; `None` for the usual half hour.
+        lifespan: Option<u64>,
+        /// The only scope that it is to reach.
+        scope: Option<String>,
+    },
+    /// All components must be admitted and subsequently placed together.
+    Group(Vec<Component>),
+    /// Same authorization, submission and reply as `Submit`. Also search for
+    /// feasible alternatives on an unscoped refusal. Appended for protocol 4.
+    DetailedSubmit {
+        /// Job without the script and environment references.
+        spec: Box<JobSpec>,
+        /// Batch script, if any.
+        script: Option<Vec<u8>>,
+        /// NUL-separated NAME=value pairs.
+        env: Vec<u8>,
+        /// Check only.
+        test: bool,
+        /// Reject a job that could never fit within partition limits.
+        strict: bool,
+    },
+    /// Publish one immutable job output.
+    Publish(purr_core::ids::Run, String, Vec<u8>),
+    /// Fetch a retained successful job's result.
+    Fetch(JobId, String),
+    /// As for the original administrative commands, except that a refusal
+    /// retains its ApiError. A failed authorized reload still returns Done.
+    DetailedControl(ControlOperation),
+    /// Federation identity, optionally including the current peer hints.
+    SiteDirectory {
+        /// Include the bounded summary cache, without authentication material.
+        summaries: bool,
+    },
+}
+
+/// Privileged operations with structured authorization failures (protocol 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlOperation {
+    /// Re-read local controller settings.
+    Reconfigure,
+    /// Stop the controller after draining replies.
+    Shutdown,
+    /// Reset the counters shown by sdiag.
+    ResetStats,
 }
 
 /// From the controller to a client.
@@ -113,6 +193,13 @@ pub enum ServerMsg {
     Answer(Answer),
     /// `Reconfigure` or `Shutdown` worked, or not and why.
     Done(Result<(), String>),
+    /// What a plugin of the site has to say to the user. Comes before the answer to the request
+    /// that it was said about.
+    Note(String),
+    /// Answer to `MintToken`.
+    Token(String),
+    /// Aggregate discovery information only.
+    SiteDirectory(Box<sites::Directory>),
 }
 
 /// Keeps the type that nodes introduce themselves with next to the other first messages.

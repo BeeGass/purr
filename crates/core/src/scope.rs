@@ -4,6 +4,7 @@
 //! A scope belongs to a user and has a path, such as `session/agent/tool`. What is said about a
 //! scope holds for everything below it.
 
+// GUARDRAIL-ALLOW(DESIGN-PARSE-DONT-VALIDATE): owner=API-DESIGN reason=distinct path-segment, prefix-match, and map-cleanup checks operate on unrelated inputs
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,10 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{BlobId, JobId};
 use crate::job::{Exit, Job, JobState};
 use crate::time::{Span, Time};
+
+mod race;
+
+pub use race::Race;
 
 /// How deep scopes can be nested.
 pub const DEEPEST: usize = 8;
@@ -53,8 +58,9 @@ pub struct Limits {
     pub failures: Option<u32>,
     /// How long nobody may be there before the scope ends.
     pub lease: Option<Span>,
-    /// The first job of the scope itself that succeeds ends the scope.
-    pub first_wins: bool,
+    /// Which successful jobs of the scope itself can win a race.
+    #[serde(deserialize_with = "crate::format::race")]
+    pub race: Race,
     /// The only partitions that jobs can use. Empty for all.
     pub partitions: Vec<String>,
 }
@@ -66,7 +72,7 @@ pub enum End {
     Stopped(u32),
     /// Nobody was there for longer than its lease.
     LeaseExpired,
-    /// This job was the first to succeed.
+    /// This job was the first to meet the scope's rule.
     Won(JobId),
     /// It had no lease and nothing happened in it for long.
     Unused,
@@ -87,10 +93,16 @@ pub struct Failure {
 }
 
 impl Failure {
+    pub(crate) fn counts(state: JobState) -> bool {
+        matches!(
+            state,
+            JobState::Failed | JobState::Timeout | JobState::OutOfMemory
+        )
+    }
+
     /// The failure of a job that is over, if it is one of its own making.
     fn of(job: &Job) -> Option<Self> {
-        use JobState::{Failed, OutOfMemory, Timeout};
-        matches!(job.state, Failed | Timeout | OutOfMemory).then(|| Self {
+        Self::counts(job.state).then(|| Self {
             job: job.id,
             script: job.spec.script,
             arguments: hash(&job.spec.argv),
@@ -111,6 +123,18 @@ fn hash(argv: &[String]) -> u64 {
     bytes.fold(0xcbf2_9ce4_8422_2325, |hash: u64, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
+}
+
+/// What a submitter observed before electing to join a particular race.
+/// Admission compares the owner, exact path, opening and immutable rule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Join {
+    /// The explicitly selected scope, after applying any enclosing scope.
+    pub path: String,
+    /// Opening of that scope as observed by its owner.
+    pub opened: Time,
+    /// Exact requested winning rule.
+    pub rule: Race,
 }
 
 /// A scope.
@@ -189,6 +213,7 @@ pub fn outwards(path: &str) -> impl Iterator<Item = &str> {
 }
 
 /// True if `inner` is `outer` or below it.
+#[must_use]
 pub fn is_within(inner: &str, outer: &str) -> bool {
     let rest = inner.strip_prefix(outer);
     rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -198,6 +223,7 @@ pub fn is_within(inner: &str, outer: &str) -> bool {
 ///
 /// # Errors
 /// Says what is wrong with it.
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves cross-crate Result<_, String> contract
 pub fn check(path: &str) -> Result<(), String> {
     let fine = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
     let mut depth = 0;
@@ -222,6 +248,7 @@ pub struct Scopes(BTreeMap<u32, BTreeMap<String, Scope>>);
 
 impl Scopes {
     /// A scope.
+    #[must_use]
     pub fn get(&self, uid: u32, path: &str) -> Option<&Scope> {
         self.0.get(&uid)?.get(path)
     }
@@ -259,11 +286,13 @@ impl Scopes {
     }
 
     /// How many scopes a user has.
+    #[must_use]
     pub fn count(&self, uid: u32) -> usize {
         self.0.get(&uid).map_or(0, BTreeMap::len)
     }
 
     /// The scope that is over, this one or one around it, why, and since when.
+    #[must_use]
     pub fn ended<'a>(&self, uid: u32, path: &'a str) -> Option<(&'a str, End, Time)> {
         let mut over = outwards(path).filter_map(|p| {
             let (why, at) = self.get(uid, p)?.ended?;
@@ -273,6 +302,7 @@ impl Scopes {
     }
 
     /// The scope around a path, or itself, in which too many jobs have failed alike.
+    #[must_use]
     pub fn stopped<'a>(&self, uid: u32, path: &'a str) -> Option<(&'a str, &Scope)> {
         let mut around = outwards(path).filter_map(|p| Some((p, self.get(uid, p)?)));
         around.find(|(_, scope)| scope.stopped)
@@ -283,6 +313,16 @@ impl Scopes {
         for path in job.spec.scope.iter().flat_map(|p| outwards(p)) {
             if let Some(scope) = self.get_mut(job.spec.cred.uid, path) {
                 scope.note(job);
+            }
+        }
+    }
+
+    /// Takes back what was noted of a job whose cancellation is undone. A cancelled job says
+    /// nothing about what it ran, so only the count of those that failed changes.
+    pub(crate) fn unnote(&mut self, job: &Job) {
+        for path in job.spec.scope.iter().flat_map(|p| outwards(p)) {
+            if let Some(scope) = self.get_mut(job.spec.cred.uid, path) {
+                scope.failed = scope.failed.saturating_sub(1);
             }
         }
     }

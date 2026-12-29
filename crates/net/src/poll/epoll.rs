@@ -23,6 +23,9 @@ pub struct Poller {
 
 impl Poller {
     /// An empty set.
+    ///
+    /// # Errors
+    /// Returns an I/O error if creating the epoll descriptor fails.
     pub fn new() -> io::Result<Self> {
         Ok(Self {
             epoll: epoll::create(CreateFlags::CLOEXEC)?,
@@ -36,12 +39,18 @@ impl Poller {
 
     /// Watches a descriptor for reading, and for writing if `write` is set. The descriptor
     /// must be removed, or closed for good, before its token is used again.
+    ///
+    /// # Errors
+    /// Returns an I/O error if registering `fd` with epoll fails.
     pub fn add(&self, fd: impl AsFd, token: u64, write: bool) -> io::Result<()> {
         let data = EventData::new_u64(token);
         Ok(epoll::add(&self.epoll, fd, data, Self::flags(write))?)
     }
 
     /// Changes whether a descriptor is watched for writing.
+    ///
+    /// # Errors
+    /// Returns an I/O error if updating `fd` in epoll fails.
     pub fn set_write(&self, fd: impl AsFd, token: u64, write: bool) -> io::Result<()> {
         let data = EventData::new_u64(token);
         Ok(epoll::modify(&self.epoll, fd, data, Self::flags(write))?)
@@ -49,6 +58,9 @@ impl Poller {
 
     /// Changes what a descriptor is watched for, given as (read, write) before and after. One
     /// that is watched for nothing is not reported at all, not even when it is closed.
+    ///
+    /// # Errors
+    /// Returns an I/O error if adding, modifying, or deleting `fd` in epoll fails.
     pub fn change(
         &self,
         fd: impl AsFd,
@@ -74,11 +86,17 @@ impl Poller {
     }
 
     /// Stops watching a descriptor.
+    ///
+    /// # Errors
+    /// Returns an I/O error if removing `fd` from epoll fails.
     pub fn remove(&self, fd: impl AsFd) -> io::Result<()> {
         Ok(epoll::delete(&self.epoll, fd)?)
     }
 
     /// Waits until something happens or the time is up, whichever comes first.
+    ///
+    /// # Errors
+    /// Returns an I/O error other than `EINTR` if `epoll_wait` fails.
     pub fn wait(&self, timeout: Option<Duration>, out: &mut Vec<Ready>) -> io::Result<()> {
         out.clear();
         let mut space = [MaybeUninit::uninit(); BATCH];
@@ -110,6 +128,9 @@ pub struct Waker(Arc<OwnedFd>);
 
 impl Waker {
     /// A waker to be watched with [`Poller::add`].
+    ///
+    /// # Errors
+    /// Returns an I/O error if creating the eventfd fails.
     pub fn new() -> io::Result<Self> {
         let flags = EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK;
         Ok(Self(Arc::new(eventfd(0, flags)?)))
@@ -118,16 +139,19 @@ impl Waker {
     /// Makes the poller return.
     pub fn wake(&self) {
         // The only possible error means that a wake-up is pending already.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=eventfd EAGAIN means a wake-up is already pending
         let _ = rustix::io::write(&*self.0, &1_u64.to_ne_bytes());
     }
 
     /// Forgets past wake-ups. Call it before looking at what caused them.
     pub fn clear(&self) {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=eventfd EAGAIN means no pending wake-up to drain
         let _ = rustix::io::read(&*self.0, &mut [0_u8; 8]);
     }
 
     /// The descriptor that a wake-up is written to, for who can do no more than write, such as
     /// a signal handler.
+    #[must_use]
     pub fn writer(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
     }

@@ -32,9 +32,26 @@ fn entry(pid: u32, used: u64, gpu_instance: u32) -> Process {
 mod fake {
     use super::*;
 
-    pub(super) unsafe extern "C" fn mode(d: Device, current: *mut u32, _: *mut u32) -> Status {
-        // SAFETY: the caller gives a valid place.
-        unsafe { *current = u32::from(d as usize == 1) };
+    pub(super) unsafe extern "C" fn mode(
+        d: Device,
+        current: *mut u32,
+        pending: *mut u32,
+    ) -> Status {
+        let enabled = u32::from(d as usize == 1);
+        // SAFETY: the caller gives a valid place for the current mode.
+        unsafe { *current = enabled };
+        // SAFETY: the caller gives a distinct valid place for pending mode.
+        unsafe { *pending = enabled };
+        SUCCESS
+    }
+
+    pub(super) unsafe extern "C" fn broken(_: Device, _: u32, _: *mut Device) -> Status {
+        3
+    }
+
+    pub(super) unsafe extern "C" fn busy(_: Device, n: *mut u32, _: *mut Process) -> Status {
+        // SAFETY: the caller provides a valid count and preinitialized entries.
+        unsafe { *n = 1 };
         SUCCESS
     }
 
@@ -75,6 +92,9 @@ mod fake {
     }
 
     pub(super) unsafe extern "C" fn uuid(d: Device, into: *mut u8, len: u32) -> Status {
+        if (d as usize) < 16 {
+            return say(&format!("GPU-{:x}", d as usize), into, len);
+        }
         say(&format!("MIG-{:x}", d as usize), into, len)
     }
 
@@ -119,6 +139,12 @@ mod fake {
     pub(super) unsafe extern "C" fn shutdown() -> Status {
         SUCCESS
     }
+
+    pub(super) unsafe extern "C" fn energy(_: Device, output: *mut u64) -> Status {
+        // SAFETY: Nvml::ask supplies an initialized output slot.
+        unsafe { *output = (1_u64 << 40) + 321 };
+        SUCCESS
+    }
 }
 
 fn made_up() -> Nvml {
@@ -136,12 +162,14 @@ fn made_up() -> Nvml {
         shutdown: fake::shutdown,
         graphics: None,
         utilization: None,
+        energy_mj: None,
         samples: None,
         temperature: None,
         clock: None,
         reasons: None,
         name: None,
         pci: None,
+        index: Some(fake::most),
         mig: Some(fake::mode),
         slicing: Some(Mig {
             most: fake::most,
@@ -155,6 +183,34 @@ fn made_up() -> Nvml {
         link_pci: None,
         link_kind: None,
     }
+}
+
+#[test]
+fn idle_mig_requires_complete_quiescent_inventory() {
+    let mut nvml = made_up();
+    assert!(nvml.idle_mig("GPU-1").is_err());
+    nvml.graphics = Some(fake::processes);
+    let (gpu, ordinal, slots) = nvml.idle_mig("GPU-1").unwrap();
+    assert_eq!((gpu.minor, ordinal, slots.len()), (0, 7, 2));
+    assert!(nvml.idle_mig("GPU-2").is_err());
+    assert!(nvml.idle_mig("GPU-3").is_err());
+    nvml.graphics = Some(fake::busy);
+    assert!(nvml.idle_mig("GPU-1").is_err());
+    nvml.graphics = Some(fake::processes);
+    nvml.processes = fake::busy;
+    assert!(nvml.idle_mig("GPU-1").is_err());
+    nvml.processes = fake::processes;
+    nvml.slicing.as_mut().unwrap().by_index = fake::broken;
+    assert!(nvml.idle_mig("GPU-1").is_err());
+}
+
+#[test]
+fn an_optional_energy_counter_preserves_all_64_bits() {
+    let mut nvml = made_up();
+    let gpu = nvml.gpus().next().unwrap();
+    assert_eq!(nvml.energy_mj(gpu), None);
+    nvml.energy_mj = Some(fake::energy);
+    assert_eq!(nvml.energy_mj(gpu), Some((1_u64 << 40) + 321));
 }
 
 #[test]

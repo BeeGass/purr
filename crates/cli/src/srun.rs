@@ -1,5 +1,8 @@
 //! `srun`: runs a command in a job of its own, or as a step of an existing allocation.
 
+mod bcast;
+mod extras;
+mod rank;
 mod session;
 mod streams;
 
@@ -11,57 +14,87 @@ use purr_core::spec::{JobKind, Stdio, TaskOptions};
 use purr_core::step::{StepRequest, StepSpec};
 use purr_net::paths;
 
-use self::session::Session;
+use self::bcast::Bcast;
+use self::extras::Where;
+use self::session::{Beside, Session};
 use crate::ctl::{self, Target};
 use crate::launch::{
-    self, Cmd, Environment, Given, Halt, Key, Settings, Signals, Source, read_args, read_env,
+    self, Cmd, Environment, Given, Halt, Key, Settings, Signals, Source, plugins, read_args,
+    read_env, sourced,
 };
 use crate::multi;
 use crate::opts::Order;
 
 /// Runs the command and returns its exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     launch::status(start(&args))
 }
 
 const SHELL_USAGE: &str = "\
-Usage: purr shell [-w NODE] JOBID [COMMAND [ARGUMENT]...]
+Usage: purr shell [-w NODE | --rank N [--step N|batch]] JOBID [--] [COMMAND [ARGUMENT]...]
 
 Opens a shell in a running job, or runs a command there: on its first node or on NODE, with
 the job's cores, memory, GPUs and environment, beside whatever the job is doing. Short for
-`srun --jobid=JOBID --overlap -N1 -n1 --pty $SHELL`.
+`srun --jobid=JOBID --overlap -N1 -n1 --pty $SHELL`. With --rank, the owner
+starts a shell alongside a live task with its Purr bindings and an independently
+removable cgroup below its step. The shell ends with the target task.
 ";
 
 /// `purr shell`: a way into a running job.
+#[must_use]
 pub fn shell(args: Vec<String>) -> i32 {
+    run_shell(args, "purr shell", SHELL_USAGE, None)
+}
+
+/// Always select a live task, even when its rank defaults to zero.
+#[must_use]
+pub fn sdebug(args: Vec<String>) -> i32 {
+    const USAGE: &str = "\
+Usage: sdebug JOBID [--rank N] [--step N|batch] [--exact] [--] [COMMAND [ARGUMENT]...]
+
+Open a shell alongside a live task as its owner. Rank defaults to zero.
+When several numbered steps have that rank, select one with --step.
+The shell uses the target's Purr bindings and ends when the task exits.
+--exact requires the same live step cgroup, namespaces, root and directory.
+For rootless OCI steps, --exact discovers and pins the container init child
+directly through the kernel and enters its PID and container namespaces.
+Unsupported runtime or identity changes cause refusal without a fallback.
+";
+    run_shell(args, "sdebug", USAGE, Some(0))
+}
+
+fn run_shell(args: Vec<String>, name: &str, usage: &str, default_rank: Option<u32>) -> i32 {
     use std::io::IsTerminal;
     let mut options: Vec<String> = ["--overlap", "-N1", "-n1"].map(str::to_owned).into();
-    let mut args = args.into_iter();
-    let job = loop {
-        match args.next().as_deref() {
-            Some("-w") => options.extend(args.next().map(|node| format!("-w{node}"))),
-            Some("-h" | "--help") => {
-                crate::emit(SHELL_USAGE);
-                return 0;
-            }
-            Some(job) if !job.starts_with('-') => break job.to_owned(),
-            _ => {
-                eprint!("{SHELL_USAGE}");
-                return 1;
-            }
+    let shell = match rank::parse(args, default_rank) {
+        Ok(Some(shell)) => shell,
+        Ok(None) => {
+            crate::emit(usage);
+            return 0;
+        }
+        Err(message) => {
+            eprintln!("{name}: {message}\n{usage}");
+            return 1;
         }
     };
-    options.push(format!("--jobid={job}"));
+    if let Some(node) = shell.node {
+        options.push(format!("-w{node}"));
+    }
+    if shell.pick.is_some() {
+        options.extend(["--mpi=none", "--gres=none", "-c1"].map(str::to_owned));
+    }
+    options.push(format!("--jobid={}", shell.job));
     if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
         options.push("--pty".into());
     }
     options.push("--".into());
     let before = options.len();
-    options.extend(args);
+    options.extend(shell.command);
     if options.len() == before {
         options.push(default_shell());
     }
-    run(options)
+    launch::status(start_with(&options, shell.pick))
 }
 
 /// What `purr shell` runs if it is not told what: the shell of the user. The one that somebody
@@ -82,17 +115,26 @@ fn describes_job(key: Key) -> bool {
         Key::Nodes
             | Key::Ntasks
             | Key::NtasksPerNode
+            | Key::NtasksPerSocket
+            | Key::NtasksPerGpu
             | Key::NtasksPerCore
             | Key::ThreadsPerCore
             | Key::CpusPerTask
+            | Key::CpusPerGpu
             | Key::Mem
             | Key::MemPerCpu
             | Key::MemPerGpu
             | Key::Gpus
             | Key::GpusPerNode
+            | Key::GpusPerSocket
             | Key::GpusPerTask
             | Key::Gres
+            | Key::CpuBind
+            | Key::MemBind
+            | Key::GpuBind
+            | Key::TresBind
             | Key::TresPerTask
+            | Key::Plugin(_)
     )
 }
 
@@ -103,13 +145,85 @@ fn environment_options(typed: &[Given], var: impl Fn(&str) -> Option<String>) ->
     let named = |list: &[Given]| list.iter().rfind(|o| o.0 == Key::JobId).cloned();
     let asked = named(typed).and_then(|o| o.1);
     if asked.is_some() || named(&options).is_some() {
+        // The parent allocation owns the reservation. A nested command
+        // inherits its actual CPU mask from the shepherd.
+        options.retain(|o| !matches!(o.0, Key::CoreSpec | Key::ThreadSpec));
         // The job's name is not that of its steps. A `SLURM_CLUSTERS` inherited from the
         // submitter would look for the job on another cluster.
-        options.retain(|o| !matches!(o.0, Key::JobName | Key::Clusters));
+        // Per-socket devices were granted to the enclosing job. A step
+        // inherits those actual devices, without asking to allocate again.
+        options.retain(|o| !matches!(o.0, Key::JobName | Key::Clusters | Key::GpusPerSocket));
         let enclosing = var("SLURM_JOB_ID").or_else(|| var("SLURM_JOBID"));
         if asked.is_some() && enclosing.is_some() && asked != enclosing {
             options.retain(|o| !describes_job(o.0));
         }
+    }
+    // A command can replace GPU defaults inherited from its allocation. Two
+    // conflicting options given explicitly are still diagnosed together.
+    let given = |key| typed.iter().any(|o| o.0 == key);
+    // An explicit empty step must not get GPUs back from the enclosing
+    // allocation's counts, ratios, implicit bindings or per-task TRES.
+    let none = typed
+        .iter()
+        .rev()
+        .find(|o| o.0 == Key::Gres)
+        .and_then(|o| o.1.as_deref())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"));
+    if none {
+        options.retain_mut(|(key, value)| {
+            if matches!(
+                key,
+                Key::Gpus
+                    | Key::GpusPerNode
+                    | Key::GpusPerTask
+                    | Key::NtasksPerGpu
+                    | Key::CpusPerGpu
+                    | Key::MemPerGpu
+                    | Key::Gres
+                    | Key::GpuBind
+                    | Key::TresBind
+            ) {
+                false
+            } else if *key == Key::TresPerTask {
+                value.as_mut().is_some_and(|list| {
+                    *list = list
+                        .split(',')
+                        .filter(|item| item.starts_with("cpu=") || item.starts_with("cpu:"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    !list.is_empty()
+                })
+            } else {
+                true
+            }
+        });
+    }
+    if given(Key::MemBind) {
+        options.retain(|o| o.0 != Key::MemBind);
+    }
+    if given(Key::GpuBind) || given(Key::TresBind) {
+        options.retain(|o| !matches!(o.0, Key::GpuBind | Key::TresBind));
+    }
+    if given(Key::CpusPerTask) {
+        options.retain(|o| o.0 != Key::CpusPerGpu);
+    }
+    if given(Key::CpusPerGpu) {
+        options.retain(|o| o.0 != Key::CpusPerTask);
+        for (key, value) in &mut options {
+            if *key == Key::TresPerTask
+                && let Some(list) = value
+            {
+                *list = list
+                    .split(',')
+                    .filter(|item| !item.starts_with("cpu=") && !item.starts_with("cpu:"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+            }
+        }
+        options.retain(|o| o.0 != Key::TresPerTask || o.1.as_ref().is_some_and(|v| !v.is_empty()));
+    }
+    if given(Key::NtasksPerGpu) || options.iter().any(|o| o.0 == Key::NtasksPerGpu) {
+        options.retain(|o| o.0 != Key::NtasksPerNode);
     }
     options
 }
@@ -119,16 +233,37 @@ fn environment_options(typed: &[Given], var: impl Fn(&str) -> Option<String>) ->
 fn task_environment(cmd: Cmd, set: &Settings, new_job: bool) -> Result<Environment, Halt> {
     let caller = std::env::vars_os().collect();
     let mut env = launch::exported(caller, set.export.as_deref());
+    // Ratios can have been superseded on the command line. The shepherd reads
+    // the resolved value from the environment of the step.
+    env.retain(|(name, _)| {
+        !matches!(
+            name.to_str(),
+            Some(
+                "SLURM_CORE_SPEC"
+                    | "SLURM_THREAD_SPEC"
+                    | "SLURM_CPUS_PER_GPU"
+                    | "SLURM_NTASKS_PER_GPU"
+                    | "SLURM_NTASKS_PER_SOCKET"
+                    | "SLURM_GPUS_PER_SOCKET"
+                    | "SLURM_CPU_BIND"
+                    | "SLURM_MEM_BIND"
+                    | "SLURM_GPU_BIND"
+                    | "SLURM_TRES_BIND"
+            )
+        )
+    });
     if new_job {
         set.describe(cmd, &mut env)?;
     } else {
         for (name, value) in &set.vars {
             launch::put(&mut env, *name, value.clone());
         }
+        plugins::describe(&set.plugin_options, &mut env);
     }
     if set.label {
         launch::put(&mut env, "SLURM_LABELIO", "1");
     }
+    launch::announce_mpi(&mut env, set.mpi.unwrap_or_default());
     launch::put(&mut env, "SRUN_DEBUG", "3");
     launch::put(&mut env, "SLURM_UMASK", format!("{:04o}", launch::umask()));
     Ok(env)
@@ -140,8 +275,13 @@ fn window() -> (u16, u16) {
 }
 
 fn start(args: &[String]) -> Result<i32, Halt> {
+    start_with(args, None)
+}
+
+fn start_with(args: &[String], pick: Option<rank::Pick>) -> Result<i32, Halt> {
+    plugins::load(Cmd::Srun);
     let (typed, command) = read_args(Cmd::Srun, Order::OptionsFirst, args.iter().cloned())?;
-    launch(Cmd::Srun, &typed, command, args)
+    launch_with(Cmd::Srun, &typed, command, args, pick)
 }
 
 /// Runs a command as these options say, for `srun` or for `purr run`. `args` is the whole
@@ -149,21 +289,123 @@ fn start(args: &[String]) -> Result<i32, Halt> {
 pub(crate) fn launch(
     cmd: Cmd,
     typed: &[Given],
-    mut command: Vec<String>,
+    command: Vec<String>,
     args: &[String],
 ) -> Result<i32, Halt> {
+    launch_with(cmd, typed, command, args, None)
+}
+
+fn launch_with(
+    cmd: Cmd,
+    typed: &[Given],
+    mut command: Vec<String>,
+    args: &[String],
+    pick: Option<rank::Pick>,
+) -> Result<i32, Halt> {
+    plugins::load(cmd);
     let var = |name: &str| std::env::var(name).ok();
-    let mut set = Settings::default();
-    set.apply_all(cmd, Source::Env, &environment_options(typed, var))?;
-    set.apply_all(cmd, Source::Cli, typed)?;
+    let inherited = if pick.is_some() {
+        Vec::new()
+    } else {
+        environment_options(typed, var)
+    };
+    let options = sourced(Source::Env, inherited)
+        .chain(sourced(Source::Cli, typed.to_vec()))
+        .collect();
+    let mut set = launch::add_up(cmd, options, &command)?;
+    if pick.is_some() && set.job_id.is_none() {
+        return Err(cmd.fail("rank selection requires an existing job"));
+    }
+    set.gpu_counts(cmd)?;
+    if set.job_id.is_some() && set.specialization.is_some() {
+        return Err(cmd.usage("--core-spec and --thread-spec apply to a new allocation, and its steps inherit the reservation"));
+    }
+    if set.job_id.is_some() && typed.iter().any(|o| o.0 == Key::NtasksPerSocket) {
+        return Err(cmd.usage(
+            "--ntasks-per-socket applies to a new allocation and is inherited by its steps",
+        ));
+    }
+    if set.throwaway && set.job_id.is_some() {
+        return Err(cmd.usage("--pool-sandbox needs a new allocation"));
+    }
+    if set.job_id.is_some() && (set.mail_type.is_some() || set.mail_user.is_some()) {
+        return Err(cmd.usage("job mail applies only to a new allocation"));
+    }
+    if set.job_id.is_some() && set.hardware_profile.is_some() {
+        return Err(cmd.usage("--hardware-profile applies only to a new allocation"));
+    }
+    if set.job_id.is_some() && set.require_tenant.is_some() {
+        return Err(cmd.usage("--tenant applies only to a new allocation"));
+    }
+    if set.job_id.is_some() && set.dataset.is_some() {
+        return Err(cmd.usage("--dataset applies only to a new job allocation"));
+    }
+    if set.job_id.is_some() && !set.domains.is_empty() {
+        return Err(cmd.usage("--domains applies only to a new job allocation"));
+    }
+    if set.job_id.is_some() && set.gpu_sharing.is_some() {
+        return Err(cmd.usage("--gpu-sharing applies only to a new job allocation"));
+    }
+    if set.job_id.is_some() && set.budget != purr_core::budget::Demand::default() {
+        return Err(cmd.usage(
+            "--power-watts, --io-mibps and --network-mbps apply only to a new job allocation",
+        ));
+    }
+    if set.job_id.is_some() && set.time_min.is_some() {
+        return Err(cmd.usage("--time-min applies only to a new job allocation"));
+    }
+    if set.job_id.is_some() && (set.spot || set.max_credits.is_some()) {
+        return Err(cmd.usage("--spot and --max-credits apply only to a new job allocation"));
+    }
+    if set.job_id.is_some()
+        && (set.min_cpus != 0
+            || set.extra_node
+            || set.node_minimum.sockets != 0
+            || set.node_minimum.cores != 0
+            || set.node_minimum.tmp_mb != 0)
+    {
+        return Err(cmd.usage(
+            "--mincpus, -B, --sockets-per-node, --cores-per-socket and --tmp apply only to a new allocation",
+        ));
+    }
+    if set.job_id.is_some() && set.deadline.is_some() {
+        return Err(cmd.usage("--deadline applies only to a new job allocation"));
+    }
     set.place();
     if command.is_empty() {
         return Err(cmd.fatal("No command given to execute."));
     }
     launch::check_values(cmd, &set)?;
     cmd.warn_ignored(&set);
+    set.indexed_logs |= std::env::var_os("PURR_INDEXED_LOGS").is_some_and(|v| v == "1");
+    if set.indexed_logs && (set.pty || set.stdout.is_some() || set.stderr.is_some()) {
+        return Err(cmd.fail(
+            "indexed logs require separate task streams without --pty, --output or --error",
+        ));
+    }
+    set.mpi = Some(launch::mpi_of(cmd, set.mpi, &mut set.kill_on_bad_exit));
+    if set.oci(cmd)?.is_some()
+        && (pick.is_some()
+            || set.pty
+            || set.multi_prog
+            || set.bcast.is_some()
+            || set.task_prolog.is_some()
+            || set.task_epilog.is_some()
+            || set.mpi != Some(purr_core::mpi::Mpi::None))
+    {
+        return Err(cmd.usage("OCI needs --mpi=none and cannot use rank shells, PTYs, multi-prog, broadcast or task hooks"));
+    }
+    // The command of `--multi-prog` is a file that says what each task runs.
+    let multi_prog = if set.multi_prog {
+        Some(extras::read_programs(cmd, &mut set, &command[0])?)
+    } else {
+        None
+    };
     let (_, dir) = set.directories(cmd)?;
-    launch::find_locally(&mut command, &dir);
+    let bcast = Bcast::asked(cmd, &set, &command, &dir)?;
+    if set.container.is_none() {
+        launch::find_locally(&mut command, &dir);
+    }
     let name = set.name.clone().unwrap_or_else(|| {
         let program = Path::new(&command[0]).file_name().unwrap_or_default();
         program.to_string_lossy().into_owned()
@@ -171,10 +413,28 @@ pub(crate) fn launch(
     let pty = set.pty.then(window);
     let signals = Signals::watch(&session::SIGNALS)
         .map_err(|e| cmd.fail(&format!("Unable to watch for signals: {e}")))?;
+    let tasks = Tasks {
+        name,
+        command,
+        pty,
+        multi_prog,
+        bcast,
+    };
     match set.job_id {
-        None => new_job(cmd, &set, signals, name, command, pty, args),
-        Some(job) => step(cmd, &set, signals, job, name, command, pty),
+        None => new_job(cmd, &set, signals, tasks, args),
+        Some(job) => step(cmd, &set, signals, job, tasks, pick),
     }
+}
+
+/// What the tasks run, and how they are seen.
+struct Tasks {
+    name: String,
+    command: Vec<String>,
+    pty: Option<(u16, u16)>,
+    /// The file of `--multi-prog`.
+    multi_prog: Option<String>,
+    /// What `--bcast` sends to the nodes.
+    bcast: Option<Bcast>,
 }
 
 /// Outside an allocation: a job that lives as long as `srun` does.
@@ -182,23 +442,28 @@ fn new_job(
     cmd: Cmd,
     set: &Settings,
     signals: Signals,
-    name: String,
-    command: Vec<String>,
-    pty: Option<(u16, u16)>,
+    tasks: Tasks,
     args: &[String],
 ) -> Result<i32, Halt> {
-    let mut spec = set.job_spec(cmd, JobKind::Run, name, command, args)?;
+    let extras = extras::extras(cmd, set, tasks.multi_prog, Where::NewJob)?;
+    let bcast = tasks.bcast;
+    let pty = tasks.pty;
+    let mut spec = set.job_spec(cmd, JobKind::Run, tasks.name, tasks.command, args)?;
     spec.tasks.pty = pty;
     spec.tasks.unbuffered |= pty.is_some();
-    let program = spec.argv.first().map(String::as_str);
-    launch::foresee(cmd, set, &spec.cwd, Some(&spec.name), program);
+    let program = spec
+        .argv
+        .first()
+        .filter(|_| spec.oci.is_none())
+        .map(String::as_str);
+    launch::foresee(cmd, set, &spec.cwd, Some(&spec.name), program)?;
     let mut env = task_environment(cmd, set, true)?;
     launch::put_scope(&mut env, spec.scope.as_deref());
     let env = launch::blob(&env);
     let test = set.test_only;
     let choose = |list| {
         launch::choose_cluster(cmd, list, |ctl| {
-            launch::try_submit(cmd, ctl, &spec, None, &env, true)
+            launch::checked_submit(cmd, ctl, &spec, None, &env, (true, set.preflight))
         })
     };
     let home = set.clusters.as_deref().map(choose).transpose()?;
@@ -206,15 +471,34 @@ fn new_job(
     let mut ctl = home
         .connect()
         .map_err(|e| launch::refused(cmd, &e.into(), test))?;
-    let reply = launch::try_submit(cmd, &mut ctl, &spec, None, &env, test)
+    cmd.warn_qos(set, &mut ctl);
+    let reply = launch::checked_submit(cmd, &mut ctl, &spec, None, &env, (test, set.preflight))
         .map_err(|f| launch::refused(cmd, &f, test))?;
+    launch::pass_on(cmd, &mut ctl);
     match reply {
-        Reply::Submitted { job, .. } if !test => Session::job(cmd, set, signals, home, ctl, job),
+        Reply::Submitted { job, .. } if !test => {
+            plugins::submitted(cmd, job, None);
+            let beside = Beside { extras, bcast };
+            Session::job(cmd, set, signals, home, ctl, job, beside)
+        }
         reply @ Reply::Estimate { .. } if test => {
             launch::estimate(cmd, &reply, None);
             Ok(0)
         }
-        _ => Err(cmd.fail("Unexpected message received")),
+        Reply::Submitted { .. }
+        | Reply::Estimate { .. }
+        | Reply::Refused(_)
+        | Reply::Reserved(_)
+        | Reply::Failed(_)
+        | Reply::Event(_)
+        | Reply::Accounted(_)
+        | Reply::Undone { .. }
+        | Reply::Service(_)
+        | Reply::Sweep(_)
+        | Reply::Dispatch(_)
+        | Reply::Federation(_)
+        | Reply::Artifact(_, _)
+        | Reply::TriggerSet(_) => Err(cmd.fail("Unexpected message received")),
     }
 }
 
@@ -242,18 +526,31 @@ fn step(
     set: &Settings,
     signals: Signals,
     job: JobId,
-    name: String,
-    command: Vec<String>,
-    pty: Option<(u16, u16)>,
+    tasks: Tasks,
+    pick: Option<rank::Pick>,
 ) -> Result<i32, Halt> {
-    let here = paths::local_node(&paths::find_run_dir()).unwrap_or_else(launch::hostname);
-    let elsewhere = set.nodelist.iter().any(|n| !n.eq_ignore_ascii_case(&here));
-    if elsewhere || !set.exclude.is_empty() {
-        return Err(cmd.fail("--nodelist and --exclude cannot choose the nodes of a job step yet"));
-    }
+    let Tasks {
+        name,
+        command,
+        pty,
+        multi_prog,
+        bcast,
+    } = tasks;
+    // Known only for the job around this command.
+    let around = std::env::var("SLURM_JOB_ID").is_ok_and(|id| id == job.to_string());
+    let count = || std::env::var("SLURM_JOB_NUM_NODES").ok()?.parse().ok();
+    let mut extras = extras::extras(
+        cmd,
+        set,
+        multi_prog,
+        Where::Step(around.then(count).flatten()),
+    )?;
     let (_, cwd) = set.directories(cmd)?;
-    let program = command.first().map(String::as_str);
-    launch::foresee(cmd, set, &cwd, None, program);
+    let program = command
+        .first()
+        .filter(|_| set.container.is_none())
+        .map(String::as_str);
+    launch::foresee(cmd, set, &cwd, None, program)?;
     let spec = StepSpec {
         name,
         argv: command,
@@ -288,5 +585,43 @@ fn step(
         spec,
         immediate,
     };
-    Session::step(cmd, set, signals, step_cluster(cmd, set)?, request)
+    let home = step_cluster(cmd, set)?;
+    if extras
+        .nodes
+        .only
+        .iter()
+        .chain(&extras.nodes.without)
+        .any(|s| crate::glob::magic(s))
+    {
+        let view = home
+            .connect()
+            .and_then(|mut c| c.look_up(vec![purr_core::msg::JobSel::job(job)]))
+            .map_err(|e| cmd.fail(&e.to_string()))?;
+        let allocated = view
+            .jobs
+            .iter()
+            .find(|j| j.id == job)
+            .and_then(|j| j.alloc.as_ref())
+            .ok_or_else(|| cmd.fail("node globs require an active allocation"))?;
+        let names = allocated
+            .nodes
+            .iter()
+            .filter_map(|n| view.names.nodes.get(n.node.idx()))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        for list in [&mut extras.nodes.only, &mut extras.nodes.without] {
+            if list.iter().any(|s| crate::glob::magic(s)) {
+                *list = crate::glob::resolve(list, &names).map_err(|e| cmd.fail(&e))?;
+                list.sort();
+            }
+        }
+    }
+    if let Some(pick) = pick {
+        let (slot, name) = pick.find(&home, job).map_err(|e| cmd.fail(&e))?;
+        extras.debug_pin = pick.pin(&home, slot, &name).map_err(|e| cmd.fail(&e))?;
+        extras.nodes.only = vec![name];
+        extras.rank_slot = Some(slot);
+    }
+    let beside = Beside { extras, bcast };
+    Session::step(cmd, set, signals, home, request, beside)
 }

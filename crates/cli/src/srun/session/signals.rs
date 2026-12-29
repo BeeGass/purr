@@ -17,6 +17,7 @@ impl Session<'_> {
         }
         for end in self.links.iter_mut().filter_map(|l| l.end.as_mut()) {
             end.queue(message);
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort flush after queueing signal; poll loop drains backlog
             let _ = end.flush();
         }
     }

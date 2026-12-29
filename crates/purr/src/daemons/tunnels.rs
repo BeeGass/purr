@@ -91,6 +91,10 @@ pub(super) fn tunnel(keys: &Keys, loaded: &Loaded, run_dir: &Path) -> Result<Arc
     let tunnel = Arc::new(Tunnel::spawn(program, &keys.own, ended).map_err(failed)?);
     tunnel.silence(silence(&loaded.cluster));
     // Never dropped: the process is to end after this one, and only an earlier end is news.
+    #[expect(
+        clippy::mem_forget,
+        reason = "intentional process-lifetime Arc keeping the tunnel daemon alive past drop"
+    )]
     std::mem::forget(Arc::clone(&tunnel));
     Ok(tunnel)
 }

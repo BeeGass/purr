@@ -203,6 +203,7 @@ fn request() -> impl Strategy<Value = Resources> {
             nodelist,
             exclude,
             reservation: None,
+            extras: None,
         },
     )
 }

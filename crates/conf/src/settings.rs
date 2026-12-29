@@ -11,23 +11,16 @@ const TYPO: Verdict = (true, "unknown setting; is it a typo?");
 /// Comma separated values may name several of them.
 #[rustfmt::skip]
 const EXPECTED: &[(&str, &str, bool, &str)] = &[
-    ("AccountingStorageEnforce", "none", true, "no association, limit or QOS is enforced"),
-    ("AccountingStorageType", "accounting_storage/none", false, "purr keeps its own history"),
-    ("AllowSpecResourcesUsage", "no 0", false, "has no effect in purr"),
+    ("BcastExclude", "/lib /usr/lib /lib64 /usr/lib64", false, "srun --bcast and sbcast take their own list"),
+    ("BcastParameters", "", false, "srun --bcast and sbcast go by their options alone"),
     ("DisableRootJobs", "no 0", true, "root may run jobs"),
     ("InactiveLimit", "0", false, "interactive jobs end when their client goes away"),
     ("JobAcctGatherType", "jobacct_gather/linux jobacct_gather/cgroup", false, "usage is measured"),
     ("JobCompType", "jobcomp/none", false, "purr keeps its own history"),
     ("JobFileAppend", "no 0", true, "output files are truncated unless a job asks to append"),
-    ("KillOnBadExit", "no 0", true, "steps go on when a task fails, unless srun is told"),
     ("MCSPlugin", "mcs/none", true, "jobs of different groups share nodes"),
-    ("MpiDefault", "none", true, "no PMI is provided to MPI programs"),
-    ("PreemptMode", "off", true, "no job is preempted"),
-    ("PreemptType", "preempt/none", true, "no job is preempted"),
-    ("PriorityWeightAssoc", "0", true, "associations do not exist here"),
-    ("PriorityWeightFairshare", "0", true, "there is no fair share"),
-    ("PriorityWeightQOS", "0", true, "QOS does not exist here"),
-    ("PriorityWeightTRES", "", true, "the resources a job asks for do not change its priority"),
+    ("MpiDefault", "none pmi2 pmix pmix_v3 pmix_v4 pmix_v5", true, "tasks get no PMI: purr offers pmi2 and pmix"),
+    ("MpiParams", "disable_slurm_hydra_bootstrap", false, "only disable_slurm_hydra_bootstrap is read"),
     ("PrivateData", "none", true, "every user sees every job"),
     ("ProctrackType", "proctrack/cgroup", false, "processes are tracked with cgroups"),
     ("PrologFlags", "alloc contain", false, "only Alloc and Contain are provided"),
@@ -38,7 +31,6 @@ const EXPECTED: &[(&str, &str, bool, &str)] = &[
     ("SwitchType", "switch/none", false, "has no effect in purr"),
     ("TaskPlugin", "task/cgroup task/affinity task/none", false, "has no effect in purr"),
     ("TLSType", "tls/none", false, "nodes talk over Noise, which encrypts"),
-    ("TopologyPlugin", "topology/flat topology/default", false, "has no effect in purr"),
     ("UsePAM", "no 0", true, "PAM limits are not applied"),
     ("VSizeFactor", "0", true, "virtual memory is not limited"),
     ("WaitTime", "0", false, "tasks are not ended when the first one is"),
@@ -49,18 +41,7 @@ const MISSED: &[(&str, &str)] = &[
     ("BackupAddr", "there is no backup controller"),
     ("BackupController", "there is no backup controller"),
     ("BurstBufferType", "there are no burst buffers"),
-    ("CliFilterPlugins", "no client filter runs"),
-    ("DefCpuPerGPU", "GPU jobs get only the CPUs they ask for"),
-    (
-        "JobSubmitPlugins",
-        "no submit plugin runs, so its rules are not applied",
-    ),
-    ("Licenses", "licenses are not counted or limited"),
-    ("NamespaceType", "jobs get no private file systems"),
     ("NodeFeaturesPlugins", "node features cannot be changed"),
-    ("PlugStackConfig", "SPANK plugins do not run"),
-    ("RequeueExit", "exit codes do not requeue jobs"),
-    ("RequeueExitHold", "exit codes do not requeue jobs"),
     ("ResvEpilog", "does not run"),
     ("ResvProlog", "does not run"),
     ("SrunEpilog", "does not run"),
@@ -73,27 +54,26 @@ const IRRELEVANT: &str = "
     AccountingStorageLoc AccountingStorageParameters AccountingStoragePass AccountingStoragePort
     AccountingStorageTRES AccountingStorageUser AccountingStoreFlags AcctGatherEnergyType
     AcctGatherFilesystemType AcctGatherInterconnectType AcctGatherNodeFreq AcctGatherProfileType
-    AuthAltParameters AuthAltTypes AuthInfo BatchStartTimeout BcastExclude BcastParameters
-    CertgenParameters CertgenType CertmgrParameters CertmgrType CliFilterParameters
+    AuthInfo BatchStartTimeout
+    CertgenParameters CertgenType CertmgrParameters CertmgrType
     CommunicationParameters CompleteWait CpuFreqDef CpuFreqGovernors CredType CryptoType
-    DebugFlags EioTimeout EpilogMsgTime EpilogTimeout FairShareDampeningFactor
+    DebugFlags EioTimeout EpilogMsgTime EpilogTimeout
     FederationParameters GpuFreqDef GroupUpdateForce GroupUpdateTime HashPlugin
     HttpParserType InteractiveStepOptions
     JobAcctGatherParams JobCompHost JobCompLoc JobCompParams JobCompPass JobCompPassScript
-    JobCompPort JobCompUser LaunchParameters LogTimeFormat MCSParameters MailDomain MailProg
+    JobCompPort JobCompUser LaunchParameters LogTimeFormat MCSParameters
     MaxDBDMsgs MaxJobId MaxNodeCount MaxStepCount MaxTasksPerNode MessageTimeout MetricsType
-    MpiParams PluginDir PrEpParameters PrEpPlugins PreemptExemptTime PreemptParameters
-    PriorityCalcPeriod PriorityDecayHalfLife PriorityFlags PriorityParameters
-    PrioritySiteFactorParameters PrioritySiteFactorPlugin PriorityUsageResetPeriod
+    PluginDir PrEpParameters PrEpPlugins
+    PriorityParameters PrioritySiteFactorParameters PrioritySiteFactorPlugin
     PrologEpilogTimeout PrologTimeout PropagatePrioProcess PropagateResourceLimitsExcept
-    RebootProgram ReconfigFlags ResumeFailProgram ResumeProgram ResumeRate ResumeTimeout
-    SchedulerTimeSlice ScronParameters SlurmSchedLogFile
+    ReconfigFlags ResumeFailProgram ResumeProgram ResumeRate
+    SlurmSchedLogFile
     SlurmSchedLogLevel SlurmctldDebug SlurmctldParameters SlurmctldPidFile
     SlurmctldPrimaryOffProg SlurmctldPrimaryOnProg SlurmctldSyslogDebug SlurmctldTimeout
     SlurmdDebug SlurmdParameters SlurmdPidFile SlurmdSyslogDebug SlurmdUser SrunPortRange
     SuspendExcNodes SuspendExcParts SuspendExcStates SuspendProgram SuspendRate SuspendTime
     SuspendTimeout SwitchParameters TCPTimeout TLSParameters TaskPluginParam TmpFS
-    TopologyParam TrackWCKey TreeWidth UnkillableStepProgram UrlParserType X11Parameters
+    TrackWCKey TreeWidth UnkillableStepProgram UrlParserType X11Parameters
     CacheGroups CheckpointType DefaultStorageHost DefaultStorageType DefaultStorageUser
     FastSchedule JobCredentialPrivateKey JobCredentialPublicCertificate LaunchType RoutePlugin";
 
@@ -143,13 +123,15 @@ pub(crate) fn scheduler_parameter(name: &str) -> Verdict {
         default_queue_depth defer defer_batch max_rpc_cnt max_sched_time partition_job_depth
         sched_interval sched_max_job_start sched_min_interval";
     const OTHER: &str = "
-        allow_zero_lic bf_hetjob_immediate bf_hetjob_prio bf_job_part_count_reserve
-        enable_user_top extra_constraints max_switch_wait no_env_cache nohold_on_prolog_fail
-        pack_serial_at_end preempt_strict_order preempt_youngest_first reduce_completing_frag
-        requeue_delay salloc_wait_nodes sbatch_wait_nodes spec_cores_first step_retry_count
+        bf_hetjob_immediate bf_hetjob_prio bf_job_part_count_reserve
+        extra_constraints no_env_cache nohold_on_prolog_fail pack_serial_at_end
+        preempt_strict_order preempt_youngest_first reduce_completing_frag
+        requeue_delay salloc_wait_nodes sbatch_wait_nodes step_retry_count
         step_retry_time";
     if name == "max_array_tasks" {
         (true, "arrays are limited by MaxArraySize only")
+    } else if name == "reclaim_licenses" {
+        (true, "use PreemptParameters=reclaim_licenses instead")
     } else if named(TIMING, name) {
         POLLING
     } else if named(OTHER, name) {
@@ -163,8 +145,6 @@ pub(crate) fn scheduler_parameter(name: &str) -> Verdict {
 pub(crate) fn node(key: &str) -> Verdict {
     if named("BcastAddr CpuBind Parameters Topology", key) {
         NO_EFFECT
-    } else if named("CoreSpecCount CpuSpecList", key) {
-        (true, "no cores are set aside; jobs may use all of them")
     } else if named("RestrictedCoresPerGPU", key) {
         (true, "no cores are reserved for GPU jobs")
     } else {
@@ -177,19 +157,16 @@ pub(crate) fn partition(key: &str, value: &str) -> Option<Verdict> {
     #[rustfmt::skip]
     const KEPT: &[(&str, &str, &str)] = &[
         ("AllocNodes", "all", "any host may submit to the partition"),
-        ("AllowAccounts", "all", "there are no accounts; everyone may use the partition"),
-        ("AllowQos", "all", "there is no QOS; everyone may use the partition"),
         ("DisableRootJobs", "no", "root may run jobs"),
         ("ExclusiveTopo", "no", "nodes are shared"),
         ("ExclusiveUser", "no", "users share nodes"),
         ("MaxCPUsPerNode", "unlimited", "jobs may use all CPUs of a node"),
         ("MaxCPUsPerSocket", "unlimited", "jobs may use all CPUs of a socket"),
-        ("PreemptMode", "off", "no job is preempted"),
 
     ];
-    const LOST: &str = "DefCpuPerGPU DenyAccounts DenyQos OverTimeLimit QOS SelectTypeParameters";
-    const MINOR: &str = "Alternate CpuBind GraceTime JobDefaults LLN PowerDownOnIdle
-        ResumeTimeout SuspendTime SuspendTimeout TRESBillingWeights Topology";
+    const LOST: &str = "SelectTypeParameters";
+    const MINOR: &str = "Alternate CpuBind JobDefaults PowerDownOnIdle
+        ResumeTimeout SuspendTime SuspendTimeout Topology";
     if let Some((_, allowed, why)) = KEPT.iter().find(|k| k.0.eq_ignore_ascii_case(key)) {
         return (!keeps(value, allowed)).then_some((true, why));
     }

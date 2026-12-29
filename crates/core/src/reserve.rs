@@ -21,6 +21,7 @@ pub struct Period {
 
 impl Period {
     /// Its first occurrence that is not over at a time: from when until when.
+    #[must_use]
     pub fn next(&self, at: Time) -> Option<(Time, Time)> {
         if at < self.until {
             return Some((self.from, self.until));
@@ -31,12 +32,14 @@ impl Period {
     }
 
     /// When it next begins or ends.
+    #[must_use]
     pub fn turn(&self, now: Time) -> Option<Time> {
         let (from, until) = self.next(now)?;
         Some(if now < from { from } else { until })
     }
 
     /// True if one of its occurrences overlaps one of the other's.
+    #[must_use]
     pub fn meets(&self, other: &Self) -> bool {
         let mut at = Time(i64::MIN);
         for _ in 0..LOOKED_AT {
@@ -53,6 +56,7 @@ impl Period {
     }
 
     /// True if it is that time.
+    #[must_use]
     pub fn is_on(&self, now: Time) -> bool {
         self.next(now).is_some_and(|(from, _)| from <= now)
     }
@@ -78,6 +82,7 @@ pub struct Stay {
 
 impl Stay {
     /// When a run is over that starts at a time.
+    #[must_use]
     pub fn until(&self, at: Time) -> Time {
         let end = at + self.limit;
         let own = self.within.and_then(|own| own.next(at));
@@ -85,6 +90,7 @@ impl Stay {
     }
 
     /// When a run is over at the latest that may have to wait for so long before it starts.
+    #[must_use]
     pub fn until_late(&self, at: Time, wait: Span) -> Time {
         let limit = self.limit + wait;
         Self { limit, ..*self }.until(at)
@@ -142,6 +148,52 @@ pub struct Reservation {
     pub gids: Vec<u32>,
     /// The nodes are not to be used but to be worked on.
     pub maintenance: bool,
+    /// Licences that are kept for its jobs, by name, and how many of each.
+    #[serde(deserialize_with = "crate::format::since_3")]
+    #[serde(skip_serializing_if = "crate::format::before_3")]
+    pub licenses: Vec<(String, u32)>,
+    /// Optional free-text comment (`Comment=`).
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub comment: Option<String>,
+    /// Accounts permitted to use this reservation (`Accounts=`).
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub accounts: Vec<String>,
+    /// Partitions permitted to use this reservation (`PartitionName=` allow-list).
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub allowed_partitions: Vec<String>,
+    /// QOS associated with this reservation (`QOS=`).
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub qos: Option<String>,
+    /// Required node features (`Features=`).
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub features: Vec<String>,
+    /// `NO_HOLD_JOBS_AFTER_END` flag: do not hold jobs queued against an expired reservation.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub no_hold_jobs_after: bool,
+    /// `Purge_Comp=` duration after which an empty reservation is purged early.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub purge_comp: Option<Span>,
 }
 
 #[cfg(test)]

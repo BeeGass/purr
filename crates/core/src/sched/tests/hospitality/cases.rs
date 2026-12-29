@@ -48,7 +48,18 @@ impl Inn {
 
     fn queue(&mut self, id: u32, parts: &[PartIdx], wish: Wish) {
         let (id, res, limit) = (JobId(id), wish.resources(), Span(wish.limit));
-        (self.s).enqueue(id, 1, parts, &res, limit, false, None, &gres, &node_name);
+        (self.s).enqueue(
+            id,
+            1,
+            parts,
+            &res,
+            limit,
+            false,
+            None,
+            Time(0),
+            &gres,
+            &node_name,
+        );
     }
 
     /// Submits a job and says which jobs start.
@@ -270,6 +281,7 @@ fn guests_go_where_owners_go_last() {
                 limit,
                 one,
                 None,
+                Time(0),
                 &gres,
                 &node_name,
             );
@@ -420,6 +432,7 @@ fn guests_of_an_array_obey_its_limit() {
             limit,
             false,
             array,
+            Time(0),
             &gres,
             &node_name,
         );

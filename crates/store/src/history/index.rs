@@ -11,7 +11,9 @@ use purr_core::view::HistoryFilter;
 use serde::{Deserialize, Serialize};
 
 use crate::StoreError;
-use crate::format::{Frames, HEAD, HEADER, Kind, Next, create, decode, encode, header, seal};
+use crate::format::{
+    Frames, HEAD, HEADER, Kind, Next, VERSION, create, decode, decode_as, encode, header, seal,
+};
 
 use super::BLOCK;
 
@@ -103,6 +105,8 @@ fn insert_sorted<T: Ord>(list: &mut Vec<T>, value: T) {
 pub(super) struct Segment {
     pub(super) number: u64,
     pub(super) salt: u32,
+    /// The version that wrote its records.
+    pub(super) version: u32,
     pub(super) len: u64,
     pub(super) blocks: Vec<Block>,
     /// Job and attempt of the records of requeued jobs.
@@ -117,6 +121,7 @@ impl Segment {
         Self {
             number,
             salt,
+            version: VERSION,
             len: HEADER as u64,
             blocks: Vec::new(),
             later: Vec::new(),
@@ -211,10 +216,11 @@ pub(super) fn scan(dir: &Path, number: u64) -> Result<Segment, StoreError> {
     let path = Kind::History.path(dir, number);
     let mut frames = Frames::open(&path, Kind::History, number)?;
     let mut segment = Segment::new(number, frames.salt);
+    segment.version = frames.version;
     loop {
         match frames.next().map_err(StoreError::io(&path))? {
             Next::Frame(at) => {
-                let Some(job) = decode::<Job>(&frames.body) else {
+                let Some(job) = decode_as::<Job>(frames.version, &frames.body) else {
                     return Err(StoreError::damaged(&path, at, "a record cannot be decoded"));
                 };
                 segment.add(frames.pos - at, Keys::of(&job));
@@ -252,13 +258,14 @@ pub(super) fn write_index(dir: &Path, sync: bool, segment: &Segment) -> io::Resu
     })
 }
 
-/// The saved index of a full segment, if there is an intact one that fits it.
-pub(super) fn read_index(dir: &Path, number: u64, size: u64) -> Option<Segment> {
+/// The saved index of a full segment of `version`, if there is an intact one that fits it.
+pub(super) fn read_index(dir: &Path, number: u64, size: u64, version: u32) -> Option<Segment> {
     let path = Kind::Index.path(dir, number);
     let mut frames = Frames::open(&path, Kind::Index, number).ok()?;
     let Ok(Next::Frame(_)) = frames.next() else {
         return None;
     };
+    // The index can be newer than the records. Their version is in the history header.
     let (len, blocks, later) = match decode::<Saved>(&frames.body) {
         Some((len, mut blocks, later, scopes)) if scopes.len() == blocks.len() => {
             for (block, scopes) in blocks.iter_mut().zip(scopes) {
@@ -273,6 +280,7 @@ pub(super) fn read_index(dir: &Path, number: u64, size: u64) -> Option<Segment> 
     (len == size).then_some(Segment {
         number,
         salt,
+        version,
         len,
         blocks,
         later,

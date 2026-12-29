@@ -19,8 +19,12 @@ use super::{Job, Workload};
 /// Time limit of a job whose limit is not a number of minutes.
 pub(crate) const NO_LIMIT: i64 = 30 * 24 * 3600;
 
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves simulator CLI Result<_, String> contract
 /// Reads the output of `sacct -P`. With `columns`, the text has no header line and these
 /// names, separated by `|`, say what its columns are.
+///
+/// # Errors
+/// Returns an error if the history is empty, lacks required columns, or yields no readable jobs.
 pub fn parse(text: &str, columns: Option<&str>) -> Result<Workload, String> {
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let header = match columns {

@@ -9,14 +9,26 @@ use std::sync::Arc;
 use purr_core::ids::Run;
 use purr_core::job::NodeEnd;
 use purr_core::msg::{ErrorCode, Peer, RunInfo};
-use purr_core::step::{FromStep, Knock};
+use purr_core::step::{FromStep, Knock, StepPart, StepRequest};
 use purr_net::{Endpoint, paths};
 use rustix::event::PollFlags;
 use rustix::termios;
 
 use super::{GATHER, Link, Mode, RETRY, Session, Timer, unreachable};
-use crate::launch::Halt;
+use crate::launch::{self, Halt};
 use crate::srun::streams::Feed;
+
+/// `PURR_ATTACHABLE=1`: the tasks do not get the streams of this process, so that `sattach`
+/// can join them.
+pub(super) fn attachable() -> bool {
+    std::env::var("PURR_ATTACHABLE").is_ok_and(|v| v == "1")
+}
+
+fn binds_hca(env: &[u8]) -> bool {
+    env.rsplit(|&b| b == 0)
+        .find_map(|e| e.strip_prefix(b"PURR_HCA_BIND="))
+        .is_some_and(|m| m != b"none")
+}
 
 impl Session<'_> {
     /// The node of the job's cluster whose daemon runs here, if one does. Only its daemon
@@ -48,8 +60,92 @@ impl Session<'_> {
             node: node.to_owned(),
             fed,
             started: false,
+            holder: false,
             told: false,
+            sent: 0,
+            taken: None,
         })
+    }
+
+    /// A tenant never receives host descriptors. Use the remote stream
+    /// protocol even when the submitting host also runs the task.
+    pub(super) fn relay(&self) -> bool {
+        self.extras.debug_pin.is_some()
+            || self.set.indexed_logs
+            || attachable()
+            || self.info.as_ref().is_some_and(|i| i.spec.tenant.is_some())
+    }
+
+    pub(super) fn start_log(&mut self, info: &RunInfo) -> Result<(), Halt> {
+        if self.set.indexed_logs {
+            let capture = crate::indexed::Capture::start(info, self.step, self.set.label);
+            self.capture = Some(
+                capture.map_err(|e| self.cmd.fail(&format!("cannot create indexed log: {e}")))?,
+            );
+        }
+        Ok(())
+    }
+
+    /// A 0.1.0 shepherd reads the original requests and would silently run the
+    /// ranks without PMI. The extended requests make it refuse such a step.
+    fn plain_knock(&self) -> bool {
+        self.extras.is_plain() && !self.pmi.offered
+    }
+
+    /// The knock that attaches to a run, with what else was asked for.
+    fn attach_knock(&self, run: Run) -> Knock {
+        if self.plain_knock() {
+            Knock::Attach(run)
+        } else {
+            Knock::AttachWith(run, Box::new(self.extras.clone()))
+        }
+    }
+
+    /// The knock that asks for a step.
+    pub(super) fn step_knock(&self, request: Box<StepRequest>) -> Knock {
+        if let Some(bundle) = &self.extras.oci {
+            return Knock::OciStep(request, Box::new(self.extras.clone()), bundle.clone());
+        }
+        if let Some(slot) = self.extras.rank_slot {
+            if let Some(pin) = self.extras.debug_pin {
+                return Knock::DebugRank(request, Box::new(self.extras.clone()), slot, pin);
+            }
+            Knock::RankShell(request, Box::new(self.extras.clone()), slot)
+        } else if binds_hca(&request.spec.env) {
+            Knock::HcaStep(request, Box::new(self.extras.clone()))
+        } else if self.plain_knock() {
+            Knock::Step(request)
+        } else {
+            Knock::StepWith(request, Box::new(self.extras.clone()))
+        }
+    }
+
+    /// The knock that joins a node to a step.
+    pub(super) fn join_knock(&self, part: StepPart) -> Knock {
+        if let Some(bundle) = &self.extras.oci {
+            return Knock::OciJoin(
+                Box::new(part),
+                Box::new(self.extras.clone()),
+                bundle.clone(),
+            );
+        }
+        if let Some(slot) = self.extras.rank_slot {
+            if let Some(pin) = self.extras.debug_pin {
+                return Knock::JoinDebugRank(
+                    Box::new(part),
+                    Box::new(self.extras.clone()),
+                    slot,
+                    pin,
+                );
+            }
+            Knock::JoinRankShell(Box::new(part), Box::new(self.extras.clone()), slot)
+        } else if binds_hca(&part.spec.env) {
+            Knock::HcaJoin(Box::new(part), Box::new(self.extras.clone()))
+        } else if self.plain_knock() {
+            Knock::Join(Box::new(part))
+        } else {
+            Knock::JoinWith(Box::new(part), Box::new(self.extras.clone()))
+        }
     }
 
     /// A connection to a node that is not this one.
@@ -98,22 +194,40 @@ impl Session<'_> {
 
     /// Starts the tasks of a job of our own on each of its nodes.
     pub(super) fn attach(&mut self, info: Arc<RunInfo>) -> Result<(), Halt> {
+        if let Err(stop) = self.start_log(&info) {
+            self.cancel();
+            return Err(stop);
+        }
         self.running = true;
         self.tasks = info.alloc.tasks();
+        self.info = Some(Arc::clone(&info));
+        self.pmi
+            .set_nodes(info.peers.iter().map(|p| p.name.clone()).collect());
         let local = self.local_node();
         let here = info
             .peers
             .iter()
             .position(|p| local.as_ref() == Some(&p.name));
-        if here.is_none() && self.forwards_input() {
+        if (here.is_none() || self.relay()) && self.forwards_input() {
             self.feed = Some(Feed::new(None));
+        }
+        // What the tasks are to run is on each node before they are told to start.
+        if let Some(bcast) = &self.bcast {
+            for peer in &info.peers {
+                if let Err(why) = bcast.send(&self.home, self.job, 0, &peer.name) {
+                    self.cmd
+                        .complain(&format!("REQUEST_FILE_BCAST({}): {why}", peer.name));
+                    self.cancel();
+                    return Err(Halt(launch::exit_error()));
+                }
+            }
         }
         // The node of this host first: what it gets decides how input travels. Before that
         // comes a node that others have to wait for.
         let order: Vec<usize> = if info.peers.len() > 1 && self.writes_one_file() {
             let later = info.peers.iter().skip(1);
-            self.held
-                .extend(later.map(|p| (p.clone(), Knock::Attach(info.run))));
+            let knock = self.attach_knock(info.run);
+            self.held.extend(later.map(|p| (p.clone(), knock.clone())));
             vec![0]
         } else {
             let others = (0..info.peers.len()).filter(|i| here != Some(*i));
@@ -124,7 +238,6 @@ impl Session<'_> {
             self.links
                 .push(link.map_err(unreachable(self.cmd, &peer.name))?);
         }
-        self.info = Some(info);
         Ok(())
     }
 
@@ -142,13 +255,16 @@ impl Session<'_> {
         let nodes = self.held.len() + 1;
         for (peer, knock) in std::mem::take(&mut self.held) {
             let link = match knock {
-                Knock::Attach(run) => self.attach_to(&peer, run, nodes)?,
+                Knock::Attach(run) | Knock::AttachWith(run, _) => {
+                    self.attach_to(&peer, run, nodes)?
+                }
                 knock => self.reach(&peer, &knock),
             };
             let mut link = link.map_err(unreachable(self.cmd, &peer.name))?;
             if let Some(end) = &mut link.end {
                 self.said.iter().for_each(|message| end.queue(message));
                 // A full socket is flushed by the loop; a broken one shows when read.
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=poll loop drains socket backlog and surfaces broken link on read
                 let _ = end.flush();
             }
             self.links.push(link);
@@ -160,11 +276,15 @@ impl Session<'_> {
     /// Tells one of the `nodes` of a job of our own to start its tasks. The outer error is
     /// about this end; the inner one says that the node cannot be reached.
     fn attach_to(&mut self, peer: &Peer, run: Run, nodes: usize) -> Result<io::Result<Link>, Halt> {
-        let knock = Knock::Attach(run);
+        let knock = self.attach_knock(run);
         if self.local_node().as_ref() != Some(&peer.name) {
             return Ok(self.reach(peer, &knock));
         }
-        let streams = self.streams(nodes == 1)?;
+        let streams = if self.relay() {
+            Vec::new()
+        } else {
+            self.streams(nodes == 1)?
+        };
         Ok(Self::link(self.daemon(), &knock, &peer.name, streams))
     }
 
@@ -246,11 +366,21 @@ impl Session<'_> {
             FromStep::Started => {
                 self.links[i].started = true;
                 self.raw_terminal();
-                if i == 0 {
+                if i == self.lead {
                     self.call_held()?;
                 }
             }
-            FromStep::Output { err, task, data } => self.output(err, task, data),
+            FromStep::Output { err, task, data } => {
+                if let Some(capture) = &mut self.capture
+                    && let Err(e) = capture.record(&self.links[i].node, task, err, &data)
+                {
+                    // A full disk must not take the running tasks or their normal output with it.
+                    self.cmd.complain(&format!("cannot write indexed log: {e}"));
+                    self.capture = None;
+                    self.capture_failed = true;
+                }
+                self.output(err, task, data);
+            }
             FromStep::TaskExit { task, exit } => self.task_ended(i, task, exit),
             FromStep::Ended { exit, end, note } => {
                 self.running = true;
@@ -267,11 +397,26 @@ impl Session<'_> {
                 self.links[i].end = None;
                 self.links[i].told = true;
                 // Over before it had started: there is nothing for the others to add to.
-                if i == 0 {
+                if i == self.lead {
                     self.held.clear();
                 }
             }
             FromStep::Refused(why) => return self.refused(i, why),
+            FromStep::Mpi(said) => self.pmi_heard(i, said),
+            FromStep::Took(taken) => self.links[i].taken = Some(taken),
+            // Replies for the inspection and adoption commands.
+            FromStep::Usage(_)
+            | FromStep::Ready(..)
+            | FromStep::Notified(_)
+            | FromStep::StepUsage(_)
+            | FromStep::MeasuredSteps(_)
+            | FromStep::RankSlots(_)
+            | FromStep::DebugPin(..)
+            | FromStep::Watching(_)
+            | FromStep::Skipped(_)
+            | FromStep::Residents(_)
+            | FromStep::Holder(_)
+            | FromStep::Adopted => {}
         }
         Ok(())
     }
@@ -279,7 +424,7 @@ impl Session<'_> {
     fn refused(&mut self, i: usize, why: String) -> Result<(), Halt> {
         // A node where it is over has nothing to start, which says nothing about the rest.
         if self.running && why == ErrorCode::AlreadyDone.text() {
-            if i == 0 {
+            if i == self.lead {
                 self.held.clear();
             }
             self.links[i].end = None;
@@ -305,6 +450,10 @@ impl Session<'_> {
         if self.links.get_mut(i).is_none_or(|l| l.end.take().is_none()) {
             return Ok(());
         }
+        // No task runs where the step is only kept.
+        if self.links[i].holder {
+            return Ok(());
+        }
         let node = self.links[i].node.clone();
         self.report(Some((&node, NodeEnd::Lost)));
         match self.mode {
@@ -325,6 +474,10 @@ impl Session<'_> {
                     .complain(&format!("Lost connection to node {node}"));
                 self.tally.failed = true;
                 self.running = true;
+                // The ranks on the other nodes wait for those of this one for ever.
+                if self.pmi.offered {
+                    self.pmi_abort(None);
+                }
                 Ok(())
             }
         }

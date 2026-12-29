@@ -1,5 +1,5 @@
 //! What a caller may see of jobs. A confined one sees the jobs of its user that are in its
-//! scope, and those with a key when it asks for them by id, since it may wait for these. The
+//! scope. Only a local scope may also ask for that user's keyed jobs by id. The
 //! end of a job's output is for its owner and operators, and only comes with a job that is
 //! asked for by id: it is private, and large.
 
@@ -11,13 +11,20 @@ use purr_core::msg::{JobEvent, Reply};
 use purr_core::scope::is_within;
 use purr_core::view::{ME, Query};
 
-#[derive(Clone, Debug)]
+// GUARDRAIL-ALLOW(DA-SECRET-DEBUG): owner=API-AUDIT reason=scoped_token is a bool flag, no secret bytes held
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (guest, operator, scoped_token, tenant_only)
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Viewer {
+    /// Cached frames are specific to the requester's protocol.
+    pub(crate) protocol: u32,
     pub(crate) uid: u32,
     /// They are on a host of another cluster.
     pub(crate) guest: bool,
     operator: bool,
     scope: Option<String>,
+    scoped_token: bool,
+    pub(crate) tenant_only: bool,
+    scope_opened: Option<purr_core::time::Time>,
 }
 
 impl Viewer {
@@ -25,24 +32,58 @@ impl Viewer {
     pub(crate) fn new(caller: &Caller, operator: bool) -> Self {
         Self {
             uid: caller.cred.uid,
+            protocol: purr_core::msg::PROTOCOL,
             guest: caller.guest,
             operator,
             scope: caller.scope.clone(),
+            scoped_token: caller.scoped_token,
+            tenant_only: false,
+            scope_opened: caller.scope_opened,
         }
+    }
+
+    /// True if the environment of the job is for this caller: its owner and root alone, as it
+    /// holds secrets.
+    pub(crate) fn may_rerun(&self, job: &Job) -> bool {
+        (self.uid == job.spec.cred.uid || self.uid == 0) && self.sees(job, true)
     }
 
     /// `named`: the question asks for this job by id.
     pub(crate) fn sees(&self, job: &Job, named: bool) -> bool {
+        if !purr_core::tenant::visible(
+            self.tenant_only,
+            job.spec.tenant.is_some(),
+            job.spec.cred.uid,
+            self.uid,
+        ) {
+            return false;
+        }
         let Some(outer) = &self.scope else {
             return true;
         };
         let path = job.spec.scope.as_deref();
         let inside = path.is_some_and(|path| is_within(path, outer));
-        job.spec.cred.uid == self.uid && (inside || named && job.spec.key.is_some())
+        let shared = !self.scoped_token && named && job.spec.key.is_some();
+        job.spec.cred.uid == self.uid
+            && self.scope_opened.is_none_or(|opened| job.submit >= opened)
+            && (inside || shared)
     }
 
     /// The job as it goes into an answer about jobs; `named` as for [`Self::sees`].
     pub(crate) fn shown(&self, job: &Arc<Job>, named: bool) -> Arc<Job> {
+        if (job.spec.dispatch.is_some() || job.spec.mail.is_some()) && self.uid != job.spec.cred.uid
+        {
+            let mut job = Job::clone(job);
+            let spec = Arc::make_mut(&mut job.spec);
+            spec.dispatch = None;
+            if spec.mail.take().is_some() {
+                spec.submit_line.clear();
+            }
+            if !named || !self.owns(&job) {
+                job.tail = None;
+            }
+            return Arc::new(job);
+        }
         if job.tail.is_none() || named && self.owns(job) {
             return Arc::clone(job);
         }
@@ -60,6 +101,22 @@ impl Viewer {
 /// Takes out of an event what is not for the one who gets it: the end of a job's output is
 /// for its owner and operators, and anyone may wait for any job.
 pub(crate) fn censor(reply: &mut Reply, caller: &Caller, operator: bool) {
+    if let Reply::Event(JobEvent::Started(info)) = reply
+        && caller.cred.uid != info.spec.cred.uid
+        && info.spec.dispatch.is_some()
+    {
+        Arc::make_mut(&mut Arc::make_mut(info).spec).dispatch = None;
+    }
+    if let Reply::Event(JobEvent::Finished(job)) = reply
+        && caller.cred.uid != job.spec.cred.uid
+        && (job.spec.dispatch.is_some() || job.spec.mail.is_some())
+    {
+        let spec = Arc::make_mut(&mut job.spec);
+        spec.dispatch = None;
+        if spec.mail.take().is_some() {
+            spec.submit_line.clear();
+        }
+    }
     if let Reply::Event(JobEvent::Finished(job)) = reply
         && job.tail.is_some()
         && !Viewer::new(caller, operator).owns(job)
@@ -82,7 +139,20 @@ pub(crate) fn restrict(query: &mut Query, caller: &Caller, operator: bool) {
         Query::History(f) => &mut f.uids[..],
         Query::News(f) => &mut f.uids[..],
         Query::Scopes(f) => f.uid.as_mut_slice(),
-        _ => &mut [],
+        Query::Cluster
+        | Query::Config
+        | Query::Stats
+        | Query::Script(_)
+        | Query::Ping
+        | Query::Explain(_)
+        | Query::Accounts
+        | Query::Priorities
+        | Query::Report(_)
+        | Query::Accounting
+        | Query::Bundle(_)
+        | Query::ExportConfig
+        | Query::Crontab(_)
+        | Query::Triggers(_) => &mut [],
     };
     for asked in uids.iter_mut().filter(|asked| **asked == ME) {
         *asked = uid;
@@ -118,19 +188,28 @@ pub(crate) fn restrict(query: &mut Query, caller: &Caller, operator: bool) {
         }
         // Of jobs, the viewer decides job by job, also about those that use a GPU. The rest
         // says what the machine and the controller do, not anybody's work: a program needs it
-        // to ask for what it can get.
+        // to ask for what it can get. The accounts are everybody's to look at.
         Query::Jobs(_)
+        | Query::Accounts
+        | Query::Priorities
+        | Query::Report(_)
+        | Query::Accounting
         | Query::Explain(_)
         | Query::Script(_)
+        | Query::Bundle(_)
         | Query::Cluster
         | Query::Config
+        // Administrative export has a separate local-connection check at dispatch.
+        | Query::ExportConfig
         | Query::Stats
-        | Query::Ping => {}
+        | Query::Ping
+        | Query::Crontab(_)
+        | Query::Triggers(_) => {}
     }
 }
 
 /// The users of a confined caller's question: the caller alone, or nobody if it asks for others.
-fn only(uids: &mut Vec<u32>, uid: u32) {
+pub(crate) fn only(uids: &mut Vec<u32>, uid: u32) {
     let asked = uids.is_empty() || uids.contains(&uid);
     *uids = vec![if asked { uid } else { NOBODY }];
 }

@@ -34,9 +34,17 @@ record for good.
 | `--stop-after N` | After N failures in a row of the same command with the same exit status, nothing in the scope starts any more, and nothing can be submitted, until `purr agent resume`. What runs goes on |
 | `--lease T` | The scope ends when nobody has been there for this long |
 | `--first-wins` | The first job of the scope itself that succeeds ends the scope |
+| [`--win-if NAME.OP.VALUE[:...]`](../agents.md#winning-on-a-measured-outcome) | The first successful job of the scope itself whose final outcomes meet every condition ends it |
 | `--partition A,B` | Its jobs can only use these partitions |
 
 A job has to respect the limits of its scope and of every scope around it.
+
+The controller checks a race after the last node report and the final state of an attempt.
+It uses the order in which it processes completions. A held, requeued, failed or cancelled
+job cannot win. Conditions use the `afterif` language. Missing or nonfinite measurements
+never qualify. An owner can update an active job's outcomes in its own scope, subject to
+the normal token restrictions. Authority to administer other users' jobs gives no right
+to write their race results. Measurements are supplied by the job user.
 
 **When a scope ends**, because it was stopped, its lease ran out or it was won, all of its jobs
 are cancelled, waiting and running, and nothing more can be submitted to it. It can still be
@@ -59,12 +67,33 @@ user.
 `--key K` on `sbatch` and `purr agent run` names what is being submitted. If the user has
 submitted a job with this key before, nothing is submitted, and the answer is that job, whether it
 waits, runs, succeeded or failed. So a submission can be repeated when the answer was lost, and
-fifty agents that test the same commit wait for one job, in whatever scopes they are. A job that was
+fifty agents in local scopes can wait for one job. A [narrow token](access.md#narrow-tokens)
+can only reuse a job within its own scope or a child. A job that was
 cancelled or lost with its node has no result and gives up its key: whoever tries again gets a new
 one. As long as the job is in memory (`MinJobAge`), a key that comes back with another script,
 command, directory or request for resources is refused. A key is remembered for as long as records
 are kept (`KeepHistory`), but no more than 65,536 of all users together: if that is not enough,
 whoever has the most of them loses the oldest.
+
+## Computed keys
+
+[`--cache`](../agents.md#sharing-a-successful-check) is opt-in for pure checks. It uses a
+separate index from `--key`. The submitter hashes a version tag, source selection, serialized
+request, command script and sorted exported environment with length prefixes and SHA-256.
+The request includes the source digest, digest of the external context, arguments, resources
+and requested tail size. Source paths in byte order, regular file contents, lengths and
+executable bits identify what the batch host copies. A Git source includes its commit.
+The context and command-line environment values stay out of the recorded submission line.
+Digests are visible labels. They offer no secrecy for low-entropy inputs. Treat arguments,
+output, labels and the usual stored job environment as job data.
+
+The controller indexes the latest retained job by user, exact scope and `purr.cache.v1`
+label. A match still has to pass scope, credentials and admission checks. The script and
+environment blob IDs, effective request and time limit have to agree. Outcomes reported by
+the batch host are results and stay on the returned record. The controller refuses request
+edits and manual requeue of these jobs. It rebuilds the index on restart from retained jobs
+and drops entries as jobs leave memory. Active callers share the usual tied job lifetime.
+Only successful, unexpired records can answer after a job ends. History alone cannot.
 
 ## One call
 
@@ -104,7 +133,7 @@ A job:
  "nodes":"n1","cpus":8,"mem_mib":16384,"gpus":0.25,"submit":1798263583,"wait_s":0.02,"elapsed_s":3.2,
  "limit_s":300,"exit":{"code":101,"signal":0},
  "used":{"cpu_s":21.4,"mem_mib":1830,"gpu_s":1.1,"gpu_mem_mib":900,"gpu_mhz":2310,"gpu_slowed_s":0},
- "output":{"file":"/home/a/slurm-4711.out","bytes":53211,"tail":"…"},
+ "output":{"file":"/srv/users/alice/slurm-4711.out","bytes":53211,"tail":"…"},
  "machines":[{"cpu":"AMD EPYC 9654","gpus":["NVIDIA H100"],"driver":"580.95","kernel":"6.8.0"}]}
 ```
 
@@ -147,6 +176,11 @@ failure and how often it came back, and whether it is over. Parents are found by
 everything below a scope by the prefix. `State.keys` maps user and key to a job. Both change only
 through events (`ScopeOpened`, `ScopeEnded`, `ScopeResumed`, `ScopeSpent`, `ScopesForgotten`, and those of
 jobs), so they survive a restart like jobs do.
+
+The race rule lives in the limits of `ScopeOpened`. Its first two postcard tags retain the
+old boolean encoding. The third carries the bounded list of outcome conditions. Recovery
+decodes the old boolean in versions 1 and 2 explicitly. A recorded `ScopeEnded` with
+`End::Won` carries the sole winner across controller restarts.
 
 **The state machine** (`machine/scopes.rs`) checks submissions, counts failures when a job is over,
 ends scopes, and watches the leases with one timer. What the jobs of a scope that are not over yet

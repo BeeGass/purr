@@ -18,6 +18,7 @@ use super::shape::Shape;
 use super::{BitSet, INSTANT, JobId, NodeIdx, PartIdx, Reason, Scheduler, Start, Time, Waiting};
 use crate::job::Alloc;
 use crate::reserve::Stay;
+use crate::time::Span;
 
 /// What a guest holds on one node.
 type Holding = (NodeIdx, BitSet, Vec<u32>);
@@ -39,6 +40,8 @@ struct Arrival {
     /// Owners are numbered in the order in which they got their places.
     number: u64,
     start: Start,
+    /// Last possible start if guests have not vacated the resources yet.
+    latest: Time,
     holder: Option<u16>,
     stay: Stay,
     /// When it is expected to be over, if guests leave in time.
@@ -79,6 +82,11 @@ impl Guests {
         self.ranks.contains_key(&job)
     }
 
+    /// True if a guest holds resources anywhere.
+    pub(super) fn runs(&self, job: JobId) -> bool {
+        self.running.contains_key(&job)
+    }
+
     /// The places of a job in the queue.
     pub(super) fn ranks(&self, job: JobId) -> &[Rank] {
         self.ranks.get(&job).map_or(&[], Vec::as_slice)
@@ -100,6 +108,13 @@ impl Guests {
             self.queue.remove(*rank);
         }
         ranks.is_some()
+    }
+
+    /// Keeps up with a priority that was changed in the queue.
+    pub(super) fn reprioritize(&mut self, job: JobId, priority: u32) {
+        for rank in self.ranks.get_mut(&job).into_iter().flatten() {
+            *rank = rank.with_priority(priority);
+        }
     }
 
     /// Waiting guests have to be looked at again.
@@ -131,6 +146,15 @@ impl Scheduler {
         std::mem::take(&mut self.guests.evicted)
     }
 
+    pub(super) fn group_evictions(&mut self, guests: Vec<JobId>) {
+        for guest in guests {
+            if self.guests.running.get(&guest).is_some_and(|g| !g.leaving) {
+                self.guest_leaves(guest);
+                self.guests.evicted.push(guest);
+            }
+        }
+    }
+
     /// Owners that have waited for guests until a reservation was in their way, since the last
     /// call. They have to be queued again.
     pub fn take_late(&mut self) -> Vec<JobId> {
@@ -146,6 +170,31 @@ impl Scheduler {
             // waits already.
             self.guests.stale |= n.set_offers(offers) || !self.guests.arriving.is_empty();
         }
+    }
+
+    /// A counted preference can need more nodes than the ordinary request. If those
+    /// resources would break a limit, try the ordinary request instead.
+    pub(super) fn place_preferred(
+        &mut self,
+        shape: &Shape,
+        profile: u32,
+        now: Time,
+    ) -> Option<Vec<(NodeIdx, Demand)>> {
+        let preferred = shape.preferred.as_deref()?;
+        let until = preferred.stay.until(now);
+        let view = if self.is_spare(shape.part) {
+            View::Guest(now)
+        } else if self.guests.running.is_empty() {
+            View::Owner(now, until)
+        } else {
+            View::Beside(now, until)
+        };
+        let places = self.place(preferred, view)?;
+        if profile != 0 {
+            let (alloc, _) = self.allocate(places.clone(), shape.part, false);
+            self.within_limits(profile, &alloc, preferred, now).ok()?;
+        }
+        Some(places)
     }
 
     /// Finds nodes on which an owner's job can start now. The first line is all there would be
@@ -183,16 +232,29 @@ impl Scheduler {
         let Some(best) = best.filter(|b| better(self, b)) else {
             return beside.map(Place::Free);
         };
-        let next = self.guests.arrivals + 1;
-        for (node, demand) in &best {
-            let short = self.nodes[node.idx()].shortage(&demand.amount, shape.lends);
-            self.send_away(*node, &short, next);
-        }
         Some(Place::Occupied(best))
+    }
+
+    /// Only an owner that can actually take a place may displace its guests.
+    pub(super) fn make_room<'a>(
+        &mut self,
+        lends: bool,
+        needs: impl Iterator<Item = (NodeIdx, &'a [u32])>,
+    ) {
+        let next = self.guests.arrivals + 1;
+        for (node, amount) in needs {
+            let short = self.nodes[node.idx()].shortage(amount, lends);
+            if short.iter().any(|&n| n != 0) {
+                self.send_away(node, &short, next);
+            }
+        }
     }
 
     /// Whether an owner would get its place now.
     pub(super) fn has_place(&mut self, shape: &Shape, now: Time) -> bool {
+        if self.licenses_now(shape, now, Span(0)).is_none() {
+            return false;
+        }
         let until = shape.stay.until(now);
         if self.guests.running.is_empty() {
             return self.place(shape, View::Owner(now, until)).is_some();
@@ -208,17 +270,19 @@ impl Scheduler {
     }
 
     /// Lets an owner that holds its place wait for the guests that are still there.
-    pub(super) fn arrive(&mut self, start: Start, shape: &Shape) {
+    pub(super) fn arrive(&mut self, start: Start, shape: &Shape, latest: Time) {
         self.guests.arrivals += 1;
         let number = self.guests.arrivals;
         for (n, _, amount) in self.held.get(&start.job).iter().flat_map(|h| &h.nodes) {
+            // GUARDRAIL-ALLOW(API-PRIV-PANIC-CALL): owner=API-AUDIT reason=Node::expect is a non-panicking reservation method
             self.nodes[n.idx()].expect(number, amount, shape.lends);
         }
         let until = self.held.get(&start.job).map_or(Time(0), |h| h.until);
         self.guests.arriving.push(Arrival {
             number,
             start,
-            holder: shape.holder,
+            latest,
+            holder: shape.holder(),
             stay: shape.stay,
             until,
             lends: shape.lends,
@@ -228,11 +292,11 @@ impl Scheduler {
     /// Starts the owners whose places are clear now, and says how many.
     pub(super) fn receive(&mut self, now: Time, starts: &mut Vec<Start>) -> usize {
         let before = starts.len();
-        for a in std::mem::take(&mut self.guests.arriving) {
+        for mut a in std::mem::take(&mut self.guests.arriving) {
             let held = self.held.get(&a.start.job);
             let places = held.map(|h| h.nodes.clone()).unwrap_or_default();
             let open = |(n, ..): &Holding| self.nodes[n.idx()].is_open(a.holder, a.stay, now);
-            if !places.iter().all(open) {
+            if now > a.latest || !places.iter().all(open) {
                 self.guests.late.push(a.start.job);
                 self.guests.arriving.push(a);
                 continue;
@@ -245,6 +309,15 @@ impl Scheduler {
                     let node = &mut self.nodes[n.idx()];
                     node.expect_no_more(a.number);
                     node.moves_in(cores, amount, a.lends);
+                }
+                // The deadline is absolute even while a guest is leaving.
+                if let Some(wall) = a.start.cut
+                    && !a.latest.is_far()
+                {
+                    let minimum = Span(a.stay.floor.0 - self.grace.0);
+                    let grant = wall.min(a.latest + minimum - now);
+                    a.start.cut = Some(grant);
+                    a.stay.limit = grant + self.grace;
                 }
                 // It runs from now on, not from when it got its place.
                 self.set_end(a.start.job, now, a.stay.until(now));
@@ -264,11 +337,20 @@ impl Scheduler {
     }
 
     /// True if an owner has its place and waits for guests to leave it.
+    #[must_use]
     pub fn is_arriving(&self, job: JobId) -> bool {
-        self.guests.arriving.iter().any(|a| a.start.job == job)
+        self.arrival(job).is_some()
+    }
+
+    /// The place already charged to an owner while it waits for guests to leave.
+    #[must_use]
+    pub fn arrival(&self, job: JobId) -> Option<&Start> {
+        let mut arriving = self.guests.arriving.iter();
+        arriving.find(|a| a.start.job == job).map(|a| &a.start)
     }
 
     /// Owners that are going to start on a node.
+    #[must_use]
     pub fn arriving_on(&self, node: NodeIdx) -> Vec<JobId> {
         let here = |a: &&Arrival| a.nodes().contains(&node);
         let arriving = self.guests.arriving.iter().filter(here);
@@ -276,10 +358,17 @@ impl Scheduler {
     }
 
     /// Where an owner is going to start.
-    pub(super) fn destination(&self, job: JobId) -> Option<(PartIdx, Vec<NodeIdx>)> {
-        let mut arriving = self.guests.arriving.iter();
-        let arrival = arriving.find(|a| a.start.job == job)?;
-        Some((arrival.start.part, arrival.nodes()))
+    pub(super) fn destination(&self, job: JobId, at: Time) -> Option<(PartIdx, Vec<NodeIdx>)> {
+        let arrival = self
+            .guests
+            .arriving
+            .iter()
+            .find(|a| a.start.job == job && at <= a.latest)?;
+        let start = &arrival.start;
+        Some((
+            start.part,
+            start.alloc.nodes.iter().map(|n| n.node).collect(),
+        ))
     }
 
     /// Takes the place back from an owner that has not started there yet. False if it has none.
@@ -306,7 +395,12 @@ impl Scheduler {
         for (job, until) in &ends {
             self.set_end(*job, now, *until);
         }
-        ends.iter().map(|(job, _)| (*job, now + INSTANT)).collect()
+        self.guests
+            .arriving
+            .iter()
+            .filter(|a| now + INSTANT <= a.latest)
+            .map(|a| (a.start.job, now + INSTANT))
+            .collect()
     }
 
     /// Sends as many guests away as have to leave a node to give back what is `short` in each
@@ -412,6 +506,7 @@ impl Scheduler {
         if guest.nodes.is_empty() {
             let throttle = guest.throttle;
             self.guests.running.remove(&job);
+            self.ledger.release(job);
             if let Some(t) = throttle.and_then(|a| self.throttles.get_mut(&a)) {
                 t.0 = t.0.saturating_sub(1);
             }
@@ -424,8 +519,7 @@ impl Scheduler {
         self.guests.running.keys().copied().collect()
     }
 
-    #[cfg(test)]
-    pub(super) fn arrivals(&self) -> Vec<Start> {
+    pub(crate) fn arrivals(&self) -> Vec<Start> {
         let arriving = self.guests.arriving.iter();
         arriving.map(|a| a.start.clone()).collect()
     }
@@ -474,7 +568,10 @@ impl Scheduler {
     /// Starts the guest at a queue position, or says why it waits.
     pub(super) fn consider_guest(&mut self, slot: usize, now: Time) -> Result<Start, Reason> {
         let entry = *self.guests.queue.get(slot);
-        let shape = self.shapes[entry.shape as usize].clone();
+        if now > entry.latest {
+            return Err(Reason::Deadline);
+        }
+        let mut shape = self.shapes[entry.shape as usize].at(now).into_owned();
         if let Some(reason) = shape.blocked {
             return Err(reason);
         }
@@ -485,22 +582,49 @@ impl Scheduler {
         if throttle.is_some_and(|(_, running, max)| running >= max) {
             return Err(Reason::JobArrayTaskLimit);
         }
+        if let Some(reason) = self.over_limit(entry.profile, entry.shape, now) {
+            return Err(reason);
+        }
         let known = self.guests.failed.contains(&entry.shape);
-        let found = (!known).then(|| self.place(&shape, View::Guest(now)));
-        let Some(places) = found.flatten() else {
+        // Licences are not taken back from a guest, so it needs them for all of its time.
+        let mut lacking = false;
+        let found = shape.fit_time(now, entry.latest, self.grace, |candidate| {
+            let licensed = self.licenses_now(candidate, now, Span(0));
+            lacking = licensed.is_none();
+            let licensed = licensed.filter(|_| !known)?;
+            let preferred = self.place_preferred(candidate, entry.profile, now);
+            let places = preferred.or_else(|| self.place(candidate, View::Guest(now)))?;
+            Some((licensed, places))
+        });
+        let Some((licensed, places)) = found else {
             self.guests.failed.insert(entry.shape);
             let obstacle = self.obstacle(entry.shape as usize, now);
-            return Err(obstacle.unwrap_or(Reason::Resources));
+            let lacking = if lacking {
+                Reason::Licenses
+            } else {
+                Reason::Resources
+            };
+            return Err(obstacle.unwrap_or(lacking));
         };
-        let (alloc, nodes) = self.allocate(places, shape.part, false);
+        let (mut alloc, nodes) = self.allocate(places, shape.part, false);
+        let licenses = shape.license_list(licensed);
+        alloc.licenses = self.pool.named(licenses);
+        let taken = self.within_limits(entry.profile, &alloc, &shape, now)?;
+        self.pool
+            .take(entry.job, licenses, now, shape.stay.until(now));
         for (n, cores, amount) in &nodes {
             self.nodes[n.idx()].guest_comes(cores, amount);
         }
         self.track_guest(entry.job, nodes, throttle.map(|(a, _, max)| (a, max)));
+        if let Some(routes) = &mut self.routes {
+            routes.add(entry.job, &alloc);
+        }
+        self.book_start(entry.job, taken, entry.profile, &shape, now);
         self.dequeue(entry.job);
         Ok(Start {
             job: entry.job,
             part: shape.part,
+            cut: shape.grant(self.grace),
             alloc,
         })
     }

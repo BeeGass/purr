@@ -43,6 +43,45 @@ fn value(line: &str, key: Key) -> Option<String> {
 const NEEDS: &str = "--cpus 4 --mem 8G --time 1h30m";
 
 #[test]
+fn only_batch_can_request_a_checkpoint_in_the_plain_commands() {
+    let line = format!("{NEEDS} --save-and-yield --stall-after 10m train");
+    assert!(typed(&line).unwrap_err().contains("purr batch"));
+    let args = Args::before_command("purr batch", OPTIONS, "help", words(&line)).unwrap();
+    let call = read(Cmd::Batch, &args).unwrap();
+    assert!(call.typed.contains(&(Key::SaveAndYield, None)));
+    assert!(call.typed.contains(&(Key::StallAfter, Some("10m".into()))));
+}
+
+#[test]
+fn plain_capacity_options_reach_both_launchers() {
+    let options = "--power-watts=300 --io-mibps=80 --network-mbps=100";
+    for cmd in [Cmd::Run, Cmd::Batch] {
+        let args = Args::before_command(
+            cmd.name(),
+            OPTIONS,
+            "help",
+            words(&format!("{NEEDS} {options} true")),
+        )
+        .unwrap();
+        let call = read(cmd, &args).unwrap();
+        for (key, n) in [
+            (Key::PowerWatts, "300"),
+            (Key::IoMibps, "80"),
+            (Key::NetworkMbps, "100"),
+        ] {
+            assert!(call.typed.contains(&(key, Some(n.to_owned()))));
+        }
+    }
+    for bad in [
+        "--power-watts=0",
+        "--io-mibps=abc",
+        "--network-mbps=4294967296",
+    ] {
+        assert!(typed(&format!("{NEEDS} {bad} true")).is_err());
+    }
+}
+
+#[test]
 fn options_become_those_of_srun() {
     let (given, command) = typed(&format!("{NEEDS} -- pytest -x --time 3 tests")).unwrap();
     // What stands behind the command belongs to it, with or without the dashes.
@@ -66,6 +105,8 @@ fn options_become_those_of_srun() {
     assert_eq!(with("--gpus a100:2", Key::Gpus).unwrap(), "a100:2");
     assert_eq!(with("--shards 24", Key::Gres).unwrap(), "shard:24");
     assert_eq!(with("--begin now+2h", Key::Begin).unwrap(), "now+2h");
+    assert_eq!(with("--deadline now+3h", Key::Deadline).unwrap(), "now+3h");
+    assert_eq!(with("--time-min 5m", Key::TimeMin).unwrap(), "5m");
     assert_eq!(with("-p gpu", Key::Partition).unwrap(), "gpu");
     assert_eq!(with("-M west", Key::Clusters).unwrap(), "west");
     assert_eq!(with("--name nightly", Key::JobName).unwrap(), "nightly");
@@ -74,6 +115,10 @@ fn options_become_those_of_srun() {
         "afterok:12:15_3"
     );
     assert_eq!(with("--after 12", Key::KillOnInvalidDep).unwrap(), "yes");
+    assert_eq!(
+        with("--after 12_[0-6:2,9],15", Key::Dependency).unwrap(),
+        "afterok:12_[0-6:2,9]:15"
+    );
     assert_eq!(
         value("-c2 -m512M -t 2-12:00:00 make", Key::Time).unwrap(),
         "2-12:00:00"
@@ -99,6 +144,7 @@ fn a_job_has_to_say_what_it_needs_and_in_which_unit() {
         "--begin whenever",
         "--after yesterday",
         "--after 1:2,x",
+        "--after 12_[1-3]?15",
         "--nodes 2",
     ] {
         assert!(typed(&format!("{NEEDS} {wrong} make")).is_err(), "{wrong}");
@@ -305,5 +351,7 @@ fn jobs_are_named_by_their_ids() {
             .collect::<Vec<_>>()
     };
     assert_eq!(ids("1,2 3_4"), ["1", "2", "3_4"]);
+    assert_eq!(ids("1,2_[1-3,7],8"), ["1", "2_[1-3,7]", "8"]);
+    assert!(read("1,,8").is_err());
     assert!(read("").is_err() && read("a").is_err());
 }

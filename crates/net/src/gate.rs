@@ -72,7 +72,8 @@ pub fn serve(
     job: Option<JobId>,
     stop: Waker,
 ) -> io::Result<()> {
-    more_descriptors();
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort RLIMIT_NOFILE raise
+    let _ = more_descriptors();
     let way = Arc::new(Way {
         controller,
         scope,
@@ -111,10 +112,12 @@ pub fn serve(
             open.push(Arc::downgrade(&client));
             let way = Arc::clone(&way);
             // A client that cannot be given a thread is closed, which it is told by that.
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=spawn failure drops client Arc, closing socket to notify peer
             let _ = small_thread().spawn(move || pass(&client, &way));
         }
     }
     for client in open.iter().filter_map(Weak::upgrade) {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort shutdown cleanup after stop signal
         let _ = client.shutdown(Shutdown::Both);
     }
     Ok(())
@@ -134,6 +137,7 @@ fn blocking(end: Endpoint) -> io::Result<UnixStream> {
 
 /// Takes what a client says it is, and serves it. Whatever goes wrong closes it.
 fn pass(client: &Arc<UnixStream>, way: &Way) {
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort handshake read timeout; peer close follows on failure
     let _ = client.set_read_timeout(Some(HELLO));
     let Ok(body) = frame(client, GREETING) else {
         return;
@@ -147,16 +151,20 @@ fn pass(client: &Arc<UnixStream>, way: &Way) {
             protocol: PROTOCOL,
             version: env!("CARGO_PKG_VERSION").into(),
         };
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort WrongVersion reply before closing connection
         let _ = say(client, &answer);
         return;
     }
     match decoded::<Hello>(&body).map(|hello| hello.role) {
         Some(Role::Client) => {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort clear of handshake timeout before relay
             let _ = client.set_read_timeout(None);
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=relay errors close client connection on return
             let _ = relay(client, way);
         }
         // `srun`, which names a node and then knocks: it is told why in words.
         Some(Role::Step) if names_and_knocks(client) => {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort refusal message to srun before closing connection
             let _ = say(client, &FromStep::Refused(NO_SRUN.into()));
         }
         _ => {}
@@ -201,12 +209,17 @@ fn relay(client: &Arc<UnixStream>, way: &Way) -> io::Result<()> {
     }
     let (from, to) = (Arc::clone(client), server.try_clone()?);
     let up = small_thread().spawn(move || {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=relay EOF or error ends upload half and triggers shutdown below
         let _ = copy(&from, &to);
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort write-half shutdown after upload relay ends
         let _ = to.shutdown(Shutdown::Write);
     })?;
     let down = copy(&server, client);
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort client shutdown during relay teardown
     let _ = client.shutdown(Shutdown::Both);
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort server shutdown during relay teardown
     let _ = server.shutdown(Shutdown::Both);
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort join of upload thread during relay teardown
     let _ = up.join();
     down
 }

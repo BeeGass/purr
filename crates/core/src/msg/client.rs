@@ -25,17 +25,20 @@ pub struct JobSel {
 
 impl JobSel {
     /// Selects a job, or an array with all its tasks.
+    #[must_use]
     pub const fn job(job: JobId) -> Self {
         Self { job, tasks: None }
     }
 
     /// True if the selection names a job with this id and place in an array.
+    #[must_use]
     pub fn names(&self, id: JobId, array: Option<ArrayTask>) -> bool {
         array.is_some_and(|a| a.base == self.job && self.includes(Some(a.task)))
             || (id == self.job && self.tasks.is_none())
     }
 
     /// True if the selection covers an array task with this index.
+    #[must_use]
     pub fn includes(&self, task: Option<u32>) -> bool {
         match (&self.tasks, task) {
             (None, _) => true,
@@ -110,6 +113,25 @@ pub enum JobChange {
     Throttle(u32),
     /// `ReservationName`.
     Reservation(Option<String>),
+    /// `Account`.
+    Account {
+        /// The account.
+        name: String,
+        /// The job's association in it, zero for none. Filled in by the controller.
+        assoc: u32,
+    },
+    /// `QOS`.
+    Qos(String),
+    /// `Licenses`.
+    Licenses(Option<String>),
+    /// `Switches`: the most leaf switches and the longest wait for that, or neither.
+    Switches(Option<(u32, Option<Span>)>),
+    /// `purr outcome`: names with values that the job found; an empty value removes one.
+    Outcome(Vec<(String, String)>),
+    /// `Deadline`; none removes it from a pending job.
+    Deadline(Option<Time>),
+    /// An explicit core or thread reservation on a pending job.
+    Specialization(crate::specialization::Request),
 }
 
 /// What `scontrol update NodeName=... State=...` asks for.
@@ -121,6 +143,10 @@ pub enum NodeTarget {
     Drain,
     /// `DOWN`.
     Down,
+    /// Requalify this node when it is idle.
+    Soak,
+    /// Isolate it until an operator requests a fresh soak.
+    Quarantine,
 }
 
 /// Something a client asks the controller to do.
@@ -213,10 +239,53 @@ pub enum Request {
     Reserve(Box<ReserveSpec>),
     /// Delete a reservation.
     Unreserve(String),
+    /// Change the accounts, as `sacctmgr` does. Answered by [`Reply::Accounted`].
+    Account {
+        /// What to do.
+        op: Box<crate::acct::op::Op>,
+        /// False only says what would be done.
+        commit: bool,
+    },
+    /// Take back the cancellation of these jobs, or without any of what the caller cancelled
+    /// last. Answered by [`Reply::Undone`].
+    Undo(Vec<JobSel>),
+    /// Application progress, an explicit yield request or a checkpoint acknowledgement.
+    Work {
+        /// Identifies the exact attempt, including for a task in an array.
+        run: crate::ids::Run,
+        /// What this caller wants to record.
+        update: crate::work::Update,
+    },
+    /// Commit all authenticated batch components in one transaction.
+    Group(Vec<JobSpec>),
+    /// Query a deployment or update its desired size or membership.
+    Service(JobId, crate::service::Command),
+    /// Pull work within a running allocation. The owner and attempt must match.
+    Sweep {
+        /// The exact job attempt.
+        run: crate::ids::Run,
+        /// The requested queue operation.
+        op: crate::sweep::Operation,
+    },
+    /// The authenticated federated queue.
+    Federation(Box<crate::federation::Action>),
+    /// Reorder one owner's pending jobs by nice value, in the supplied order.
+    Top(Vec<JobSel>),
+    /// Request an administrative restart, or cancel one still pending.
+    Reboot(Vec<String>, Option<crate::reboot::Order>),
+    /// Install or replace a user's crontab.
+    SetCrontab(Box<crate::scron::CrontabUpload>),
+    /// Remove a user's crontab (`None` means the caller).
+    RemoveCrontab(Option<u32>),
+    /// Register a new event trigger.
+    SetTrigger(Box<crate::trigger::TriggerInput>),
+    /// Clear one or more event triggers.
+    ClearTrigger(crate::trigger::TriggerClear),
 }
 
 /// What `scontrol create reservation` and `scontrol update ReservationName=...` say.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (update, ignore_jobs, overlap)
 pub struct ReserveSpec {
     /// `ReservationName`; one is made up if there is none.
     pub name: Option<String>,
@@ -246,6 +315,50 @@ pub struct ReserveSpec {
     pub ignore_jobs: bool,
     /// `OVERLAP`: may overlap other reservations.
     pub overlap: bool,
+    /// `Licenses`: names, and how many of each.
+    pub licenses: Option<Vec<(String, u32)>>,
+    /// `Comment`: outer `None` keeps existing value; inner `None` clears it.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub comment: Option<Option<String>>,
+    /// `Accounts`.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub accounts: Option<Vec<String>>,
+    /// `PartitionName` allow-list (distinct from `partition` node selection).
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub allowed_partitions: Option<Vec<String>>,
+    /// `QOS`: outer `None` keeps existing value; inner `None` clears it.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub qos: Option<Option<String>>,
+    /// `Features`.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub features: Option<Vec<String>>,
+    /// `NO_HOLD_JOBS_AFTER_END`.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub no_hold_jobs_after: Option<bool>,
+    /// `Purge_Comp`: outer `None` keeps existing value; inner `None` clears it.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub purge_comp: Option<Option<Span>>,
 }
 
 /// Machine-readable part of an error. The text is what Slurm prints for the same mistake.
@@ -327,10 +440,31 @@ pub enum ErrorCode {
     ReservationAccess,
     /// Jobs or other reservations are in the way of a reservation, or jobs run in it.
     ReservationBusy,
+    /// The user has no such account, or none for the partition.
+    InvalidAccount,
+    /// There is no such QOS, or the user may not use it.
+    InvalidQos,
+    /// A limit of an association or a QOS would be broken.
+    AccountingPolicy,
+    /// There is no such licence, or not so many.
+    License,
+    /// `--prefer` names a feature that no node has.
+    PreferFeature,
+    /// The network cannot hold the job the way it asks for.
+    Topology,
+    /// A plugin of the site refused the request; the detail says why.
+    Rejected,
+    /// A token was not believed.
+    Authentication,
+    /// The requested time limit cannot fit before the deadline.
+    InvalidDeadline,
+    /// The maximum debit exceeds the caller's ceiling or available balance.
+    Credits,
 }
 
 impl ErrorCode {
     /// A name for programs. It never changes.
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::InvalidJobId => "INVALID_JOB_ID",
@@ -371,10 +505,21 @@ impl ErrorCode {
             Self::Reservation => "RESERVATION",
             Self::ReservationAccess => "RESERVATION_ACCESS",
             Self::ReservationBusy => "RESERVATION_BUSY",
+            Self::InvalidAccount => "INVALID_ACCOUNT",
+            Self::InvalidQos => "INVALID_QOS",
+            Self::AccountingPolicy => "ACCOUNTING_POLICY",
+            Self::License => "LICENSE",
+            Self::PreferFeature => "PREFER_FEATURE",
+            Self::Topology => "TOPOLOGY",
+            Self::Rejected => "REJECTED",
+            Self::Authentication => "AUTHENTICATION",
+            Self::InvalidDeadline => "INVALID_DEADLINE",
+            Self::Credits => "INSUFFICIENT_CREDITS",
         }
     }
 
     /// The message Slurm prints.
+    #[must_use]
     pub const fn text(self) -> &'static str {
         match self {
             Self::InvalidJobId => "Invalid job id specified",
@@ -402,7 +547,8 @@ impl ErrorCode {
             Self::WrongUser => "Invalid user id",
             Self::Unsupported => "Requested operation not supported on this system",
             Self::Invalid => "Invalid request",
-            Self::Internal => "Unspecified error",
+            // What Slurm says when a plugin refuses without saying why, too.
+            Self::Internal | Self::Rejected => "Unspecified error",
             Self::Feature => "Invalid feature specification",
             Self::ScopeUnknown => "Invalid scope specified",
             Self::ScopeEnded => "The scope is over",
@@ -415,6 +561,18 @@ impl ErrorCode {
             Self::Reservation => "Requested reservation is invalid",
             Self::ReservationAccess => "Access denied to requested reservation",
             Self::ReservationBusy => "Requested nodes are busy",
+            Self::InvalidAccount => "Invalid account or account/partition combination specified",
+            Self::InvalidQos => "Invalid qos specification",
+            Self::AccountingPolicy => {
+                "Job violates accounting/QOS policy (job submit limit, user's size and/or time \
+                 limits)"
+            }
+            Self::License => "Invalid license specification",
+            Self::PreferFeature => "Invalid preferred feature specification",
+            Self::Topology => "Requested topology configuration is not available",
+            Self::Authentication => "Protocol authentication error",
+            Self::InvalidDeadline => "Invalid deadline specification",
+            Self::Credits => "Insufficient scheduling credits",
         }
     }
 }
@@ -439,14 +597,77 @@ pub struct ApiError {
     pub detail: Option<String>,
     /// What each by itself would help, if anything obvious does.
     pub remedies: Vec<Remedy>,
+    /// The limit that a submission would break.
+    #[serde(
+        skip_serializing_if = "crate::format::before_2",
+        deserialize_with = "crate::format::since_2"
+    )]
+    pub limit: Option<Reason>,
 }
 
 impl ApiError {
     /// An error with an explanation.
+    #[must_use]
     pub fn new(code: ErrorCode, detail: impl Into<String>) -> Self {
         Self {
             detail: Some(detail.into()),
             ..code.into()
+        }
+    }
+
+    /// What a command says went wrong: Slurm's words, or those of the plugin that refused.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        let said = self.detail.as_deref().filter(|d| !d.is_empty());
+        match self.code {
+            ErrorCode::Rejected => said.unwrap_or(self.code.text()),
+            ErrorCode::InvalidJobId
+            | ErrorCode::AlreadyDone
+            | ErrorCode::AccessDenied
+            | ErrorCode::InvalidPartition
+            | ErrorCode::PartitionUnavailable
+            | ErrorCode::PartitionAccess
+            | ErrorCode::NodeConfig
+            | ErrorCode::Memory
+            | ErrorCode::Gres
+            | ErrorCode::InvalidNodeName
+            | ErrorCode::TimeLimit
+            | ErrorCode::NodeCount
+            | ErrorCode::Dependency
+            | ErrorCode::Array
+            | ErrorCode::TooManyJobs
+            | ErrorCode::Pending
+            | ErrorCode::BatchOnly
+            | ErrorCode::NotRequeueable
+            | ErrorCode::NotRunning
+            | ErrorCode::NodeState
+            | ErrorCode::NodeTransition
+            | ErrorCode::JobState
+            | ErrorCode::WrongUser
+            | ErrorCode::Unsupported
+            | ErrorCode::Invalid
+            | ErrorCode::Internal
+            | ErrorCode::Feature
+            | ErrorCode::ScopeUnknown
+            | ErrorCode::ScopeEnded
+            | ErrorCode::ScopeStopped
+            | ErrorCode::Budget
+            | ErrorCode::ScopeJobs
+            | ErrorCode::Rate
+            | ErrorCode::ScopeRequired
+            | ErrorCode::KeyReused
+            | ErrorCode::Reservation
+            | ErrorCode::ReservationAccess
+            | ErrorCode::ReservationBusy
+            | ErrorCode::InvalidAccount
+            | ErrorCode::InvalidQos
+            | ErrorCode::AccountingPolicy
+            | ErrorCode::License
+            | ErrorCode::PreferFeature
+            | ErrorCode::Topology
+            | ErrorCode::Authentication
+            | ErrorCode::InvalidDeadline
+            | ErrorCode::Credits => self.code.text(),
         }
     }
 
@@ -464,13 +685,14 @@ impl From<ErrorCode> for ApiError {
             code,
             detail: None,
             remedies: Vec::new(),
+            limit: None,
         }
     }
 }
 
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.code.text())
+        f.write_str(self.reason())
     }
 }
 
@@ -504,6 +726,12 @@ pub enum Reply {
         cost: Cost,
         /// What is left of the budget of its scope, where there is one.
         left: (Option<Span>, Option<Span>),
+        /// Pricing terms at this instant, when the site uses credits.
+        #[serde(
+            skip_serializing_if = "crate::format::before_4",
+            deserialize_with = "crate::format::since_4"
+        )]
+        credits: Option<crate::credits::Quote>,
     },
     /// The reservation of this name was created or changed.
     Reserved(String),
@@ -511,6 +739,53 @@ pub enum Reply {
     Failed(Vec<(JobSel, ApiError)>),
     /// Something happened to a watched job.
     Event(JobEvent),
+    /// What a change to the accounts did, or would do.
+    Accounted(Result<crate::acct::Outcome, String>),
+    /// What `Undo` brought back, and what it could not.
+    Undone {
+        /// The jobs that are back, those asked for before those that waited for them.
+        back: Vec<Restored>,
+        /// The selectors for which nothing came back, and why.
+        failed: Vec<(JobSel, ApiError)>,
+    },
+    /// Deployment state at this request's log position.
+    Service(Box<crate::service::View>),
+    /// A durable answer about an allocation's sweep.
+    Sweep(crate::sweep::Answer),
+    /// A private single-use destination or cancellation authorization.
+    Dispatch(Box<crate::federation::Dispatch>),
+    /// The caller's logical jobs on this site.
+    Federation(Vec<crate::federation::Record>),
+    /// Verified descriptor and, only on download, its bytes.
+    Artifact(Box<crate::artifact::Artifact>, Option<Vec<u8>>),
+    /// Assigned identifier for a newly registered trigger.
+    TriggerSet(crate::trigger::TriggerId),
+}
+
+/// A job whose cancellation was taken back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restored {
+    /// Its id.
+    pub job: JobId,
+    /// Its place in an array.
+    pub array: Option<ArrayTask>,
+    /// Its name.
+    pub name: String,
+    /// How it came back.
+    pub how: Back,
+    /// The job it had waited for, whose cancellation had cancelled it.
+    pub after: Option<JobId>,
+}
+
+/// How a cancelled job came back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Back {
+    /// It had not run, and waits again where it was, with its id, priority and age.
+    Waiting,
+    /// It had run: it is queued again and starts from the beginning.
+    Restarted,
+    /// It still runs: it is queued again, from the beginning, once its processes are gone.
+    Stopping,
 }
 
 /// News about a job for its client.

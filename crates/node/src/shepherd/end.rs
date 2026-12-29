@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use purr_core::job::{JobState, NodeEnd, StepId};
 use purr_core::msg::{Report, SignalScope};
+use purr_core::outcome;
 use purr_core::spec::{JobKind, WarnSignal};
 
 use super::{GRACE, Kill, Shepherd, log, now, span, stamp, tail};
@@ -13,6 +14,18 @@ use crate::proto::{self, FromShepherd};
 use crate::{procfs, spool};
 
 impl Shepherd {
+    pub(super) fn quarantine_gpu(&self, reason: &str) {
+        let marker = if !self.ready && self.info.alloc.nodes.len() == 1 && self.steps.is_empty() {
+            crate::gpu_scrub::admission_failure(self.info.run)
+        } else {
+            "cleanup".to_owned()
+        };
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort GPU failure marker write; missing evidence also fences node
+        let _ = spool::write(&self.dir.join(crate::gpu_scrub::FAILED), marker.as_bytes());
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort UNFIT marker write; missing evidence also fences node
+        let _ = spool::write(&self.dir.join(spool::UNFIT), reason.as_bytes());
+    }
+
     fn kill_after(&self, grace: Duration) -> Kill {
         let again = Instant::now() + grace;
         Kill {
@@ -86,6 +99,12 @@ impl Shepherd {
             return;
         }
         self.ending = Some(kill);
+        if let Some(lease) = &mut self.tenant
+            && let Err(e) = lease.revoke()
+        {
+            log(format!("tenant revocation failed: {e}"));
+            self.kill_job();
+        }
         self.note_watching();
         self.attach_by = None;
         self.ready = true;
@@ -96,11 +115,15 @@ impl Shepherd {
         (self.suspended, self.paused) = (false, false);
         self.stop_or_go();
         if let Some((pid, ..)) = &self.prolog {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort kill of running prolog during shutdown
             let _ = purr_sys::process::kill(*pid as i32, libc::SIGKILL);
         }
-        for serial in std::mem::take(&mut self.queue) {
+        let held = self.steps.iter().filter(|(_, s)| s.unstarted());
+        let held: Vec<u32> = held.map(|(serial, _)| *serial).collect();
+        for serial in std::mem::take(&mut self.queue).into_iter().chain(held) {
             self.refuse_step(serial, "Job/step already completing or completed");
         }
+        self.stop_transfers();
         let serials: Vec<u32> = self.running_steps().map(|(s, _)| *s).collect();
         for serial in serials {
             let Some(id) = self.steps.get(&serial).map(|s| s.plan.id) else {
@@ -144,6 +167,7 @@ impl Shepherd {
             Some(group) => group.signal(signal),
             None => {
                 for pid in procfs::descendants(std::process::id()) {
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort signal to descendant; process may already have exited
                     let _ = purr_sys::process::kill(pid as i32, signal);
                 }
             }
@@ -189,20 +213,32 @@ impl Shepherd {
             std::thread::sleep(Duration::from_millis(2));
         }
         self.collect();
+        self.discard_sent();
+        // The job cgroup is empty. Closing the authenticated stream
+        // relinquishes the broker's reservation for this attempt.
+        self.gpu_lease = None;
         let mut usage = self.used;
+        usage.measurements.get_or_insert_default();
         if let Some(group) = &self.group {
-            (usage.user_us, usage.sys_us) = group.cpu_us();
-            usage.mem_peak_kb = group.peak_kb();
+            group.finish_usage(&mut usage);
         }
         let io = procfs::io_bytes(std::process::id());
         usage.read_bytes = io.0.saturating_sub(self.io_before.0);
         usage.write_bytes = io.1.saturating_sub(self.io_before.1);
-        usage.gpu_us = self.measured.gpu_us;
-        usage.gpu_mem_mb = self.measured.peak_mb;
-        usage.gpu_slowed_us = self.measured.slowed_us;
-        usage.gpu_mhz = self.measured.mhz();
+        self.measured.save(&mut usage);
         // With it goes what a throwaway job wrote, before its cgroup, which it is charged to.
         self.view = None;
+        if let Some(lease) = self.tenant.take()
+            && let Err(e) = lease.release()
+        {
+            let why = format!("tenant cleanup failed: {e}");
+            log(&why);
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort UNFIT marker write; CleanupFailed is already logged and recorded
+            let _ = spool::write(&self.dir.join(spool::UNFIT), why.as_bytes());
+            self.end = NodeEnd::CleanupFailed;
+            self.exit.code = 1;
+            self.note = Some(super::shorten(why));
+        }
         // Read now that no process of the job is left to write, and before the epilog, which
         // may clear files away.
         let want = self.info.spec.tail;
@@ -211,11 +247,45 @@ impl Shepherd {
             read.inspect_err(|e| log(format!("cannot read the end of the output: {e}")))
                 .ok()
         });
-        // Kept in the spool: the daemon may be away just now.
-        if !self.run_epilog()
-            && let Err(e) = spool::write(&self.dir.join(spool::UNFIT), b"Epilog error")
+        let found = self.found();
+        self.phases.end_prolog(false);
+        let epilog = self.phases.mark();
+        let mut failed = false;
+        if !self.order.params.plugins.is_empty()
+            && let Err(why) =
+                self.site_hooks(purr_core::plugin::Hook::JobEnd, None, Some(self.exit))
         {
+            log(&why);
+            failed = true;
+        }
+        // Kept in the spool: the daemon may be away just now.
+        let completed = self.run_epilog() && !failed;
+        if !self.order.params.epilog.is_empty() || !self.order.params.plugins.is_empty() {
+            self.phases
+                .complete(epilog, purr_core::trace::Kind::Epilog, None, completed);
+        }
+        if !completed && let Err(e) = spool::write(&self.dir.join(spool::UNFIT), b"Epilog error") {
             log(format!("cannot note that the epilog failed: {e}"));
+        }
+        if let Some(claim) = self.equipment.take()
+            && let Err(e) = claim.release()
+        {
+            let why = format!("hardware restoration failed: {e}");
+            log(&why);
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort UNFIT marker write; CleanupFailed is already logged and recorded
+            let _ = spool::write(&self.dir.join(spool::UNFIT), why.as_bytes());
+            self.end = NodeEnd::CleanupFailed;
+            self.exit.code = 1;
+            self.note = Some(super::shorten(why));
+        }
+        if let Some(claim) = self.scrub.take()
+            && let Err(e) = claim.release()
+        {
+            let why = format!("GPU cleanup failed: {e}");
+            self.quarantine_gpu(&why);
+            self.end = NodeEnd::CleanupFailed;
+            self.exit.code = 1;
+            self.note = Some(super::shorten(why));
         }
         if let Some(group) = &self.group
             && let Err(e) = group.remove()
@@ -225,9 +295,10 @@ impl Shepherd {
         self.records.sort_by_key(|r| r.id);
         let report = Report {
             run: self.info.run,
+            trace: self.phases.take(),
             end: self.end,
             exit: self.exit,
-            note: self.note.clone(),
+            note: outcome::attach(self.note.clone(), &found),
             usage,
             steps: std::mem::take(&mut self.records),
             tail,
@@ -236,21 +307,72 @@ impl Shepherd {
         let report = proto::encode_report(&report);
         // A run without a report counts as lost, and a job that counts as lost may be run
         // again, over what it has done. So room on the disk is waited for.
-        let mut said = false;
-        while let Err(e) = spool::write(&path, &report) {
-            if !std::mem::replace(&mut said, true) {
-                log(format!("cannot write the report: {e}"));
-            }
-            let full = [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded];
-            if !full.contains(&e.kind()) {
-                break;
-            }
-            std::thread::sleep(Duration::from_secs(1));
-        }
+        write_report_with(
+            || spool::write(&path, &report),
+            || std::thread::sleep(Duration::from_secs(1)),
+            |e| log(format!("cannot write the report: {e}")),
+        );
         // Closing the connection tells the daemon to read the report.
         if let Some((token, end)) = self.daemon.take() {
             self.watcher.remove(token, &end);
         }
         self.flush_clients();
+    }
+}
+
+fn write_report_with(
+    mut write: impl FnMut() -> io::Result<()>,
+    mut wait: impl FnMut(),
+    mut on_first_error: impl FnMut(&io::Error),
+) {
+    let mut said = false;
+    while let Err(e) = write() {
+        if !std::mem::replace(&mut said, true) {
+            on_first_error(&e);
+        }
+        let full = [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded];
+        if !full.contains(&e.kind()) {
+            break;
+        }
+        wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_report_with;
+    use std::io;
+
+    #[test]
+    fn write_report_retries_disk_full_and_stops_on_other_errors() {
+        let mut attempts = 0_usize;
+        let mut waits = 0_usize;
+        let mut logs = 0_usize;
+        write_report_with(
+            || {
+                attempts += 1;
+                match attempts {
+                    1 => Err(io::Error::from(io::ErrorKind::StorageFull)),
+                    2 => Err(io::Error::from(io::ErrorKind::QuotaExceeded)),
+                    _ => Ok(()),
+                }
+            },
+            || waits += 1,
+            |_| logs += 1,
+        );
+        assert_eq!((attempts, waits, logs), (3, 2, 1));
+
+        let mut attempts = 0_usize;
+        let mut waits = 0_usize;
+        let mut logs = 0_usize;
+        write_report_with(
+            || {
+                attempts += 1;
+                Err(io::Error::from_raw_os_error(libc::ELOOP))
+            },
+            || waits += 1,
+            |_| logs += 1,
+        );
+        assert_eq!((attempts, waits, logs), (1, 0, 1));
     }
 }

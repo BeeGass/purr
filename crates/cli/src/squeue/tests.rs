@@ -48,6 +48,20 @@ fn jobs() -> Vec<Job> {
 }
 
 #[test]
+fn patterns_are_matched_against_the_returned_login_names() {
+    let mut jobs = view(jobs());
+    jobs.users = vec![(1000, "worker2".into())];
+    assert_eq!(
+        list_view(&["-h", "-u", "worker?,root", "-o", "%u"], &jobs)
+            .lines()
+            .count(),
+        2
+    );
+    assert_eq!(list_view(&["-h", "-u", "ali*", "-o", "%u"], &jobs), "");
+    assert!(options(&["-u", "*,"]).is_err());
+}
+
+#[test]
 fn the_default_listing_looks_like_slurm() {
     let text = list_view(&[], &view(jobs()));
     assert_eq!(
@@ -69,6 +83,25 @@ fn the_default_listing_looks_like_slurm() {
         "                82      main    train    alice  PENDING       0:00   1:00:00      1 \
          (Resources)"
     );
+}
+
+#[test]
+fn deadline_columns_show_both_the_time_and_the_terminal_reason() {
+    let mut expired = job(84, JobState::Deadline);
+    expired.reason = Reason::Deadline;
+    expired.end = Some(Time::from_secs(NOW));
+    let due = Time::from_secs(NOW + 3600);
+    Arc::make_mut(&mut expired.spec).deadline = Some(due);
+    Arc::make_mut(&mut expired.spec)
+        .res
+        .set_extras(|e| e.time_min = Some(purr_core::time::Span::from_mins(10)));
+    let view = view(vec![expired]);
+    let listed = list_view(&["-h", "-t", "DL", "-O", "MinTime:0"], &view);
+    assert_eq!(listed.trim(), "10:00");
+    let listed = list_view(&["-h", "-t", "DL", "-O", "Deadline:0"], &view);
+    assert_eq!(listed.trim(), crate::text::timestamp(due));
+    let listed = list_view(&["-h", "-t", "deadline", "-o", "%T|%t|%r"], &view);
+    assert_eq!(listed, "DEADLINE|DL|DeadLine\n");
 }
 
 #[test]
@@ -126,6 +159,20 @@ fn states_filter_on_the_base_state_or_on_a_flag() {
     };
     assert!(text.starts_with("squeue: error: Invalid job state specified: foo\n"));
     assert!(text.ends_with("stage_out,stopped\n\n"));
+}
+
+#[test]
+fn a_special_exit_has_its_own_flag_and_state_filter() {
+    let mut held = job(85, JobState::Pending);
+    held.attempt = 2;
+    held.hold = Some(Hold::SpecialExit);
+    held.reason = Reason::JobHeldUser;
+    assert_eq!(crate::facts::state_list(&held), ["PENDING", "SPECIAL_EXIT"]);
+    let view = view(vec![held]);
+    let listed = |filter: &str| list_view(&["-ht", filter, "-o", "%i|%t|%T"], &view);
+    assert_eq!(listed("SE"), "85|SE|SPECIAL_EXIT\n");
+    assert_eq!(listed("special_exit"), listed("SE"));
+    assert_eq!(listed("pending,requeue_hold"), "");
 }
 
 #[test]

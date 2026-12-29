@@ -8,7 +8,16 @@
 //!   configurations.
 
 pub mod fuzz;
+mod network;
 pub mod replay;
 pub mod rng;
 pub mod whatif;
 pub mod world;
+
+/// The login name of a user of the simulated host, which accounts go by.
+pub(crate) fn login_name(uid: u32) -> std::sync::Arc<str> {
+    match uid {
+        0 => "root".into(),
+        _ => format!("u{uid}").into(),
+    }
+}

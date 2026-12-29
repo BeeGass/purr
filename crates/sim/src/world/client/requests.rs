@@ -1,10 +1,12 @@
 //! What people ask for: job descriptions, changes and requests, mostly about jobs that exist
 //! and are theirs.
 
+use purr_core::budget::Demand;
 use purr_core::cluster::PartitionState;
 use purr_core::ids::JobId;
 use purr_core::job::{Exit, JobState};
 use purr_core::msg::{JobChange, JobSel, NodeTarget, Request, SignalScope};
+use purr_core::outcome::{Condition, Op};
 use purr_core::spec::{
     ArraySpec, Constraint, DepJob, DepTerm, Dependency, GresReq, JobKind, JobSpec, MemReq, Per,
     Resources, TaskRange,
@@ -12,6 +14,7 @@ use purr_core::spec::{
 use purr_core::time::Span;
 
 use super::{ROOT, USERS};
+use crate::network;
 use crate::world::World;
 
 impl World<'_> {
@@ -61,9 +64,20 @@ impl World<'_> {
     }
 
     pub(super) fn request(&mut self) -> (u32, Request) {
-        use JobState::{Completed, Failed, Pending, Running, Suspended};
+        use JobState::{Cancelled, Completed, Failed, Pending, Running, Suspended};
         let alive = [Pending, Running, Suspended];
-        match self.rng.weighted(&[20, 7, 8, 9, 9, 18, 9, 4, 3, 3, 2]) {
+        match self.rng.weighted(&[20, 7, 8, 9, 9, 18, 9, 4, 3, 3, 2, 8]) {
+            // What was cancelled, or what was cancelled last.
+            11 => {
+                let job = self.job_in(&[Cancelled]);
+                let uid = self.who(job);
+                let jobs = if self.rng.percent(30) {
+                    Vec::new()
+                } else {
+                    vec![self.selection(job)]
+                };
+                (uid, Request::Undo(jobs))
+            }
             0 => {
                 let job = self.job_in(&alive);
                 let uid = self.who(job);
@@ -194,7 +208,19 @@ impl World<'_> {
         if self.setup.reservations && self.rng.percent(12) {
             return self.reservation_change();
         }
-        match self.rng.weighted(&[25, 8, 6, 14, 3, 6, 8, 8, 6, 10]) {
+        if self.setup.accounting && self.rng.percent(12) {
+            return self.bill_anew();
+        }
+        if self.setup.networked && self.rng.percent(6) {
+            let wait = Some(Span(self.rng.range(0, 60_000)));
+            let most = 1 + self.rng.below(2) as u32;
+            return JobChange::Switches(self.rng.percent(80).then_some((most, wait)));
+        }
+        if !self.setup.licenses.is_empty() && self.rng.percent(10) {
+            let request = self.license_request(100);
+            return JobChange::Licenses(request.filter(|_| self.rng.percent(85)));
+        }
+        match self.rng.weighted(&[25, 8, 6, 14, 3, 6, 8, 8, 6, 10, 14]) {
             0 => JobChange::Limit(Span(self.rng.range(1, 1_200) * 1000)),
             1 => JobChange::Priority(self.rng.below(2_000_000) as u32),
             2 => JobChange::Nice(self.rng.range(-100, 100) as i32),
@@ -204,8 +230,29 @@ impl World<'_> {
             6 => JobChange::Dependency(self.dependency(job)),
             7 => JobChange::Partitions(self.partitions()),
             8 => JobChange::Requeue(self.rng.percent(50)),
+            10 => JobChange::Outcome(vec![self.found()]),
             _ => JobChange::Throttle(self.rng.below(4) as u32),
         }
+    }
+
+    /// Some licences, as a user writes them: sometimes too many or one that there is not.
+    fn license_request(&mut self, percent: u64) -> Option<String> {
+        if self.setup.licenses.is_empty() || !self.rng.percent(percent) {
+            return None;
+        }
+        let names: Vec<String> = self.setup.licenses.iter().map(|l| l.0.clone()).collect();
+        let items: Vec<String> = (0..=self.rng.weighted(&[7, 3]))
+            .map(|_| {
+                let name = match self.rng.pick(&names) {
+                    Some(name) if self.rng.percent(97) => name.clone(),
+                    _ => "nosuch".into(),
+                };
+                let count = self.rng.weighted(&[1, 12, 4, 1]);
+                format!("{name}:{count}")
+            })
+            .collect();
+        let between = if self.rng.percent(25) { "|" } else { "," };
+        Some(items.join(between))
     }
 
     fn name(&mut self) -> String {
@@ -255,12 +302,13 @@ impl World<'_> {
                     job: JobId(than.0.saturating_sub(back).max(1)),
                     task: self.rng.percent(10).then(|| self.rng.below(3) as u32),
                 };
-                match self.rng.below(6) {
+                match self.rng.below(7) {
                     0 => DepTerm::After(t, Span(self.rng.range(0, 10_000))),
                     1 => DepTerm::AfterAny(t),
                     2 => DepTerm::AfterOk(t),
                     3 => DepTerm::AfterNotOk(t),
                     4 => DepTerm::AfterCorr(t),
+                    5 => DepTerm::AfterIf(t, vec![self.condition()]),
                     _ => DepTerm::Singleton,
                 }
             })
@@ -271,16 +319,40 @@ impl World<'_> {
         })
     }
 
+    /// A name a job may record a value for, and one of the values.
+    fn found(&mut self) -> (String, String) {
+        let key = *self.rng.pick(&["loss", "acc"]).unwrap_or(&"loss");
+        let value = *self.rng.pick(&["0", "1", "2", ""]).unwrap_or(&"1");
+        (key.to_owned(), value.to_owned())
+    }
+
+    /// Something to ask of an outcome.
+    pub(in crate::world) fn condition(&mut self) -> Condition {
+        let ops = [Op::Lt, Op::Le, Op::Gt, Op::Ge, Op::Eq, Op::Ne];
+        let op = *self.rng.pick(&ops).unwrap_or(&Op::Eq);
+        let key = *self.rng.pick(&["loss", "acc"]).unwrap_or(&"loss");
+        Condition {
+            key: key.to_owned(),
+            op,
+            value: "1".to_owned(),
+        }
+    }
+
     /// Features a job may ask its nodes for. Some ask for what no node has together.
     fn constraint(&mut self) -> Constraint {
         let has = |name: &str| Constraint::Has(name.into());
         let not = |name: &str| Constraint::Not(Box::new(has(name)));
-        match self.rng.below(5) {
+        let count = |name: &str, n: u32| Constraint::Count(Box::new(has(name)), n);
+        match self.rng.below(9) {
             0 => has("alpha"),
             1 => has("beta"),
             2 => not("alpha"),
             3 => Constraint::All(vec![has("alpha"), has("beta")]),
-            _ => Constraint::Any(vec![has("beta"), not("alpha")]),
+            4 => Constraint::Any(vec![has("beta"), not("alpha")]),
+            5 => count("alpha", 1),
+            6 => count("beta", 1 + self.rng.below(2) as u32),
+            7 => Constraint::All(vec![count("alpha", 1), count("beta", 1)]),
+            _ => Constraint::OneOf(vec![has("alpha"), has("beta")]),
         }
     }
 
@@ -350,7 +422,23 @@ impl World<'_> {
             nodelist,
             exclude,
             reservation,
+            extras: None,
         };
+        let mut res = res;
+        if !self.config.params.budgets.is_empty() && self.rng.percent(45) {
+            let rates = Demand {
+                watts: 50 * self.rng.below(10) as u32,
+                io_mibps: 10 * self.rng.below(8) as u32,
+                network_mbps: 50 * self.rng.below(7) as u32,
+                metadata_ops: 20 * self.rng.below(16) as u32,
+                nvme_mib: 256 * self.rng.below(12) as u32,
+            };
+            res.set_extras(|e| e.budget = rates);
+        }
+        let licenses = self.license_request(30);
+        let prefer = self.rng.percent(5).then(|| self.constraint());
+        res.set_extras(|extras| (extras.licenses, extras.prefer) = (licenses, prefer));
+        res.set_extras(|extras| network::placement(&mut self.rng, extras));
         let array = (kind == JobKind::Batch && self.rng.percent(12)).then(|| {
             let first = self.rng.below(2) as u32;
             let step = 1 + self.rng.below(2) as u32;
@@ -399,6 +487,9 @@ impl World<'_> {
             ..JobSpec::default()
         };
         spec.tasks.kill_on_bad_exit = self.rng.percent(50);
+        if self.setup.accounting {
+            self.bill_to(&mut spec);
+        }
         spec
     }
 }

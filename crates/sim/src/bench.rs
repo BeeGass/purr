@@ -108,6 +108,8 @@ fn full_machine(sc: Scenario, rng: &mut Rng) -> Scheduler {
             period,
             nodes: members.into(),
             maintenance: true,
+            anywhere: false,
+            licenses: Vec::new(),
         }]);
     }
     let each = u32::from(CORES.saturating_sub(sc.spare)) / FILLERS;
@@ -116,6 +118,7 @@ fn full_machine(sc: Scenario, rng: &mut Rng) -> Scheduler {
             let cores: BitSet = (f * each..(f + 1) * each).map(|c| c as usize).collect();
             let alloc = Alloc {
                 nodes: vec![NodeAlloc {
+                    application: None,
                     node: NodeIdx(n),
                     cpus: each * 2,
                     cores,
@@ -172,6 +175,7 @@ fn enqueue(s: &mut Scheduler, id: u32, res: &Resources, limit: Span) {
         limit,
         false,
         None,
+        Time(0),
         &gres,
         &node_name,
     );

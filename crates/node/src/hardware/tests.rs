@@ -91,6 +91,24 @@ fn sockets_siblings_and_caches_are_read() {
 }
 
 #[test]
+fn kernel_numa_ids_and_package_ids_survive_an_asymmetric_cpuset() {
+    let dir = two_sockets().sys();
+    let nodes = dir.path().join("devices/system/node");
+    write(nodes.join("node2/cpulist"), "0,1,8,9");
+    write(nodes.join("node7/cpulist"), "2,3,10,11");
+    write(nodes.join("node9/cpulist"), "4-7,12-15");
+    let topo = topology(dir.path(), &[1, 3, 4, 5, 12]);
+    assert_eq!(topo.sockets, 1);
+    assert_eq!(topo.packages, [(0, vec![1, 3]), (1, vec![4, 12, 5])].into());
+    assert_eq!(
+        topo.domains,
+        [(2, vec![1]), (7, vec![3]), (9, vec![4, 5, 12])].into()
+    );
+    let flat = two_sockets().read(&[2, 4]);
+    assert_eq!(flat.domains, flat.packages, "sockets without NUMA");
+}
+
+#[test]
 fn more_than_64_cores_without_smt_or_cache_information() {
     let cores = (0..192).map(|c| vec![c]).collect();
     let machine = Machine {
@@ -159,6 +177,11 @@ fn gpu_files_are_found_by_kind() {
         );
     }
     assert_eq!(gpus_in(&dev, &sys), [dev.join("dri/renderD129")]);
+    write(dev.join("nvidia0"), "");
+    assert_eq!(
+        gpus_in(&dev, &sys),
+        [dev.join("nvidia0"), dev.join("dri/renderD129")]
+    );
 }
 
 /// A PCI device below these bridges of a root complex, on a node and next to CPUs.
@@ -213,8 +236,11 @@ fn gpus_are_placed_by_links_bridges_and_nodes() {
     ];
     described[2].nvlinks = vec![(files[3].clone(), 4)];
     described[3].nvlinks = vec![(files[2].clone(), 4)];
-    let topology = two_sockets().read(&[]);
-    let (found, slices) = found_in(sys, &files, &described, &topology);
+    let mut topology = two_sockets().read(&[]);
+    let (found, slices, _) = found_in(sys, &files, &described, &topology);
+    topology.note_gpus(&found);
+    assert_eq!(topology.near_gpus[&files[3]], [4, 12, 5, 13, 6, 14, 7, 15]);
+    assert_eq!(topology.near_gpus[&files[4]], [] as [usize; 0]);
     assert_eq!(slices, []);
     let links: Vec<&[u8]> = found.iter().map(|g| &g.links[..]).collect();
     assert_eq!(
@@ -294,7 +320,7 @@ fn a_divided_card_gives_its_place_to_its_slices() {
         card(1, "0000:81:00.0"),
     ];
     let topology = two_sockets().read(&[]);
-    let (found, slices) = found_in(sys, &files, &described, &topology);
+    let (found, slices, io) = found_in(sys, &files, &described, &topology);
     let listed: Vec<_> = found
         .iter()
         .map(|g| (g.file.as_str(), g.model.as_str(), g.mem_mb, &g.links[..]))
@@ -312,6 +338,8 @@ fn a_divided_card_gives_its_place_to_its_slices() {
         ]
     );
     // Their cores are those next to their card.
+    let route = io.gpus[a].distance(&io.gpus[b]);
+    assert_eq!((route.edges, route.switches), (Some(0), Some(0)));
     assert_eq!(found[1].cores, set(&[0, 1, 2, 3]));
     assert_eq!(found[2].cores, set(&[4, 5, 6, 7]));
     let uuids: Vec<&str> = slices.iter().map(|s| s.uuid.as_str()).collect();
@@ -340,7 +368,7 @@ fn a_render_node_is_placed_without_a_description() {
     }
     let files = ["/dev/dri/renderD128", "/dev/dri/renderD129"].map(PathBuf::from);
     let topology = two_sockets().read(&[]);
-    let (found, _) = found_in(sys, &files, &[], &topology);
+    let (found, _, _) = found_in(sys, &files, &[], &topology);
     assert_eq!(found[0].cores, set(&[0, 1, 2, 3]));
     assert_eq!(
         (&found[0].links[..], &found[1].links[..]),
@@ -369,7 +397,7 @@ fn every_pci_device_of_this_machine_can_be_placed() {
     for device in listed.into_iter().flatten().flatten() {
         let name = device.file_name().into_string().unwrap();
         let found = place(Path::new("/sys"), &name);
-        assert_eq!(found.bridges.last(), Some(&name));
+        assert_eq!(found.endpoint.path.last(), Some(&name));
         assert!(!found.cpus.is_empty(), "{name}");
     }
 }
@@ -438,4 +466,70 @@ fn this_machine_adds_up() {
     assert_eq!(cpus, purr_sys::process::affinity().len());
     let hw = detect();
     assert!(hw.mem_mb > 0 && hw.booted.secs() > 0);
+}
+
+#[test]
+fn socket_evidence_cannot_be_synthesized_from_a_flat_fallback() {
+    let machine = two_sockets();
+    let dir = machine.sys();
+    assert!(topology(dir.path(), &[]).verified_packages);
+    assert!(!topology(dir.path(), &[0, 1, 4]).verified_packages);
+    let file = dir
+        .path()
+        .join("devices/system/cpu/cpu0/topology/physical_package_id");
+    std::fs::remove_file(file).unwrap();
+    assert!(!topology(dir.path(), &[]).verified_packages);
+}
+
+#[test]
+fn specialization_nonsibling_ids_and_corrupt_masks_are_checked_on_the_node() {
+    use purr_core::job::NodeAlloc;
+    use purr_core::specialization::{Policy, Request};
+    let t = two_sockets().read(&[]);
+    let policy = Policy {
+        geometry: [2, 4, 2],
+        site: vec![0, 5],
+        allow: true,
+        first: false,
+    };
+    for by in [SelectBy::Core, SelectBy::Cpu] {
+        let request = Request::Threads(1);
+        let (mask, billed) = policy.grant(request).unwrap();
+        let mut a = NodeAlloc {
+            cores: policy.available(by).unwrap(),
+            cpus: billed,
+            application: Some(mask),
+            ..NodeAlloc::default()
+        };
+        let selected = t
+            .application_cpus(&a, by, Some(request), Some(&policy))
+            .unwrap();
+        assert_eq!(selected, (0..16).filter(|i| *i != 8).collect::<Vec<_>>());
+        assert_eq!(a.cpus, 12);
+        assert!(t.application_cpus(&a, by, None, Some(&policy)).is_err());
+        assert!(t.application_cpus(&a, by, Some(request), None).is_err());
+        let different = Policy {
+            site: vec![1, 5],
+            ..policy.clone()
+        };
+        assert!(
+            t.application_cpus(&a, by, Some(request), Some(&different))
+                .is_err()
+        );
+        a.application.as_mut().unwrap().insert(1);
+        assert!(
+            t.application_cpus(&a, by, Some(request), Some(&policy))
+                .is_err()
+        );
+        a.application = None;
+        let allowed = t.application_cpus(&a, by, None, Some(&policy)).unwrap();
+        assert_eq!(
+            allowed,
+            (0..16)
+                .filter(|i| ![0, 5, 8, 13].contains(i))
+                .collect::<Vec<_>>()
+        );
+        a.cores.insert(0);
+        assert!(t.application_cpus(&a, by, None, Some(&policy)).is_err());
+    }
 }

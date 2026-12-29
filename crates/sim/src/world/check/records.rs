@@ -32,6 +32,11 @@ impl World<'_> {
     /// A job reported finished stays finished, unless someone asked to run it again.
     pub(in crate::world) fn check_reopened(&mut self, event: &Event) {
         let (run, again) = match event {
+            Event::Undone { run, .. } => {
+                self.facts.undone.insert(*run);
+                *self.facts.superseded.entry(*run).or_default() += 1;
+                return;
+            }
             Event::Requeued { run, .. } => {
                 if self.script_was_over(*run) {
                     let job = run.job;
@@ -48,10 +53,48 @@ impl World<'_> {
                 let was = self.facts.reported.get(&run.job);
                 (run, was.is_some_and(|r| (r.1, r.2) != (*state, *exit)))
             }
-            _ => return,
+            Event::Named(_, _)
+            | Event::Submitted { .. }
+            | Event::NodeDone { .. }
+            | Event::Held { .. }
+            | Event::Changed { .. }
+            | Event::Suspended { .. }
+            | Event::Resumed { .. }
+            | Event::Purged(_)
+            | Event::NodeSet { .. }
+            | Event::NodeSeen { .. }
+            | Event::PartitionSet { .. }
+            | Event::Reprioritized(_)
+            | Event::Layouts(_)
+            | Event::ScopeOpened { .. }
+            | Event::ScopeEnded { .. }
+            | Event::ScopeResumed { .. }
+            | Event::ScopeSpent { .. }
+            | Event::ScopesForgotten { .. }
+            | Event::Reserved(_)
+            | Event::Unreserved(_)
+            | Event::Accounts(_)
+            | Event::Relicensed { .. }
+            | Event::Work { .. }
+            | Event::Service(_)
+            | Event::Sweep { .. }
+            | Event::GpuProfile { .. }
+            | Event::PowerProfile { .. }
+            | Event::Routed { .. }
+            | Event::Artifact(_)
+            | Event::Phase { .. }
+            | Event::Accrual(_)
+            | Event::Eligible { .. }
+            | Event::Mail(_)
+            | Event::Reboot(_, _)
+            | Event::MemoryReleased(_, _)
+            | Event::Crontab(_)
+            | Event::Trigger(_)
+            | Event::SuspendUpdated { .. } => return,
         };
         let reported = self.facts.reported.get(&run.job);
-        if again && reported.is_some_and(|r| r.0 == run.attempt) {
+        let stands = !self.facts.undone.contains(run);
+        if again && stands && reported.is_some_and(|r| r.0 == run.attempt) {
             let why = format!(
                 "job {} was reported finished, then: {}",
                 run.job,
@@ -75,9 +118,12 @@ impl World<'_> {
                         job.id, job.state
                     ));
                 }
+                // What was said before a cancellation was taken back need not stand.
+                let undone = self.facts.undone.contains(&job.run());
                 if let Some(was) = self.facts.reported.insert(job.id, now)
                     && was.0 == now.0
                     && was != now
+                    && !undone
                 {
                     self.fail(format!(
                         "job {} was reported as {was:?}, then as {now:?}",
@@ -85,7 +131,7 @@ impl World<'_> {
                     ));
                 }
                 match self.facts.records.get(&job.run()) {
-                    Some(r) if *r == (job.state, job.exit) => {}
+                    Some(r) if *r == (job.state, job.exit) || undone => {}
                     other => {
                         let why = format!(
                             "job {} was reported as {now:?}, its record is {other:?}",
@@ -106,11 +152,17 @@ impl World<'_> {
             return self.fail(format!("the record of run {run} says {:?}", job.state));
         }
         if let Some(was) = self.facts.records.insert(run, (job.state, job.exit)) {
-            let why = format!(
-                "run {run} has two history records: {was:?}, then {:?}",
-                job.state
-            );
-            return self.fail(why);
+            // A cancellation that was taken back is followed by another end.
+            match self.facts.superseded.get_mut(&run) {
+                Some(more) if *more > 0 => *more -= 1,
+                _ => {
+                    let why = format!(
+                        "run {run} has two history records: {was:?}, then {:?}",
+                        job.state
+                    );
+                    return self.fail(why);
+                }
+            }
         }
         if let Err(e) = self.judge(job) {
             self.fail(e);
@@ -159,7 +211,41 @@ impl World<'_> {
                 Reason::ScopeEnded => {
                     scope.is_some_and(|path| !self.books.is_open(job.spec.cred.uid, path))
                 }
-                _ => false,
+                Reason::None
+                | Reason::Priority
+                | Reason::Resources
+                | Reason::Dependency
+                | Reason::DependencyNeverSatisfied
+                | Reason::BeginTime
+                | Reason::JobHeldUser
+                | Reason::JobHeldAdmin
+                | Reason::PartitionDown
+                | Reason::PartitionInactive
+                | Reason::PartitionTimeLimit
+                | Reason::PartitionNodeLimit
+                | Reason::ReqNodeNotAvail
+                | Reason::JobArrayTaskLimit
+                | Reason::JobLaunchFailure
+                | Reason::JobRequeuedHeld
+                | Reason::NonZeroExitCode
+                | Reason::RaisedSignal
+                | Reason::TimeLimit
+                | Reason::OutOfMemory
+                | Reason::NodeDown
+                | Reason::MaxMemPerLimit
+                | Reason::InactiveLimit
+                | Reason::ScopeStopped
+                | Reason::Reservation
+                | Reason::ReservationDeleted
+                | Reason::NodesReserved
+                | Reason::Limit(_)
+                | Reason::AccountNotAllowed
+                | Reason::QosNotAllowed
+                | Reason::QosUsageThreshold
+                | Reason::InvalidAccount
+                | Reason::InvalidQos
+                | Reason::Licenses
+                | Reason::Deadline => false,
             };
         let queued_again = matches!(
             cause,
@@ -173,6 +259,11 @@ impl World<'_> {
             Some(EndCause::GpuIdle) => {
                 if !matches!(state, JobState::Timeout | JobState::NodeFail) {
                     return wrong("its GPUs sat idle");
+                }
+            }
+            Some(EndCause::UsageLimit) => {
+                if !matches!(state, JobState::Timeout | JobState::NodeFail) {
+                    return wrong("it reached a limit on usage");
                 }
             }
             Some(EndCause::Cancelled(_) | EndCause::ScopeEnded) => {
@@ -193,7 +284,14 @@ impl World<'_> {
                     JobState::NodeFail => own(&[NodeEnd::BadNode]),
                     JobState::OutOfMemory => own(&[NodeEnd::OutOfMemory, NodeEnd::ShardLimit]),
                     JobState::Failed => own(&[NodeEnd::BadJob]),
-                    _ => false,
+                    JobState::Pending
+                    | JobState::Running
+                    | JobState::Suspended
+                    | JobState::Completed
+                    | JobState::Cancelled
+                    | JobState::Preempted
+                    | JobState::BootFail
+                    | JobState::Deadline => false,
                 };
                 if (state, exit) != (JobState::Cancelled, ok) && !shows {
                     return wrong("its client went away");
@@ -281,7 +379,17 @@ impl World<'_> {
                 // client was missed, counts like one that had ended before.
                 let counted = match self.facts.causes.get(&run) {
                     Some(EndCause::Yield | EndCause::ClientGone) => &natural,
-                    _ => &early,
+                    Some(
+                        EndCause::Done
+                        | EndCause::Released(_)
+                        | EndCause::Cancelled(_)
+                        | EndCause::Requeue { .. }
+                        | EndCause::NodeFail
+                        | EndCause::GpuIdle
+                        | EndCause::ScopeEnded
+                        | EndCause::UsageLimit,
+                    )
+                    | None => &early,
                 };
                 let of_job = match job.spec.kind {
                     JobKind::Batch => counted.get(&0).map(|n| n.0),

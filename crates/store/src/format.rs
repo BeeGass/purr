@@ -25,11 +25,11 @@ use crate::StoreError;
 
 /// The version of the files, and with it of the encoding of everything persisted: events,
 /// state and job records are `postcard`, which has no optional fields. Enums only gain
-/// variants at the end. A struct gains a field only at its end, with a new number here and
-/// a `deserialize_with` that leaves it at its default when the file being read is older.
-/// Older files are then still read, but not appended to. The committed fixtures show
-/// whether any of this was forgotten.
-const VERSION: u32 = 1;
+/// variants at the end. A struct gains a field only at its end, with a new number in
+/// [`purr_core::format`] and a `deserialize_with` that leaves it at its default when the
+/// file being read is older. Older files are then still read, but not appended to. The
+/// committed fixtures show whether any of this was forgotten.
+pub(crate) const VERSION: u32 = purr_core::format::VERSION;
 /// Size of a file header.
 pub(crate) const HEADER: usize = 24;
 /// Size of a frame head.
@@ -41,6 +41,8 @@ pub(crate) const EVENT: u8 = 1;
 pub(crate) const HISTORY: u8 = 2;
 pub(crate) const BLOB: u8 = 3;
 pub(crate) const STATE: u8 = 4;
+pub(crate) const NEWS: u8 = 5;
+pub(crate) const NODE_HISTORY: u8 = 6;
 
 /// The numbered files of a store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +51,7 @@ pub(crate) enum Kind {
     Snapshot,
     History,
     Index,
+    NodeHistory,
 }
 
 impl Kind {
@@ -58,6 +61,7 @@ impl Kind {
             Self::Snapshot => (b"PURS", "snap-", ".bin"),
             Self::History => (b"PURH", "history-", ".log"),
             Self::Index => (b"PURI", "history-", ".idx"),
+            Self::NodeHistory => (b"PURN", "nodes-", ".log"),
         }
     }
 
@@ -67,7 +71,13 @@ impl Kind {
     }
 
     pub(crate) fn parse(name: &str) -> Option<(Self, u64)> {
-        let kinds = [Self::Log, Self::Snapshot, Self::History, Self::Index];
+        let kinds = [
+            Self::Log,
+            Self::Snapshot,
+            Self::History,
+            Self::Index,
+            Self::NodeHistory,
+        ];
         kinds.into_iter().find_map(|kind| {
             let (_, prefix, suffix) = kind.parts();
             let number = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
@@ -87,13 +97,14 @@ pub(crate) fn header(kind: Kind, number: u64, salt: u32) -> [u8; HEADER] {
     h
 }
 
-/// The salt in the header of a file that should be of this kind and have this number.
-fn parse_header(h: &[u8; HEADER], kind: Kind, number: u64) -> Result<u32, String> {
+/// The salt and the version in the header of a file that should be of this kind and have
+/// this number.
+fn parse_header(h: &[u8; HEADER], kind: Kind, number: u64) -> Result<(u32, u32), String> {
     if h[..4] != *kind.parts().0 {
         return Err("not the expected kind of file".into());
     }
     let version = le32(&h[4..]);
-    if version != VERSION {
+    if version == 0 || version > VERSION {
         return Err(format!("format version {version} is not supported"));
     }
     if le32(&h[20..]) != crc32c::crc32c(&h[..20]) {
@@ -102,7 +113,7 @@ fn parse_header(h: &[u8; HEADER], kind: Kind, number: u64) -> Result<u32, String
     if le64(&h[8..]) != number {
         return Err("the header does not match the name of the file".into());
     }
-    Ok(le32(&h[16..]))
+    Ok((le32(&h[16..]), version))
 }
 
 /// The integer at the start of `data`, or zero if `data` is too short to hold one.
@@ -151,6 +162,8 @@ pub(crate) enum Next {
 pub(crate) struct Frames {
     input: BufReader<File>,
     pub salt: u32,
+    /// The version that wrote the file; decode its records with [`decode_as`].
+    pub version: u32,
     /// Where the next frame starts.
     pub pos: u64,
     pub size: u64,
@@ -171,11 +184,12 @@ impl Frames {
             return Err(StoreError::damaged(path, 0, "shorter than its header"));
         }
         input.read_exact(&mut header).map_err(&io)?;
-        let salt = parse_header(&header, kind, number)
+        let (salt, version) = parse_header(&header, kind, number)
             .map_err(|what| StoreError::damaged(path, 0, what))?;
         Ok(Self {
             input,
             salt,
+            version,
             pos: HEADER as u64,
             size,
             body: Vec::new(),
@@ -257,10 +271,15 @@ pub(crate) fn encode<T: Serialize + ?Sized>(value: &T, out: &mut Vec<u8>) {
     }
 }
 
-/// Decodes a value that has to use up all of `data`.
+/// Decodes a value that has to use up all of `data`, written by this version.
 pub(crate) fn decode<T: DeserializeOwned>(data: &[u8]) -> Option<T> {
     let (value, rest) = postcard::take_from_bytes(data).ok()?;
     rest.is_empty().then_some(value)
+}
+
+/// [`decode`] for what a file of `version` holds.
+pub(crate) fn decode_as<T: DeserializeOwned>(version: u32, data: &[u8]) -> Option<T> {
+    purr_core::format::read_as(version, || decode(data))
 }
 
 /// Creates a file so that it is there either in full or not at all.
@@ -279,6 +298,7 @@ pub(crate) fn create(
         .open(&tmp)?;
     let mut out = BufWriter::new(file);
     if let Err(e) = fill(&mut out) {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort temp-file cleanup while returning the original fill error
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }

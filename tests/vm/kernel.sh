@@ -13,7 +13,7 @@ kver=${2:-}
 # (links, latency and loss, partitions) and for overlay roots.
 modules=(
     9p 9pnet_virtio
-    veth dummy bridge br_netfilter macvlan vxlan
+    veth dummy bridge br_netfilter macvlan vxlan tcp_diag
     sch_netem sch_tbf sch_htb
     nf_tables nft_compat nft_chain_nat nft_ct nft_limit nft_log nft_masq nft_nat nft_reject_inet
     overlay

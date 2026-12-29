@@ -11,6 +11,7 @@ use crate::{Stop, bad_option, text};
 /// attached) or `name:x` (takes none), `x` being the short letter if there is one. Each
 /// option is known to the caller by its long name. A `+` in front marks one that Slurm does
 /// not have, see [`Opt::own`].
+#[must_use]
 pub fn table(spec: &'static str) -> Vec<Opt<&'static str>> {
     let option = |word: &'static str| {
         let (own, word) = word
@@ -46,26 +47,28 @@ pub struct Args {
 impl Args {
     /// Reads `args` against the options of `spec`. Those named in `next` take the following
     /// word as their value when none is attached and that word is not an option.
+    ///
+    /// # Errors
+    /// Returns a `Stop` error if option parsing fails.
     pub fn read(
         cmd: &str,
         spec: &'static str,
         args: Vec<String>,
         next: &[&str],
     ) -> Result<Self, Stop> {
-        Self::ordered(cmd, spec, Order::Any, args, next)
+        Self::ordered(cmd, &table(spec), Order::Any, args, next)
     }
 
     fn ordered(
         cmd: &str,
-        spec: &'static str,
+        options: &[Opt<&'static str>],
         order: Order,
         args: Vec<String>,
         next: &[&str],
     ) -> Result<Self, Stop> {
         let mut read = Self::default();
         let mut open = false;
-        let table = table(spec);
-        for item in Reader::new(&table, order, args) {
+        for item in Reader::new(options, order, args) {
             match item.map_err(|m| bad_option(cmd, &m))? {
                 Item::Opt(name, value) => {
                     open = value.is_none() && next.contains(&name);
@@ -73,7 +76,7 @@ impl Args {
                 }
                 Item::Operand(word) => match read.given.last_mut() {
                     Some((_, value)) if std::mem::take(&mut open) => *value = Some(word),
-                    _ => read.operands.push(word),
+                    _ => read.operands.push(word), // exhaustive-ok: guarded Option match
                 },
             }
         }
@@ -82,6 +85,9 @@ impl Args {
 
     /// [`Self::read`] for a command that answers `--help` or `--usage` with `help` and
     /// `--version` with its version, as they all do.
+    ///
+    /// # Errors
+    /// Returns `Stop::Fail` on invalid options or `Stop::Print` for help, usage, or version.
     pub fn command(
         cmd: &str,
         spec: &'static str,
@@ -94,13 +100,27 @@ impl Args {
 
     /// [`Self::command`] for one that runs another: the first operand ends the options, since
     /// what follows it belongs to that.
+    ///
+    /// # Errors
+    /// Returns `Stop::Fail` on invalid options before the first operand, or `Stop::Print` for
+    /// help, usage, or version.
     pub fn before_command(
         cmd: &str,
         spec: &'static str,
         help: &str,
         args: Vec<String>,
     ) -> Result<Self, Stop> {
-        Self::ordered(cmd, spec, Order::OptionsFirst, args, &[])?.unless_asked(help)
+        Self::before_command_with(cmd, &table(spec), help, args)
+    }
+
+    /// Also accept options declared by the site for this invocation.
+    pub(crate) fn before_command_with(
+        cmd: &str,
+        options: &[Opt<&'static str>],
+        help: &str,
+        args: Vec<String>,
+    ) -> Result<Self, Stop> {
+        Self::ordered(cmd, options, Order::OptionsFirst, args, &[])?.unless_asked(help)
     }
 
     fn unless_asked(self, help: &str) -> Result<Self, Stop> {
@@ -114,21 +134,34 @@ impl Args {
     }
 
     /// `--iterate`: how long to wait before listing again, in whole seconds above zero.
+    ///
+    /// # Errors
+    /// Returns `Stop::Fail` if `--iterate` is not a positive duration in whole seconds.
     pub fn interval(&self, cmd: &str) -> Result<Option<Duration>, Stop> {
         let Some(value) = self.get("iterate") else {
             return Ok(None);
         };
-        let seconds = value.parse().ok().filter(|s| *s > 0);
+        let seconds = purr_conf::grammar::seconds(value).filter(|s| *s > 0);
         let bad = || Stop::error(cmd, format_args!("Invalid --iterate value: {value}"));
         Ok(Some(Duration::from_secs(seconds.ok_or_else(bad)?)))
     }
 
     /// Whether an option was given.
+    #[must_use]
     pub fn has(&self, name: &str) -> bool {
         self.given.iter().any(|g| g.0 == name)
     }
 
+    /// All values, in command-line order, for an option whose occurrences add up.
+    pub(crate) fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.given
+            .iter()
+            .filter(move |g| g.0 == name)
+            .filter_map(|g| g.1.as_deref())
+    }
+
     /// The value of the last occurrence of an option.
+    #[must_use]
     pub fn get(&self, name: &str) -> Option<&str> {
         let last = self.given.iter().rev().find(|g| g.0 == name);
         last.and_then(|g| g.1.as_deref())
@@ -142,6 +175,7 @@ pub fn items(value: Option<&str>) -> impl Iterator<Item = &str> {
 }
 
 /// The id of a user given by number or login name.
+#[must_use]
 pub fn uid(name: &str) -> Option<u32> {
     let named = || purr_sys::user::by_name(name).map(|u| u.uid);
     name.parse().ok().or_else(named)
@@ -149,6 +183,7 @@ pub fn uid(name: &str) -> Option<u32> {
 
 /// The user whose jobs are asked for, given by number or login name. One's own name means
 /// [`ME`], since one may have another number in the cluster that is asked.
+#[must_use]
 pub fn whose(name: &str) -> Option<u32> {
     let own = rustix::process::getuid().as_raw();
     let by_number = name.parse().ok();

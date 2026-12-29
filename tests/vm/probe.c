@@ -10,6 +10,7 @@
  *       Try to have COUNT children alive at once and print how many started.
  */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
 #include <linux/bpf.h>
 #include <signal.h>
@@ -55,7 +56,7 @@ static int deny_chardev(const char *cgroup, int major, int minor)
     attr.log_level = 1;
     int prog_fd = (int)syscall(SYS_bpf, BPF_PROG_LOAD, &attr, sizeof attr);
     if (prog_fd < 0) {
-        fprintf(stderr, "BPF_PROG_LOAD: %m\n%s", log);
+        fprintf(stderr, "BPF_PROG_LOAD: %s\n%s", strerror(errno), log);
         return 1;
     }
 
@@ -66,8 +67,8 @@ static int deny_chardev(const char *cgroup, int major, int minor)
     }
 
     memset(&attr, 0, sizeof attr);
-    attr.target_fd = cgroup_fd;
-    attr.attach_bpf_fd = prog_fd;
+    attr.target_fd = (uint32_t)cgroup_fd;
+    attr.attach_bpf_fd = (uint32_t)prog_fd;
     attr.attach_type = BPF_CGROUP_DEVICE;
     attr.attach_flags = BPF_F_ALLOW_MULTI;
     if (syscall(SYS_bpf, BPF_PROG_ATTACH, &attr, sizeof attr) < 0) {

@@ -352,7 +352,7 @@ proptest! {
             match op {
                 Op::Submit(w) => {
                     let (res, limit) = (w.resources(), Span(w.limit));
-                    s.enqueue(id, 1, &[w.part], &res, limit, false, None, &gres, &node_name);
+                    s.enqueue(id, 1, &[w.part], &res, limit, false, None, Time(0), &gres, &node_name);
                     asked.insert(id, w);
                 }
                 Op::Finish(n) => {
@@ -467,7 +467,7 @@ proptest! {
                 let mut submit = |id, priority, w: Wish| {
                     let (res, limit) = (w.resources(), Span(w.limit));
                     let array = None;
-                    s.enqueue(id, priority, &[w.part], &res, limit, false, array, &gres, &node_name);
+                    s.enqueue(id, priority, &[w.part], &res, limit, false, array, Time(0), &gres, &node_name);
                 };
                 submit(id, 1, wish);
                 if i == jobs.len() / 3 {

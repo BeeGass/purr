@@ -658,6 +658,7 @@ dependencies = [
  "purr-ctld",
  "purr-net",
  "purr-node",
+ "purr-plugin",
  "purr-sim",
  "purr-sys",
  "rustix",
@@ -668,14 +669,18 @@ dependencies = [
 name = "purr-cli"
 version = "0.1.0"
 dependencies = [
+ "crc32c",
  "postcard",
  "proptest",
  "purr-conf",
  "purr-core",
  "purr-net",
+ "purr-plugin",
  "purr-sys",
+ "regex-lite",
  "rustix",
  "serde",
+ "sha2",
  "tempfile",
 ]
 
@@ -686,7 +691,9 @@ dependencies = [
  "proptest",
  "purr-core",
  "purr-sys",
+ "serde",
  "tempfile",
+ "toml",
 ]
 
 [[package]]
@@ -702,8 +709,10 @@ dependencies = [
 name = "purr-ctld"
 version = "0.1.0"
 dependencies = [
+ "purr-conf",
  "purr-core",
  "purr-net",
+ "purr-plugin",
  "purr-store",
  "purr-sys",
  "rustix",
@@ -721,6 +730,7 @@ dependencies = [
  "purr-sys",
  "rustix",
  "serde",
+ "sha2",
  "snow",
  "tempfile",
 ]
@@ -734,9 +744,21 @@ dependencies = [
  "proptest",
  "purr-core",
  "purr-net",
+ "purr-plugin",
  "purr-sys",
  "rustix",
  "serde",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "purr-plugin"
+version = "0.1.0"
+dependencies = [
+ "purr-core",
+ "purr-sys",
+ "rustix",
  "tempfile",
 ]
 
@@ -747,6 +769,7 @@ dependencies = [
  "postcard",
  "purr-conf",
  "purr-core",
+ "purr-store",
 ]
 
 [[package]]
@@ -814,6 +837,12 @@ checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core",
 ]
+
+[[package]]
+name = "regex-lite"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
 
 [[package]]
 name = "regex-syntax"
@@ -923,6 +952,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "serde_spanned"
+version = "1.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
+dependencies = [
+ "serde_core",
 ]
 
 [[package]]
@@ -1051,6 +1089,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml"
+version = "1.2.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
+dependencies = [
+ "indexmap",
+ "serde_core",
+ "serde_spanned",
+ "toml_datetime",
+ "toml_parser",
+ "toml_writer",
+ "winnow",
+]
+
+[[package]]
 name = "toml_datetime"
 version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1079,6 +1132,12 @@ checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
 ]
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "typenum"

@@ -14,6 +14,7 @@ use crate::text;
 
 impl Session<'_> {
     pub(super) fn adopt(&mut self, ctl: Controller) {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort nonblocking setup on adopted controller socket
         let _ = ctl.conn().stream().set_nonblocking(true);
         self.ctl = Some(ctl);
     }
@@ -83,6 +84,7 @@ impl Session<'_> {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
                 // Closed without an answer: try to get back in.
                 _ => {
+                    // exhaustive-ok: Result<Option<bool>, io::Error> handles EOF, closed, and non-WouldBlock errors
                     self.holder = None;
                     self.after(Timer::Reconnect, RETRY);
                 }
@@ -121,7 +123,19 @@ impl Session<'_> {
                 return Err(unconfirmed(self.cmd, self.job, e.code.text()));
             }
             Reply::Refused(e) => return Err(self.cmd.fail(e.code.text())),
-            _ => {}
+            Reply::Event(JobEvent::Started(_) | JobEvent::Requeued)
+            | Reply::Submitted { .. }
+            | Reply::Estimate { .. }
+            | Reply::Reserved(_)
+            | Reply::Failed(_)
+            | Reply::Accounted(_)
+            | Reply::Undone { .. }
+            | Reply::Service(_)
+            | Reply::Sweep(_)
+            | Reply::Dispatch(_)
+            | Reply::Federation(_)
+            | Reply::Artifact(_, _)
+            | Reply::TriggerSet(_) => {}
         }
         Ok(())
     }
@@ -178,7 +192,8 @@ impl Session<'_> {
                 self.cmd.complain(note);
             }
         } else if record.state == JobState::NodeFail {
-            let nodes: Vec<&str> = self.links.iter().map(|l| l.node.as_str()).collect();
+            let ran = self.links.iter().filter(|l| !l.holder);
+            let nodes: Vec<&str> = ran.map(|l| l.node.as_str()).collect();
             self.cmd
                 .complain(&format!("Node failure on {}", text::node_list(&nodes)));
         }
@@ -193,9 +208,12 @@ impl Session<'_> {
             return;
         };
         let socket = ctl.conn().stream();
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort blocking mode restore during cancel cleanup
         let _ = socket.set_nonblocking(false);
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort read timeout setup during cancel cleanup
         let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
         // The answer comes once the cancellation is stored.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort cancel request during abort cleanup
         let _ = ctl.request(Request::Cancel {
             jobs: vec![JobSel::job(self.job)],
             signal: None,

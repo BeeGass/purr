@@ -17,7 +17,7 @@ use purr_core::job::{Job, NodeEnd, Reason};
 use purr_core::machine::{Caller, Core, Effect, Input, Output};
 use purr_core::msg::{CtlMsg, ErrorCode, GpuReport, JobChange, Launch, NodeMsg, Reply, Request};
 use purr_core::scope::End;
-use purr_core::spec::Cred;
+use purr_core::spec::{Cred, DepTerm};
 use purr_core::state::State;
 use purr_core::time::{Span, Time};
 
@@ -44,6 +44,7 @@ struct Batch {
 #[derive(Debug)]
 pub(super) struct Ctl {
     pub(super) core: Core,
+    grants: check::Grants,
     pub(super) conns: BTreeMap<ConnId, Side>,
     pub(super) link: BTreeMap<NodeIdx, ConnId>,
     /// The connections that have gone into a scope.
@@ -108,7 +109,21 @@ impl World<'_> {
                         NodeMsg::Report(report) if current && report.end == NodeEnd::Lost => {
                             self.facts.losing.insert(node, self.now);
                         }
-                        _ => {}
+                        NodeMsg::Report(_)
+                        | NodeMsg::Unkillable(_)
+                        | NodeMsg::Unfit(_)
+                        | NodeMsg::Vitals { .. }
+                        | NodeMsg::Gpus(_)
+                        | NodeMsg::Probe(_)
+                        | NodeMsg::Health(_, _)
+                        | NodeMsg::GpuProfiles(_)
+                        | NodeMsg::Placement(_)
+                        | NodeMsg::Direct(_)
+                        | NodeMsg::Delayed(_, _)
+                        | NodeMsg::Reclaim(_)
+                        | NodeMsg::CancelSeen(_)
+                        | NodeMsg::RebootResult(_, _, _)
+                        | NodeMsg::MemoryReleased(_) => {}
                     }
                     self.input(Input::Node { conn, node, msg });
                 }
@@ -123,6 +138,7 @@ impl World<'_> {
         let scope = self.ctl.as_ref().and_then(|c| c.confined.get(&conn));
         Caller {
             scope: scope.cloned(),
+            name: Some(crate::login_name(cred.uid)),
             ..cred.into()
         }
     }
@@ -143,7 +159,17 @@ impl World<'_> {
         };
         let reply = (ctl.batch.effects.iter().rev()).find_map(|e| match e {
             Effect::Reply(to, reply) if *to == conn => Some(reply),
-            _ => None,
+            Effect::Reply(_, _)
+            | Effect::Accept(_, _)
+            | Effect::Refuse(_, _)
+            | Effect::ToNode(_, _)
+            | Effect::Launch { .. }
+            | Effect::History(_)
+            | Effect::Prolog(_)
+            | Effect::Epilog(_)
+            | Effect::Log(_)
+            | Effect::Trigger(_)
+            | Effect::NodeHistory(_) => None,
         });
         let Some(reply) = reply.cloned() else {
             return;
@@ -157,7 +183,37 @@ impl World<'_> {
             {
                 Some(path.clone())
             }
-            _ => None,
+            Request::Submit(_)
+            | Request::TestSubmit(_)
+            | Request::Cancel { .. }
+            | Request::Hold { .. }
+            | Request::Release(_)
+            | Request::Requeue { .. }
+            | Request::Suspend { .. }
+            | Request::Update { .. }
+            | Request::UpdateNode { .. }
+            | Request::UpdatePartition { .. }
+            | Request::Watch(_)
+            | Request::Reattach(_)
+            | Request::Relinquish { .. }
+            | Request::OpenScope { .. }
+            | Request::EndScope(_)
+            | Request::ResumeScope(_)
+            | Request::Reserve(_)
+            | Request::Unreserve(_)
+            | Request::Account { .. }
+            | Request::Undo(_)
+            | Request::Work { .. }
+            | Request::Group(_)
+            | Request::Service(_, _)
+            | Request::Sweep { .. }
+            | Request::Federation(_)
+            | Request::Top(_)
+            | Request::Reboot(_, _)
+            | Request::SetCrontab(_)
+            | Request::RemoveCrontab(_)
+            | Request::SetTrigger(_)
+            | Request::ClearTrigger(_) => None,
         };
         match &reply {
             Reply::Submitted { known: true, .. } => {
@@ -167,7 +223,19 @@ impl World<'_> {
                 *self.counts.entry(what).or_insert(0) += 1;
             }
             Reply::Reserved(_) => *self.counts.entry("reservations made").or_insert(0) += 1,
-            _ => {}
+            Reply::Submitted { .. }
+            | Reply::Refused(_)
+            | Reply::Estimate { .. }
+            | Reply::Failed(_)
+            | Reply::Event(_)
+            | Reply::Accounted(_)
+            | Reply::Undone { .. }
+            | Reply::Service(_)
+            | Reply::Sweep(_)
+            | Reply::Dispatch(_)
+            | Reply::Federation(_)
+            | Reply::Artifact(_, _)
+            | Reply::TriggerSet(_) => {}
         }
         if let Err(e) = self
             .books
@@ -240,9 +308,10 @@ impl World<'_> {
             input,
             Input::Request { .. } | Input::Closed(_) | Input::Entered { .. }
         );
+        let reload = matches!(input, Input::Configured(_));
         ctl.core.handle(now, input);
         let out = ctl.core.take();
-        self.absorb(out);
+        self.absorb(out, reload);
         let delay = Span(self.rng.range(0, 3));
         let life = self.life;
         if let Some(ctl) = &mut self.ctl
@@ -254,7 +323,7 @@ impl World<'_> {
     }
 
     /// Takes over what the core just produced, holding every event to the promises.
-    fn absorb(&mut self, out: Output) {
+    fn absorb(&mut self, out: Output, reload: bool) {
         if let Some(why) = out.fatal {
             return self.fail(format!("the core gave up: {why}"));
         }
@@ -271,13 +340,118 @@ impl World<'_> {
                 Event::Requeued { run, .. } => (ctl.replay.jobs.get(run.job))
                     .filter(|j| j.end.is_some())
                     .map(|j| j.submit),
-                _ => None,
+                Event::Named(_, _)
+                | Event::Submitted { .. }
+                | Event::Started { .. }
+                | Event::Ending { .. }
+                | Event::NodeDone { .. }
+                | Event::Finished { .. }
+                | Event::Held { .. }
+                | Event::Changed { .. }
+                | Event::Suspended { .. }
+                | Event::Resumed { .. }
+                | Event::Purged(_)
+                | Event::NodeSet { .. }
+                | Event::NodeSeen { .. }
+                | Event::PartitionSet { .. }
+                | Event::Reprioritized(_)
+                | Event::Layouts(_)
+                | Event::ScopeOpened { .. }
+                | Event::ScopeEnded { .. }
+                | Event::ScopeResumed { .. }
+                | Event::ScopeSpent { .. }
+                | Event::ScopesForgotten { .. }
+                | Event::Reserved(_)
+                | Event::Unreserved(_)
+                | Event::Accounts(_)
+                | Event::Relicensed { .. }
+                | Event::Undone { .. }
+                | Event::Work { .. }
+                | Event::Service(_)
+                | Event::Sweep { .. }
+                | Event::GpuProfile { .. }
+                | Event::PowerProfile { .. }
+                | Event::Routed { .. }
+                | Event::Artifact(_)
+                | Event::Phase { .. }
+                | Event::Accrual(_)
+                | Event::Eligible { .. }
+                | Event::Mail(_)
+                | Event::Reboot(_, _)
+                | Event::MemoryReleased(_, _)
+                | Event::Crontab(_)
+                | Event::Trigger(_)
+                | Event::SuspendUpdated { .. } => None,
+            };
+            let prior = match event {
+                Event::Relicensed { job, .. } if reload => {
+                    ctl.replay.jobs.get(*job).and_then(|j| j.alloc.clone())
+                }
+                Event::Named(_, _)
+                | Event::Submitted { .. }
+                | Event::Started { .. }
+                | Event::Ending { .. }
+                | Event::NodeDone { .. }
+                | Event::Finished { .. }
+                | Event::Requeued { .. }
+                | Event::Held { .. }
+                | Event::Changed { .. }
+                | Event::Suspended { .. }
+                | Event::Resumed { .. }
+                | Event::Purged(_)
+                | Event::NodeSet { .. }
+                | Event::NodeSeen { .. }
+                | Event::PartitionSet { .. }
+                | Event::Reprioritized(_)
+                | Event::Layouts(_)
+                | Event::ScopeOpened { .. }
+                | Event::ScopeEnded { .. }
+                | Event::ScopeResumed { .. }
+                | Event::ScopeSpent { .. }
+                | Event::ScopesForgotten { .. }
+                | Event::Reserved(_)
+                | Event::Unreserved(_)
+                | Event::Accounts(_)
+                | Event::Relicensed { .. }
+                | Event::Undone { .. }
+                | Event::Work { .. }
+                | Event::Service(_)
+                | Event::Sweep { .. }
+                | Event::GpuProfile { .. }
+                | Event::PowerProfile { .. }
+                | Event::Routed { .. }
+                | Event::Artifact(_)
+                | Event::Phase { .. }
+                | Event::Accrual(_)
+                | Event::Eligible { .. }
+                | Event::Mail(_)
+                | Event::Reboot(_, _)
+                | Event::MemoryReleased(_, _)
+                | Event::Crontab(_)
+                | Event::Trigger(_)
+                | Event::SuspendUpdated { .. } => None,
             };
             if let Err(e) = ctl.replay.apply(event) {
                 return self.fail(e.to_string());
             }
+            if let Err(e) = ctl.grants.published(event) {
+                return self.fail(e);
+            }
             let now = self.now;
             if let Err(e) = check::decision(&ctl.core, &ctl.replay, &self.facts, now, event) {
+                self.fail(e);
+            }
+            if self.setup.accounting
+                && let Some(ctl) = &self.ctl
+                && let Err(e) = check::within_limits(&ctl.core, &ctl.replay, event)
+            {
+                self.fail(e);
+            }
+            let Some(ctl) = &self.ctl else {
+                return;
+            };
+            if let Err(e) = check::handed_out(&ctl.core, &ctl.replay, now, event, prior.as_deref())
+            {
                 self.fail(e);
             }
             let patience = self.patience();
@@ -297,7 +471,47 @@ impl World<'_> {
                     ..
                 } => (ctl.replay.jobs.get(*job))
                     .map_or(Ok(()), |job| reserve::may_submit(&ctl.replay, &job.spec)),
-                _ => Ok(()),
+                Event::Named(_, _)
+                | Event::Ending { .. }
+                | Event::NodeDone { .. }
+                | Event::Finished { .. }
+                | Event::Requeued { .. }
+                | Event::Held { .. }
+                | Event::Changed { .. }
+                | Event::Suspended { .. }
+                | Event::Resumed { .. }
+                | Event::Purged(_)
+                | Event::NodeSet { .. }
+                | Event::NodeSeen { .. }
+                | Event::PartitionSet { .. }
+                | Event::Reprioritized(_)
+                | Event::Layouts(_)
+                | Event::ScopeOpened { .. }
+                | Event::ScopeEnded { .. }
+                | Event::ScopeResumed { .. }
+                | Event::ScopeSpent { .. }
+                | Event::ScopesForgotten { .. }
+                | Event::Reserved(_)
+                | Event::Unreserved(_)
+                | Event::Accounts(_)
+                | Event::Relicensed { .. }
+                | Event::Undone { .. }
+                | Event::Work { .. }
+                | Event::Service(_)
+                | Event::Sweep { .. }
+                | Event::GpuProfile { .. }
+                | Event::PowerProfile { .. }
+                | Event::Routed { .. }
+                | Event::Artifact(_)
+                | Event::Phase { .. }
+                | Event::Accrual(_)
+                | Event::Eligible { .. }
+                | Event::Mail(_)
+                | Event::Reboot(_, _)
+                | Event::MemoryReleased(_, _)
+                | Event::Crontab(_)
+                | Event::Trigger(_)
+                | Event::SuspendUpdated { .. } => Ok(()),
             };
             let checked = placed
                 .and_then(|()| {
@@ -321,6 +535,9 @@ impl World<'_> {
             self.check_abandoned(event);
             self.check_silenced(event);
             self.tally(event);
+            if prior.is_some() {
+                self.count("budget rebindings");
+            }
             // Time that a run is given while it is on, no reservation was told of.
             if let Event::Changed { job, change, .. } = event
                 && matches!(change, JobChange::Limit(_))
@@ -330,14 +547,37 @@ impl World<'_> {
                 self.stretched.insert(job.run());
             }
         }
+        if reload
+            && let Some(ctl) = &self.ctl
+            && let Err(e) = check::budgets::rebound(&ctl.core, &ctl.replay)
+        {
+            self.fail(e);
+        }
         if let Some(ctl) = &mut self.ctl {
             ctl.batch.events.extend(out.events);
             ctl.batch.effects.extend(out.effects);
         }
     }
 
+    fn asks_for_outcome(&self, job: JobId) -> bool {
+        let ctl = self.ctl.as_ref();
+        let job = ctl.and_then(|c| c.replay.jobs.get(job));
+        let terms = job
+            .into_iter()
+            .flat_map(|j| j.spec.dependency.iter().flat_map(|d| &d.terms));
+        terms.into_iter().any(|t| matches!(t, DepTerm::AfterIf(..)))
+    }
+
     /// Counts what a history did with scopes, keys and tied jobs.
     fn tally(&mut self, event: &Event) {
+        if let Event::Started { alloc, .. } = event
+            && alloc
+                .licenses
+                .iter()
+                .any(|(name, _)| name.starts_with(purr_core::budget::PREFIX))
+        {
+            self.count("budgeted starts");
+        }
         let what = match event {
             Event::ScopeOpened { .. } => "scopes opened",
             Event::ScopeEnded { why, .. } => match why {
@@ -346,6 +586,14 @@ impl World<'_> {
                 End::Stopped(_) | End::Unused => "scopes ended by hand",
             },
             Event::ScopeResumed { .. } => "scopes resumed",
+            Event::Undone { .. } => "cancellations taken back",
+            Event::Changed {
+                change: JobChange::Outcome(_),
+                ..
+            } => "outcomes recorded",
+            Event::Started { run, .. } if self.asks_for_outcome(run.job) => {
+                "jobs started on what another found"
+            }
             Event::Submitted { spec, .. } if spec.tied => "tied jobs",
             Event::Submitted { spec, .. } if spec.scope.is_some() => "jobs of scopes",
             Event::Finished {
@@ -356,7 +604,45 @@ impl World<'_> {
                 reason: Reason::ClientGone,
                 ..
             } => "jobs ended with their clients",
-            _ => return,
+            Event::Named(_, _)
+            | Event::Submitted { .. }
+            | Event::Started { .. }
+            | Event::Ending { .. }
+            | Event::NodeDone { .. }
+            | Event::Finished { .. }
+            | Event::Requeued { .. }
+            | Event::Held { .. }
+            | Event::Changed { .. }
+            | Event::Suspended { .. }
+            | Event::Resumed { .. }
+            | Event::Purged(_)
+            | Event::NodeSet { .. }
+            | Event::NodeSeen { .. }
+            | Event::PartitionSet { .. }
+            | Event::Reprioritized(_)
+            | Event::Layouts(_)
+            | Event::ScopeSpent { .. }
+            | Event::ScopesForgotten { .. }
+            | Event::Reserved(_)
+            | Event::Unreserved(_)
+            | Event::Accounts(_)
+            | Event::Relicensed { .. }
+            | Event::Work { .. }
+            | Event::Service(_)
+            | Event::Sweep { .. }
+            | Event::GpuProfile { .. }
+            | Event::PowerProfile { .. }
+            | Event::Routed { .. }
+            | Event::Artifact(_)
+            | Event::Phase { .. }
+            | Event::Accrual(_)
+            | Event::Eligible { .. }
+            | Event::Mail(_)
+            | Event::Reboot(_, _)
+            | Event::MemoryReleased(_, _)
+            | Event::Crontab(_)
+            | Event::Trigger(_)
+            | Event::SuspendUpdated { .. } => return,
         };
         self.count(what);
     }
@@ -405,11 +691,36 @@ impl World<'_> {
         }
         self.settled_at = now;
         ctl.settle_due = false;
-        ctl.core.settle(now);
+        let mut checked = Ok(());
+        ctl.core.settle_observed(now, |core, prior, order, starts| {
+            if checked.is_ok() {
+                checked = ctl.grants.pass(core, prior, order, starts);
+            }
+        });
         let out = ctl.core.take();
-        self.absorb(out);
+        if let Err(e) = checked {
+            return self.fail(e);
+        }
+        self.absorb(out, false);
+        if let Some(ctl) = &self.ctl
+            && let Err(e) = ctl.grants.complete()
+        {
+            self.fail(e);
+        }
+        if let Some(ctl) = &self.ctl
+            && let Err(e) = check::budgets::arriving(&ctl.core)
+        {
+            self.fail(e);
+        }
+        if self.setup.accounting
+            && let Some(ctl) = &self.ctl
+            && let Err(e) = check::counts_right(&ctl.core)
+        {
+            self.fail(e);
+        }
         self.check_promise();
         self.check_owners();
+        self.check_licensed();
         if let Some(ctl) = &self.ctl
             && let Err(e) = self.books.settled(&ctl.replay, now)
         {
@@ -494,6 +805,10 @@ impl World<'_> {
                 return self.fail(e.to_string());
             }
             self.facts.durable(event);
+            if let Event::Undone { run, .. } = event {
+                self.facts
+                    .took_back(*run, self.disk.state.jobs.get(run.job).map(|j| &**j));
+            }
             let kept = self.config.params.keep_history;
             let is_over = |job: &Job| self.facts.is_over(job);
             let disk = &mut self.disk;
@@ -566,7 +881,11 @@ impl World<'_> {
                 }
             }
             Effect::Log(text) => self.note(|| format!("ctl log: {text}")),
-            Effect::History(_) | Effect::Prolog(_) | Effect::Epilog(_) => {}
+            Effect::History(_)
+            | Effect::Prolog(_)
+            | Effect::Epilog(_)
+            | Effect::Trigger(_)
+            | Effect::NodeHistory(_) => {}
         }
     }
 
@@ -624,6 +943,7 @@ impl World<'_> {
         let out = core.take();
         self.ctl = Some(Ctl {
             core,
+            grants: check::Grants::default(),
             conns: BTreeMap::new(),
             link: BTreeMap::new(),
             confined: BTreeMap::new(),
@@ -635,7 +955,7 @@ impl World<'_> {
             replay: state,
         });
         self.note(|| "ctl: starts".into());
-        self.absorb(out);
+        self.absorb(out, true);
         self.settle();
         self.check_told();
     }
@@ -669,7 +989,7 @@ impl World<'_> {
         // The live state when nothing is in flight, to test all that it carries.
         let state = match &self.ctl {
             Some(c) if c.idle() => c.core.state(),
-            _ => &self.disk.state,
+            Some(_) | None => &self.disk.state,
         };
         match postcard::to_stdvec(state) {
             Ok(bytes) => self.disk.snapshot = Some((bytes, self.disk.log.len())),
@@ -690,6 +1010,44 @@ fn refusal(code: ErrorCode) -> Option<&'static str> {
         ErrorCode::KeyReused => "refused: the key names another job",
         ErrorCode::Reservation => "refused: no such reservation",
         ErrorCode::ReservationBusy => "refused: the nodes are busy then",
-        _ => return None,
+        ErrorCode::InvalidJobId
+        | ErrorCode::AlreadyDone
+        | ErrorCode::AccessDenied
+        | ErrorCode::InvalidPartition
+        | ErrorCode::PartitionUnavailable
+        | ErrorCode::PartitionAccess
+        | ErrorCode::NodeConfig
+        | ErrorCode::Memory
+        | ErrorCode::Gres
+        | ErrorCode::InvalidNodeName
+        | ErrorCode::TimeLimit
+        | ErrorCode::NodeCount
+        | ErrorCode::Dependency
+        | ErrorCode::Array
+        | ErrorCode::TooManyJobs
+        | ErrorCode::Pending
+        | ErrorCode::BatchOnly
+        | ErrorCode::NotRequeueable
+        | ErrorCode::NotRunning
+        | ErrorCode::NodeState
+        | ErrorCode::NodeTransition
+        | ErrorCode::JobState
+        | ErrorCode::WrongUser
+        | ErrorCode::Unsupported
+        | ErrorCode::Invalid
+        | ErrorCode::Internal
+        | ErrorCode::Feature
+        | ErrorCode::ScopeUnknown
+        | ErrorCode::ReservationAccess
+        | ErrorCode::InvalidAccount
+        | ErrorCode::InvalidQos
+        | ErrorCode::AccountingPolicy
+        | ErrorCode::License
+        | ErrorCode::PreferFeature
+        | ErrorCode::Topology
+        | ErrorCode::Rejected
+        | ErrorCode::Authentication
+        | ErrorCode::InvalidDeadline
+        | ErrorCode::Credits => return None,
     })
 }

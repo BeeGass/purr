@@ -2,12 +2,12 @@
 
 use purr_core::hostlist;
 use purr_core::msg::{JobSel, Request, RunInfo};
-use purr_core::step::{Knock, StepNode, StepPart};
+use purr_core::step::{StepNode, StepPart, ToStep};
 use purr_core::view::JobFilter;
 
 use super::{Mode, Session, unconfirmed, unreachable};
 use crate::ctl::CtlError;
-use crate::launch::Halt;
+use crate::launch::{self, Halt, plugins};
 use crate::srun::streams::Feed;
 
 /// Whether the tasks of a step may get the descriptors of this process, which runs as `me`.
@@ -55,9 +55,14 @@ impl Session<'_> {
         let ours = std::env::var("SLURM_JOB_ID").is_ok_and(|j| j == self.job.to_string());
         let alone = request.spec.nodes == Some(1)
             || ours && (one("SLURM_JOB_NUM_NODES") || one("SLURM_NNODES"));
-        let knock = Knock::Step(request.clone());
+        // Streams that this node may not get after all are not passed.
+        let choice = &self.extras.nodes;
+        let kept = choice.relative == 0
+            && !choice.without.contains(&node)
+            && (choice.only.is_empty() || choice.only.contains(&node));
+        let knock = self.step_knock(request.clone());
         let me = rustix::process::getuid().as_raw();
-        let streams = if may_pass(me, || self.owner()) {
+        let streams = if kept && !self.relay() && may_pass(me, || self.owner()) {
             self.streams(alone)?
         } else {
             // Relayed through us, as from another host.
@@ -117,7 +122,8 @@ impl Session<'_> {
         if self.forwards_input() {
             self.feed = Some(Feed::new(None));
         }
-        let link = self.reach(peer, &Knock::Step(request));
+        let knock = self.step_knock(request);
+        let link = self.reach(peer, &knock);
         self.links
             .push(link.map_err(unreachable(self.cmd, &peer.name))?);
         Ok(())
@@ -142,31 +148,53 @@ impl Session<'_> {
         };
         let spec = request.spec.clone();
         self.step = step;
+        self.start_log(info)?;
         self.running = true;
+        plugins::submitted(self.cmd, self.job, Some(step));
         if self.waited && !self.set.quiet {
             self.cmd
                 .say(&format!("Step created for StepId={}.{step}", self.job));
         }
         self.tasks = layout.iter().map(|n| n.tasks).sum();
         let peer = |rank: u32| info.peers.get(rank as usize);
-        if let (Some(first), Some(link)) = (layout.first(), self.links.first_mut())
-            && let Some(peer) = peer(first.rank)
-        {
-            link.node.clone_from(&peer.name);
+        let names = layout.iter().filter_map(|n| peer(n.rank));
+        self.pmi.set_nodes(names.map(|p| p.name.clone()).collect());
+        // What the tasks are to run is on each node before any of them starts.
+        if let Some(bcast) = &self.bcast {
+            for part in layout {
+                let name = peer(part.rank).map_or("", |p| p.name.as_str());
+                if let Err(why) = bcast.send(&self.home, self.job, step, name) {
+                    self.cmd
+                        .complain(&format!("REQUEST_FILE_BCAST({name}): {why}"));
+                    return Err(Halt(launch::exit_error()));
+                }
+            }
+            // The job's first node waits with its tasks.
+            if let Some(end) = self.links.first_mut().and_then(|l| l.end.as_mut()) {
+                end.queue(&ToStep::Start);
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort flush of Start; poll loop drains backlog
+                let _ = end.flush();
+            }
         }
+        // The job's first node keeps every step, also one that has no tasks on it.
+        let holder = !layout.iter().any(|n| n.rank == 0);
+        if let (Some(first), Some(link)) = (peer(0), self.links.first_mut()) {
+            link.node.clone_from(&first.name);
+            link.holder = holder;
+        }
+        self.lead = usize::from(holder);
         let later = self.writes_one_file();
-        for part in layout.iter().skip(1) {
+        for (at, part) in layout.iter().enumerate().filter(|(_, n)| n.rank != 0) {
             let Some(peer) = peer(part.rank) else {
                 return Err(self.no_step("the layout names a node the job does not have"));
             };
-            let join = StepPart {
+            let knock = self.join_knock(StepPart {
                 run: info.run,
                 step,
                 spec: spec.clone(),
                 layout: layout.to_vec(),
-            };
-            let knock = Knock::Join(Box::new(join));
-            if later {
+            });
+            if later && at > 0 {
                 self.held.push((peer.clone(), knock));
             } else {
                 let link = self.reach(peer, &knock);

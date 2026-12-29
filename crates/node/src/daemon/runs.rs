@@ -20,6 +20,64 @@ use crate::tenants::Word;
 /// How long processes that were just killed are waited for before their run is reported.
 const LINGER: Duration = Duration::from_secs(1);
 
+/// Which background cleanup operation a `Recovery` worker is running.
+enum RecoveryKind {
+    GpuScrub,
+    Tenant,
+}
+
+/// A lost supervisor can leave one transaction. Keep the node responsive
+/// to the controller, but hold both the report and the hardware/tenant gate.
+pub(super) struct Recovery {
+    run: Run,
+    report: Report,
+    kind: RecoveryKind,
+    worker: std::thread::JoinHandle<io::Result<()>>,
+}
+
+/// Spawns a background worker to run `crate::tenant::recover` without blocking
+/// the node daemon event loop (revocation hooks may wait up to 5s).
+///
+/// # Errors
+///
+/// Returns an I/O error if the operating system cannot spawn the worker thread.
+fn spawn_tenant_recovery(
+    spool: std::path::PathBuf,
+    run: Run,
+) -> io::Result<std::thread::JoinHandle<io::Result<()>>> {
+    std::thread::Builder::new()
+        .name("tenant-cleanup".into())
+        .spawn(move || crate::tenant::recover(&spool, run))
+}
+
+/// Applies the outcome of tenant recovery to `(tenant_owner, tenant_fault)`.
+///
+/// Keeps `tenant_owner` intact and records a fail-closed `tenant_fault` whenever
+/// recovery did not succeed. Existing `tenant_fault` values are never cleared.
+#[must_use]
+fn apply_tenant_recovery(
+    run: Run,
+    tenant_owner: Option<Run>,
+    tenant_fault: Option<String>,
+    settled: bool,
+    failure_note: Option<&str>,
+) -> (Option<Run>, Option<String>, Option<String>) {
+    if settled && failure_note.is_none() {
+        let next_owner = if tenant_owner == Some(run) {
+            None
+        } else {
+            tenant_owner
+        };
+        (next_owner, tenant_fault, None)
+    } else {
+        let why = match failure_note {
+            Some(e) => format!("tenant recovery required: {e}"),
+            None => "tenant recovery required: recovery did not complete".to_owned(),
+        };
+        (tenant_owner, Some(why.clone()), Some(why))
+    }
+}
+
 /// The last things a shepherd wrote to its log, for a message about its end.
 pub(super) fn said(dir: &Path) -> String {
     let text = std::fs::read_to_string(dir.join(spool::LOG)).unwrap_or_default();
@@ -68,7 +126,7 @@ pub(super) fn stored_report(dir: &Path) -> Option<Report> {
     proto::decode_report(&std::fs::read(dir.join(spool::REPORT)).ok()?)
 }
 
-fn watching(dir: &Path) -> Watching {
+pub(super) fn watching(dir: &Path) -> Watching {
     Watching::read(&std::fs::read_to_string(dir.join(spool::SHEPHERD)).unwrap_or_default())
 }
 
@@ -111,12 +169,16 @@ impl Daemon {
         for word in words {
             match word {
                 Word::Report(report) => self.send(&NodeMsg::Gpus(Box::new(report))),
+                Word::Profiles(profiles) => self.send(&NodeMsg::GpuProfiles(profiles)),
                 Word::Tell(run, message) => {
                     // A shepherd that cannot be told to leave must not keep what it borrowed.
                     if message == ToShepherd::Leave
                         && let Some(record) = self.runs.get_mut(&run)
                     {
                         record.enforce.get_or_insert((Instant::now() + HEEDLESS, 0));
+                        if record.facts.guest && record.facts.cooperative {
+                            self.send(&NodeMsg::Reclaim(run));
+                        }
                     }
                     self.tell(run, &message);
                 }
@@ -156,6 +218,7 @@ impl Daemon {
             } else {
                 libc::SIGKILL
             };
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort signal to shepherd; process may already have exited
             let _ = purr_sys::process::kill(watching.pid as i32, signal);
         }
     }
@@ -169,11 +232,19 @@ impl Daemon {
         };
         let open = matches!(end.fill(), Ok(true));
         let mut unkillable = false;
+        let mut task_failed = false;
+        let mut delays = Vec::new();
         // What a newer shepherd says that we do not understand stays unread.
         let mut totals = None;
         while let Ok(Some(message)) = end.take() {
             match message {
                 FromShepherd::Unkillable => unkillable = true,
+                FromShepherd::TaskFailed => task_failed = true,
+                FromShepherd::Delayed(symptom) => {
+                    if delays.len() < 64 {
+                        delays.push(symptom);
+                    }
+                }
                 FromShepherd::Gpus(said) => totals = Some(said),
             }
         }
@@ -181,6 +252,13 @@ impl Daemon {
             self.tenants.totals(run, totals);
         }
         let flushed = push(&self.poller, end, token).is_ok();
+        for delay in delays {
+            self.send(&NodeMsg::Delayed(run, delay));
+        }
+        if task_failed {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=check_health already logs, records fault, and reports to controller
+            let _ = self.check_health(purr_core::soak::Trigger::Failure(run));
+        }
         if unkillable {
             self.send(&NodeMsg::Unkillable(run));
         }
@@ -194,6 +272,7 @@ impl Daemon {
             return;
         };
         if let Some((token, end)) = record.shepherd.take() {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller deregister on shepherd exit
             let _ = self.poller.remove(&end);
             self.shepherds.remove(&token);
         }
@@ -227,6 +306,7 @@ impl Daemon {
         });
         for dead in gone.collect::<Vec<_>>() {
             if let Some(group) = &dead.group {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort cgroup removal during bury
                 let _ = group.remove();
             }
             if let Some(record) = self.runs.get(&dead.run) {
@@ -239,13 +319,205 @@ impl Daemon {
     }
 
     fn conclude(&mut self, run: Run, report: Report) {
+        let Some((scrub, tenant)) = self.runs.get(&run).map(|r| (r.scrub, r.tenant)) else {
+            return;
+        };
+        if scrub && tenant {
+            return self.publish(
+                run,
+                report,
+                Some(io::Error::other("conflicting scrub and tenant markers")),
+                false,
+            );
+        }
+        if scrub {
+            let Some(failed_path) = self
+                .runs
+                .get(&run)
+                .map(|r| r.dir.join(crate::gpu_scrub::FAILED))
+            else {
+                return;
+            };
+            let spool = self.options.spool_dir.clone();
+            let node = self.options.name.clone();
+            let recovery = || -> io::Result<Option<std::thread::JoinHandle<io::Result<()>>>> {
+                if failed_path.try_exists()? {
+                    return Err(io::Error::other("scrub or independent verification failed"));
+                }
+                if let Some(owner) = crate::gpu_scrub::pending(&spool)? {
+                    if owner != run
+                        || self.scrub_recovery.is_some()
+                        || self.hardware_owner != Some(run)
+                    {
+                        return Err(io::Error::other("ambiguous owner at GPU recovery"));
+                    }
+                    let worker = std::thread::Builder::new()
+                        .name("gpu-cleanup".into())
+                        .spawn(move || crate::gpu_scrub::recover(&spool, &node, run))?;
+                    return Ok(Some(worker));
+                }
+                Ok(None)
+            };
+            return match recovery() {
+                Ok(Some(worker)) => {
+                    self.scrub_recovery = Some(Recovery {
+                        run,
+                        report,
+                        kind: RecoveryKind::GpuScrub,
+                        worker,
+                    });
+                }
+                Ok(None) => self.publish(run, report, None, false),
+                Err(e) => self.publish(run, report, Some(e), false),
+            };
+        }
+        if tenant {
+            // Reuses `self.scrub_recovery` (already polled every 5ms by `poll_scrub` in
+            // `daemon.rs`) because `scrub` and `tenant` are mutually exclusive whole-node jobs.
+            // Wave 2 may rename `scrub_recovery`/`poll_scrub` or split out `tenant_recovery`.
+            let result = if self.scrub_recovery.is_some() || self.tenant_owner != Some(run) {
+                Err(io::Error::other("ambiguous owner at tenant recovery"))
+            } else {
+                spawn_tenant_recovery(self.options.spool_dir.clone(), run)
+            };
+            return match result {
+                Ok(worker) => {
+                    self.scrub_recovery = Some(Recovery {
+                        run,
+                        report,
+                        kind: RecoveryKind::Tenant,
+                        worker,
+                    });
+                }
+                Err(e) => self.publish(run, report, Some(e), false),
+            };
+        }
+        self.publish(run, report, None, false);
+    }
+
+    pub(super) fn poll_scrub(&mut self) {
+        if self
+            .scrub_recovery
+            .as_ref()
+            .is_some_and(|r| r.worker.is_finished())
+            && let Some(Recovery {
+                run,
+                report,
+                kind,
+                worker,
+            }) = self.scrub_recovery.take()
+        {
+            let (result, tenant_settled) = match kind {
+                RecoveryKind::GpuScrub => (
+                    worker
+                        .join()
+                        .unwrap_or_else(|_| Err(io::Error::other("GPU recovery worker failed"))),
+                    false,
+                ),
+                RecoveryKind::Tenant => {
+                    let outcome = worker
+                        .join()
+                        .unwrap_or_else(|_| Err(io::Error::other("tenant recovery worker failed")));
+                    let settled = outcome.is_ok();
+                    (outcome, settled)
+                }
+            };
+            self.publish(run, report, result.err(), tenant_settled);
+        }
+    }
+
+    fn publish(
+        &mut self,
+        run: Run,
+        mut report: Report,
+        failure: Option<io::Error>,
+        tenant_settled: bool,
+    ) {
         let Some(record) = self.runs.get_mut(&run) else {
             return;
         };
+        let failure_note = failure.as_ref().map(ToString::to_string);
+        let mut unfit = unfit(&record.dir);
+        if record.scrub {
+            let failed = failure.or_else(|| {
+                crate::gpu_scrub::confirmed(
+                    &self.options.spool_dir,
+                    &record.dir,
+                    run,
+                    report.exit.success(),
+                )
+                .err()
+            });
+            if let Some(e) = failed {
+                let why = format!("GPU quarantine pending verified clearance: {e}");
+                self.hardware_fault = Some(why.clone());
+                unfit = Some(why.clone());
+                // Missing, legacy or inconsistent evidence must not turn
+                // a completed job into a retryable launch failure.
+                if report.end != NodeEnd::BadNode
+                    || report.run != run
+                    || !report.steps.is_empty()
+                    || !crate::gpu_scrub::never_started(&record.dir, run)
+                {
+                    report.end = NodeEnd::CleanupFailed;
+                }
+                report.exit.code = 1;
+                report.note = Some(why.clone());
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort UNFIT marker persistence; CleanupFailed and hardware_fault are already set
+                let _ = spool::write(&record.dir.join(spool::UNFIT), why.as_bytes());
+                keep(&record.dir, &report);
+            }
+        }
+        if record.managed && self.hardware_owner == Some(run) {
+            self.hardware_owner = None;
+        }
+        if record.managed && !record.scrub {
+            let dir = &self.options.spool_dir;
+            let cleanup = crate::equipment::pending(dir).and_then(|owner| {
+                if owner.is_some() {
+                    crate::equipment::recover(dir, run)?;
+                }
+                crate::equipment::clearance::confirmed(dir, run, report.end == NodeEnd::Ended)
+            });
+            if let Err(error) = cleanup {
+                let why = format!("hardware recovery required: {error}");
+                self.hardware_fault = Some(why.clone());
+                unfit = Some(why.clone());
+                report.end = NodeEnd::CleanupFailed;
+                report.exit.code = 1;
+                report.note = Some(why.clone());
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort UNFIT marker persistence; CleanupFailed and hardware_fault are already set
+                let _ = spool::write(&record.dir.join(spool::UNFIT), why.as_bytes());
+                keep(&record.dir, &report);
+            }
+        }
+        if record.tenant {
+            let (next_owner, next_fault, note) = apply_tenant_recovery(
+                run,
+                self.tenant_owner,
+                self.tenant_fault.take(),
+                tenant_settled,
+                failure_note.as_deref(),
+            );
+            self.tenant_owner = next_owner;
+            self.tenant_fault = next_fault;
+            if let Some(why) = note {
+                report.end = NodeEnd::CleanupFailed;
+                report.exit.code = 1;
+                report.note = Some(why.clone());
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort UNFIT marker persistence; CleanupFailed and tenant_fault are already set
+                let _ = spool::write(&record.dir.join(spool::UNFIT), why.as_bytes());
+                keep(&record.dir, &report);
+                unfit = Some(why);
+            }
+        }
         record.report = Some(report.clone());
-        let unfit = unfit(&record.dir);
         self.tenants.gone(run);
         // Before the report, which frees the node for the next job.
+        if !report.exit.success() || report.end != NodeEnd::Ended {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=check_health already logs, records fault, and reports to controller
+            let _ = self.check_health(purr_core::soak::Trigger::Failure(run));
+        }
         if let Some(why) = unfit {
             self.send(&NodeMsg::Unfit(why));
         }
@@ -262,6 +534,101 @@ impl Daemon {
             return;
         };
         // One that a stopping daemon leaves behind is reported and confirmed again.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort async dir cleanup; stopping daemon re-reports on restart
         let _ = self.bin.send(record.dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::os::unix::fs::PermissionsExt;
+
+    use purr_core::ids::{JobId, Run};
+
+    use super::{apply_tenant_recovery, spawn_tenant_recovery};
+
+    fn run(job: u32) -> Run {
+        Run {
+            job: JobId(job),
+            attempt: 0,
+        }
+    }
+
+    #[test]
+    fn tenant_recovery_success_clears_only_matching_owner_and_keeps_prior_fault() {
+        let r1 = run(1);
+        let r2 = run(2);
+        assert_eq!(
+            apply_tenant_recovery(r1, Some(r1), None, true, None),
+            (None, None, None)
+        );
+        assert_eq!(
+            apply_tenant_recovery(
+                r1,
+                Some(r1),
+                Some("tenant revocation failed: busy".to_owned()),
+                true,
+                None
+            ),
+            (
+                None,
+                Some("tenant revocation failed: busy".to_owned()),
+                None
+            )
+        );
+        assert_eq!(
+            apply_tenant_recovery(r1, Some(r2), None, true, None),
+            (Some(r2), None, None)
+        );
+    }
+
+    #[test]
+    fn tenant_recovery_failure_or_unsettled_keeps_owner_and_sets_fault() {
+        let r1 = run(1);
+        let expected_err = "tenant recovery required: revoke timed out".to_owned();
+        assert_eq!(
+            apply_tenant_recovery(r1, Some(r1), None, false, Some("revoke timed out")),
+            (
+                Some(r1),
+                Some(expected_err.clone()),
+                Some(expected_err.clone())
+            )
+        );
+        assert_eq!(
+            apply_tenant_recovery(r1, Some(r1), None, true, Some("revoke timed out")),
+            (Some(r1), Some(expected_err.clone()), Some(expected_err))
+        );
+        let expected_unsettled = "tenant recovery required: recovery did not complete".to_owned();
+        assert_eq!(
+            apply_tenant_recovery(r1, Some(r1), None, false, None),
+            (
+                Some(r1),
+                Some(expected_unsettled.clone()),
+                Some(expected_unsettled)
+            )
+        );
+    }
+
+    #[test]
+    fn spawn_tenant_recovery_runs_on_named_background_thread() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let worker = spawn_tenant_recovery(dir.path().to_path_buf(), run(7))?;
+        assert_eq!(worker.thread().name(), Some("tenant-cleanup"));
+        let outcome = worker
+            .join()
+            .map_err(|_| io::Error::other("tenant recovery worker panicked"))?;
+        assert!(outcome.is_ok());
+
+        let bad_intent = dir.path().join("tenant-intent-v1");
+        std::fs::write(&bad_intent, b"not-valid-intent")?;
+        std::fs::set_permissions(&bad_intent, std::fs::Permissions::from_mode(0o600))?;
+        let worker = spawn_tenant_recovery(dir.path().to_path_buf(), run(7))?;
+        assert_eq!(worker.thread().name(), Some("tenant-cleanup"));
+        let outcome = worker
+            .join()
+            .map_err(|_| io::Error::other("tenant recovery worker panicked"))?;
+        assert!(outcome.is_err());
+        Ok(())
     }
 }

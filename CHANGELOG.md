@@ -3,6 +3,228 @@
 Versions follow [semantic versioning](https://semver.org). Until 1.0, a minor version may change
 how something behaves; what it stores stays readable for every later version.
 
+## Unreleased
+
+- Format 5 reads stores 1–4 and accepts the [restricted local client
+  operations](docs/installation.md#older-local-clients) from those versions.
+  Back up state before upgrading. Finish prior managed equipment work and
+  verify persistent spool extended attributes before enrollment.
+- [CXL pools](docs/hardware-profiles.md#shared-cxl-memory) reserve the
+  selected width. A job disappearing cannot release unverified memory.
+  [MIG layouts](docs/mig-layout.md) can change at allocation time on
+  already enabled dedicated boards. Failed cleanup no longer causes
+  automatic launch retries of scripts that may already have run.
+- [Tenant declarations](docs/tenant-isolation.md) now default to mandatory
+  isolation for every partition. Mixed sites must explicitly set
+  `RequireTenant=no`. Linux gateways enforce cgroup connection policy,
+  timed packet rules and session withdrawal.
+- Added [core and thread reservations](docs/cpu-specialization.md),
+  [rootless OCI bundles](docs/oci.md), [job mail](docs/job-mail.md),
+  [delegated batch identity](docs/commands.md#submit-for-another-identity),
+  [configuration export](docs/commands.md#export-the-accepted-configuration)
+  and [controlled node restart](docs/commands.md#controlled-node-restarts).
+- Snapshot readers limit retained replies. Winning reports can begin a
+  durable commit immediately. [Measurements](docs/agents.md#race-cancellation-latency)
+  distinguish cancellation delivery from observed process exit.
+
+- [Whole-device clearance](docs/gpu-scrub.md) gates dedicated GPU
+  partitions on site erasure and independent readback before and after
+  each allocation. Interrupted cleanup blocks reassignment.
+
+- [`sdebug`](docs/commands.md#open-a-shell-alongside-a-rank) opens a shell
+  alongside a live rank and requires the job owner. Use
+  [`--exact`](docs/commands.md#debug-in-the-live-runtime) for the same
+  cgroup, namespaces, root and working directory on supported Linux jobs.
+- Cancelling an unstarted retry no longer repeats its predecessor's usage,
+  steps or output. Recovery retains the time when a job became eligible.
+- Readers can fetch an array by its assigned IDs and release queued
+  snapshots on disconnect. Cancelling a stopped subtree no longer repeats
+  its stop notification for every losing job.
+
+- [`scontrol top`](docs/commands.md#reorder-pending-jobs) moves an ordered
+  list of jobs to the front of their owner's matching queue. Operators can
+  use it by default. A site may opt in to owner requests.
+
+- [Physical socket placement](docs/commands.md#physical-socket-placement)
+  supports per-package rank limits and equal typed GPU groups, with
+  measured locality checks before scheduling and task launch.
+
+- [Earlier local clients](docs/installation.md#older-local-clients) can
+  issue common batch, listing and cancellation requests while a site
+  updates its daemons. Decoded unsupported operations return a version
+  error. Unrecognized frames can close the connection.
+- The node handles simultaneous NVIDIA and AMD discovery and maintains
+  separate CUDA and ROCm ordinals for each task's device selection.
+
+- [Continuous event replay](docs/operations.md#continuous-event-replay)
+  compares fixed-runtime schedules on a retained archive. Each candidate
+  carries its own grants, releases, charges and dependency outcomes forward.
+
+- [Multiple location limits](docs/placement.md#limits-on-distinct-locations)
+  constrain an allocation across independent fabric and power layers.
+  [Launch forwarding](docs/operations.md#launch-forwarding) distributes
+  common data with per-node authorization and a direct fallback.
+  The same opt-in tree can now deliver [owner cancellations](docs/operations.md#cancellation-forwarding)
+  with a single retry deadline across the allocation.
+- [Elastic batch plans](docs/services.md#balancing-an-elastic-batch)
+  use reported progress to assign ranks and local batch sizes. A new
+  plan takes effect after a checkpoint and a fresh membership barrier.
+- [Live warnings](docs/phase-tracing.md#live-warnings) flag slow launches,
+  extended collective waits and low clocks on busy GPUs. Cooperative
+  guests can acknowledge a save during emergency node-local eviction.
+
+- [Image fan-out](docs/image-staging.md) uses node-to-node transfers,
+  verifies content on every receiver and repairs missing cache entries.
+
+- [Checkpoint defragmentation](docs/preemption.md#checkpoint-defragmentation)
+  can move consenting jobs when a joint placement fits the blocked request
+  and all its movers.
+
+- [Heterogeneous groups](docs/groups.md) reserve all components in one
+  scheduling decision. [Supervised services](docs/services.md) keep a
+  durable membership, replace failed ranks and support elastic restarts.
+
+- [Scheduling credits](docs/credits.md) support time-varying prices, optional
+  spot deferral, a per-submission reservation ceiling and refunds for unused
+  time. `sbatch --quote --json` reports expected wait and cost.
+
+- [`purr sweep`](docs/sweeps.md) runs a pull queue within an existing allocation.
+  Surviving workers can take over expired tasks. The controller records one terminal
+  result per element and rejects superseded completions.
+
+- [Node qualification](docs/soak.md) can require a memory test, a collective
+  and a monitored CPU load before service. Native temperature, network carrier
+  and available-memory checks can quarantine a node during operation.
+
+- [`purr pool`](docs/pools.md) prepares disposable sandbox jobs or keeps a trusted
+  application warm. Reuse requires a reset acknowledgement for the precise request.
+
+- [GPU pairing](docs/gpu-pairing.md) can rank shared-device placements by
+  measured workload history and fresh per-device activity.
+
+- [Hardware profiles](docs/hardware-profiles.md) set time-of-use power caps
+  and let exclusive partitions request site-managed GPU layouts and memory attachments.
+
+- [`purr federation`](docs/federation.md) pins each keyed batch request
+  to one authenticated site, with warm dataset and fabric placement,
+  small input staging and cancellation across restarts.
+
+- [Tenant partitions](docs/tenant-isolation.md) can require a disposable
+  workload identity, a private network and root, and site policy approval.
+  With this feature enabled, scoped tokens require protected partitions.
+
+- [Job bundles](docs/job-bundles.md) pin selected code, data and image
+  manifests for replay. `purr rerun --verify` checks saved bytes and
+  `--check-live` compares the selections with their current files.
+
+- [Explicit units and filters](docs/request-checks.md#units-and-filters)
+  now cover delayed dependencies, accounting limits, bandwidth, cluster
+  selection and administrative node lists. Wildcard changes need an
+  explicit opt-in. Mixed decimal durations round once at the end.
+
+- [Age priority limits](docs/design/accounts.md#limits-on-earning-age)
+  now govern waiting jobs by association, job QOS, user and account.
+  Earned time survives a hold or controller restart and resets on requeue.
+
+- [Batch and step selection](docs/commands.md#select-array-tasks-and-running-steps)
+  keeps array task lists intact, checks per-node topology and disk minima,
+  and lets `scontrol wait_job` confirm readiness on every node.
+
+- [Request checks](docs/request-checks.md) add strict preflight, wildcard
+  selection and explicit units. Controller sizing can compare repeatable
+  single-node workloads and optionally lower memory within a user floor.
+
+- [Managed GPU sharing](docs/gpu-pools.md) selects existing MIG or MPS
+  pools by explicit workload consent. Sites that enable it protect distributed
+  GPU requests with whole-node placement.
+- [`purr mps-broker`](docs/mps-broker.md) reserves existing static SM
+  partitions, applies and verifies job cgroup GPU memory limits, and
+  revokes leases on disconnect or expiry.
+
+- [Isolated policy workers](docs/policy.md) validate job requests in WebAssembly
+  or over a local socket, narrow placement candidates before scheduling and
+  send committed accounting summaries to an optional site listener.
+
+- [Shared budgets](docs/placement.md#shared-power-and-bandwidth-budgets) reserve
+  declared watts, storage MiB/s and network Mbit/s across partitions.
+
+- [`purr agent start --win-if`](docs/agents.md#winning-on-a-measured-outcome) ends a race
+  when one job succeeds and its final outcomes meet all of the specified conditions.
+- [Partition and QOS preemption](docs/preemption.md) can cancel or requeue a job.
+  Batch scripts can report progress, save on request and resume by checkpoint ID.
+- GPU lending counts whole MiB consistently on the controller and node. Old
+  measurements expire on reconnect and cannot authorize a new loan.
+- `purr events --since` replays retained records across controller restarts.
+
+- **GPU requests** can specify `--ntasks-per-gpu` and `--cpus-per-gpu` on `sbatch`, `salloc` and
+  `srun`. Local ranks can select a single GPU in groups with `--gpu-bind=single:N`.
+
+- **Task binding** supports GPU maps, masks and locality, socket and NUMA CPU masks, and
+  memory placement with `--mem-bind`. See [the examples](docs/gpus.md#binding-tasks-to-gpus-cpus-and-memory).
+
+- `srun --indexed-logs` and `purr run --indexed-logs` retain output per step. Use
+  `purr logs JOB --rank 17 --grep OOM` to search it while the job runs or after it ends.
+- An optional [Lua helper](packaging/lua/README.md) runs site job policies and command
+  filters in a separate process.
+
+- [`purr agent run --cache`](docs/agents.md#sharing-a-successful-check) shares a pure
+  check and its recent successful result within one user's scope. It verifies a clean
+  checkout or an explicit input directory on the batch host before running the command.
+- [`RequeueExit` and `RequeueExitHold`](docs/configuration.md#retrying-a-batch-script)
+  let a batch script request another attempt or wait for its owner's release by exit code.
+  `MaxBatchRequeue` bounds consecutive automatic retries.
+- `purr top`: the queue with expected starts and reasons, what running jobs use of what they hold,
+  every GPU and the nodes out of service on one screen, with cancel, hold and release.
+- `purr undo` and `scancel --undo JOBID` take back a cancellation. A waiting batch keeps its
+  position and priority. A batch that ran starts again from the beginning. Set
+  [`UndoWindow`](docs/design/undo.md#how-long) to limit or disable undo.
+- `purr stacks`: where every process of a running job stands, over all its nodes, with the Python
+  stacks where py-spy is installed, and those at the same place listed together.
+- A note after `sbatch` at a terminal when the last runs of the same work used far less than is
+  asked for now; `PURR_HINTS=0` switches it off.
+- `sbatch --bundle` and `purr rerun`: what a batch job was made of can be shown, saved to a file and
+  submitted again as it was, also months later.
+- `purr events --otlp=URL`: each job as a trace, and a few numbers as metrics, for an
+  OpenTelemetry collector.
+- [Detailed phase traces](docs/phase-tracing.md) connect an attempt to its tasks,
+  with optional timing metrics and bounded program and machine provenance.
+- Outcomes: `purr outcome NAME=VALUE`, or lines in the file of `PURR_OUTCOME`, recorded with a job,
+  and `--dependency=afterif:JOB:NAME.lt.VALUE` to wait for them.
+- [Array task ranges](docs/commands.md#wait-for-array-tasks) in `--dependency` and `--after`
+  let a job wait for just the tasks it needs, as in `afterok:12_[1-3,7]`.
+
+
+- `srun --mpi` connects ranks across nodes with PMI-1, PMI-2 or PMIx.
+- `sstat` reports resource use for running steps. `sacct` lists those steps too.
+- `sattach` follows a running step from another terminal.
+- `srun` runs a different program for each task with `--multi-prog`, accepts task prologs
+  and epilogs, and selects a step's nodes with `-r`, `-w` and `-x`.
+- `sbcast` and `srun --bcast` send files to a job's nodes as its user. `--send-libs` includes
+  the program's shared libraries.
+
+
+- [Plugins](docs/plugins.md) can check or change submissions and job updates, add command options
+  and set defaults. Node hooks can prepare and clean up jobs and steps, and set task variables
+  as the job owner. `purr plugin test` tries one without a running cluster.
+- The [REST service](docs/rest.md) accepts scoped tokens and reports licence use and
+  fair shares. It serves read-only account, association, QOS and TRES records.
+- `purr adopt` can attach SSH logins to running jobs on Linux.
+
+- **Private temporary directories** are available with `PrivateTmp=yes` or
+  `NamespaceType=namespace/tmpfs`. Jobs share the contents among their own steps on a node.
+
+- **Flexible run times** let jobs requesting `--time-min` use shorter gaps without
+  delaying starts planned for jobs ahead of them.
+- **Deadlines** let a job start only while its minimum run time still fits. A missed start
+  ends a pending job in `DEADLINE`, including after a controller restart.
+
+- **Accounts without a database** support users, associations, QOS, limits and fair share through
+  `sacctmgr`, `sshare`, `sprio` and `sreport`.
+- **Licences** are counted across the cluster, planned for like nodes and kept by reservations.
+- **Placement** supports switch trees, blocks, contiguous nodes, feature counts, matching OR
+  and `--prefer`. A preference that would exceed an accounting limit can fall back to the
+  ordinary request.
+
 ## 0.1.0 (2026-12-26)
 
 The first public release runs jobs on Linux. It includes a macOS client and a
@@ -21,6 +243,8 @@ before moving a cluster.
   `cancel` and `history`; and `purr off` and `on`, to have a machine for oneself for a while.
 - **Commands that explain:** `purr why`, `gpus`, `fit`, `events`, `shell` and `replay`.
 - **Agent mode:** scopes with budgets and leases, keys that make a submission repeatable, and JSON.
+- **Other ways in:** `slurmrestd` with server-sent events, Slurm's JSON web tokens and narrow ones for a
+  scope, and ssh logins that become part of a job (`purr adopt`, in place of `pam_slurm_adopt`).
 - **Several nodes and several clusters** over encrypted connections, without a database.
 - **From a laptop or a Mac:** a small `purr.conf` that names a cluster is enough to use it, and the
   client part of purr runs on macOS.

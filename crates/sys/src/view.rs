@@ -7,6 +7,11 @@
 //! process with a single thread can make. Like the child of [`crate::spawn`], it only makes
 //! system calls.
 
+mod temporary;
+mod tenant;
+pub use temporary::Temporary;
+pub use tenant::make_tenant;
+
 use std::ffi::{CStr, CString, OsString};
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
@@ -35,9 +40,14 @@ const PATH_MAX: usize = 4096;
 /// A view of a directory.
 #[derive(Debug)]
 pub struct View {
+    pub(crate) tenant: Option<tenant::Tenant>,
     /// The user namespace that owns the mounts, where one had to be made.
     pub(crate) user: Option<OwnedFd>,
     pub(crate) mounts: OwnedFd,
+    /// A private temporary filesystem must be in place before opening the
+    /// streams. An optional overlay is entered only after opening them.
+    pub(crate) private_tmp: bool,
+    pub(crate) streams: Option<OwnedFd>,
     /// The directory, with no link or `..` left in its name.
     pub dir: PathBuf,
 }
@@ -53,18 +63,24 @@ pub enum Step {
     Directory,
     /// Mounting the overlay over it.
     Overlay,
+    /// Setting up the private temporary directories.
+    Temporary,
 }
 
-const STEPS: [Step; 4] = [
+const STEPS: [Step; 5] = [
     Step::Namespaces,
     Step::Scratch,
     Step::Directory,
     Step::Overlay,
+    Step::Temporary,
 ];
 
 /// What the child needs that had to be allocated before the fork.
 struct Prepared<'a> {
+    tenant: Option<tenant::Paths>,
     dir: &'a CStr,
+    overlay: bool,
+    temporary: Option<temporary::Mounts>,
     /// The directory the memory filesystem is mounted on, and its two layers.
     scratch: CString,
     upper: CString,
@@ -114,7 +130,10 @@ fn prepare<'a>(
     ];
     let map = |id: u32| text(format!("{id} {id} 1\n").into_bytes());
     Ok(Prepared {
+        tenant: None,
         dir,
+        overlay: true,
+        temporary: None,
         scratch: text(scratch.to_vec())?,
         upper: text(upper.clone())?,
         work: text(work.clone())?,
@@ -138,22 +157,55 @@ fn prepare<'a>(
 /// kernel's default if zero) on a filesystem mounted on `scratch`, an empty directory. With
 /// `owner`, the caller is root and the directory is entered with the owner's rights; without
 /// it, a user namespace is made as well, and the view is the caller's own.
+///
+/// # Errors
+/// Returns the failing [`Step`] and OS error if preparing options, creating
+/// namespaces, mounting scratch or overlay filesystems, or entering `dir` fails.
 pub fn make(
     dir: &CStr,
     scratch: &Path,
     bytes: u64,
     owner: Option<&Identity>,
 ) -> Result<View, (Step, io::Error)> {
-    let ready = prepare(dir, scratch, bytes, owner).map_err(|e| (Step::Scratch, e))?;
+    make_job(Some(dir), scratch, bytes, owner, None)
+}
+
+/// Create a shared namespace for a job. When `overlay` is set, writes under
+/// that directory go to a private overlay. When `tmp` is set, the job gets
+/// private temporary storage even when it opens its standard streams.
+///
+/// # Errors
+/// Returns the failing [`Step`] and OS error if preparing options or temporary
+/// storage, creating namespaces, mounting filesystems, or entering the directory fails.
+pub fn make_job(
+    overlay: Option<&CStr>,
+    scratch: &Path,
+    bytes: u64,
+    owner: Option<&Identity>,
+    tmp: Option<Temporary<'_>>,
+) -> Result<View, (Step, io::Error)> {
+    let mut ready =
+        prepare(overlay.unwrap_or(c"/"), scratch, bytes, owner).map_err(|e| (Step::Scratch, e))?;
+    ready.overlay = overlay.is_some();
+    ready.temporary = tmp
+        .as_ref()
+        .map(Temporary::prepare)
+        .transpose()
+        .map_err(|e| (Step::Temporary, e))?;
+    build(&ready)
+}
+
+fn build(ready: &Prepared<'_>) -> Result<View, (Step, io::Error)> {
     let (ours, theirs) = UnixStream::pair().map_err(|e| (Step::Namespaces, e))?;
     let pid = fork().map_err(|e| (Step::Namespaces, e))?;
     if pid == 0 {
-        child(&ready, theirs.as_fd());
+        child(ready, theirs.as_fd());
     }
     drop(theirs);
-    let answer = receive(&ours);
+    let answer = receive(&ours, ready);
     if answer.is_err() {
         // Nothing of its mounts stays once it is gone.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort SIGKILL of view helper during error cleanup before wait
         let _ = crate::process::kill(pid, libc::SIGKILL);
     }
     wait(pid);
@@ -176,14 +228,14 @@ fn wait(pid: i32) {
 }
 
 /// Takes what the child says: the namespaces and the name of the directory, or why not.
-fn receive(from: &UnixStream) -> Result<View, (Step, io::Error)> {
+fn receive(from: &UnixStream, ready: &Prepared<'_>) -> Result<View, (Step, io::Error)> {
     let lost = |e: io::Error| (Step::Namespaces, e);
     from.set_read_timeout(Some(PATIENCE)).map_err(lost)?;
     let mut data = vec![0_u8; PATH_MAX + 8];
     let mut len = 0;
     let mut fds = Vec::new();
     while len < data.len() {
-        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
         let mut control = RecvAncillaryBuffer::new(&mut space);
         let got = match recvmsg(
             from,
@@ -208,13 +260,35 @@ fn receive(from: &UnixStream) -> Result<View, (Step, io::Error)> {
     data.truncate(len);
     match data.split_first() {
         Some((&0, path)) => {
+            let private_tmp = ready.temporary.is_some();
+            let both = private_tmp && ready.overlay;
+            let user = ready.maps.is_some();
+            let extra = if ready.tenant.is_some() {
+                2
+            } else {
+                usize::from(user) + usize::from(both)
+            };
+            if fds.len() != 1 + extra {
+                return Err(lost(io::Error::other("incomplete set of job namespaces")));
+            }
             let mut fds = fds.into_iter();
             let Some(mounts) = fds.next() else {
                 return Err(lost(io::Error::other("no namespace came")));
             };
+            let tenant = if let Some(paths) = &ready.tenant {
+                let (Some(net), Some(ipc)) = (fds.next(), fds.next()) else {
+                    return Err(lost(io::Error::other("missing isolation descriptors")));
+                };
+                Some(paths.opened(net, ipc))
+            } else {
+                None
+            };
             Ok(View {
+                tenant,
                 mounts,
-                user: fds.next(),
+                private_tmp,
+                user: if user { fds.next() } else { None },
+                streams: fds.next(),
                 dir: PathBuf::from(OsString::from_vec(path.to_vec())),
             })
         }
@@ -235,13 +309,14 @@ fn receive(from: &UnixStream) -> Result<View, (Step, io::Error)> {
 // Everything below runs after a fork: no allocation, no locks, no panics.
 
 fn say(to: BorrowedFd<'_>, data: [&[u8]; 2], fds: &[BorrowedFd<'_>]) {
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
     let mut control = SendAncillaryBuffer::new(&mut space);
     if !fds.is_empty() {
         control.push(SendAncillaryMessage::ScmRights(fds));
     }
     let data = [IoSlice::new(data[0]), IoSlice::new(data[1])];
     // There is nothing to do if the parent is gone.
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort status sendmsg; nothing to do if parent closed socket
     let _ = sendmsg(to, &data, &mut control, SendFlags::NOSIGNAL);
 }
 
@@ -305,10 +380,7 @@ fn all_capabilities() -> Result<(), Errno> {
 }
 
 /// Mounts the view; `.` is the directory afterwards, still as it was.
-fn view(ready: &Prepared<'_>, to: BorrowedFd<'_>) {
-    if let Err(e) = namespaces(ready.maps.as_ref()) {
-        fail(to, Step::Namespaces, e);
-    }
+fn overlay(ready: &Prepared<'_>, to: BorrowedFd<'_>) {
     let flags = MountFlags::NOSUID | MountFlags::NODEV;
     let tmpfs = c"tmpfs";
     if let Err(e) = rustix::mount::mount(
@@ -357,6 +429,7 @@ fn view(ready: &Prepared<'_>, to: BorrowedFd<'_>) {
     let upper = ready.upper.as_c_str();
     let uid = rustix::process::Uid::from_raw(below.st_uid);
     let gid = rustix::process::Gid::from_raw(below.st_gid);
+    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=post-fork best-effort chown on overlay upperdir; unmapped userns retains caller owner
     let _ = rustix::fs::chown(upper, Some(uid), Some(gid));
     if let Err(e) = rustix::fs::chmod(upper, Mode::from_raw_mode(below.st_mode)) {
         fail(to, Step::Scratch, e);
@@ -373,9 +446,36 @@ fn view(ready: &Prepared<'_>, to: BorrowedFd<'_>) {
 }
 
 fn child(ready: &Prepared<'_>, to: BorrowedFd<'_>) -> ! {
-    view(ready, to);
+    if let Some(tenant) = &ready.tenant {
+        tenant::child(tenant, &ready.scratch_options, to);
+    }
     let open =
         |path: &CStr| rustix::fs::open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty());
+    if let Err(e) = namespaces(ready.maps.as_ref()) {
+        fail(to, Step::Namespaces, e);
+    }
+    let mut streams = None;
+    if let Some(tmp) = &ready.temporary {
+        if let Err(e) = tmp.install(&ready.scratch_options, ready.owner) {
+            fail(to, Step::Temporary, e);
+        }
+        if ready.overlay {
+            streams = match open(c"/proc/self/ns/mnt") {
+                Ok(fd) => Some(fd),
+                Err(e) => fail(to, Step::Namespaces, e),
+            };
+            // SAFETY: the forked helper still has only one thread and its own
+            // descriptor table. Only its copy receives the overlay.
+            if let Err(e) = unsafe { rustix::thread::unshare_unsafe(UnshareFlags::NEWNS) } {
+                fail(to, Step::Namespaces, e);
+            }
+        }
+    }
+    if ready.overlay {
+        overlay(ready, to);
+    } else if let Err(e) = rustix::process::chdir(c"/") {
+        fail(to, Step::Directory, e);
+    }
     let mounts = match open(c"/proc/self/ns/mnt") {
         Ok(fd) => fd,
         Err(e) => fail(to, Step::Namespaces, e),
@@ -397,9 +497,13 @@ fn child(ready: &Prepared<'_>, to: BorrowedFd<'_>) -> ! {
     let Some(name) = name else {
         fail(to, Step::Directory, Errno::NAMETOOLONG);
     };
-    match &user {
-        Some(user) => say(to, [&[0], name], &[mounts.as_fd(), user.as_fd()]),
-        None => say(to, [&[0], name], &[mounts.as_fd()]),
+    let main = mounts.as_fd();
+    let payload = [&[0][..], name];
+    match (&user, &streams) {
+        (Some(u), Some(s)) => say(to, payload, &[main, u.as_fd(), s.as_fd()]),
+        (Some(u), None) => say(to, payload, &[main, u.as_fd()]),
+        (None, Some(s)) => say(to, payload, &[main, s.as_fd()]),
+        (None, None) => say(to, payload, &[main]),
     }
     exit(0)
 }

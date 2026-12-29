@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use super::pass::PER_JOB;
 use super::request::SHAPES_KEPT;
+use super::shape::ShapeMem;
 use super::*;
 use crate::cluster::{CountConfig, DeviceConfig};
 use crate::spec::{Constraint, GresReq, MemReq, Per};
@@ -102,6 +103,7 @@ fn submit(s: &mut Scheduler, id: u32, res: &Resources, limit: i64) {
         Span(limit),
         false,
         None,
+        Time(0),
         &gres,
         &node_name,
     );
@@ -122,6 +124,173 @@ fn finish(s: &mut Scheduler, id: u32, now: i64) {
     for n in nodes {
         s.free_node(JobId(id), n, Time(now));
     }
+}
+
+#[test]
+fn direct_task_counts_equal_individual_fit_tests() {
+    let s = cluster(1, &[], 10);
+    let node = &s.nodes[0];
+    let initial = s
+        .shape(
+            PartIdx(0),
+            &cpus(1, 1),
+            Span(5000),
+            false,
+            &gres,
+            &node_name,
+        )
+        .unwrap();
+    for mode in 0..8 {
+        let mut shape = initial.clone();
+        shape.one_thread = mode & 1 != 0;
+        shape.layout.core_per_task = mode & 2 != 0;
+        shape.exclusive = mode & 4 != 0;
+        for cpus in [1, 2, 3, 7, 16, 17, 31, 32, 33, u32::MAX] {
+            shape.cpus_per_task = cpus;
+            for mem in [
+                ShapeMem::None,
+                ShapeMem::PerNode(100),
+                ShapeMem::Whole,
+                ShapeMem::PerCpu(5),
+            ] {
+                shape.mem = mem;
+                for free in 0..=16 {
+                    for mb in [99, 100, 49_152] {
+                        let low = [free, mb];
+                        let allowed = (1..=65)
+                            .rev()
+                            .find(|&n| node.fits(&shape, n, &low))
+                            .unwrap_or(0);
+                        assert_eq!(
+                            node.max_tasks(&shape, 65, &low),
+                            allowed,
+                            "{shape:?} {low:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn node_minima_survive_preferences_and_the_uniform_shortcut() {
+    use crate::spec::NodeMinimum;
+    let mut narrow = NodeConfig::simple("n0", 16, 2, 8192);
+    narrow.features = vec!["near".into()];
+    narrow.tmp_mb = 1023;
+    let mut wide = NodeConfig::simple("n1", 8, 2, 8192);
+    wide.sockets = 2;
+    wide.tmp_mb = 4096;
+    let mut too_small = wide.clone();
+    too_small.name = "n2".into();
+    too_small.cores_per_socket = 4;
+    let nodes = [narrow, wide, too_small];
+    for plain in [false, true] {
+        let mut sched = cluster_of(nodes.to_vec(), 30);
+        sched.set_plain(plain);
+        let mut resources = cpus(1, 1);
+        let request = NodeMinimum {
+            sockets: 2,
+            cores: 8,
+            threads: 2,
+            tmp_mb: 4096,
+        };
+        resources.set_extras(|e| {
+            e.node_minimum = request;
+            e.prefer = Some(Constraint::Has("near".into()));
+        });
+        submit(&mut sched, 1, &resources, 60_000);
+        let starts = run(&mut sched, 1);
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].alloc.nodes[0].node, NodeIdx(1));
+        let check =
+            |res: &Resources| sched.shape(PartIdx(0), res, Span(60_000), false, &gres, &node_name);
+        for bad in [
+            NodeMinimum {
+                sockets: 3,
+                ..request
+            },
+            NodeMinimum {
+                cores: 9,
+                ..request
+            },
+            NodeMinimum {
+                threads: 3,
+                ..request
+            },
+            NodeMinimum {
+                tmp_mb: 4097,
+                ..request
+            },
+        ] {
+            let mut test = resources.clone();
+            test.set_extras(|e| e.node_minimum = bad);
+            assert!(matches!(check(&test), Err(Impossible::Nodes(_))));
+        }
+        let mut required = resources.clone();
+        required.nodelist = vec!["n0".into()];
+        assert!(check(&required).is_err());
+        resources.min_nodes = 2;
+        assert!(check(&resources).is_err());
+    }
+    // Identical scheduler capacity vectors do not imply equal disk sizes.
+    let mut equal = [
+        NodeConfig::simple("n0", 16, 2, 8192),
+        NodeConfig::simple("n1", 16, 2, 8192),
+    ];
+    equal[1].tmp_mb = 2048;
+    let mut sched = cluster_of(equal.to_vec(), 8);
+    let mut ask = cpus(1, 1);
+    ask.set_extras(|e| e.node_minimum.tmp_mb = 1);
+    submit(&mut sched, 2, &ask, 60_000);
+    assert_eq!(run(&mut sched, 1)[0].alloc.nodes[0].node, NodeIdx(1));
+}
+
+#[test]
+fn the_uniform_partition_shortcut_matches_a_full_static_placement() {
+    let mut fast = cluster(6, &[96], 10);
+    let mut slow = fast.clone();
+    slow.set_plain(true);
+    for nodes in [1, 2, 3, 5, 6, 7] {
+        for tasks in [1, 2, 5, 11, 32, 63, 65, 192, 193, u32::MAX] {
+            for per in [1, 2, 3, 9, 16, 31, 33] {
+                for mem in [
+                    MemReq::PerNode(1024),
+                    MemReq::PerCpu(2500),
+                    MemReq::WholeNode,
+                ] {
+                    let ask = Resources {
+                        min_nodes: nodes,
+                        max_nodes: Some(nodes + 1),
+                        ntasks: Some(tasks),
+                        cpus_per_task: Some(per),
+                        mem: Some(mem),
+                        ..Resources::default()
+                    };
+                    let shape = |s: &Scheduler| {
+                        s.shape(PartIdx(0), &ask, Span(5000), false, &gres, &node_name)
+                    };
+                    assert_eq!(shape(&fast), shape(&slow), "{ask:?}");
+                }
+            }
+        }
+    }
+    // A shared static candidate list still observes changing live conditions.
+    for s in [&mut fast, &mut slow] {
+        s.set_usable(NodeIdx(0), false);
+        submit(s, 1, &cpus(32, 48), 1000);
+        submit(s, 2, &cpus(31, 47), 1000);
+        let mut required = cpus(1, 1);
+        required.nodelist = vec!["n1".into()];
+        submit(s, 3, &required, 2000);
+    }
+    assert!(Arc::ptr_eq(
+        &fast.shapes[0].candidates.0,
+        &fast.shapes[1].candidates.0
+    ));
+    assert_eq!(run(&mut fast, 0), run(&mut slow, 0));
+    assert_eq!(fast.planned(), slow.planned());
 }
 
 #[test]
@@ -445,7 +614,15 @@ fn an_estimate_knows_what_has_just_become_free() {
     let when = |s: &mut Scheduler, now| {
         let res = cpus(4, 1);
         let now = Time(now);
-        let found = s.estimate(PartIdx(0), &res, Span(50), false, &gres, &node_name, now);
+        let found = s.estimate(
+            (PartIdx(0), 0),
+            &res,
+            Span(50),
+            false,
+            &gres,
+            &node_name,
+            now,
+        );
         found.unwrap().0
     };
     assert_eq!(when(&mut s, 50), Time(500));
@@ -481,6 +658,7 @@ fn array_throttle_limits_running_tasks() {
             Span(1000),
             false,
             Some((JobId(10), 2)),
+            Time(0),
             &gres,
             &node_name,
         );
@@ -671,6 +849,7 @@ fn a_job_that_starts_in_another_partition_gives_its_planned_place_back() {
             Span(limit),
             false,
             None,
+            Time(0),
             &gres,
             &node_name,
         );
@@ -684,4 +863,62 @@ fn a_job_that_starts_in_another_partition_gives_its_planned_place_back() {
     }
     assert_eq!(ids(&starts), [1, 2, 3], "3 fits beside 1 once 2 is gone");
     assert_eq!(s.planned(), []);
+}
+
+/// Small, repeatable queue exercise. Setup of the registered node profiles
+/// is outside the timing. All three shapes hold complete nodes.
+#[test]
+#[ignore = "owner=PERF-BENCH explicit timing run with --ignored --nocapture"]
+fn specialization_queue_benchmark() {
+    use crate::specialization::{Policy, Request};
+    use std::time::Instant;
+    const NODES: u32 = 128;
+    const JOBS: u32 = 4096;
+    for request in [None, Some(Request::Cores(2)), Some(Request::Threads(3))] {
+        let mut runs = Vec::new();
+        for _ in 0..7 {
+            let mut scheduler = cluster(NODES, &[], 100);
+            for i in 0..NODES {
+                scheduler.specialization_evidence(
+                    NodeIdx(i),
+                    Some(Policy {
+                        geometry: [1, 16, 2],
+                        site: vec![],
+                        allow: true,
+                        first: false,
+                    }),
+                );
+            }
+            let mut res = cpus(1, 1);
+            res.exclusive = true;
+            if request.is_some() {
+                res.set_extras(|e| e.specialization = request);
+            }
+            let clock = Instant::now();
+            for id in 1..=JOBS {
+                submit(&mut scheduler, id, &res, 60_000);
+            }
+            let starts = run(&mut scheduler, 0);
+            runs.push(clock.elapsed().as_micros());
+            assert_eq!(starts.len(), NODES as usize);
+            assert_eq!(scheduler.queued(), (JOBS - NODES) as usize);
+            for start in starts {
+                let a = &start.alloc.nodes[0];
+                assert_eq!(a.cores.len(), 16);
+                assert_eq!(
+                    a.usable_cpus(),
+                    match request {
+                        Some(Request::Cores(_)) => 28,
+                        Some(Request::Threads(_)) => 29,
+                        None => 32,
+                    }
+                );
+            }
+        }
+        runs.sort_unstable();
+        eprintln!(
+            "specialization {request:?}, {JOBS} jobs on {NODES} nodes, 7 samples, median {} us, min {} us, max {} us",
+            runs[3], runs[0], runs[6]
+        );
+    }
 }

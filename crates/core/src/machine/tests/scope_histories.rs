@@ -46,7 +46,7 @@ fn limits() -> impl Strategy<Value = Limits> {
         rate,
         failures,
         lease: lease.map(Span::from_secs),
-        first_wins,
+        race: first_wins.into(),
         ..Limits::default()
     })
 }
@@ -215,7 +215,7 @@ impl Books {
             }
             page.stopped |= page.limits.failures == Some(page.in_a_row);
         }
-        if code == Some(0) && self.scopes[&path].limits.first_wins {
+        if code == Some(0) && self.scopes[&path].limits.race == crate::scope::Race::FirstSuccess {
             self.end(&path, w.now);
         }
     }

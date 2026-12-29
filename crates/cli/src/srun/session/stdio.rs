@@ -125,10 +125,14 @@ impl Session<'_> {
     }
 
     fn feed_nodes(&mut self, message: &ToStep) {
-        for link in self.links.iter_mut().filter(|l| l.fed) {
+        for link in self.links.iter_mut().filter(|l| l.fed && !l.holder) {
             if let Some(end) = &mut link.end {
                 end.queue(message);
+                if let ToStep::Stdin(data) = message {
+                    link.sent += data.len() as u64;
+                }
                 // A full socket is flushed by the loop; a broken one shows when read.
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=poll loop drains socket backlog and surfaces broken link on read
                 let _ = end.flush();
             }
         }
@@ -139,7 +143,11 @@ impl Session<'_> {
         match rustix::io::read(rustix::stdio::stdin(), &mut buffer) {
             Ok(n) if n > 0 => {
                 buffer.truncate(n);
-                if self.links.iter().any(|l| l.fed && l.end.is_some()) {
+                if self
+                    .links
+                    .iter()
+                    .any(|l| l.fed && !l.holder && l.end.is_some())
+                {
                     self.feed_nodes(&ToStep::Stdin(buffer.clone()));
                 }
                 if let Some(feed) = &mut self.feed
@@ -176,6 +184,7 @@ impl Session<'_> {
     pub(super) fn restore_terminal(&mut self) {
         if let Some(saved) = self.terminal.take() {
             let stdin = rustix::stdio::stdin();
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort termios restore on session end
             let _ = termios::tcsetattr(stdin, OptionalActions::Drain, &saved);
         }
     }

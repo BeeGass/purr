@@ -35,7 +35,7 @@ itself:
 | Half of the jobs had to queue, and most of the time there was some room while they waited. Memory ran out before CPUs did | Backfill quality is worth real work, and memory is the scarce resource |
 | Three in four jobs came through `srun` | The interactive path is the hot path |
 | 5 daemons (slurmctld, slurmd, slurmdbd, mariadbd, munged), 150 threads, plus two helper processes per running job | One daemon, a handful of threads, one small helper per job |
-| Slurm is 521,727 lines of C code, 173,696 of them plugins | Pick one good implementation of each thing; no plugin system |
+| Slurm is 521,727 lines of C code, 173,696 of them plugins | Keep site policy in [separate programs](plugins.md) |
 | 99 of 100 jobs that `sbatch` had accepted were gone after `kill -9` of slurmctld | A job is acknowledged when it is on disk |
 | One `fdatasync` took 1.3 ms on one NVMe drive and 7.6 ms on another | Everything that waits for a sync shares it, and running jobs never wait for one |
 
@@ -96,6 +96,7 @@ setup. `purr ctld` and `purr noded` run them apart for a cluster.
 | `node` | Node daemon, shepherd, cgroups, stdio, steps | forbidden |
 | `ctld` | Controller process around `core` and `store` | forbidden |
 | `cli` | The Slurm commands | forbidden |
+| `plugin` | JSON protocol, program checks and single-request execution | forbidden |
 | `sim` | Deterministic simulator, and `purr replay` | forbidden |
 | `purr` | The binary | forbidden |
 
@@ -121,7 +122,11 @@ against the TLA+ model.
 No effect leaves the controller before the events that justify it are on disk.
 The io loop collects a batch, the core turns it into events and effects, the log
 writer appends and syncs the batch once, and only then are the effects released.
-One sync covers the whole batch, so throughput does not depend on sync latency.
+One sync covers the whole batch. A slow sync can still delay every effect
+behind it. A decided race and its withdrawals can be committed before
+computing later placements, so the writer can work during the next pass.
+After the commit is durable the controller flushes the affected node
+sockets ahead of watcher replies, preserving order within each socket.
 
 Consequences, all checked in the TLA+ model:
 
@@ -141,11 +146,30 @@ A node keeps its records in a spool directory with an identity of its own, the
 sends a launch again if the node never received it, and ends the attempt if the
 epoch shows that the node has lost its records.
 
-### Reads never block scheduling
+### Reading snapshots
 
-Jobs live in fixed-size chunks behind `Arc`. A snapshot copies the chunk pointers
-(about 10 us for 100,000 jobs); a later write copies only the chunk it touches.
-Large queries are encoded from a snapshot on another thread.
+Jobs live in 64-entry chunks behind `Arc`. A snapshot clones one pointer
+to the chunk directory. The first write while a snapshot remains live
+copies that directory and the affected chunk and job. The controller
+drops its own cached view before handling a new state-machine input.
+
+Reader threads encode large listings and reports, count jobs for statistics
+and assemble inventory from a per-turn capture. They count each active rank
+once, even for a wide job. GPU usage rows are filtered for each viewer
+before encoding. A cached listing requires the same protocol, access
+context and filter. Reuse across turns also requires the same clock
+millisecond, event position, layout and job directory, with no outstanding
+plans, missing nodes or reservations in either view.
+
+The completion channel holds two frames. The controller can hold up to
+eight more behind the durable ticket and takes up to 32 new frames per turn.
+It stops taking after either held or newly drained bytes reach 1 MiB.
+The last complete frame may cross a byte threshold. A full pending queue
+waits for the writer, while an exhausted turn requests another wake.
+These bounds apply to the reader handoff. Connections and their output
+queues have separate limits. The writer still incurs connection, dispatch
+and snapshot costs. See the
+[concurrency measurement](../performance.md#concurrent-array-queries-in-development).
 
 ## Scheduling
 
@@ -266,6 +290,24 @@ either enforces them all.
 If a limit cannot be enforced, the node says so in its registration and in
 `scontrol show node`. It is never silently skipped.
 
+### MPI programs
+
+The tasks of an MPI step are connected by PMI. The shepherd starts one server per step and
+node, `purr pmi`, as the job's user. What it reads is a user's, and libpmix is not ours, so it is
+kept out of the shepherd, which runs as root: if the server fails, only its step does. PMI-1 and
+PMI-2 are spoken over a socket per task, and the server starts when a task first speaks. PMIx is
+served by the system's libpmix, loaded when it is asked for, before the tasks start.
+
+What the servers of the nodes share goes through `srun`, which has a connection to every node
+already. It collects the data of a fence and sends all of it back to every node, passes on what
+one server asks another, and keeps the published names. Nothing new has to be connected or
+secured between nodes. What an `srun` holds for a fence grows with the size of the step, as
+what every node is sent does.
+
+While a step has PMI, `srun` sends a node no more standard input than its tasks have taken:
+what it says about a fence goes over the same connection and must not wait behind input that
+nobody reads.
+
 ## Between hosts
 
 Commands never use the network. They talk to the daemon on their own host over a
@@ -292,9 +334,8 @@ it claims.
 
 ### Several clusters
 
-Every cluster is complete by itself: its own controller, log, queue and history.
-Nothing is shared, so there is no component whose failure stops all of them and
-no limit on their number. What connects them is a list of peers in
+Every cluster has its own controller, log, queue and history. Local queues
+can run independently. What connects them is a list of peers in
 `purr.conf`. For each peer the local daemon opens a *door*, a unix socket
 `clusters/<name>.sock` in its run directory, and carries what enters there to that
 cluster's controller.
@@ -307,6 +348,12 @@ with a `Controller`, so that commands without `-M` go to that cluster.
 cluster named and are printed one after the other, as Slurm does. `sbatch -M a,b`
 asks each cluster when the job would start and submits it to the one with the
 earliest answer.
+
+An optional [federated batch queue](../federation.md) also assigns a durable
+key to each request. Its home records one destination before authorizing
+delivery. The selected site records the receipt as part of admission and
+retains it after a job leaves the queue. A network break can block new
+federated work without disabling local scheduling.
 
 Slurm needs a shared slurmdbd for `-M`, because the clusters find each other's
 address there. Here two administrators exchange one key, and either can end the
@@ -328,6 +375,17 @@ enough to handle the time in between:
 
 A new version reads everything an older one has written: records only grow at the end, and
 each file names the version that wrote it.
+
+Format 2 added accounts, billing and usage. Format 3 adds placement requests, licences
+held by jobs and reservations, and changes to those licences. Recovery reads each
+segment at its recorded version. A new log or history segment uses the current format,
+including when a record from an older log has to be written to the history again.
+The history header determines how to decode its records even when the index has been rebuilt.
+
+An existing shepherd can answer a new client directly, without a controller greeting.
+Its step grant keeps the original field layout. Placement has already happened at that
+point, so the grant omits the new accounting and placement fields and any constraints
+that require newer syntax. Ordinary messages and stored jobs retain them.
 
 ## Following the cluster
 
@@ -368,6 +426,8 @@ describes this part. Nothing of it is visible to anybody who does not use it.
   trust a munge key carries today. Unlike munge, the tunnel also encrypts.
 - Another cluster can only speak for ordinary users by name (see above).
 - Output files are opened after dropping to the user's identity.
+- A PMIx server takes a client's word for who it is unless munge is asked for, see
+  [MPI programs](../mpi.md#nodes-shared-between-users).
 - Without root the daemon only accepts jobs from its own user. Its limits then protect that user
   from accidents and not from intent: a job could kill the helper that watches it.
 

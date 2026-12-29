@@ -9,14 +9,28 @@
 
 pub mod grammar;
 
+mod accounting;
+mod budgets;
+mod credits;
 mod describe;
+mod equipment;
+mod export;
+mod federation;
+mod gpu_mode;
+mod gpu_scrub;
 mod gres;
 mod load;
+mod mpi;
 mod nodes;
+mod plugins;
 mod settings;
+mod soak;
 mod syntax;
+mod tenant;
 #[cfg(test)]
 mod tests;
+mod topology;
+mod unified;
 
 use std::ffi::OsString;
 use std::fmt;
@@ -25,8 +39,11 @@ use std::path::{Path, PathBuf};
 use purr_core::cluster::{ClusterConfig, DeviceConfig, NodeConfig, PartitionConfig};
 use purr_core::spec::MemReq;
 
-pub use describe::{describe, or_never};
+pub use describe::{accounting_settings, describe, exit_codes, or_never, scheduler_parameters};
+pub use export::ConfigSource;
 pub use load::{load, load_peers};
+pub use mpi::{StepSettings, mpi_settings, step_settings};
+pub use soak::describe as soak_settings;
 
 /// What the configuration files say.
 #[derive(Clone, Debug)]
@@ -39,6 +56,8 @@ pub struct Loaded {
     pub notices: Vec<Notice>,
     /// Every file that was read.
     pub files: Vec<PathBuf>,
+    /// Accepted primary declarations, for local administrative export.
+    pub source: Option<std::sync::Arc<ConfigSource>>,
 }
 
 /// Where the daemons live and keep their files.
@@ -64,6 +83,10 @@ pub struct DaemonConfig {
     pub key_file: Option<PathBuf>,
     /// `PeerCluster` lines in `purr.conf`: the other clusters of this installation.
     pub peers: Vec<PeerCluster>,
+    /// `AuthAltTypes=auth/jwt` with its `AuthAltParameters`; tokens are not used without it.
+    pub jwt: Option<Jwt>,
+    /// Dedicated controller-only secret for federation approvals.
+    pub federation_key: Option<PathBuf>,
 }
 
 /// Where a controller listens unless told otherwise.
@@ -82,8 +105,21 @@ impl Default for DaemonConfig {
             slurm_user: None,
             key_file: None,
             peers: Vec::new(),
+            jwt: None,
+            federation_key: None,
         }
     }
+}
+
+/// What `AuthAltParameters` says about tokens.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Jwt {
+    /// `jwt_key`; without one, `jwt_hs256.key` in `StateSaveLocation`.
+    pub key_file: Option<PathBuf>,
+    /// `disable_token_creation`.
+    pub only_operators_mint: bool,
+    /// `max_token_lifespan`, in seconds.
+    pub max_lifespan: Option<u64>,
 }
 
 /// Another cluster that works with this one.
@@ -226,5 +262,6 @@ pub fn single_node(
         },
         notices: Vec::new(),
         files: Vec::new(),
+        source: None,
     }
 }

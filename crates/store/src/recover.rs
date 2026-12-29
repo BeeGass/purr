@@ -12,26 +12,31 @@ use std::time::{Duration, Instant};
 use purr_core::event::Event;
 use purr_core::ids::BlobId;
 use purr_core::job::Job;
+use purr_core::node_history::HistoryEntry;
 use purr_core::state::State;
 
-use crate::StoreError;
 use crate::blobs::{Place, Source};
+use crate::bundles::Bundles;
 use crate::format::{
-    BLOB, EVENT, Frames, HEAD, HEADER, HISTORY, Kind, Next, OpenFile, create, decode, frame, le64,
-    note, random, split_record, sync_dir, sync_parent,
+    BLOB, EVENT, Frames, HEAD, HEADER, HISTORY, Kind, NODE_HISTORY, Next, OpenFile, VERSION,
+    create, decode_as, encode, frame, le64, note, random, split_record, sync_dir, sync_parent,
 };
 use crate::history::{Appender, Keys};
+use crate::node_history::{NodeAppender, NodeKeys};
 use crate::snapshot::{self, Loaded};
 use crate::writer::Segment;
+use crate::{Journal, StoreError};
 
 /// Everything a [`crate::Store`] starts from.
 pub(crate) struct Recovered {
     pub state: State,
+    pub journal: Journal,
     pub key: [u64; 2],
     pub blobs: HashMap<BlobId, Place>,
     pub log: Segment,
     pub last: u64,
     pub history: Appender,
+    pub node_history: NodeAppender,
     /// Bytes of log that the snapshot does not cover.
     pub log_bytes: u64,
     pub snapshot_len: u64,
@@ -43,9 +48,15 @@ struct Files {
     logs: BTreeSet<u64>,
     snapshots: BTreeSet<u64>,
     history: BTreeSet<u64>,
+    node_history: BTreeSet<u64>,
 }
 
-pub(crate) fn recover(dir: &Path, sync: bool, history_limit: u64) -> Result<Recovered, StoreError> {
+pub(crate) fn recover(
+    dir: &Path,
+    sync: bool,
+    history_limit: u64,
+    keep_events: bool,
+) -> Result<Recovered, StoreError> {
     let io = StoreError::io(dir);
     prepare(dir, sync).map_err(&io)?;
     check_locks(dir)?;
@@ -69,9 +80,12 @@ pub(crate) fn recover(dir: &Path, sync: bool, history_limit: u64) -> Result<Reco
     let (start, snapshot) = loaded.unwrap_or((0, Loaded::default()));
     let mut replay = Replay {
         state: snapshot.state,
+        journal: snapshot.journal,
         blobs: snapshot.blobs,
         last: start,
         finished: Vec::new(),
+        node_spans: Vec::new(),
+        bundles: Vec::new(),
         log_bytes: 0,
     };
     let logs: Vec<u64> = files
@@ -81,7 +95,11 @@ pub(crate) fn recover(dir: &Path, sync: bool, history_limit: u64) -> Result<Reco
         .collect();
     // A snapshot is only written once the segment after it exists, and history only once
     // the first segment does.
-    let missing = logs.is_empty() && (start > 0 || broken.is_some() || !files.history.is_empty());
+    let missing = logs.is_empty()
+        && (start > 0
+            || broken.is_some()
+            || !files.history.is_empty()
+            || !files.node_history.is_empty());
     let newest = if missing {
         let path = Kind::Log.path(dir, start + 1);
         Err(StoreError::damaged(&path, 0, "the log is missing"))
@@ -105,6 +123,20 @@ pub(crate) fn recover(dir: &Path, sync: bool, history_limit: u64) -> Result<Reco
     let finished = replay.finished.iter();
     let finished = finished.map(|(job, keys)| (job.as_slice(), *keys));
     history.append(finished, replay.last);
+    let mut node_history = NodeAppender::open(
+        dir,
+        sync,
+        history_limit,
+        snapshot.node_history,
+        &files.node_history,
+    )?;
+    let node_spans = replay.node_spans.iter();
+    let node_spans = node_spans.map(|(entry, keys)| (entry.as_slice(), *keys));
+    node_history.append(node_spans, replay.last);
+    let bundles = Bundles::new(dir);
+    for id in &replay.bundles {
+        bundles.keep_place(*id, replay.blobs.get(id), sync);
+    }
 
     let log = match newest {
         Some(log) => log,
@@ -117,14 +149,17 @@ pub(crate) fn recover(dir: &Path, sync: bool, history_limit: u64) -> Result<Reco
         file.file.sync_data().map_err(StoreError::io(&file.path))?;
         sync_dir(dir).map_err(&io)?;
     }
-    snapshot::remove_replaced(dir, start, sync).map_err(&io)?;
+    snapshot::remove_replaced(dir, start, sync, keep_events).map_err(&io)?;
+    replay.journal.align(replay.state.applied);
     Ok(Recovered {
         state: replay.state,
+        journal: replay.journal,
         key,
         blobs: replay.blobs,
         log,
         last: replay.last,
         history,
+        node_history,
         log_bytes: replay.log_bytes,
         snapshot_len: snapshot.len,
         lock,
@@ -134,10 +169,15 @@ pub(crate) fn recover(dir: &Path, sync: bool, history_limit: u64) -> Result<Reco
 /// The state while the log is applied to it.
 struct Replay {
     state: State,
+    journal: Journal,
     blobs: HashMap<BlobId, Place>,
     last: u64,
     /// Records of finished jobs found in the log.
     finished: Vec<(Vec<u8>, Keys)>,
+    /// Closed node/reservation history spans found in the log.
+    node_spans: Vec<(Vec<u8>, NodeKeys)>,
+    /// The blobs to keep with them.
+    bundles: Vec<BlobId>,
     log_bytes: u64,
 }
 
@@ -163,7 +203,7 @@ impl Replay {
             loop {
                 match frames.next().map_err(&io)? {
                     Next::Frame(at) => self
-                        .frame(&frames.body, at + HEAD as u64, &file)
+                        .frame(frames.version, &frames.body, at + HEAD as u64, &file)
                         .map_err(|what| StoreError::damaged(&path, at, what))?,
                     Next::Bad(at) => {
                         let torn = i + 1 == logs.len()
@@ -184,7 +224,8 @@ impl Replay {
                 }
             }
             self.log_bytes += frames.pos - HEADER as u64;
-            newest = Some(Segment {
+            // A segment of an earlier version is read, but never appended to.
+            newest = (frames.version == VERSION).then(|| Segment {
                 file,
                 first,
                 salt: frames.salt,
@@ -195,8 +236,14 @@ impl Replay {
         Ok(newest)
     }
 
-    /// Applies the body of one log frame, which is at `at` in `file`.
-    fn frame(&mut self, body: &[u8], at: u64, file: &Arc<OpenFile>) -> Result<(), String> {
+    /// Applies the body of one log frame written by `version`, which is at `at` in `file`.
+    fn frame(
+        &mut self,
+        version: u32,
+        body: &[u8],
+        at: u64,
+        file: &Arc<OpenFile>,
+    ) -> Result<(), String> {
         let expected = self.last + 1;
         let (first, upto) = (le64(body), body.get(8..).map_or(0, le64));
         if first != expected || upto < first {
@@ -207,12 +254,37 @@ impl Replay {
             let (tag, payload, next) = split_record(rest).ok_or("a record is cut short")?;
             match tag {
                 EVENT => {
-                    let event: Event = decode(payload).ok_or("an event cannot be decoded")?;
+                    let event: Event =
+                        decode_as(version, payload).ok_or("an event cannot be decoded")?;
                     self.state.apply(&event).map_err(|e| e.to_string())?;
                 }
+                crate::format::NEWS if version >= 3 => {
+                    let (before, news): (u64, Vec<Arc<purr_core::news::News>>) =
+                        decode_as(version, payload)
+                            .ok_or("an event projection cannot be decoded")?;
+                    self.journal.replay(before, self.state.applied, &news)?;
+                }
                 HISTORY => {
-                    let job: Job = decode(payload).ok_or("a job record cannot be decoded")?;
-                    self.finished.push((payload.to_vec(), Keys::of(&job)));
+                    let job: Job =
+                        decode_as(version, payload).ok_or("a job record cannot be decoded")?;
+                    // What goes into the history is of the version of its segment.
+                    let mut record = payload.to_vec();
+                    if version != VERSION {
+                        record.clear();
+                        encode(&job, &mut record);
+                    }
+                    self.finished.push((record, Keys::of(&job)));
+                    self.bundles.extend(crate::bundled(&job));
+                }
+                NODE_HISTORY if version >= 6 => {
+                    let entry: HistoryEntry = decode_as(version, payload)
+                        .ok_or("a node history record cannot be decoded")?;
+                    let mut record = payload.to_vec();
+                    if version != VERSION {
+                        record.clear();
+                        encode(&entry, &mut record);
+                    }
+                    self.node_spans.push((record, NodeKeys::of(&entry)));
                 }
                 BLOB => {
                     let (id, content) = payload.split_first_chunk().ok_or("a blob is cut short")?;
@@ -341,6 +413,7 @@ fn list(dir: &Path) -> io::Result<Files> {
             Some((Kind::Log, number)) => files.logs.insert(number),
             Some((Kind::Snapshot, number)) => files.snapshots.insert(number),
             Some((Kind::History, number)) => files.history.insert(number),
+            Some((Kind::NodeHistory, number)) => files.node_history.insert(number),
             Some((Kind::Index, _)) | None => false,
         };
     }

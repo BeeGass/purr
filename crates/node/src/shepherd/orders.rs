@@ -80,6 +80,7 @@ impl Shepherd {
             pid: std::process::id(),
             group: self.group.as_ref().map(|g| g.0.clone()),
             ending: self.ending.is_some(),
+            measured: true,
         };
         let path = self.dir.join(spool::SHEPHERD);
         if let Err(e) = spool::write(&path, watching.write().as_bytes()) {
@@ -90,6 +91,7 @@ impl Shepherd {
     pub(super) fn tell_daemon(&mut self, message: FromShepherd) {
         if let Some((_, end)) = &mut self.daemon {
             end.queue(&message);
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort flush to daemon; disconnect is detected on read
             let _ = end.flush();
         }
     }
@@ -120,11 +122,12 @@ impl Shepherd {
             let fds: Vec<OwnedFd> = self.passed.drain(..count).collect();
             match envelope.open() {
                 Some(ToShepherd::Control(order)) => self.control(order),
-                Some(client @ ToShepherd::Client { .. }) if self.ready => {
+                Some(client @ ToShepherd::Client { .. }) if self.ready || client.before_start() => {
                     self.client_arrived(client, fds);
                 }
                 Some(client @ ToShepherd::Client { .. }) => self.early.push((client, fds)),
                 Some(ToShepherd::GpuUse(cards)) => self.measure(&cards),
+                Some(ToShepherd::Measurements { steps, energy }) => self.account(steps, energy),
                 Some(ToShepherd::Pause(on)) => {
                     self.paused = on && self.ending.is_none();
                     self.stop_or_go();
@@ -142,6 +145,7 @@ impl Shepherd {
         if let Some(Ok(mut end)) = client.map(|c| Endpoint::resume(c, &[], Vec::new())) {
             let why = "the job was started by an older version of purr";
             end.queue(&FromStep::Refused(why.to_owned()));
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort flush of Refused reply for unknown daemon order
             let _ = end.flush();
         }
     }
@@ -157,6 +161,7 @@ impl Shepherd {
                     }
                     EndCause::Yield => return self.leave(false),
                     EndCause::GpuIdle => Some("DUE TO IDLE GPUS"),
+                    EndCause::UsageLimit => Some("DUE TO TIME LIMIT"),
                     EndCause::ScopeEnded => Some("DUE TO THE END OF ITS SCOPE"),
                     EndCause::ClientGone => {
                         // What is over already has ended by itself, wherever its client is.
@@ -173,13 +178,24 @@ impl Shepherd {
             CtlMsg::Signal { signal, scope, .. } => self.signal(signal, scope),
             CtlMsg::Limit { limit, .. } => self.limit = limit,
             CtlMsg::Freeze { on, .. } => {
+                if on && self.ending.is_some() {
+                    return;
+                }
                 self.suspended = on;
                 self.stop_or_go();
             }
             CtlMsg::Welcome { .. }
             | CtlMsg::Refused(_)
             | CtlMsg::Launch(_)
-            | CtlMsg::Confirm(_) => {}
+            | CtlMsg::Seed(..)
+            | CtlMsg::Invite { .. }
+            | CtlMsg::ArmCancel(..)
+            | CtlMsg::SpreadCancel(..)
+            | CtlMsg::Reboot(_)
+            | CtlMsg::CheckMemory(_)
+            | CtlMsg::Confirm(_)
+            | CtlMsg::Probe(_)
+            | CtlMsg::AbortProbe(_) => {}
         }
     }
 
@@ -224,6 +240,7 @@ impl Shepherd {
             .and_then(|(_, s)| s.tasks.first())
             .filter(|t| t.exit.is_none());
         if let Some(task) = script {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort signal to batch script task; process may already have exited
             let _ = purr_sys::process::kill(task.pid as i32, signal);
         }
     }
@@ -238,6 +255,7 @@ impl Shepherd {
             // No time passes for a job that does not run.
             Some(since) => {
                 let pause = since.elapsed();
+                self.phases.resume(pause);
                 self.started += pause;
                 for step in self.steps.values_mut() {
                     if let Some(deadline) = &mut step.deadline {

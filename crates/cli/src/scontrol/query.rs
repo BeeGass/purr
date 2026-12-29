@@ -7,7 +7,7 @@ use purr_conf::grammar;
 use purr_core::cluster::PartitionConfig;
 use purr_core::hostlist;
 use purr_core::job::{Job, JobState, StepId};
-use purr_core::view::{Answer, JobFilter, NodeView, Query};
+use purr_core::view::{Answer, JobFilter, LicenseView, NodeView, Query};
 
 use super::{ENTITIES, Scontrol, keyword, show};
 use crate::agent;
@@ -35,8 +35,55 @@ impl Scontrol {
                 self.show_hosts(form, value);
             }
             Some("reservations" | "reservationname") => self.show_reservations(value),
-            Some("licenses") => crate::emit("No licenses configured\n"),
+            Some("assoc_mgr") => self.show_assoc_mgr(words.get(1..).unwrap_or_default()),
+            Some("licenses") => self.show_licenses(value),
+            Some("topology") => self.show_topology(value),
             _ => self.fail(format_args!("invalid entity:{entity} for keyword:show")),
+        }
+    }
+
+    fn show_licenses(&mut self, name: Option<&str>) {
+        let Some(cluster) = self.ask("slurm_load_license", Controller::cluster) else {
+            return;
+        };
+        let filters = match crate::glob::list(name) {
+            Ok(names) => names,
+            Err(why) => return self.fail(why),
+        };
+        let chosen = cluster.licenses.iter();
+        let mut chosen: Vec<&LicenseView> = chosen
+            .filter(|l| name.is_none() || crate::glob::any(&filters, &l.name))
+            .collect();
+        if self.options.json {
+            return crate::emit(&Json::document(|j| {
+                j.arr("licenses", |j| {
+                    for l in &chosen {
+                        j.obj("", |j| license(j, l));
+                    }
+                });
+                j.trailer(&["show"], &cluster.name);
+            }));
+        }
+        if self.answers_programs() {
+            for l in chosen {
+                crate::emit(&Json::compact(|j| license(j, l)));
+            }
+            return;
+        }
+        if cluster.licenses.is_empty() {
+            return crate::emit("No licenses configured\n");
+        }
+        chosen.sort_by(|a, b| a.name.cmp(&b.name));
+        let between = if self.options.oneliner { " " } else { "\n    " };
+        for l in chosen {
+            let free = l.total.saturating_sub(l.used);
+            crate::emit(&format!(
+                "LicenseName={}{between}Total={} Used={} Free={free} Reserved={} Remote=no\n",
+                text::safe(&l.name),
+                l.total,
+                l.used,
+                l.reserved,
+            ));
         }
     }
 
@@ -111,10 +158,24 @@ impl Scontrol {
         match names {
             None => chosen.extend(&view.nodes),
             Some(names) => {
-                for name in hostlist::expand(names).unwrap_or_else(|| vec![names.to_owned()]) {
-                    match view.nodes.iter().find(|n| n.config.name == name) {
-                        Some(node) => chosen.push(node),
-                        None => self.fail(format_args!("Node {name} not found")),
+                let patterns = match crate::glob::nodes(names) {
+                    Ok(patterns) => patterns,
+                    Err(why) => return self.fail(why),
+                };
+                for name in patterns {
+                    let mut found = false;
+                    for node in view
+                        .nodes
+                        .iter()
+                        .filter(|n| crate::glob::matches(&name, &n.config.name, false))
+                    {
+                        found = true;
+                        if !chosen.iter().any(|n| n.node == node.node) {
+                            chosen.push(node);
+                        }
+                    }
+                    if !found {
+                        self.fail(format_args!("Node {name} not found"));
                     }
                 }
             }
@@ -162,11 +223,15 @@ impl Scontrol {
             return;
         };
         let all = self.options.all;
+        let filters = match crate::glob::list(name) {
+            Ok(names) => names,
+            Err(why) => return self.fail(why),
+        };
         let chosen: Vec<_> = view
             .partitions
             .iter()
             .filter(|p| all || !nodes::closed(p))
-            .filter(|p| name.is_none_or(|n| p.name == n))
+            .filter(|p| name.is_none() || crate::glob::any(&filters, &p.name))
             .collect();
         let people = People::default();
         if self.answers_programs() {
@@ -243,7 +308,7 @@ impl Scontrol {
         match id {
             Some(id) if records.is_empty() => self.fail(missing(id)),
             None if records.is_empty() => crate::emit("No job steps in the system\n"),
-            _ => self.records(&records),
+            _ => self.records(&records), // exhaustive-ok: Option<&str> when records is non-empty
         }
     }
 
@@ -252,7 +317,23 @@ impl Scontrol {
         let call = "slurm_load_ctl_conf";
         let ping = |c: &mut Controller| match c.ask(Query::Ping)? {
             Answer::Pong { host, started, .. } => Ok((host, started)),
-            _ => Err(CtlError::Unexpected),
+            Answer::Jobs(_)
+            | Answer::Cluster(_)
+            | Answer::Config(_)
+            | Answer::Stats(_)
+            | Answer::History(_)
+            | Answer::Script(_)
+            | Answer::Explained(_)
+            | Answer::News(_)
+            | Answer::Scopes(_, _)
+            | Answer::Accounts(_)
+            | Answer::Priorities(_)
+            | Answer::Report(_)
+            | Answer::Accounting(_)
+            | Answer::Bundle(_)
+            | Answer::ConfigFile(_, _, _)
+            | Answer::Crontab(_)
+            | Answer::Triggers(_) => Err(CtlError::Unexpected),
         };
         let Some((host, started)) = self.ask(call, ping) else {
             return;
@@ -283,9 +364,19 @@ impl Scontrol {
             eprintln!("scontrol: error: host list is empty");
             return;
         }
-        let Some(names) = hostlist::expand(&list) else {
+        let Some(mut names) = hostlist::patterns(&list, 1 << 20, false) else {
             return self.fail(format_args!("scontrol: error: invalid host list: {list}"));
         };
+        if crate::glob::magic(&list) {
+            let Some(view) = self.ask("slurm_load_node", Controller::cluster) else {
+                return;
+            };
+            let inventory: Vec<_> = view.nodes.iter().map(|n| n.config.name.as_str()).collect();
+            names = match crate::glob::resolve(&names, &inventory) {
+                Ok(names) => names,
+                Err(why) => return self.fail(why),
+            };
+        }
         let out = match form {
             "hostnames" => names.join("\n"),
             "hostlist" => text::ranges_in_order(&names),
@@ -325,11 +416,53 @@ impl Scontrol {
         }
     }
 
+    fn write_config(&mut self, args: &[String]) {
+        use std::os::unix::fs::OpenOptionsExt;
+        if args.len() > 1 || args.first().is_some_and(String::is_empty) {
+            return self.fail("usage: scontrol write config [file]");
+        }
+        let Some(Answer::ConfigFile(source, unified, contents)) =
+            self.ask("write config", |c| match c.ask(Query::ExportConfig)? {
+                file @ Answer::ConfigFile(..) => Ok(file),
+                _ => Err(CtlError::Unexpected),
+            })
+        else {
+            return;
+        };
+        let base = args.first().unwrap_or(&source);
+        let stamp = text::now().0;
+        let path = if unified {
+            format!(
+                "{}.{stamp}.toml",
+                base.strip_suffix(".toml").unwrap_or(base)
+            )
+        } else {
+            format!("{base}.{stamp}")
+        };
+        let mut options = std::fs::OpenOptions::new();
+        let mut file = match options.write(true).create_new(true).mode(0o600).open(&path) {
+            Ok(f) => f,
+            Err(e) => return self.fail(format_args!("scontrol: error: {path}: {e}")),
+        };
+        if let Err(e) = file
+            .write_all(contents.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            return self.fail(format_args!(
+                "scontrol: incomplete configuration {path}: {e}"
+            ));
+        }
+        crate::emit(&format!("Configuration data saved to {path}\n"));
+    }
+
     pub(super) fn write_script(&mut self, words: &[String]) {
         let few = "too few arguments for keyword:write";
         let Some((what, rest)) = words.split_first() else {
             return self.fail(few);
         };
+        if what.len() >= 3 && "config".starts_with(&what.to_ascii_lowercase()) {
+            return self.write_config(rest);
+        }
         if what.len() < 5 || !"batch_script".starts_with(&what.to_ascii_lowercase()) {
             return self.fail(format_args!("invalid entity:{what} for keyword:write"));
         }
@@ -369,6 +502,7 @@ impl Scontrol {
             .cloned()
             .unwrap_or_else(|| format!("slurm-{id}.sh"));
         if file == "-" {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort stdout write for '-'; preserves exit behavior on closed pipe
             let _ = std::io::stdout().write_all(&script);
         } else if let Err(e) = std::fs::write(&file, &script) {
             self.fail(format_args!("scontrol: error: {file}: {e}"));
@@ -393,4 +527,14 @@ fn partition_line(j: &mut Json, partition: &PartitionConfig) {
     if partition.require_scope {
         j.raw("require_scope", true);
     }
+}
+
+/// A licence as `--json` writes it, with the names Slurm gives the figures.
+pub(crate) fn license(j: &mut Json, l: &LicenseView) {
+    j.str("LicenseName", &l.name);
+    j.raw("Total", l.total);
+    j.raw("Used", l.used);
+    j.raw("Free", l.total.saturating_sub(l.used));
+    j.raw("Remote", false);
+    j.raw("Reserved", l.reserved);
 }

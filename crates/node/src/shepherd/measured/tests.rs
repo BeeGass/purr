@@ -37,6 +37,34 @@ fn clock() -> Clock {
 }
 
 #[test]
+fn uncertain_and_stopped_intervals_do_not_dilute_utilization() {
+    let mut c = clock();
+    let active = card(1, 60, Some(63));
+    let blind = card(1, 500, None);
+    for (seconds, sample, stopped) in [
+        (1, active, false),
+        (1, active, false),
+        (6, active, false),
+        (1, blind, false),
+        (1, active, false),
+        (1, active, true),
+        (1, active, false),
+        (1, active, false),
+    ] {
+        c.after(seconds, &[sample], stopped);
+    }
+    let mut usage = Usage::default();
+    c.measured.save(&mut usage);
+    assert_eq!(usage.gpu_mem_mb, 500);
+    let m = usage.measurements.unwrap().gpu.unwrap();
+    assert_eq!(
+        (m.samples, m.observed_us, m.busy_us),
+        (8, 2_000_000, 1_260_000)
+    );
+    assert_eq!((m.average(), m.max_busy), (Some(63), Some(63)));
+}
+
+#[test]
 fn totals_add_up_over_the_gpus() {
     let mut c = clock();
     c.after(1, &[card(0, 100, Some(50)), card(1, 10, Some(0))], false);

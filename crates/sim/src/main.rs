@@ -27,6 +27,7 @@ const USAGE: &str = "usage:
       The same comparison on synthetic workloads of other kinds of sites.
 
   purr-sim whatif HISTORY CONFIG [CONFIG] [--columns NAMES] [--list N] [--hold-cancelled]
+  purr-sim whatif --events DIR [--continuous] CONFIG [CONFIG]
       What the controller would have done with a history under other configurations; the
       same as `purr replay`.
 

@@ -15,6 +15,7 @@ macro_rules! id {
 
         impl $name {
             /// The identifier as an index into a table.
+            #[must_use]
             pub const fn idx(self) -> usize {
                 self.0 as usize
             }

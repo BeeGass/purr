@@ -52,6 +52,8 @@ pub(crate) struct World {
     pub(crate) log: Vec<Commit>,
     /// What the next commit holds.
     pub(crate) pending: Commit,
+    /// News from the same transitions, if the test chooses to journal it.
+    pub(crate) news: Vec<std::sync::Arc<purr_core::news::News>>,
     /// The state after all of them.
     pub(crate) state: State,
 }
@@ -90,12 +92,13 @@ impl World {
             );
         }
         let mut world = Self {
-            core: Core::new(config(), state.clone(), Time(now)),
+            core: Core::with_news(config(), state.clone(), Time(now)),
             rng: Rng(seed | 1),
             now,
             running,
             log,
             pending: Commit::default(),
+            news: Vec::new(),
             state,
         };
         for node in 0..NODES {
@@ -117,6 +120,7 @@ impl World {
     /// Commits what [`Self::advance`] appended.
     pub(crate) fn commit(&mut self, store: &mut Store) {
         let pending = std::mem::take(&mut self.pending);
+        self.news.clear();
         // The store counts no commit if all there was to add were blobs it has.
         if store.commit() > self.log.len() as u64 {
             self.log.push(pending);
@@ -136,6 +140,7 @@ impl World {
     fn drain(&mut self, store: &mut Store) {
         let out = self.core.take();
         assert!(out.fatal.is_none(), "{:?}", out.fatal);
+        self.news.extend(out.news);
         for event in out.events {
             store.append(&event);
             self.state.apply(&event).expect("events apply");

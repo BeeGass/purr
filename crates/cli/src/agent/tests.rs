@@ -24,6 +24,17 @@ fn line(job: Job) -> String {
 }
 
 #[test]
+fn optional_capacity_is_a_job_declaration_in_agent_json() {
+    let mut requested = job(7, JobState::Pending);
+    Arc::make_mut(&mut requested.spec)
+        .res
+        .set_extras(|e| e.budget.io_mibps = 96);
+    let json = line(requested);
+    assert!(json.contains("\"io_mibps\":96"), "{json}");
+    assert!(!json.contains("\"network_mbps\"") && !json.contains("\"power_watts\""));
+}
+
+#[test]
 fn a_running_job_is_one_line_with_what_there_is_to_say() {
     let mut running = job(7, JobState::Running);
     start(&mut running, 1, NOW - 300);

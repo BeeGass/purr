@@ -7,7 +7,6 @@
 use std::io::BufRead;
 
 use purr_conf::grammar;
-use purr_core::hostlist;
 use purr_core::job::{Job, JobState};
 use purr_core::msg::{ApiError, ErrorCode, JobSel, Reply, Request, SignalScope};
 use purr_core::spec::TaskRange;
@@ -21,15 +20,18 @@ use crate::{Stop, multi, text};
 
 const OPTIONS: &str = "account=A admin-comment= batch:b cron: ctld: full:f hurry:H help: interactive:i clusters=M \
 jobname=n name=n partition=p qos=q quiet:Q reservation=R sibling= signal=s state=t user=u \
-usage: verbose:v version:V nodelist=w wckey= me:";
+usage: verbose:v version:V nodelist=w wckey= me: +undo: +glob:";
 
 const HELP: &str = "\
 Usage: scancel [options] [job[_task][.step] ...]
+       scancel --undo [-M cluster] job[_task] ...
+      --undo            take back a cancellation within the site's undo window
   -s, --signal=sig      send a signal instead of cancelling
   -b, --batch           signal only the batch shell
   -f, --full            signal the batch script and its children too
   -u, --user=name       jobs of this user
       --me              jobs of your own
+      --glob            allow name, login, partition, account, QOS, reservation and node globs
   -n, --name=name       jobs of this name
   -p, --partition=list  jobs in these partitions
   -t, --state=state     PENDING, RUNNING or SUSPENDED jobs
@@ -46,32 +48,37 @@ Usage: scancel [options] [job[_task][.step] ...]
 
 /// An id of the command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Named {
-    sel: JobSel,
+pub(crate) struct Named {
+    pub(crate) sel: JobSel,
     /// For `123.0` and `123.batch`.
-    step: Option<SignalScope>,
+    pub(crate) step: Option<SignalScope>,
     /// As written.
-    text: String,
+    pub(crate) text: String,
 }
 
 /// Which jobs the options ask for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Filters {
+pub(crate) struct Filters {
+    pub(crate) glob: bool,
     /// The filters given, as the `-v` message lists them.
-    said: Vec<String>,
-    uid: Option<u32>,
-    name: Option<String>,
-    partitions: Vec<String>,
-    states: Vec<JobState>,
-    account: Option<String>,
-    reservation: Option<String>,
-    nodes: Vec<String>,
+    pub(crate) said: Vec<String>,
+    pub(crate) uid: Option<u32>,
+    pub(crate) name: Vec<String>,
+    pub(crate) partitions: Vec<String>,
+    pub(crate) states: Vec<JobState>,
+    pub(crate) account: Vec<String>,
+    pub(crate) qos: Vec<String>,
+    pub(crate) reservation: Vec<String>,
+    pub(crate) nodes: Vec<String>,
     /// A filter on something purr does not have: nothing matches it.
-    nothing: bool,
+    pub(crate) nothing: bool,
 }
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal CLI flags (undo, interactive, verbose, quiet, agent)
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Options {
+    undo: bool,
+    logins: Vec<String>,
     ids: Vec<Named>,
     filters: Filters,
     signal: Option<i32>,
@@ -97,7 +104,7 @@ fn fail(message: impl std::fmt::Display) -> Stop {
 }
 
 /// `123`, `123_4`, `123_[1-3]`, each perhaps with `.0` or `.batch`.
-fn named(word: &str) -> Result<Named, Stop> {
+pub(crate) fn named(word: &str) -> Result<Named, Stop> {
     let bad = || fail(format_args!("Invalid job id {word}"));
     let (job, step) = match word.split_once('.') {
         None => (word, None),
@@ -112,7 +119,7 @@ fn named(word: &str) -> Result<Named, Stop> {
     Ok(Named { sel, step, text })
 }
 
-fn state(name: &str) -> Result<JobState, Stop> {
+pub(crate) fn state(name: &str) -> Result<JobState, Stop> {
     match name.to_ascii_uppercase().as_str() {
         "PENDING" | "PD" => Ok(JobState::Pending),
         "RUNNING" | "R" => Ok(JobState::Running),
@@ -126,6 +133,36 @@ fn state(name: &str) -> Result<JobState, Stop> {
 
 fn parse(args: Vec<String>, env: &dyn Fn(&str) -> Option<String>) -> Result<Options, Stop> {
     let args = Args::command("scancel", OPTIONS, HELP, args, &[])?;
+    let ids = || -> Result<Vec<Named>, Stop> {
+        let mut ids = Vec::new();
+        for word in &args.operands {
+            for item in grammar::job_items(word).map_err(fail)? {
+                if ids.len() >= 131_072 {
+                    return Err(fail("too many job selections"));
+                }
+                ids.push(named(item)?);
+            }
+        }
+        Ok(ids)
+    };
+    if args.has("undo") {
+        // A recovery request acts only on explicit job ids. Never interpret
+        // cancellation filters or signals, including defaults from SCANCEL_*.
+        let other = |name| !matches!(name, "undo" | "clusters") && args.has(name);
+        if args::table(OPTIONS).iter().any(|o| other(o.id)) {
+            return Err(fail("--undo accepts only job ids and -M cluster"));
+        }
+        let ids = ids()?;
+        if ids.is_empty() || ids.iter().any(|id| id.step.is_some()) {
+            return Err(fail("--undo needs one or more job or array task ids"));
+        }
+        return Ok(Options {
+            undo: true,
+            ids,
+            clusters: multi::list(args.get("clusters").map(str::to_owned), env),
+            ..Options::default()
+        });
+    }
     // Every filter and switch can also come from the environment; the line wins.
     let set = |name: &str, var: &str| args.has(name) || env(var).is_some();
     let value = |name: &str, var: &str| {
@@ -137,7 +174,7 @@ fn parse(args: Vec<String>, env: &dyn Fn(&str) -> Option<String>) -> Result<Opti
         verbose: set("verbose", "SCANCEL_VERBOSE"),
         quiet: args.has("quiet"),
         clusters: multi::list(args.get("clusters").map(str::to_owned), env),
-        agent: env("PURR_AGENT").is_some_and(|v| agent::asks(&v)),
+        agent: agent::formatted(env("PURR_AGENT")),
         ..Options::default()
     };
     if options.agent && options.interactive {
@@ -162,25 +199,54 @@ fn parse(args: Vec<String>, env: &dyn Fn(&str) -> Option<String>) -> Result<Opti
         }
     }
     let filters = &mut options.filters;
+    filters.glob = args.has("glob");
     let mut said = |key: &str, value: &str| filters.said.push(format!("{key}={value} "));
     if let Some(user) = value("user", "SCANCEL_USER") {
-        let uid = args::whose(&user);
-        filters.uid = Some(uid.ok_or_else(|| fail(format_args!("Invalid user id: {user}")))?);
+        if user.contains(['*', '?', '[', ',']) {
+            if !filters.glob || !args.has("user") {
+                return Err(fail("login patterns require --glob and an explicit --user"));
+            }
+            options.logins = crate::glob::list(Some(&user)).map_err(fail)?;
+        } else {
+            let uid = args::whose(&user);
+            filters.uid = Some(uid.ok_or_else(|| fail(format_args!("Invalid user id: {user}")))?);
+        }
         said("user_name", &user);
     }
     if args.has("me") {
         filters.uid = Some(ME);
         said("user_name", "(me)");
     }
+    if let Some(clusters) = &options.clusters {
+        crate::glob::consent(clusters, filters.glob && args.has("clusters")).map_err(fail)?;
+    }
+    let select = |value: String| {
+        crate::glob::consent(&value, filters.glob).map_err(fail)?;
+        if filters.glob {
+            crate::glob::list(Some(&value)).map_err(fail)
+        } else if value.is_empty() {
+            Err(fail("empty filter"))
+        } else {
+            Ok(vec![value])
+        }
+    };
     let name = value("name", "SCANCEL_NAME");
     let name = name.or_else(|| args.get("jobname").map(str::to_owned));
     if let Some(name) = name {
         said("job_name", &name);
-        filters.name = Some(name);
+        filters.name = select(name)?;
     }
     if let Some(list) = value("partition", "SCANCEL_PARTITION") {
         said("partition", &list);
-        filters.partitions = list.split(',').map(str::to_owned).collect();
+        crate::glob::consent(&list, filters.glob).map_err(fail)?;
+        filters.partitions = if filters.glob {
+            crate::glob::list(Some(&list)).map_err(fail)?
+        } else {
+            if list.contains(['[', ']']) {
+                return Err(fail("partition ranges require explicit --glob"));
+            }
+            crate::glob::list(Some(&list)).map_err(fail)?
+        };
     }
     if let Some(name) = value("state", "SCANCEL_STATE") {
         said("state", &name);
@@ -188,24 +254,20 @@ fn parse(args: Vec<String>, env: &dyn Fn(&str) -> Option<String>) -> Result<Opti
     }
     if let Some(account) = value("account", "SCANCEL_ACCOUNT") {
         said("account", &account);
-        filters.account = Some(account);
+        filters.account = select(account)?;
     }
     if let Some(name) = value("reservation", "") {
         said("reservation", &name);
-        filters.reservation = Some(name);
+        filters.reservation = select(name)?;
     }
     if let Some(list) = args.get("nodelist") {
-        filters.nodes = hostlist::expand(list).unwrap_or_else(|| vec![list.to_owned()]);
+        crate::glob::consent(list, filters.glob).map_err(fail)?;
+        filters.nodes = crate::glob::nodes(list).map_err(fail)?;
         said("nodelist", list);
     }
     if let Some(qos) = value("qos", "SCANCEL_QOS") {
         said("qos", &qos);
-        if !qos.eq_ignore_ascii_case(crate::facts::QOS) {
-            filters.nothing = true;
-            options
-                .warnings
-                .push(format!("--qos={qos}: there is only the QOS normal"));
-        }
+        filters.qos = select(qos)?;
     }
     for (name, var, why) in [
         ("wckey", "SCANCEL_WCKEY", "there are no wckeys"),
@@ -217,9 +279,7 @@ fn parse(args: Vec<String>, env: &dyn Fn(&str) -> Option<String>) -> Result<Opti
             options.warnings.push(format!("--{name}={value}: {why}"));
         }
     }
-    for word in &args.operands {
-        options.ids.push(named(word)?);
-    }
+    options.ids = ids()?;
     if options.ids.is_empty() && options.filters.said.is_empty() {
         return Err(fail("No job identification provided"));
     }
@@ -227,7 +287,7 @@ fn parse(args: Vec<String>, env: &dyn Fn(&str) -> Option<String>) -> Result<Opti
 }
 
 /// The selection that means this job and no other.
-fn only(job: &Job) -> JobSel {
+pub(crate) fn only(job: &Job) -> JobSel {
     job.array.map_or(JobSel::job(job.id), |a| JobSel {
         job: a.base,
         tasks: Some(vec![TaskRange {
@@ -239,14 +299,34 @@ fn only(job: &Job) -> JobSel {
 }
 
 impl Filters {
-    fn matches(&self, job: &Job, view: &JobsView) -> bool {
+    pub(crate) fn matches(&self, job: &Job, view: &JobsView) -> bool {
         let spec = &job.spec;
         let live = matches!(
             job.state,
             JobState::Pending | JobState::Running | JobState::Suspended
         );
         let listed = |names: &[String], all: &[String], at: usize| {
-            all.get(at).is_some_and(|n| names.contains(n))
+            all.get(at).is_some_and(|n| {
+                if self.glob {
+                    crate::glob::any(names, n)
+                } else {
+                    names.contains(n)
+                }
+            })
+        };
+        let named = |wanted: &[String], name: Option<&str>, fold: bool| {
+            wanted.is_empty()
+                || name.is_some_and(|name| {
+                    wanted.iter().any(|pattern| {
+                        if self.glob {
+                            crate::glob::matches(pattern, name, fold)
+                        } else if fold {
+                            pattern.eq_ignore_ascii_case(name)
+                        } else {
+                            pattern == name
+                        }
+                    })
+                })
         };
         let partitions = &view.names.partitions;
         let nodes = &view.names.nodes;
@@ -254,9 +334,10 @@ impl Filters {
             && live
             && (self.states.is_empty() || self.states.contains(&job.state))
             && self.uid.is_none_or(|u| view.asked_for(&[u], spec.cred.uid))
-            && self.name.as_ref().is_none_or(|n| *n == spec.name)
-            && (self.account.is_none() || self.account == spec.account)
-            && (self.reservation.is_none() || self.reservation == spec.res.reservation)
+            && named(&self.name, Some(&spec.name), false)
+            && named(&self.account, spec.account.as_deref(), true)
+            && named(&self.qos, Some(crate::facts::qos(job)), true)
+            && named(&self.reservation, spec.res.reservation.as_deref(), false)
             && (self.partitions.is_empty()
                 || (job.parts.iter()).any(|p| listed(&self.partitions, partitions, p.idx())))
             && (self.nodes.is_empty()
@@ -364,7 +445,7 @@ impl Scancel {
     fn refused(&mut self, scope: SignalScope, label: &str, why: impl std::fmt::Display) {
         let step = match scope {
             SignalScope::Step(_) => "step ",
-            _ => "",
+            SignalScope::Steps | SignalScope::Batch | SignalScope::Full => "",
         };
         self.error(format_args!(
             "Kill job error on job {step}id {label}: {why}"
@@ -434,9 +515,18 @@ impl Scancel {
             }
         };
         let mut aims = Vec::new();
+        let people = crate::facts::People::default();
         let mut unmatched: Vec<&Named> = ids.iter().collect();
         for job in &view.jobs {
             if !self.options.filters.matches(job, &view) {
+                continue;
+            }
+            if !self.options.logins.is_empty()
+                && !crate::glob::any(
+                    &self.options.logins,
+                    &people.user_in(&view, job.spec.cred.uid),
+                )
+            {
                 continue;
             }
             let id = ids.iter().find(|id| covers(&id.sel, job));
@@ -555,11 +645,16 @@ impl Scancel {
 }
 
 /// Runs the command and returns its exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     let options = match parse(args, &|name| std::env::var(name).ok()) {
         Ok(options) => options,
         Err(stop) => return stop.report(),
     };
+    if options.undo {
+        let jobs = options.ids.into_iter().map(|id| id.sel).collect();
+        return crate::undo::scancel(jobs, options.clusters);
+    }
     for warning in &options.warnings {
         crate::complain!("scancel", "{warning}");
     }

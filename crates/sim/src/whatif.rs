@@ -23,8 +23,11 @@ use purr_core::time::{Span, Time};
 use crate::replay::sacct::{self, NO_LIMIT};
 use crate::replay::{Job, Workload};
 
+mod timeline;
+
 /// How the history is played.
 #[derive(Clone, Copy, Debug, Default)]
+// EXHAUSTIVE-CLOSED-DOMAIN: workspace-internal config struct constructed via struct literals
 pub struct Options {
     /// A job that was cancelled while waiting and that starts earlier runs until then,
     /// rather than ending at once.
@@ -271,14 +274,34 @@ impl World<'_> {
                             *self.played.refused.entry(why).or_insert(0) += 1;
                             self.played.refused_jobs.insert(j);
                         }
-                        _ => {}
+                        Reply::Refused(_)
+                        | Reply::Estimate { .. }
+                        | Reply::Reserved(_)
+                        | Reply::Failed(_)
+                        | Reply::Event(_)
+                        | Reply::Accounted(_)
+                        | Reply::Undone { .. }
+                        | Reply::Service(_)
+                        | Reply::Sweep(_)
+                        | Reply::Dispatch(_)
+                        | Reply::Federation(_)
+                        | Reply::Artifact(_, _)
+                        | Reply::TriggerSet(_) => {}
                     }
                 }
                 Effect::Launch { node, info, .. } => self.launch(at, node, info.run),
                 Effect::ToNode(node, CtlMsg::End { run, .. }) => {
                     self.agenda.push(Reverse((at, Next::Exit(node, run))));
                 }
-                _ => {}
+                Effect::Accept(_, _)
+                | Effect::Refuse(_, _)
+                | Effect::ToNode(_, _)
+                | Effect::History(_)
+                | Effect::Prolog(_)
+                | Effect::Epilog(_)
+                | Effect::Log(_)
+                | Effect::Trigger(_)
+                | Effect::NodeHistory(_) => {}
             }
         }
         Ok(())
@@ -383,6 +406,7 @@ fn play(
 }
 
 /// The value at the given share of a sorted list; zero for an empty one.
+#[must_use]
 pub fn quantile(sorted: &[i64], q: f64) -> i64 {
     let rank = (q * sorted.len() as f64).ceil() as usize;
     sorted
@@ -499,6 +523,10 @@ fn short(paths: &[String]) -> Vec<String> {
 
 /// What `--help` prints after the first line.
 const HELP: &str = "
+  --events DIR CONFIG [CONFIG]   compare dispatches from archived controller events
+  --events DIR --continuous CONFIG [CONFIG]
+                      replay admitted jobs through the retained interval with fixed runtimes
+
 What another configuration would have done with the jobs of the past: each is submitted when it
 became eligible and runs as long as it really did. HISTORY is what sacct prints, or - for
 standard input. It may come from Slurm:
@@ -516,6 +544,7 @@ Dependencies, constraints and the limits of users are not in the history, so the
 without them.
 ";
 
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves simulator CLI Result<_, String> contract
 /// Reads a job history and one or two configuration files, and compares. `program` is the
 /// command as it was called, for the usage message. What a configuration asks for that is
 /// not honoured is reported on standard error.
@@ -523,6 +552,11 @@ without them.
 /// # Errors
 /// If the arguments or a file cannot be read, or the controller contradicts itself.
 pub fn command(program: &str, args: &[String]) -> Result<String, String> {
+    if let Some((first, args)) = args.split_first()
+        && first == "--events"
+    {
+        return timeline::command(args);
+    }
     let (mut files, mut columns) = (Vec::new(), None);
     let mut options = Options {
         movers: 10,
@@ -564,6 +598,7 @@ pub fn command(program: &str, args: &[String]) -> Result<String, String> {
     compare(&work, &configs, options)
 }
 
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves simulator CLI Result<_, String> contract
 /// Plays the history under each configuration and describes the outcomes: a table with one
 /// line for what really happened and one for each configuration, the reasons for
 /// refusals, and the jobs that gain and lose most from the first configuration to the

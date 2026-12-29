@@ -23,6 +23,98 @@ The logs of the last run are put into `logs/`. Needs Java and `tla2tools.jar`
 | `tools/` | `tracegen`, which drives `Core` with random faults, and `trace.sh` |
 | `Purr*.cfg` | One per configuration; the first line says what it must give |
 
+## Resource and recovery models
+
+These small models have their own initial states and fairness assumptions. They run
+in both the quick and full suites. The separate controller trace tests target
+`Core.tla`. A passing trace result does not check refinement to the models below.
+
+| Model and safe configuration | Scope | Counterexamples that must be found |
+|---|---|---|
+| [Attempt recovery](AttemptRecovery.tla) · [bounds](AttemptRecovery_safe.cfg) | Hold, release, cancellation and crash after one completed attempt | Lost or reset eligibility time, inherited measurements or duplicate accounting |
+| [Site summaries](SiteSummary.tla) · [bounds](SiteSummary_safe.cfg) | Advisory placement, stale site hints and a durable home decision | Stale hints, skipped validation, guessing, replay or an unapproved second destination |
+| [Structured control](StructuredControl.tla) · [bounds](StructuredControl_safe.cfg) | Three administrative operations, denial and lost acknowledgements | Unauthorized action, optimistic success, masked failure or replay |
+| [Group](Group.tla) · [bounds](Group_safe.cfg) | Atomic allocation and recovery of multiple components | Partial start, early launch, leaked or forgotten reservations |
+| [Membership](Membership.tla) · [bounds](Membership_safe.cfg) | Surviving peer, leader, replacement, shrink and checkpoint recovery | Old or removed rank accepted, premature start, lost checkpoint |
+| [Balance](Balance.tla) · [bounds](Balance_safe.cfg) | Rank reordering after a new save with current progress | Stale or expired plan, absent confirmation, old joins retained, plan survives a resize |
+| [Relocation](Relocation.tla) · [bounds](Relocation_safe.cfg) | Saving, cleanup and placement on a different node | Early release, stale receipt, competing demand or lost checkpoint |
+| [Pressure](Pressure.tla) · [bounds](Pressure_safe.cfg) | Reservations, live samples and controller recovery | Double charge, early release, forgotten reservations, stale telemetry |
+| [Fanout](Fanout.tla) · [bounds](Fanout_safe.cfg) | Staging content through a relay, verifying all recipients and repairing a miss | Trusting unverified data or launching with missing receipts |
+| [Launch relay](LaunchRelay.tla) · [bounds](LaunchRelay_safe.cfg) | Direct fallback racing delivery, disconnection and cancellation | Duplicate execution, mismatched payload, withdrawn or disconnected grant |
+| [Cancellation relay](CancelRelay.tla) · [bounds](CancelRelay_safe.cfg) | Two non-root nodes, one disconnection and one controller crash. Progress assumes fair retries, reconnection and eventual supervisor completion. Three witnesses reach two-hop delivery, direct repair and recovery. | False or stale proof, repeated order, release on receipt, retained authority after disconnection, missing retry or missing reconciliation. |
+| [Receipts](Receipts.tla) · [bounds](Receipts_safe.cfg) | Publication and journal continuity | Early acknowledgement, stale or reused receipt, false claim or gap |
+| [Read batch](ReadBatch.tla) · [bounds](ReadBatch_safe.cfg) | Two viewers, filters and protocol versions with overlapping turns and delayed durability | Wrong viewer, filter, protocol, snapshot or premature reply |
+| [Reader lifetime](ReaderLifetime.tla) · [bounds](ReaderLifetime_safe.cfg) | Three connections and two workers with concurrent dequeue, disconnect and shutdown. Fair workers eventually finish the finite queue. | Retained snapshots after disconnect or stop, dispatch after close, or a worker running an abandoned slot |
+| [Guest reclaim](GuestReclaim.tla) · [bounds](GuestReclaim_safe.cfg) | An emergency notice races a checkpoint, cancellation or crash. Idle decisions require both nodes. | Stale or foreign notice, premature acknowledgement, missing receipt, lost cancellation |
+| [Stragglers](Stragglers.tla) · [bounds](Stragglers_safe.cfg) | One device and one collective with pauses, retry and restart | Duplicate, lost, stale or paused warning, samples carried over a pause |
+| [Sweep leases](SweepLease.tla) · [bounds](SweepLease_safe.cfg) | A retryable work item and competing claims | Duplicate, expired or obsolete receipt, reset claim generation |
+| [Warm pool](WarmPool.tla) · [bounds](WarmPool_safe.cfg) | Reuse following a reset or retirement after a failure | Wrong owner, stale reply, skipped reset or invalid reuse |
+| [Backing clearance](Attachment.tla) · [bounds](Attachment_safe.cfg) | A grant outlives its process, job entry and connection. Reconfiguration and new external effects wait for durable release. Recovery assumes the original generation, intact evidence, fair re-probes and successful readback. | Missing or stale authority, partial teardown, eviction, delayed launch, silent re-enrollment, volatile publication and moving a live profile, pool or host. The no-retry variant stalls forever after a busy reply. |
+| [Memory scheduling](MemoryFabric.tla) · [bounds](MemoryFabric_safe.cfg) | Two jobs share three units, a shrink and a possible offline owner. | Width, debt, lost member, early capacity release and forgotten allocation. |
+| [Node restart](Reboot.tla) · [bounds](Reboot_safe.cfg) | One ticket, duplicate delivery, receipt sync, independent kernel boot, one crash and a health result. Fair idle, durable sync and deadline handling eventually reach a decision. | Busy issuance, premature delivery, replay, delayed execution, same boot, superseded success, stale ticket and expired result. A lost command can end blocked. |
+| [Reader publication](ReadBarrier.tla) · [bounds](ReadBarrier_safe.cfg) | A winner and loser, continuous readers, a possible restart and reconnect. | Early order or reply, stale cache and progress under eventual storage and transport service. |
+| [CPU reservations](Specialization.tla) · [bounds](Specialization_safe.cfg) | Two cores with SMT, a site reservation, override, a nested step and a competing allocation. | Check mask, accounting, interference and recovery after configuration change. |
+| [Network lease](TenantNetwork.tla) · [bounds](TenantNetwork_safe.cfg) | Two generations of one UID with timed rules, a retained TCP session and a failed withdrawal. | Opening early, obsolete withdrawals, persistent sockets, established traffic after expiry and reuse before cleanup. |
+| [Job notifications](Mail.tla) · [bounds](Mail_safe.cfg) | One durable message with three attempts. | A crash after delivery can lose the receipt. Provider idempotence is a separate assumption. |
+| [Device layout](MigLayout.tla) · [bounds](MigLayout_safe.cfg) | Two allocations, a preserved instance and separately verified GPU and compute instance transitions. | Unrecorded operations, stale authority and deleting unrelated devices. |
+| [Rootless OCI](Oci.tla) · [bounds](Oci_safe.cfg) | A protected runtime starts after cgroup and identity checks. | Host fallback, unsafe hooks, stale request, early launch, escape and debugger admission. |
+| [GPU clearance](GpuScrub.tla) · [bounds](GpuScrub_safe.cfg) | Two owners and one card, a crash during entry, use or exit, a surviving process, recovery and quarantine. Progress assumes fair cleanup or failure detection. | Wrong owner, busy device, foreign host, stale challenge, incomplete readback, lost obligation and early return. Separate witnesses reach cross-owner recovery and quarantine. |
+| [Soak](Soak.tla) · [bounds](Soak_safe.cfg) | Two members, two rounds of four stages, one restart and one fault. Progress assumes fair delivery and operator repair. | Early promotion, stale or duplicate votes, retaining progress across restart, and a resume bypass. The witness requires promotion after both a restart and a failure. |
+| [Equipment](Equipment.tla) · [bounds](Equipment_safe.cfg) | Two successive owners, one peak transition, one crash and one operation failure. Progress assumes eventual repair and cleanup. | Premature release, a stale restore, unverified startup, lost durable intent and an ignored cap. Recovery must remain reachable after failure, crash and a peak change. |
+| [Tenant](Tenant.tla) · [bounds](Tenant_safe.cfg) | Two attempts reuse one numeric identity with distinct generations. One crash is possible. Progress requires withdrawal and cleanup to finish. | Unconfined startup, accepting an old or expired credential, forgetting withdrawal on restart, and releasing an ID before reaping. The witness includes a fresh identity after a crash. |
+| [Device affinity](DeviceAffinity.tla) · [bounds](DeviceAffinity_safe.cfg) | Two or three possible ports, partial registration evidence, intersected application masks, a link change before binding, a remapped physical device and a legacy supervisor. Fair refresh and resolution end in launch or refusal. | Ignoring masks or missing evidence, trusting stale ports, using the wrong driver ordinal, forcing an unrequested binding and silently downgrading on an old node. |
+| [Rank shells](RankShell.tla) · [bounds](RankShell_safe.cfg) | Lookup races a retry, rank exit, job cancellation and shell cleanup. Under fair admission, job end, reaping and retirement, the child exits and the parent retires. | Losing owner authorization, admitting an old attempt or unsupported supervisor, retaining a live shell beyond the target, killing a sibling and retiring the parent early. |
+| [Exact debugging](DebugRuntime.tla) · [bounds](DebugRuntime_safe.cfg) | One pinned runtime, one command, one orphan and a sibling. Fair admission, revocation and reaping eventually close a revoked session. Kernel checks are represented by their outcomes. | Ten controls cover owner, foreign runtime, host privilege, reused or stale identity, cgroup fallback, sibling loss, missed adoption, early completion and lingering after revocation. Separate witnesses reach launch and orphan adoption. |
+| [Usage accounting](UsageAccounting.tla) · [bounds](UsageAccounting_safe.cfg) | One whole GPU, two owners, a shared or unknown state, two steps or ambiguous attribution, a cumulative counter, one redelivery after durable commit. Fair close, delivery and confirmation eventually retire the report. | Shared-device charging, stale baselines, counter regression, invented step ownership, applying a report twice and confirming before durability. |
+| [MPS broker](MpsBroker.tla) · [bounds](MpsBroker_safe.cfg) | Two requests contend for one provisioned SM slot. Route and memory verification, socket loss, fencing, deletion and an uncertain cleanup can intervene. Fair processing eventually concludes both requests. | Double assignment, a premature grant without either readback, an early release, missed fencing and an interlock cleared after a failed cleanup. Both jobs using the same slot in turn is the witness. |
+| [GPU mode](GpuMode.tla) · [bounds](GpuMode_safe.cfg) | One allocation, an existing MIG instance or a 50-unit MPS request, partial occupation, admission, suspension, daemon restart and broker withdrawal. Fair progress concludes the attempt. | Implicit consent, wrong user, distributed sharing, missing device fence, stale or absent measurements, oversubscription, forgetting the charge on reconnect and continuing on a revoked lease. The witness revokes a suspended run across restart. |
+| [Socket groups](Sockets.tla) · [bounds](Sockets_safe.cfg) | Two packages, two devices, four CPU positions, changed registration and a narrowed step grant. A witness runs after reconnect with fewer CPU positions. | Seven controls cover missing evidence, missing fence, unequal GPU counts, occupied CPUs, widening a narrowed grant, exceeding a task cap and exposing a remote device. |
+| [Policy](Policy.tla) · [bounds](Policy_safe.cfg) | One queued decision, a deadline, one lapse, reload and subject change, and an independent accounting sink. Fair time, expiry and commit deliver a decision even if a worker is silent. | Accepting malformed or late decisions, crossing an authorization lapse, reload or subject change, full-data projection and observing before commit. A witness leaves the sink unresponsive after commit. |
+| [Candidates](Candidates.tla) · [bounds](Candidates_safe.cfg) | Two filters, three original nodes, a new node at reload, a possible profile change, hard restrictions and arbitrary availability. A fair evaluation either places or waits. | Combining approvals by union, losing the subset on recovery, including a new or changed node, dropping hard or live constraints or using a free fallback. A witness places across recovery and reload. |
+| [Undo](Undo.tla) · [bounds](Undo_safe.cfg) | One pending or running batch job, optional cleanup, one restart, one repeated cancellation and a zero or two-tick window. Fair time and cleanup eventually finish. | Repeating a cancellation, restarting or finishing cleanup must not renew the window. A missing timestamp and an exact-cutoff request must not restore a job. The witness includes a successful restoration. |
+| [Phase traces](Phases.tla) · [bounds](Phases_safe.cfg) | Two successive attempts with two ranks, a controller observation, one replay, one stale report and one duplicate. The first attempt has room for one rank, the next for two. Fair progress archives both attempts. | Accepting stale or duplicate reports, carrying observations across attempts, ignoring the opt-in or capacity and losing durable evidence on replay. The witness covers a restart, stale report and duplicate in a complete recorded history. |
+| [Budget](Budget.tla) · [bounds](Budget_safe.cfg) | Three jobs, a shared storage rail and a rack. The model permits a restart and licence edits. Fair closure, release requests and final reports empty the pools. | Ignoring a floor, releasing early, dropping reservations at a licence edit or forgetting a claim on restart. The witness needs every job to finish and a restart. |
+| [Credits](Credits.tla) · [bounds](Credits_safe.cfg) | Two users of one balance, five credits, two prices, two ticks per attempt and up to one retry per job. Fair closure, cancellation and final reports empty outstanding reservations. | Checking a stale quote, releasing before cleanup or forgetting a hold at restart. The witness includes a retry, restart, a debit and both terminal jobs. |
+| [Pairing](Pairing.tla) · [bounds](Pairing_safe.cfg) | Two device candidates, a learned job type, an optional fresh sample and one restart. Given a fair choice, the scheduler selects an eligible candidate. | Cross-user profiles, stale messages, exceeding capacity and losing history on restart. The witness reaches the complementary device after restart. |
+| [Federation](Federation.tla) · [bounds](Federation_safe.cfg) | One immutable authenticated job, two sites, repeated deliveries, a break and a crash. Fair retries after healing eventually reach admission or a cancellation fence. A charge represents one admission reservation. | Moving a pin, losing a receipt, accepting past a fence, charging again or skipping staging. The witness needs admission, a crash, healing and fencing. |
+| [Provenance](Provenance.tla) · [bounds](Provenance_safe.cfg) | One selected input set, a changed workspace, a restart, damage and repair. Fair capture, save, repair and launches eventually reach two executions. | Rescanning at save time, using live files, accepting stale verification, following a link or printing private fields. The witness reaches a replay with an edited workspace, verification, repair and a restart. |
+| [Sizing](Sizing.tla) · [bounds](Sizing_safe.cfg) | Two identities, five successes, a quote racing an error, a restart and one submission. Time remains inside the veto window. Fair admission eventually decides. | Implicit consent, crossing templates, incomplete data, stale quotes, lost vetoes and ignored floors. Witnesses exercise reduction and full-size admission after an out-of-memory event. |
+| [BatchNodes](BatchNodes.tla) · [bounds](BatchNodes_safe.cfg) | Two required nodes and one ineligible candidate. Start hooks finish separately, with a possible requeue or termination during observation. Fair responses eventually yield a decision. | Bypassing a node minimum, accepting stale or early replies, checking one node only, and succeeding after termination. Witnesses recover on a new attempt and stop after cancellation. |
+| [Accrual](Accrual.tla) · [bounds](Accrual_safe.cfg) | Three jobs and two users, a common maximum tightened once, one restart, a retry and three ticks. Fair release and launch drain the queue. | Ignoring user, group or eligibility checks, forgetting age at restart, carrying age to a retry or crediting a wait outside the grant. The witness includes a start without an age slot. |
+| [Journal](Journal.tla) · [bounds](Journal_safe.cfg) | Six log positions, five visible changes, three retained entries, one subscriber and at most one crash. Fair appends, commits and reads eventually catch up. | Publishing before durability, dropping filters, silently skipping lost history and forgetting the journal after a crash. The witness delivers every permitted position. |
+| [Continuous replay](Timeline.tla) · [bounds](Timeline_safe.cfg) | Two policies on three jobs, one slot, a drain and one dependency. Both reach a complete comparison window. A witness moves the first owner's release from clock 4 to 8. | Applying a factual release to a new grant, charging usage twice, starting on a drained slot, skipping the dependency or charging an idle interval. |
+| [Lending](Lending.tla) · [bounds](Lending_safe.cfg) | One GPU and a fixed measured budget. Pending returns stay charged, invalidation prevents admission, and fair close, request and return actions empty the GPU. | Early subtraction of retiring claims, rounding before multiplication, stale admission. The reuse witness needs both a return and a refresh. |
+| [Checkpoint](Checkpoint.tla) · [bounds](Checkpoint_safe.cfg) | Three attempts, one save in flight and at most one crash. Under weak fairness of request, finish and restart, the chain terminates or is held. | Early release, stale evidence and dropped cancellation. The reachability case requires recovery through a crash. |
+| [Preempt](Preempt.tla) · [bounds](Preempt_safe.cfg) | One request for two units, one protected job, two small jobs and one larger exempt job. The exemption can expire, a reservation clears and the controller can lose volatile orders once. Progress assumes eventual unlock and fair dispatch, reporting and start. | Premature reuse, insufficient or excessive displacement, and a protected victim. The witness requires both small jobs to report after a decision across a restart. |
+
+Each `*_mutant_*` configuration is also run with the mutation removed. A wrong
+violation, an error while loading or checking the model, or a broken control fails
+the suite. The reachability configurations deliberately assert the negation of a
+target state. A counterexample demonstrates the behavior is reachable.
+
+### Signalling a task during startup
+
+[StartSignal](StartSignal.tla) models the interval between creating a
+child and registering it in the step cgroup or its own process group.
+An early order must reach the exact leader when the first membership
+observation misses it. A second membership observation can race the
+child and lose delivery. The five controls also cover dropping either
+fallback, duplicate leader delivery and targeting the parent's group.
+The model assumes a live child, a pinned handle and permitted system
+calls. It does not assert when a user signal handler runs.
+
+### A peer failure does not prove non-execution
+
+[AttemptEnd](AttemptEnd.tla) explores both report orders for a batch
+script with automatic requeue disabled. A peer reports its own launch
+failure. The script node can report a completed step, fail cleanup,
+disappear after running, or never start. The lost-leader control finds
+a four-state failure. Keeping the peer result after losing the script
+host would grant a launch retry despite possible execution. The
+[controller](Core.tla) now retains the loss in this case. The smaller
+model also checks early decisions and loss of recorded step evidence
+across recovery. Explicit operator retries are outside its scope.
+
 ## What is modelled
 
 The controller is volatile state plus a log. An input gives a batch of events
@@ -75,8 +167,9 @@ holds, arrays, partitions, reconfiguration, time, memory and GPU limits and
 their changes (a run that hits one ends like any other), the ending of jobs with
 idle GPUs, reservations, grace times and warning signals, exit codes beyond
 success and failure, unkillable processes, signals, purging, `PrologSlurmctld`
-holding back launches, steps and the client's own connection to the node, and
-everything between hosts but the loss of messages.
+holding back launches, steps and the client's own connection to the node,
+`purr undo` (`NoRestartAfterCancel` speaks of a cancellation that stands), and everything between
+hosts but the loss of messages.
 
 ## What the other parts must do
 

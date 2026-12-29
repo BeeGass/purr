@@ -3,30 +3,41 @@
 
 mod environment;
 mod help;
+mod mpi;
 mod options;
+pub(crate) mod plugins;
+mod preflight;
 mod settings;
 mod submit;
 
+use std::cell::RefCell;
 use std::io::Write;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
 
 use purr_core::spec::{JobKind, JobSpec, Resources, Stdio, TaskOptions};
+use purr_core::view::{Answer, Query};
 use purr_net::paths;
 use purr_net::poll::Waker;
 use rustix::fs::Access;
 use rustix::process::{Resource, Signal};
 
 pub(crate) use environment::{
-    Environment, blob, drop_agent, drop_cluster_vars, drop_outer_job, exported, lookup, put,
-    put_scope,
+    Environment, blob, drop_agent, drop_cluster_vars, drop_outer_job, export_items, exported,
+    lookup, put, put_scope,
 };
+pub(crate) use mpi::{announce as announce_mpi, of as mpi_of};
 pub(crate) use options::{Given, Key, read_args, read_env};
+pub(crate) use plugins::Sourced;
 pub(crate) use settings::{Settings, Source};
-pub(crate) use submit::{Failure, check_values, choose_cluster, estimate, refused, try_submit};
+pub(crate) use submit::{
+    Failure, check_values, checked_batch, checked_submit, choose_cluster, estimate, refused,
+    try_submit,
+};
 
+use crate::ctl::Controller;
 use crate::opts::Mistake;
-use crate::text;
+use crate::{agent, text};
 
 /// Which command is running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,9 +62,26 @@ pub(crate) fn status(result: Result<i32, Halt>) -> i32 {
     result.unwrap_or_else(|stop| stop.0)
 }
 
+thread_local! {
+    /// Where the lines for standard error go instead, while they are collected.
+    static CAUGHT: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
 /// Writes a line to standard error. A closed pipe is no reason to stop.
 pub(crate) fn print(line: &str) {
-    let _ = writeln!(std::io::stderr().lock(), "{line}");
+    let caught = CAUGHT.with_borrow_mut(|lines| lines.as_mut().map(|l| l.push(line.to_owned())));
+    if caught.is_none() {
+        let _ = writeln!(std::io::stderr().lock(), "{line}");
+    }
+}
+
+/// Runs `f` and returns, with its result, the lines it would have written to standard error:
+/// for who has to tell them to somebody else.
+#[cfg(target_os = "linux")]
+pub(crate) fn catching<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    CAUGHT.set(Some(Vec::new()));
+    let result = f();
+    (result, CAUGHT.take().unwrap_or_default())
 }
 
 fn exit_var(name: &str) -> Option<i32> {
@@ -140,6 +168,7 @@ impl Cmd {
     }
 
     pub(crate) fn help(self) -> Halt {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=closed stdout on --help is not a failure
         let _ = std::io::stdout()
             .lock()
             .write_all(help::text(self).as_bytes());
@@ -160,13 +189,89 @@ impl Cmd {
         }
     }
 
+    /// A cluster without accounting has no QOS to give a job, so `--qos` does nothing there.
+    pub(crate) fn warn_qos(self, set: &Settings, ctl: &mut Controller) {
+        let named = set
+            .qos
+            .as_deref()
+            .filter(|q| !q.eq_ignore_ascii_case("normal"));
+        if named.is_none() || set.quiet {
+            return;
+        }
+        if matches!(ctl.ask(Query::Accounting), Ok(Answer::Accounting(false))) {
+            self.warn("ignoring --qos: no effect with purr");
+        }
+    }
+
     pub(crate) fn warn(self, message: &str) {
         print(&format!("{}: warning: {message}", self.name()));
     }
 }
 
-/// Warns about a job that looks dead on arrival. Never more than a warning, as the nodes may
-/// see another file system than this host does.
+/// Options that were all written in one place.
+pub(crate) fn sourced(from: Source, given: Vec<Given>) -> impl Iterator<Item = Sourced> {
+    given
+        .into_iter()
+        .map(move |(key, value)| (from, key, value))
+}
+
+/// What the options of a command add up to, once the plugins of the commands have had their
+/// say. `operands` are what is left of the command line.
+pub(crate) fn add_up(
+    cmd: Cmd,
+    options: Vec<Sourced>,
+    operands: &[String],
+) -> Result<Settings, Halt> {
+    // Read first without them: a mistake is the user's, not something for a plugin to choke on.
+    let mut set = Settings::default();
+    set.apply_sourced(cmd, &options)?;
+    if plugins::take_part(&options) {
+        let options = plugins::consult(cmd, options, operands)?;
+        set = Settings::default();
+        set.apply_sourced(cmd, &options)?;
+    }
+    Ok(set)
+}
+
+/// Whether the command answers with an object for a program, into which what plugins say goes.
+pub(crate) fn answers_programs(cmd: Cmd) -> bool {
+    cmd == Cmd::AgentRun || matches!(cmd, Cmd::Sbatch | Cmd::Batch) && agent::speaks()
+}
+
+/// Passes on a line that a plugin of the site has for the user.
+pub(crate) fn say(cmd: Cmd, line: &str, refused: bool) {
+    if answers_programs(cmd) {
+        agent::note(line);
+    } else if refused {
+        cmd.complain(line);
+    } else {
+        cmd.say(line);
+    }
+}
+
+/// Says that a plugin did not do what it should.
+pub(crate) fn warn(cmd: Cmd, what: &str) {
+    if answers_programs(cmd) {
+        agent::note(what);
+    } else {
+        cmd.warn(what);
+    }
+}
+
+/// Ends a command that a plugin of the commands does not let go on.
+pub(crate) fn turn_down(cmd: Cmd, why: &str, test: bool) -> Halt {
+    refused(cmd, &Failure::rejected(why), test)
+}
+
+/// Passes on what the plugins of the controller said about what was just asked of it.
+pub(crate) fn pass_on(cmd: Cmd, ctl: &mut Controller) {
+    for line in ctl.take_notes() {
+        say(cmd, &line, false);
+    }
+}
+
+/// Warns about a job that looks dead on arrival. Explicit preflight turns local
+/// mistakes into refusals, including with --quiet.
 ///
 /// `dir` is the working directory of the job, `name` what `%x` stands for and `program` what
 /// the job is going to execute.
@@ -176,9 +281,13 @@ pub(crate) fn foresee(
     dir: &str,
     name: Option<&str>,
     program: Option<&str>,
-) {
+) -> Result<(), Halt> {
+    if set.preflight {
+        return preflight::check(set, Path::new(dir), name, program)
+            .map_err(|why| cmd.fail(&format!("preflight: {why}")));
+    }
     if set.quiet {
-        return;
+        return Ok(());
     }
     // What is or is not on a host of no cluster says nothing about the job.
     let warn = |message: String| {
@@ -218,7 +327,7 @@ pub(crate) fn foresee(
         ));
     }
     let Some(program) = program.filter(|p| p.contains('/')).and_then(locate) else {
-        return;
+        return Ok(());
     };
     if !program.is_file() || rustix::fs::access(&program, Access::EXEC_OK).is_err() {
         let why = if program.exists() {
@@ -229,6 +338,7 @@ pub(crate) fn foresee(
         let program = program.display();
         warn(format!("{program} {why} here; the job cannot run it"));
     }
+    Ok(())
 }
 
 /// The directory an output pattern puts its file in, if it names one and that can be told
@@ -405,6 +515,7 @@ impl Settings {
             nodelist: self.nodelist.clone(),
             exclude: self.exclude.clone(),
             reservation: self.reservation.clone(),
+            extras: self.extras(),
         }
     }
 
@@ -441,9 +552,17 @@ impl Settings {
                 kill_on_bad_exit: self.kill_on_bad_exit.unwrap_or(false),
                 overcommit: self.overcommit,
             },
-            umask: umask(),
+            umask: self.umask.unwrap_or_else(umask),
             rlimits: self.rlimits(cmd)?,
             begin: self.begin,
+            deadline: self.deadline,
+            pricing: (self.spot || self.max_credits.is_some()).then(|| {
+                Box::new(purr_core::credits::Order {
+                    spot: self.spot,
+                    max: self.max_credits,
+                    contract: None,
+                })
+            }),
             dependency: self.dependency.clone(),
             kill_on_invalid_dep: self.kill_on_invalid_dep,
             requeue: self.requeue,
@@ -452,7 +571,15 @@ impl Settings {
             warn: self.warn,
             array: self.array.clone(),
             comment: self.comment.clone(),
+            mail: purr_core::mail::Plan::parse(
+                self.mail_type.as_deref(),
+                self.mail_user.as_deref(),
+            )
+            .map_err(|why| cmd.fail(why))?,
+            oci: self.oci(cmd)?,
+            race_join: None,
             account: self.account.clone(),
+            qos: self.qos.clone(),
             submit_line: line.join(" "),
             submit_host: hostname(),
             key: self.key.clone(),

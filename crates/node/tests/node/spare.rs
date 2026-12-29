@@ -18,6 +18,7 @@ use purr_core::time::Span;
 use crate::fixture::{Client, Ctl, Job, Node, Setup, line_of, read, sh, wait_until};
 
 tests!(
+    pairing_reports_the_current_process_and_its_observed_activity,
     a_guest_stops_while_an_owner_computes_and_goes_on,
     a_guest_leaves_when_the_memory_it_borrowed_is_needed,
     a_guest_told_to_leave_is_killed_after_the_grace_time,
@@ -114,6 +115,67 @@ fn holding(node: &Node, script: &str, units: u32, guest: bool) -> Job {
         ..Sharing::default()
     };
     job
+}
+
+fn pairing_reports_the_current_process_and_its_observed_activity() {
+    use purr_core::msg::NodeMsg;
+    use purr_core::pairing::Load;
+    let ctl = Ctl::new();
+    let meter = FakeMeter::new(&ctl);
+    let params = NodeParams {
+        gpu_meter: Some(meter.0.to_str().unwrap().to_owned()),
+        gpu_pairing: true,
+        kill_wait: SHORT,
+        ..NodeParams::default()
+    };
+    let mut node = ctl.start(
+        "n1",
+        Setup {
+            params,
+            ..Setup::default()
+        },
+    );
+    let job = holding(
+        &node,
+        "#!/bin/sh\necho $$ > active\nexec sleep 15\n",
+        6,
+        false,
+    );
+    let run = job.launch(&mut node);
+    let pid = line_of(&job.work().join("active"));
+    let rows = format!(
+        "gpu /dev/null memory 1000 used 400 busy 40\nuse /dev/null pid {pid} used 400 busy 40 sm 77 hbm 19 tensor 92 pcie 64 nvlink 50\n"
+    );
+    std::fs::write(meter.0.with_extension("state"), rows).unwrap();
+    let start = Instant::now();
+    let sample = loop {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "no valid profile"
+        );
+        if let NodeMsg::GpuProfiles(list) = node.next()
+            && let [sample] = list.as_slice()
+        {
+            break *sample;
+        }
+    };
+    assert_eq!((sample.run, sample.device), (run, 0));
+    assert_eq!(
+        sample.load,
+        Load {
+            compute: 77,
+            resident: 40,
+            memory: Some(19),
+            tensor: Some(92),
+            pcie: Some(64),
+            nvlink: Some(50)
+        }
+    );
+    node.send(&CtlMsg::End {
+        run,
+        cause: EndCause::Cancelled(0),
+    });
+    assert_eq!(node.report(run).end, NodeEnd::Ended);
 }
 
 /// The length of a file a job appends to, once it has stood still for a while.

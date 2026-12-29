@@ -1,8 +1,11 @@
 //! Eligible jobs in the order they are considered.
 
+use std::collections::HashMap;
+
 use super::Waiting;
 use crate::ids::JobId;
 use crate::job::Reason;
+use crate::time::Time;
 
 /// Sort key: higher tier first, then higher priority, then lower job id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -12,6 +15,17 @@ impl Rank {
     pub(super) const fn new(tier: u16, priority: u32, job: JobId) -> Self {
         let tier = (u16::MAX - tier) as u64;
         Self(tier << 32 | (u32::MAX - priority) as u64, job.0)
+    }
+
+    pub(super) const fn priority(self) -> u32 {
+        u32::MAX - self.0 as u32
+    }
+
+    /// The same job in the same tier with another priority.
+    #[must_use]
+    pub(super) const fn with_priority(self, priority: u32) -> Self {
+        let tier = self.0 & !(u32::MAX as u64);
+        Self(tier | (u32::MAX - priority) as u64, self.1)
     }
 }
 
@@ -23,6 +37,10 @@ pub(super) struct Entry {
     pub(super) shape: u32,
     /// Job id of the array if the array limits how many tasks run at once.
     pub(super) throttle: Option<JobId>,
+    /// The limits that hold for it, zero for none.
+    pub(super) profile: u32,
+    /// Last possible start. Kept out of the shared resource shape.
+    pub(super) latest: Time,
     /// Last reason reported for the job.
     pub(super) reason: Reason,
     dead: bool,
@@ -35,6 +53,8 @@ impl Entry {
             job,
             shape,
             throttle,
+            profile: 0,
+            latest: Time::FAR,
             reason: Reason::None,
             dead: false,
         }
@@ -90,7 +110,7 @@ impl Queue {
 
     /// The positions of the live entries with this rank: a job has one for each partition of
     /// the same tier.
-    fn ranked(&self, rank: Rank) -> impl Iterator<Item = usize> {
+    pub(super) fn ranked(&self, rank: Rank) -> impl Iterator<Item = usize> {
         let first = self.entries.partition_point(|e| e.rank < rank);
         let same = move |i: &usize| self.entries[*i].rank == rank;
         let slots = (first..self.entries.len()).take_while(same);
@@ -117,6 +137,16 @@ impl Queue {
             entry.dead = true;
             self.dead += 1;
         }
+    }
+
+    /// Gives jobs other priorities, and puts all in order at once. Positions change.
+    pub(super) fn rerank(&mut self, new: &HashMap<JobId, u32>) {
+        for entry in &mut self.entries {
+            if let Some(&priority) = new.get(&entry.job) {
+                entry.rank = entry.rank.with_priority(priority);
+            }
+        }
+        self.entries.sort_by_key(|e| e.rank);
     }
 
     /// Gives the shapes of all entries other numbers.

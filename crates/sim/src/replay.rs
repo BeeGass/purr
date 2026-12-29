@@ -60,6 +60,7 @@ impl Workload {
 
     /// Intervals of at least `least` seconds in which no job ran although one that did
     /// run later was waiting: the machine was drained, switched off or broken.
+    #[must_use]
     pub fn outages(&self, least: i64) -> Vec<(i64, i64)> {
         let mut marks: Vec<(i64, i32, i32)> = Vec::new();
         for j in self.jobs.iter().filter(|j| j.real_start.is_some()) {
@@ -114,8 +115,13 @@ pub struct Cluster {
 }
 
 impl Cluster {
+    // GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves simulator CLI Result<_, String> contract
     /// Reads `[name:]COUNTxCORESxTHREADS,mem=SIZE[,gpus=N][,shards=N]`, where the size is in
     /// MB unless it ends in G and `shards` counts them on the whole node.
+    ///
+    /// # Errors
+    /// Returns an error if `spec` is malformed, uses an unknown key, or gives a zero count,
+    /// core count, thread count, or memory size.
     pub fn add(&mut self, spec: &str) -> Result<(), String> {
         let bad = || format!("a node group looks like 4x16x2,mem=64G,gpus=1,shards=96: {spec}");
         let (name, rest) = spec.split_once(':').unwrap_or(("", spec));
@@ -177,6 +183,7 @@ impl Cluster {
     }
 
     /// Whether a job could ever run.
+    #[must_use]
     pub fn fits(&self, job: &Job) -> bool {
         let only = self.restriction(job);
         let room: u32 = self
@@ -195,6 +202,7 @@ impl Cluster {
     }
 
     /// Total cores.
+    #[must_use]
     pub fn cores(&self) -> u64 {
         self.groups
             .iter()
@@ -256,6 +264,7 @@ impl std::fmt::Display for Kind {
 
 /// How a replay treats what the replayed policy cannot decide.
 #[derive(Clone, Debug, Default)]
+// EXHAUSTIVE-CLOSED-DOMAIN: workspace-internal config struct constructed via struct literals
 pub struct Options {
     /// Intervals in which nothing may start.
     pub outages: Vec<(i64, i64)>,
@@ -334,7 +343,12 @@ impl<'a> Books<'a> {
     }
 }
 
+// GUARDRAIL-ALLOW(DESIGN-STRINGLY-ERR): owner=API-DESIGN reason=preserves simulator CLI Result<_, String> contract
 /// When each job started; `None` for jobs that never did.
+///
+/// # Errors
+/// Returns an error if a policy starts the same job twice or proposes an invalid or
+/// oversubscribed placement.
 pub fn play(
     cluster: &Cluster,
     work: &Workload,

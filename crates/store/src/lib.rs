@@ -13,10 +13,15 @@
 //! lease can lose its lock to another.
 
 mod blobs;
+mod bundles;
 mod format;
 mod history;
+mod journal;
+pub use journal::{Journal, RETAINED};
+mod node_history;
 mod recover;
 mod snapshot;
+pub mod timeline;
 mod writer;
 
 use std::fmt;
@@ -27,23 +32,31 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use purr_core::event::Event;
 use purr_core::ids::BlobId;
 use purr_core::job::Job;
+use purr_core::node_history::HistoryEntry;
+use purr_core::spec::BUNDLE_LABEL;
 use purr_core::state::State;
 
+pub use bundles::Bundles;
 pub use history::History;
+pub use node_history::NodeHistory;
+pub use writer::WriterTelemetry;
 
 use blobs::{Blobs, Place, Source, locked};
-use format::{BLOB, EVENT, HISTORY, RECORD, encode, fatal, record};
+use format::{BLOB, EVENT, HISTORY, NODE_HISTORY, RECORD, encode, fatal, record};
 use history::Keys;
+use node_history::NodeKeys;
 use snapshot::Cut;
 use writer::{Batch, Message, PREFIX, Progress, Writer};
 
 /// Commits that may wait for the writer before [`Store::commit`] blocks.
 const QUEUE: usize = 4096;
 
+// EXHAUSTIVE-CLOSED-DOMAIN: workspace-internal config struct constructed via struct literals
 /// How the store behaves.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -63,6 +76,7 @@ impl Default for Options {
 }
 
 /// Why the store cannot be used.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum StoreError {
     /// A file operation failed.
@@ -81,6 +95,8 @@ pub enum StoreError {
         what: String,
     },
 }
+
+const _: () = assert!(std::mem::size_of::<StoreError>() <= 64);
 
 impl StoreError {
     fn io(path: &Path) -> impl Fn(io::Error) -> Self + '_ {
@@ -122,8 +138,17 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+/// The blobs of a job that are kept with its record.
+fn bundled(job: &Job) -> impl Iterator<Item = BlobId> {
+    let wanted = job.spec.labels.iter().any(|l| l.0 == BUNDLE_LABEL);
+    let blobs = [Some(job.spec.env), job.spec.script];
+    blobs.into_iter().flatten().filter(move |_| wanted)
+}
+
 /// The controller's side of the store.
 pub struct Store {
+    journal: Journal,
+    keep_events: bool,
     options: Options,
     /// Secret behind blob names.
     key: [u64; 2],
@@ -138,6 +163,8 @@ pub struct Store {
     unsnapshotted: u64,
     progress: Arc<Progress>,
     history: History,
+    node_history: NodeHistory,
+    bundles: Bundles,
     queue: Option<SyncSender<Message>>,
     writer: Option<JoinHandle<()>>,
     /// Held until the writer is done.
@@ -148,14 +175,33 @@ impl Store {
     /// Opens or creates the store in `dir` and recovers the state. `notify` is called from
     /// the writer thread whenever [`Store::durable`] has advanced; it must only wake someone,
     /// not wait for the store.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StoreError` if acquiring the directory lock, verifying mount
+    /// options, recovering the snapshot or log, or spawning the writer thread
+    /// fails.
     pub fn open(
         dir: &Path,
         options: Options,
         notify: impl Fn() + Send + 'static,
     ) -> Result<(Self, State), StoreError> {
+        Self::open_with_events(dir, options, false, notify)
+    }
+
+    /// Open with optional private retention of the events in retiring logs.
+    ///
+    /// # Errors
+    /// As for [`Self::open`], including any failure to preserve archived events.
+    pub fn open_with_events(
+        dir: &Path,
+        options: Options,
+        keep_events: bool,
+        notify: impl Fn() + Send + 'static,
+    ) -> Result<(Self, State), StoreError> {
         // Small snapshots go with small history segments, mostly for the sake of tests.
         let history_limit = options.snapshot_after.clamp(4 << 10, 32 << 20);
-        let recovered = recover::recover(dir, options.sync, history_limit)?;
+        let recovered = recover::recover(dir, options.sync, history_limit, keep_events)?;
         let progress = Arc::new(Progress::default());
         progress.durable.store(recovered.last, Ordering::Release);
         let snapshot_len = recovered.snapshot_len;
@@ -163,15 +209,19 @@ impl Store {
         let blobs = Arc::new(Mutex::new(recovered.blobs));
         let history = recovered.history.history();
         history.committed_up_to(recovered.last);
+        let node_history = recovered.node_history.node_history();
+        node_history.committed_up_to(recovered.last);
         let writer = Writer {
             dir: dir.into(),
             sync: options.sync,
             log: recovered.log,
             last: recovered.last,
             history: recovered.history,
+            node_history: recovered.node_history,
             blobs: Arc::clone(&blobs),
             progress: Arc::clone(&progress),
             notify: Box::new(notify),
+            bundles: Bundles::new(dir),
         };
         let (queue, messages) = mpsc::sync_channel(QUEUE);
         let writer = thread::Builder::new()
@@ -179,6 +229,8 @@ impl Store {
             .spawn(move || writer.run(&messages))
             .map_err(StoreError::io(dir))?;
         let store = Self {
+            keep_events,
+            journal: recovered.journal,
             options,
             key: recovered.key,
             blobs,
@@ -188,11 +240,30 @@ impl Store {
             unsnapshotted: recovered.log_bytes,
             progress,
             history,
+            node_history,
+            bundles: Bundles::new(dir),
             queue: Some(queue),
             writer: Some(writer),
             _lock: recovered.lock,
         };
         Ok((store, recovered.state))
+    }
+
+    /// Resolve an input without pinning or storing it. This lets a dry run
+    /// consult the same workload history as the corresponding submission.
+    #[must_use]
+    pub fn preview_blob(&self, bytes: &[u8]) -> BlobId {
+        let mut attempt = 0;
+        loop {
+            let id = blobs::name(self.key, bytes, attempt);
+            let place = locked(&self.blobs).get(&id).cloned();
+            if place
+                .is_none_or(|p| p.len as usize == bytes.len() && p.read().is_ok_and(|b| b == bytes))
+            {
+                return id;
+            }
+            attempt += 1;
+        }
     }
 
     /// Remembers bytes under their content hash. They are durable once a later commit is.
@@ -227,6 +298,11 @@ impl Store {
     }
 
     /// Reads a blob back.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound` if no blob with `id` is stored, or an I/O error if
+    /// reading the backing file fails.
     pub fn blob(&self, id: BlobId) -> io::Result<Vec<u8>> {
         let place = locked(&self.blobs).get(&id).cloned();
         place
@@ -235,6 +311,7 @@ impl Store {
     }
 
     /// The size of a blob, without reading it.
+    #[must_use]
     pub fn blob_len(&self, id: BlobId) -> Option<u64> {
         locked(&self.blobs).get(&id).map(|place| place.len.into())
     }
@@ -244,25 +321,59 @@ impl Store {
         record(&mut self.pending.buf, EVENT, |out| encode(event, out));
     }
 
+    /// The scripts and environments kept with records.
+    #[must_use]
+    pub fn bundles(&self) -> Bundles {
+        self.bundles.clone()
+    }
+
     /// Adds the record of an attempt that is over to the next commit. It belongs in the same
     /// commit as the events that ended the attempt: a crash between two commits loses it.
     pub fn append_history(&mut self, job: &Job) {
+        self.pending.bundles.extend(bundled(job));
         let at = self.pending.buf.len() + RECORD;
         record(&mut self.pending.buf, HISTORY, |out| encode(job, out));
         let range = at..self.pending.buf.len();
         self.pending.history.push((range, Keys::of(job)));
     }
 
+    /// Adds a closed node or reservation history span to the next commit. It belongs in the
+    /// same commit as the event that closed the span: a crash between two commits loses it.
+    pub fn append_node_history(&mut self, entry: &HistoryEntry) {
+        let at = self.pending.buf.len() + RECORD;
+        record(&mut self.pending.buf, NODE_HISTORY, |out| {
+            encode(entry, out);
+        });
+        let range = at..self.pending.buf.len();
+        self.pending.node_history.push((range, NodeKeys::of(entry)));
+    }
+
     /// Hands everything appended since the last call to the writer thread and returns the
     /// ticket that covers it. Does not wait for the disk unless thousands of commits are
     /// already waiting.
     pub fn commit(&mut self) -> u64 {
+        self.commit_with_urgency(false)
+    }
+
+    /// Like [`Self::commit`], but marks the batch as urgent so the writer flushes promptly
+    /// without absorbing further queued non-urgent commits or extending the log pre-fill.
+    pub fn commit_urgent(&mut self) -> u64 {
+        self.commit_with_urgency(true)
+    }
+
+    fn commit_with_urgency(&mut self, urgent: bool) -> u64 {
         if !self.pending.is_empty() {
             self.ticket += 1;
             let batch = std::mem::take(&mut self.pending);
             self.unsnapshotted += (batch.buf.len() - PREFIX) as u64;
             self.history.committed_up_to(self.ticket);
-            self.send(Message::Commit(self.ticket, batch));
+            self.node_history.committed_up_to(self.ticket);
+            self.progress.record_submitted(self.ticket, Instant::now());
+            self.send(Message::Commit {
+                ticket: self.ticket,
+                batch,
+                urgent,
+            });
         }
         self.ticket
     }
@@ -273,7 +384,13 @@ impl Store {
         }
     }
 
+    /// Set retention for future snapshots. Existing archives are never pruned here.
+    pub const fn keep_events(&mut self, enabled: bool) {
+        self.keep_events = enabled;
+    }
+
     /// All commits up to this ticket are on disk.
+    #[must_use]
     pub fn durable(&self) -> u64 {
         self.progress.durable.load(Ordering::Acquire)
     }
@@ -297,18 +414,39 @@ impl Store {
         self.progress.snapshotting.store(true, Ordering::Release);
         // The work is left to the other threads: this is a cheap copy of the state.
         let state = state.clone();
-        self.send(Message::Snapshot(Box::new(Cut { state, epoch })));
+        let mut journal = self.journal.clone();
+        journal.align(state.applied);
+        self.send(Message::Snapshot(Box::new(Cut {
+            keep_events: self.keep_events,
+            state,
+            journal,
+            epoch,
+        })));
     }
 
     /// A handle for queries from another thread.
+    #[must_use]
     pub fn history(&self) -> History {
         self.history.clone()
     }
 
+    /// A handle for node and reservation history queries from another thread.
+    #[must_use]
+    pub fn node_history(&self) -> NodeHistory {
+        self.node_history.clone()
+    }
+
     /// Batches written to the log, bytes written and microseconds spent syncing.
+    #[must_use]
     pub fn stats(&self) -> [u64; 3] {
         let p = &self.progress;
         [&p.batches, &p.bytes, &p.sync_us].map(|c| c.load(Ordering::Relaxed))
+    }
+
+    /// Detailed writer durability latency and queue-depth telemetry.
+    #[must_use]
+    pub fn writer_telemetry(&self) -> WriterTelemetry {
+        self.progress.telemetry()
     }
 }
 
@@ -327,6 +465,7 @@ impl Drop for Store {
         // The writer finishes what is queued, then ends.
         self.queue = None;
         if let Some(writer) = self.writer.take() {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=cannot propagate writer thread panic inside Drop
             let _ = writer.join();
         }
     }
@@ -392,5 +531,68 @@ mod tests {
         assert_eq!(store.blob(id).expect("kept"), b"mine");
         assert_eq!(store.blob(taken).expect("untouched"), b"them");
         assert_eq!(store.put_blob(b"mine"), id, "and found again");
+    }
+
+    #[test]
+    fn commit_urgent_bypasses_batching_records_telemetry_and_recovers() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (go, held) = mpsc::channel::<()>();
+        let hold = Arc::new(AtomicBool::new(false));
+        let holding = Arc::clone(&hold);
+        let notify = move || {
+            if holding.swap(false, Ordering::SeqCst) {
+                let _ = entered_tx.send(());
+                let _ = held.recv();
+            }
+        };
+        let options = Options {
+            sync: true,
+            ..Options::default()
+        };
+        let (mut store, _) = Store::open(dir.path(), options, notify).expect("opens");
+        assert_eq!(store.writer_telemetry(), WriterTelemetry::default());
+        assert_eq!(store.commit_urgent(), 0, "empty urgent commit is a no-op");
+        assert_eq!(store.writer_telemetry(), WriterTelemetry::default());
+
+        hold.store(true, Ordering::SeqCst);
+        let b1 = store.put_blob(b"first");
+        let t1 = store.commit();
+        assert_eq!(t1, 1);
+        entered_rx.recv().expect("writer paused after first commit");
+
+        let b2 = store.put_blob(b"urgent");
+        let t2 = store.commit_urgent();
+        let b3 = store.put_blob(b"third");
+        let t3 = store.commit();
+        let b4 = store.put_blob(b"fourth");
+        let t4 = store.commit();
+        assert_eq!((t2, t3, t4), (2, 3, 4));
+        assert_eq!(store.writer_telemetry().pending_commits, 3);
+
+        go.send(()).expect("releases writer");
+        while store.durable() < t4 {
+            thread::yield_now();
+        }
+
+        let [batches, bytes, sync_us] = store.stats();
+        let telemetry = store.writer_telemetry();
+        assert_eq!(batches, 3, "commit 1, urgent commit 2, grouped commits 3+4");
+        assert!(bytes > 0);
+        assert_eq!(telemetry.urgent_commits, 1);
+        assert_eq!(telemetry.pending_commits, 0);
+        assert_eq!(telemetry.oldest_pending_age_us, 0);
+        assert!(
+            telemetry.sync_max_us <= sync_us,
+            "{telemetry:?} vs {sync_us}"
+        );
+        assert!(telemetry.fill_max_us <= telemetry.fill_us, "{telemetry:?}");
+
+        drop(store);
+        let (reopened, _) = Store::open(dir.path(), options, || ()).expect("reopens");
+        assert_eq!(reopened.blob(b1).expect("b1"), b"first");
+        assert_eq!(reopened.blob(b2).expect("b2"), b"urgent");
+        assert_eq!(reopened.blob(b3).expect("b3"), b"third");
+        assert_eq!(reopened.blob(b4).expect("b4"), b"fourth");
     }
 }

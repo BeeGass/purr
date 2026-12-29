@@ -1,5 +1,10 @@
 * text=auto eol=lf
 crates/store/tests/store/fixture-v1/** binary
+crates/store/tests/store/fixture-v2/** binary
+crates/store/tests/store/fixture-v3/** binary
+crates/store/tests/store/fixture-v4/** binary
+crates/store/tests/store/fixture-v5/** binary
 docs/assets/*.svg linguist-generated
 *.tla linguist-language=TLA
 *.cfg linguist-vendored
+crates/cli/src/rerun/*.bundle binary

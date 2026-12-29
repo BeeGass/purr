@@ -64,13 +64,14 @@ pub(super) fn event(event: &Event) -> String {
             "Finished {run} {state:?} {}:{} {reason:?}",
             exit.code, exit.signal
         ),
+        Event::Undone { run, .. } => format!("Undone {run}"),
         Event::Requeued {
             run, hold, reason, ..
         } => {
             format!("Requeued {run} hold {hold:?} {reason:?}")
         }
         Event::NodeSeen { node, .. } => format!("NodeSeen {node}"),
-        Event::NodeSet { node, status } => format!(
+        Event::NodeSet { node, status, .. } => format!(
             "NodeSet {node} {:?} {:?}",
             status.admin,
             status.reason.as_ref().map(|r| &r.text)
@@ -106,6 +107,8 @@ pub(super) fn ask(request: &Request) -> String {
     let sels = |jobs: &[JobSel]| jobs.iter().map(ToString::to_string).collect::<Vec<_>>();
     match request {
         Request::Submit(s) => format!("Submit {:?} {:?}", s.kind, s.name),
+        Request::Group(specs) => format!("Group of {} components", specs.len()),
+        Request::Service(id, _) => format!("Service {id}"),
         Request::TestSubmit(_) => "TestSubmit".into(),
         Request::Cancel {
             jobs,
@@ -114,6 +117,11 @@ pub(super) fn ask(request: &Request) -> String {
         } => format!("Cancel {:?} signal {signal:?} {scope:?}", sels(jobs)),
         Request::Hold { jobs, as_user } => format!("Hold {:?} as_user {as_user}", sels(jobs)),
         Request::Release(jobs) => format!("Release {:?}", sels(jobs)),
+        Request::Top(jobs) => format!("Top {:?}", sels(jobs)),
+        Request::Undo(jobs) => format!("Undo {:?}", sels(jobs)),
+        Request::Work { run, update } => format!("Work {run} {update:?}"),
+        Request::Sweep { run, op } => format!("Sweep {run} {op:?}"),
+        Request::Federation(_) => "Federation".to_owned(),
         Request::Requeue {
             jobs,
             hold,

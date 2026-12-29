@@ -5,6 +5,10 @@ use std::iter;
 use crate::Stop;
 
 /// `-l` chooses the columns itself, so neither kind of format goes with it.
+///
+/// # Errors
+///
+/// Returns `Stop::Fail` if `long` is set together with either `format` or `long_format`.
 pub fn long_alone(cmd: &str, long: bool, format: bool, long_format: bool) -> Result<(), Stop> {
     if !long || !(format || long_format) {
         return Ok(());
@@ -21,6 +25,7 @@ pub fn long_alone(cmd: &str, long: bool, format: bool, long_format: bool) -> Res
 }
 
 /// Whether a list written as words holds this one.
+#[must_use]
 pub fn among(words: &str, word: &str) -> bool {
     words.split_whitespace().any(|w| w == word)
 }
@@ -52,16 +57,19 @@ pub fn headings(table: &'static str) -> impl Iterator<Item = Heading> {
 }
 
 /// The heading a letter of `-o` stands for.
+#[must_use]
 pub fn by_letter(table: &'static str, letter: char) -> Option<Heading> {
     headings(table).find(|h| h.letter == letter && letter != ' ')
 }
 
 /// The heading a name of `-O` stands for, in any case.
+#[must_use]
 pub fn by_name(table: &'static str, name: &str) -> Option<Heading> {
     headings(table).find(|h| h.name.eq_ignore_ascii_case(name))
 }
 
 /// A line for each column, for `--helpformat`.
+#[must_use]
 pub fn help(table: &'static str) -> String {
     let line = |h: Heading| {
         let percent = if h.letter == ' ' { ' ' } else { '%' };
@@ -103,6 +111,7 @@ fn size(spec: &str) -> (bool, Option<usize>, &str) {
 impl<K: Copy> Layout<K> {
     /// Reads a `-o` format. Letters `key` does not know stay in the output as text and are
     /// returned. A final `%all` stands for every letter there is, separated by `|`.
+    #[must_use]
     pub fn percent(format: &str, key: impl Fn(char) -> Option<K>) -> (Self, Vec<char>) {
         let mut parts = format.split('%').peekable();
         let prefix = parts.next().unwrap_or_default().to_owned();
@@ -151,6 +160,7 @@ impl<K: Copy> Layout<K> {
 
     /// Reads a `-O` format: `name[:[.]width][suffix]`, separated by commas, 20 wide unless
     /// said otherwise. Names `key` does not know are left out and returned.
+    #[must_use]
     pub fn named(list: &str, key: impl Fn(&str) -> Option<K>) -> (Self, Vec<String>) {
         let (mut columns, mut bad) = (Vec::new(), Vec::new());
         for entry in list.split(',').filter(|e| !e.is_empty()) {
@@ -184,6 +194,7 @@ impl<K: Copy> Layout<K> {
 
     /// Appends one line. `value` writes what a column shows into the buffer and says whether
     /// it keeps its whole text even if that is wider than a right-justified column.
+    // GUARDRAIL-ALLOW(API-PUB-MUST-USE): owner=API-DESIGN reason=returns unit; -> bool is inside the FnMut parameter signature
     pub fn line(&self, out: &mut String, mut value: impl FnMut(K, &mut String) -> bool) {
         out.push_str(&self.prefix);
         let mut buffer = String::new();
@@ -204,10 +215,17 @@ impl<K: Copy> Layout<K> {
 
 /// Rows of cells, the first of them the headings, each column as wide as its widest cell and
 /// those in `right` flush right.
+#[must_use]
 pub fn fitted(rows: &[impl AsRef<[String]>], right: &[usize]) -> String {
+    let refs: Vec<&[String]> = rows.iter().map(AsRef::as_ref).collect();
+    fitted_inner(&refs, right)
+}
+
+#[inline(never)]
+fn fitted_inner(rows: &[&[String]], right: &[usize]) -> String {
     let safe: Vec<Vec<_>> = rows
         .iter()
-        .map(|row| row.as_ref().iter().map(|cell| crate::text::safe(cell)))
+        .map(|row| row.iter().map(|cell| crate::text::safe(cell)))
         .map(Iterator::collect)
         .collect();
     let columns = safe.iter().map(Vec::len).max().unwrap_or(0);

@@ -16,6 +16,11 @@ use crate::fixture::{Client, Ctl, Job, Node, line_of, read, request, step, wait_
 use crate::root::{ALICE, alices, root_with_users};
 
 tests!(
+    private_tmp_fails_closed_when_its_base_is_unavailable,
+    private_tmp_is_shared_by_steps_and_gone_after_the_job,
+    private_tmp_and_a_throwaway_overlay_compose,
+    private_tmp_and_shared_memory_use_one_space_limit,
+    private_tmp_disappears_when_the_shepherd_dies,
     what_a_throwaway_job_writes_is_gone_with_it,
     another_users_view_shows_no_more_than_she_may_see,
     the_steps_of_a_throwaway_job_share_one_view,
@@ -24,7 +29,170 @@ tests!(
     a_filesystem_below_the_directory_is_refused,
     nothing_of_a_view_is_left_when_its_shepherd_is_killed,
     a_view_forbids_what_must_not_come_from_the_filesystem_below,
+    opt_in_tmpfs_wipe_clears_scratch_without_following_symlinks,
 );
+
+fn private_node(ctl: &Ctl, policy: purr_core::cluster::PrivateTmp) -> Node {
+    let mut setup = crate::fixture::Setup::default();
+    setup.params.private_tmp = Some(policy);
+    ctl.start("n1", setup)
+}
+
+fn private_tmp_fails_closed_when_its_base_is_unavailable() {
+    let ctl = Ctl::new();
+    let mut node = private_node(
+        &ctl,
+        purr_core::cluster::PrivateTmp {
+            base: Some(ctl.path("absent").to_str().unwrap().into()),
+            ..Default::default()
+        },
+    );
+    let job = Job::batch(&node, "#!/bin/sh\necho leaked > ran\n");
+    let run = job.launch(&mut node);
+    let report = node.report(run);
+    assert_eq!(report.end, NodeEnd::BadJob, "{report:?}");
+    assert!(
+        report
+            .note
+            .as_deref()
+            .is_some_and(|s| s.contains("private temporary")),
+        "{report:?}"
+    );
+    assert!(!job.work().join("ran").exists());
+}
+
+fn private_tmp_is_shared_by_steps_and_gone_after_the_job() {
+    if !root_with_users() {
+        return;
+    }
+    let ctl = Ctl::in_dir(Path::new("/run"));
+    let base = ctl.path("base");
+    let policy = purr_core::cluster::PrivateTmp {
+        base: Some(base.to_str().unwrap().into()),
+        auto_base: true,
+        shm: true,
+        var_tmp: true,
+    };
+    let mut node = private_node(&ctl, policy);
+    let name = format!("purr-{}", crate::fixture::job_id());
+    let file = Path::new("/tmp").join(&name);
+    std::fs::write(&file, "outside\n").unwrap();
+    let work = |node: &Node| {
+        let mut job = alices(node, "");
+        job.spec().kind = JobKind::Alloc;
+        job.script = None;
+        job
+    };
+    let one = work(&node);
+    let two = work(&node);
+    one.launch(&mut node);
+    two.launch(&mut node);
+    let invoke = |job: &Job, script: &str, output: Option<String>| {
+        let mut spec = step(script, &job.work());
+        spec.env
+            .extend_from_slice(b"TMPDIR=/var/lib\0TEMP=/var/lib\0TMP=/var/lib\0");
+        spec.stdio.stdout = output;
+        let result = Client::knock(&node, &request(job, spec), &[]).finish();
+        assert_eq!(
+            result.ended,
+            Some((Exit::default(), NodeEnd::Ended)),
+            "{result:?}"
+        );
+        result.text(false)
+    };
+    let write = format!(
+        "set -e; echo $TMPDIR $TMP $TEMP; test ! -e /tmp/{name}; \
+         for dir in /tmp /dev/shm /var/tmp; do echo $dir > $dir/{name}; stat -c '%u %a' $dir; done; readlink /proc/self/ns/mnt"
+    );
+    let said = invoke(&one, &write, None);
+    let names: Vec<_> = said.lines().collect();
+    assert_eq!(
+        &names[..4],
+        ["/tmp /tmp /tmp", "1001 700", "1001 700", "1001 700"]
+    );
+    let ns = PathBuf::from(names[4]);
+    assert!(held(&ns));
+    let check = format!("cat /tmp/{name} /dev/shm/{name} /var/tmp/{name}");
+    assert_eq!(invoke(&one, &check, None), "/tmp\n/dev/shm\n/var/tmp\n");
+    let other = format!(
+        "test ! -e /tmp/{name} && test ! -e /dev/shm/{name} && test ! -e /var/tmp/{name} && echo isolated"
+    );
+    assert_eq!(invoke(&two, &other, None), "isolated\n");
+    // An explicitly named output must also be opened inside the namespace.
+    invoke(&two, "echo private", Some(file.display().to_string()));
+    assert_eq!(invoke(&two, &format!("cat /tmp/{name}"), None), "private\n");
+    assert_eq!(read(&file), "outside\n");
+    for job in [&one, &two] {
+        node.send(&CtlMsg::End {
+            run: job.run(),
+            cause: EndCause::Released(Exit::default()),
+        });
+        assert_eq!(node.report(job.run()).end, NodeEnd::Ended);
+    }
+    wait_until("private namespace cleanup", || !held(&ns));
+    assert_eq!(std::fs::read_dir(base).unwrap().count(), 0);
+    assert_eq!(read(&file), "outside\n");
+    std::fs::remove_file(file).unwrap();
+}
+
+fn private_tmp_and_a_throwaway_overlay_compose() {
+    if !root_with_users() {
+        return;
+    }
+    let ctl = Ctl::in_dir(Path::new("/run"));
+    let mut node = private_node(&ctl, purr_core::cluster::PrivateTmp::default());
+    let mut job = alices(
+        &node,
+        "#!/bin/sh\nset -e\necho private > /tmp/inside\necho overlay > here\ncat /tmp/inside here\necho $TMPDIR\n",
+    );
+    job.spec().throwaway = true;
+    job.env.extend_from_slice(b"TMPDIR=/var/tmp\0");
+    let run = job.launch(&mut node);
+    let report = node.report(run);
+    assert_eq!(report.exit, Exit::default(), "{report:?}");
+    assert_eq!(read(&job.out()), "private\noverlay\n/tmp\n");
+    assert!(!job.work().join("here").exists());
+    assert!(!Path::new("/tmp/inside").exists());
+}
+
+fn private_tmp_and_shared_memory_use_one_space_limit() {
+    if !root_with_users() {
+        return;
+    }
+    let ctl = Ctl::in_dir(Path::new("/run"));
+    let mut node = private_node(&ctl, purr_core::cluster::PrivateTmp::default());
+    let mut job = alices(
+        &node,
+        "#!/bin/sh\nset -e\n\
+         dd if=/dev/zero of=/tmp/part bs=1M count=5 status=none\n\
+         dd if=/dev/zero of=/dev/shm/other bs=1M count=5 2>&1 | grep -o 'No space left on device'\n",
+    );
+    job.alloc()[0].mem_mb = 8;
+    let run = job.launch(&mut node);
+    let report = node.report(run);
+    assert_eq!(report.exit, Exit::default(), "{report:?}");
+    assert_eq!(read(&job.out()), "No space left on device\n");
+}
+
+fn private_tmp_disappears_when_the_shepherd_dies() {
+    if !root_with_users() {
+        return;
+    }
+    let ctl = Ctl::in_dir(Path::new("/run"));
+    let mut node = private_node(&ctl, purr_core::cluster::PrivateTmp::default());
+    let job = alices(
+        &node,
+        "#!/bin/sh\nset -e\necho scratch > /tmp/left-behind\necho $$\nexec sleep 60\n",
+    );
+    let run = job.launch(&mut node);
+    let pid: u32 = line_of(&job.out()).parse().unwrap();
+    let ns = std::fs::read_link(format!("/proc/{pid}/ns/mnt")).unwrap();
+    assert!(held(&ns));
+    purr_sys::process::kill(node.shepherd(run) as i32, libc::SIGKILL).unwrap();
+    node.report(run);
+    wait_until("private namespace cleanup", || !held(&ns));
+    assert!(!Path::new("/tmp/left-behind").exists());
+}
 
 /// True where this process can make a view: as root, or if it may make a user namespace.
 fn views() -> bool {
@@ -304,4 +472,34 @@ fn nothing_of_a_view_is_left_when_its_shepherd_is_killed() {
     let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
     assert!(!mounts.contains(node.spool(run).to_str().unwrap()));
     assert!(!job.work().join("made").exists());
+}
+
+fn opt_in_tmpfs_wipe_clears_scratch_without_following_symlinks() {
+    let root = tempfile::tempdir().unwrap();
+    let scratch = root.path().join("scratch");
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(scratch.join("nested")).unwrap();
+    std::fs::write(&outside, b"outside-sentinel").unwrap();
+    std::fs::write(scratch.join("nested/secret"), vec![0x5a_u8; 8192]).unwrap();
+    let sparse = std::fs::File::create(scratch.join("sparse")).unwrap();
+    sparse.set_len(32 << 20).unwrap();
+    drop(sparse);
+    std::os::unix::fs::symlink(&outside, scratch.join("escape")).unwrap();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        scratch.join("fifo"),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+    let tmp = purr_sys::view::Temporary {
+        base: &scratch,
+        shm: true,
+        var_tmp: false,
+    };
+    let wiped = tmp.wipe_scratch().unwrap();
+    assert!((8192..(1 << 20)).contains(&wiped), "wiped {wiped}");
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    assert_eq!(read(&outside), "outside-sentinel");
 }

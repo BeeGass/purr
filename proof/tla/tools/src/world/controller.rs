@@ -45,7 +45,7 @@ impl World {
             .iter()
             .filter_map(|e| match e {
                 Event::Finished { run, .. } => Some(R::from(*run)),
-                _ => None,
+                _ => None, // exhaustive-ok: tracegen extracts only Event::Finished runs
             })
             .collect();
         let mut effects = Vec::new();
@@ -115,11 +115,14 @@ impl World {
                 "[e |-> \"requeued\", j |-> {}, a |-> {}]",
                 run.job, run.attempt
             ),
-            Event::NodeSet { node, status } => {
+            Event::NodeSet { node, status, .. } => {
                 let admin = match status.admin {
                     NodeAdmin::Up => "up",
                     NodeAdmin::Drain => "drain",
                     NodeAdmin::Down => "down",
+                    NodeAdmin::Soak | NodeAdmin::Quarantine => {
+                        return Err("qualification states belong to the Soak model".into());
+                    }
                 };
                 let silent = status.reason.as_ref().is_some_and(|r| r.silent);
                 format!(
@@ -198,8 +201,8 @@ impl World {
                     last: finished.contains(&r),
                 });
             }
-            Effect::Log(_) | Effect::Prolog(_) | Effect::Epilog(_) => {}
-            _ => return Err(format!("unexpected effect {f:?}")),
+            Effect::Log(_) | Effect::Prolog(_) | Effect::Epilog(_) | Effect::NodeHistory(_) => {}
+            _ => return Err(format!("unexpected effect {f:?}")), // exhaustive-ok: tracegen fails closed on unexpected Effect variants
         }
         Ok(())
     }

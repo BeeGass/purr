@@ -9,15 +9,18 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::acct::{Accounts, Books};
 use crate::bits::BitSet;
 use crate::cluster::PartitionState;
 use crate::event::{Event, NameKind};
 use crate::ids::{GresIdx, JobId, NodeIdx, PartIdx, Run};
 use crate::job::{
-    ArrayTask, EndCause, Ending, Exit, Hold, Job, JobState, Machine, NodeEnd, Reason, Usage,
+    ArrayTask, EndCause, Ending, Exit, Hold, Job, JobState, Machine, NodeEnd, Reason, SuspendCause,
+    Usage,
 };
 use crate::keys::Keys;
 use crate::msg::{Hardware, JobChange, NodeStatus, Report};
+use crate::outcome;
 use crate::reserve::Reservation;
 use crate::scope::{Limits, Scope, Scopes};
 use crate::spec::JobSpec;
@@ -99,6 +102,73 @@ pub struct State {
     pub next_job: u32,
     /// Number of events applied so far.
     pub applied: u64,
+    /// Accounts, users, associations and QOS.
+    #[serde(deserialize_with = "crate::format::since_2")]
+    pub accounts: Arc<Accounts>,
+    /// What they have used.
+    #[serde(deserialize_with = "crate::format::since_2")]
+    pub usage: Arc<Books>,
+    /// For a cancelled run whose nodes finished cleaning up, the controller's
+    /// cancellation time. Until then it is in `Ending`. A pending job ends at once.
+    #[serde(deserialize_with = "crate::format::since_3")]
+    pub cancelled_at: BTreeMap<JobId, Time>,
+    /// Membership survives restart even when rank zero is being replaced.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    pub services: BTreeMap<JobId, crate::service::Membership>,
+    /// Final debits and outstanding reservations by authenticated user.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    pub credits: BTreeMap<u32, crate::credits::Balance>,
+    /// Private, allocation-owned work queues. Only totals survive a final job result.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    pub sweeps: BTreeMap<JobId, Arc<crate::sweep::Queue>>,
+    /// Bounded, per-user GPU workload history.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    pub gpu_profiles: crate::pairing::Profiles,
+    /// User- and workload-specific power history for admission.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    pub power_profiles: crate::pressure::Profiles,
+    /// Home choices and local execution receipts outlive job history.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    pub federation: crate::federation::Book,
+    /// Opted-in, bounded template sizing history.
+    #[serde(deserialize_with = "crate::format::since_4")]
+    pub sizing: Arc<crate::sizing::Book>,
+    /// Opted-in notifications and their provider receipts, independent of job retention.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub mail: Arc<crate::mail::Outbox>,
+    /// Pending, issued and blocked administrative restart tickets.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub reboots: BTreeMap<NodeIdx, crate::reboot::Record>,
+    /// Active and unconfirmed fabric claims indexed by original node.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub backing: BTreeMap<NodeIdx, crate::equipment::Backing>,
+    /// Installed `scrontab` entries by owner user id.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub crontabs: BTreeMap<u32, crate::scron::Crontab>,
+    /// Registered event triggers (`strigger`).
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub triggers: crate::trigger::TriggerBook,
+    /// Open out-of-service node availability spans.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub node_spans: BTreeMap<NodeIdx, crate::node_history::OpenNodeSpan>,
 }
 
 pub use crate::table::JobTable;
@@ -121,31 +191,37 @@ fn wrong<T>(what: impl Into<String>) -> Result<T, Inconsistent> {
 
 impl State {
     /// Index of a node name.
+    #[must_use]
     pub fn node(&self, name: &str) -> Option<NodeIdx> {
         position(&self.node_names, name).map(|i| NodeIdx(i as u32))
     }
 
     /// Index of a partition name.
+    #[must_use]
     pub fn part(&self, name: &str) -> Option<PartIdx> {
         position(&self.part_names, name).map(|i| PartIdx(i as u16))
     }
 
     /// Index of a generic resource name.
+    #[must_use]
     pub fn gres(&self, name: &str) -> Option<GresIdx> {
         position(&self.gres_names, name).map(|i| GresIdx(i as u8))
     }
 
     /// Final state of a job, if it is over and still remembered.
+    #[must_use]
     pub fn outcome(&self, job: JobId) -> Option<Outcome> {
         self.outcomes.get(&job).copied()
     }
 
     /// Ids of the tasks of an array, whether they still exist or not.
+    #[must_use]
     pub fn array_ids(&self, base: JobId) -> Option<std::ops::Range<u32>> {
         self.arrays.get(&base).map(|a| base.0..base.0 + a.count)
     }
 
     /// Id of the task with a given index in an array, whether it still exists or not.
+    #[must_use]
     pub fn array_task(&self, base: JobId, meta: &ArrayMeta, task: u32) -> Option<JobId> {
         let regular = meta.min + (meta.count - 1) * meta.step == meta.max;
         if regular {
@@ -181,6 +257,71 @@ impl State {
     /// not be used any further.
     pub fn apply(&mut self, event: &Event) -> Result<(), Inconsistent> {
         self.applied += 1;
+        crate::mail::observe(&mut self.mail, &self.jobs, self.applied, event)?;
+        // The same log entry that removes the attempt also revokes its
+        // membership. Recovery cannot observe a promoted and an expired rank.
+        if !self.services.is_empty() {
+            let withdrawing = match event {
+                Event::Ending { run, .. }
+                | Event::Requeued { run, .. }
+                | Event::Finished { run, .. } => Some(*run),
+                Event::NodeDone { report, .. } => Some(report.run),
+                Event::Suspended { job, cause, .. } => {
+                    if *cause == Some(SuspendCause::Preempt) {
+                        None
+                    } else {
+                        self.jobs.get(*job).map(|j| j.run())
+                    }
+                }
+                Event::Named(..)
+                | Event::Submitted { .. }
+                | Event::Started { .. }
+                | Event::Held { .. }
+                | Event::Changed { .. }
+                | Event::Resumed { .. }
+                | Event::Purged(_)
+                | Event::NodeSet { .. }
+                | Event::NodeSeen { .. }
+                | Event::PartitionSet { .. }
+                | Event::Reprioritized(_)
+                | Event::Layouts(_)
+                | Event::ScopeOpened { .. }
+                | Event::ScopeEnded { .. }
+                | Event::ScopeResumed { .. }
+                | Event::ScopeSpent { .. }
+                | Event::ScopesForgotten { .. }
+                | Event::Reserved(_)
+                | Event::Unreserved(_)
+                | Event::Accounts(_)
+                | Event::Relicensed { .. }
+                | Event::Undone { .. }
+                | Event::Work { .. }
+                | Event::Service(_)
+                | Event::Sweep { .. }
+                | Event::GpuProfile { .. }
+                | Event::PowerProfile { .. }
+                | Event::Routed { .. }
+                | Event::Artifact(_)
+                | Event::Phase { .. }
+                | Event::Accrual(_)
+                | Event::Eligible { .. }
+                | Event::Mail(_)
+                | Event::Reboot(..)
+                | Event::MemoryReleased(..)
+                | Event::Crontab(_)
+                | Event::Trigger(_)
+                | Event::SuspendUpdated { .. } => None,
+            };
+            if let Some(run) = withdrawing
+                && let Some(slot) = self.jobs.get(run.job).and_then(|j| j.array)
+                && let Some(m) = self.services.get_mut(&slot.base)
+            {
+                m.withdraw(run);
+                if matches!(event, Event::Finished { .. }) {
+                    m.enabled.retain(|id| *id != run.job);
+                }
+            }
+        }
         match event {
             Event::Named(kind, names) => self.named(*kind, names),
             Event::Submitted {
@@ -199,6 +340,8 @@ impl State {
                 eligible,
                 at,
                 cut,
+                inventory,
+                attachments,
             } => {
                 let mut machines: Vec<Arc<Machine>> = Vec::new();
                 for node in alloc
@@ -214,6 +357,16 @@ impl State {
                 if job.state != JobState::Pending || !job.active.is_empty() {
                     return wrong(format!("job {} started while {:?}", run.job, job.state));
                 }
+                let granted = cut.unwrap_or(job.limit);
+                if granted > job.limit || job.spec.res.time_min().is_some_and(|min| granted < min) {
+                    return wrong(format!("job {} started outside its time bounds", run.job));
+                }
+                if job.spec.deadline.is_some_and(|end| *at > end - granted) {
+                    return wrong(format!(
+                        "job {} started too late to meet its deadline",
+                        run.job
+                    ));
+                }
                 job.state = JobState::Running;
                 job.reason = Reason::None;
                 job.note = None;
@@ -222,6 +375,12 @@ impl State {
                 job.alloc = Some(Arc::clone(alloc));
                 job.tail = None;
                 job.machines = machines;
+                if !inventory.is_empty() {
+                    job.trace
+                        .get_or_insert_default()
+                        .devices
+                        .clone_from(inventory);
+                }
                 if let Some(limit) = *cut {
                     job.uncut = Some(job.limit);
                     job.limit = limit;
@@ -235,6 +394,34 @@ impl State {
                 job.node_end = NodeEnd::Ended;
                 job.suspended = None;
                 job.suspended_for = Span(0);
+                job.suspend_cause = None;
+                job.resumed_at = None;
+                if let Some((key, _)) = alloc
+                    .licenses
+                    .iter()
+                    .find(|(key, _)| crate::equipment::pooled(key))
+                {
+                    if attachments.len() != alloc.nodes.len() {
+                        return wrong("missing memory grant bindings");
+                    }
+                    for (a, binding) in alloc.nodes.iter().zip(attachments) {
+                        let Some(at) = self.nodes.get(a.node.idx()) else {
+                            return wrong("unknown attachment node");
+                        };
+                        let hold = crate::equipment::Backing {
+                            run: *run,
+                            epoch: at.epoch,
+                            key: key.clone(),
+                            binding: binding.clone(),
+                            returning: false,
+                        };
+                        if self.backing.insert(a.node, hold).is_some() {
+                            return wrong("second memory grant before node release");
+                        }
+                    }
+                } else if !attachments.is_empty() {
+                    return wrong("memory binding without a pool claim");
+                }
             }
             Event::Ending { run, cause, at } => {
                 let job = self.current(*run)?;
@@ -257,11 +444,29 @@ impl State {
                     EndCause::NodeFail => job.state = JobState::NodeFail,
                     EndCause::Released(exit) => job.exit = *exit,
                     EndCause::Yield => job.state = JobState::Preempted,
-                    EndCause::GpuIdle => job.state = JobState::Timeout,
+                    EndCause::GpuIdle | EndCause::UsageLimit => job.state = JobState::Timeout,
                     EndCause::Done | EndCause::Requeue { .. } => {}
                 }
             }
-            Event::NodeDone { rank, report, .. } => return self.node_done(*rank, report),
+            Event::NodeDone { rank, report, .. } => {
+                self.node_done(*rank, report)?;
+                if !self.backing.is_empty()
+                    && let Some(a) = self.jobs.get(report.run.job).and_then(|j| j.alloc.as_ref())
+                    && let Some(n) = a.nodes.get(*rank as usize)
+                    && let Some(hold) = self.backing.get_mut(&n.node)
+                    && hold.run == report.run
+                {
+                    hold.returning = true;
+                }
+            }
+            Event::MemoryReleased(node, run) => {
+                if !self.backing.get(node).is_some_and(|h| {
+                    h.returning && h.run == *run && self.nodes[node.idx()].epoch == h.epoch
+                }) {
+                    return wrong("invalid or stale fabric clearance");
+                }
+                self.backing.remove(node);
+            }
             Event::Finished {
                 run,
                 state,
@@ -274,13 +479,21 @@ impl State {
                 if !job.active.is_empty() || !state.is_final() || job.end.is_some() {
                     return wrong(format!("job {} cannot finish now", run.job));
                 }
+                if job.alloc.is_none() {
+                    // Also cover pending attempts restored from older snapshots.
+                    clear_run_data(job);
+                }
                 job.state = *state;
                 job.exit = *exit;
                 job.reason = *reason;
-                job.ending = None;
+                let cancelled = job.ending.take().filter(|e| {
+                    *state == JobState::Cancelled && matches!(e.cause, EndCause::Cancelled(_))
+                });
                 if let Some(since) = job.suspended.take() {
                     job.suspended_for = job.suspended_for + (*at - since);
                 }
+                job.suspend_cause = None;
+                job.resumed_at = None;
                 job.start = job.start.or(Some(*at));
                 job.end = Some(*at);
                 job.cancelled_by = job.cancelled_by.or(*by);
@@ -289,7 +502,28 @@ impl State {
                     exit: *exit,
                 };
                 let job = Job::clone(job);
+                if let Some(price) = job.spec.price() {
+                    self.credits
+                        .entry(job.spec.cred.uid)
+                        .or_default()
+                        .settle(price, job.elapsed(*at), false)
+                        .ok_or_else(|| {
+                            Inconsistent(format!("missing credit reservation for {run}"))
+                        })?;
+                }
+                if let Some(queue) = self.sweeps.get_mut(&run.job) {
+                    Arc::make_mut(queue).close();
+                }
+                if let Some(dispatch) = &job.spec.dispatch {
+                    self.federation
+                        .finished(&dispatch.route, job.id, job.state)?;
+                }
+                if let Some(ending) = cancelled {
+                    self.cancelled_at.insert(run.job, ending.since);
+                }
                 self.scopes.note(&job);
+                let measured = crate::sizing::Book::observation(&job, *at, Some(&self.nodes));
+                crate::sizing::Book::record(&mut self.sizing, measured, *at);
                 self.outcomes.insert(run.job, outcome);
                 if self.outcomes.len() > OUTCOMES_KEPT {
                     self.outcomes.pop_first();
@@ -307,32 +541,163 @@ impl State {
                 if !job.active.is_empty() {
                     return wrong(format!("run {run} still holds resources"));
                 }
-                job.state = JobState::Pending;
-                job.attempt += 1;
-                job.ending = None;
-                job.reason = *reason;
-                job.hold = hold.or(job.hold);
+                let previous = job
+                    .spec
+                    .price()
+                    .map(|p| (job.spec.cred.uid, p, job.end.is_some(), job.elapsed(*at)));
+                let interrupted = crate::sizing::Book::observation(job, *at, None);
+                queue_again(job, *hold, *reason, *at);
                 job.launch_failures = *launch_failures;
-                job.limit = job.uncut.take().unwrap_or(job.limit);
-                if job.end.is_some() && job.spec.tied {
-                    // Whoever waited for it has had an answer. Now it runs for its own sake.
-                    Arc::make_mut(&mut job.spec).tied = false;
+                if let Some((uid, price, ended, elapsed)) = previous {
+                    let balance = self.credits.entry(uid).or_default();
+                    let applied = if ended {
+                        balance.hold(price.reserve)
+                    } else {
+                        balance.settle(price, elapsed, true)
+                    };
+                    applied.ok_or_else(|| {
+                        Inconsistent(format!("invalid credits on requeue of {run}"))
+                    })?;
                 }
-                job.alloc = None;
-                job.start = None;
-                job.end = None;
-                job.submit = *at;
-                job.eligible = *at;
-                job.exit = Exit::default();
-                job.cancelled_by = None;
-                job.suspended = None;
+                if let Some(queue) = self.sweeps.get_mut(&run.job) {
+                    if queue.status().closed {
+                        self.sweeps.remove(&run.job);
+                    } else {
+                        Arc::make_mut(queue).requeue();
+                    }
+                }
+                crate::sizing::Book::record(&mut self.sizing, interrupted, *at);
                 self.outcomes.remove(&run.job);
+                self.cancelled_at.remove(&run.job);
             }
-            Event::Held { job, hold } => {
+            Event::Undone { run, at } => {
+                self.undone(*run, *at)?;
+                if self.sweeps.get(&run.job).is_some_and(|q| q.status().closed) {
+                    self.sweeps.remove(&run.job);
+                }
+                self.cancelled_at.remove(&run.job);
+            }
+            Event::Sweep { run, at, change } => {
+                use crate::sweep::{Change, Queue};
+                let valid = |job: &Arc<Job>| {
+                    job.run() == *run
+                        && job.ending.is_none()
+                        && job.state == JobState::Running
+                        && job.holds_resources()
+                };
+                if !self.jobs.get(run.job).is_some_and(valid) {
+                    return wrong("sweep change outside a live allocation");
+                }
+                if let Change::Opened(plan) = change.as_ref() {
+                    if self.sweeps.contains_key(&run.job) {
+                        return wrong("a sweep already exists");
+                    }
+                    let queue = Queue::new(plan.clone()).map_err(|e| Inconsistent(e.into()))?;
+                    self.sweeps.insert(run.job, Arc::new(queue));
+                } else {
+                    let Some(queue) = self.sweeps.get_mut(&run.job) else {
+                        return wrong("no sweep on this job");
+                    };
+                    Arc::make_mut(queue)
+                        .apply(change, *at)
+                        .map_err(|e| Inconsistent(e.into()))?;
+                }
+            }
+            Event::Work { run, work, .. } => self.current(*run)?.work = Some(work.clone()),
+            Event::Artifact(descriptor) => {
+                let j = self.current(descriptor.run)?;
+                let fields = descriptor.fields();
+                let work = j.work.get_or_insert_with(Default::default);
+                if j.state != JobState::Running
+                    || j.ending.is_some()
+                    || !crate::artifact::valid(&descriptor.name)
+                    || descriptor.bytes as usize > crate::artifact::LIMIT
+                    || descriptor.rows > descriptor.bytes
+                    || work.artifacts.len() >= crate::artifact::MOST
+                    || work.artifacts.iter().any(|a| a.name == descriptor.name)
+                    || !outcome::fits(&j.spec.labels, &fields)
+                {
+                    return wrong("invalid artifact attachment");
+                }
+                work.artifacts.push(*descriptor.clone());
+                outcome::merge(&mut Arc::make_mut(&mut j.spec).labels, &fields);
+            }
+            Event::Service(members) => {
+                let Some(previous) = self.services.get_mut(&members.base) else {
+                    return wrong("missing service");
+                };
+                if previous.plan != members.plan || previous.generation > members.generation {
+                    return wrong("invalid service generation");
+                }
+                previous.clone_from(members);
+            }
+            Event::PowerProfile { run, at, watts } => {
+                let job = self.current(*run)?;
+                if job.start.is_none() || job.end.is_some() || job.holds_resources() || *watts == 0
+                {
+                    return wrong(format!("invalid historical power record of {run}"));
+                }
+                let spec = Arc::clone(&job.spec);
+                self.power_profiles.learn(&spec, *at, *watts);
+            }
+            Event::GpuProfile { run, at, load } => {
+                let job = self.current(*run)?;
+                if job.start.is_none()
+                    || job.end.is_some()
+                    || job.holds_resources()
+                    || !load.valid()
+                {
+                    return wrong(format!("invalid measured profile of {run}"));
+                }
+                let spec = Arc::clone(&job.spec);
+                self.gpu_profiles.learn(&spec, *at, *load);
+            }
+            Event::Routed { uid, route, cancel } => {
+                self.federation.record(*uid, route, *cancel, None)?;
+            }
+            Event::Phase { run, interval } => {
+                let job = self.current(*run)?;
+                if job.end.is_some() || !interval.kind.controller() || interval.rank.is_some() {
+                    return wrong(format!("invalid controller phase for {run}"));
+                }
+                job.trace
+                    .get_or_insert_default()
+                    .record(*interval, crate::trace::PER_ATTEMPT);
+            }
+            Event::Mail(_) => {}
+            Event::Reboot(node, next) => {
+                if node.idx() >= self.nodes.len() {
+                    return wrong("unknown reboot node".to_owned());
+                }
+                if let Some(ticket) = next {
+                    self.reboots.insert(*node, ticket.clone());
+                } else {
+                    self.reboots.remove(node);
+                }
+            }
+            Event::Eligible { run, at } => {
+                let job = self.current(*run)?;
+                if job.state != JobState::Pending || *at < job.submit {
+                    return wrong(format!("invalid eligibility time for {run}"));
+                }
+                job.eligible = *at;
+                job.reason = Reason::None;
+            }
+            Event::Held { job, hold, at } => {
                 let job = self.job(*job)?;
+                if job.hold.is_some()
+                    && hold.is_none()
+                    && job.state == JobState::Pending
+                    && let Some(since) = at
+                {
+                    job.eligible = crate::accrual::eligible_since(job.submit, job.eligible, *since);
+                }
+                if job.hold == Some(Hold::SpecialExit) && *hold != job.hold {
+                    job.exit = Exit::default();
+                }
                 job.hold = *hold;
                 job.reason = match hold {
-                    Some(Hold::User) => Reason::JobHeldUser,
+                    Some(Hold::User | Hold::SpecialExit) => Reason::JobHeldUser,
                     Some(Hold::Admin) => Reason::JobHeldAdmin,
                     None => Reason::None,
                 };
@@ -343,10 +708,18 @@ impl State {
             Event::Changed { job, change, parts } => {
                 self.changed(*job, change, parts.as_deref())?;
             }
-            Event::Suspended { job, at } => {
+            Event::Relicensed { job, licenses } => {
+                let job = self.job(*job)?;
+                let Some(alloc) = &mut job.alloc else {
+                    return wrong(format!("job {} holds nothing", job.id));
+                };
+                Arc::make_mut(alloc).licenses.clone_from(licenses);
+            }
+            Event::Suspended { job, at, cause } => {
                 let job = self.job(*job)?;
                 job.state = JobState::Suspended;
                 job.suspended = Some(*at);
+                job.suspend_cause = *cause;
             }
             Event::Resumed { job, at } => {
                 let job = self.job(*job)?;
@@ -354,18 +727,106 @@ impl State {
                 if let Some(since) = job.suspended.take() {
                     job.suspended_for = job.suspended_for + (*at - since);
                 }
+                job.suspend_cause = None;
+                job.resumed_at = Some(*at);
+            }
+            Event::SuspendUpdated { job, cause, at: _ } => {
+                let job = self.job(*job)?;
+                if job.state != JobState::Suspended || job.suspended.is_none() {
+                    return wrong(format!("job {} is not suspended", job.id));
+                }
+                job.suspend_cause = Some(*cause);
+            }
+            Event::Crontab(change) => match change {
+                crate::scron::ScronChange::Installed { uid, crontab } => {
+                    if crontab.uid != *uid {
+                        return wrong(format!("crontab uid {} does not match {uid}", crontab.uid));
+                    }
+                    self.crontabs
+                        .insert(*uid, crate::scron::Crontab::clone(crontab));
+                }
+                crate::scron::ScronChange::Removed { uid } => {
+                    self.crontabs.remove(uid);
+                }
+                crate::scron::ScronChange::Fired {
+                    uid,
+                    entry,
+                    slot,
+                    job,
+                } => {
+                    let Some(tab) = self.crontabs.get_mut(uid) else {
+                        return wrong(format!("crontab for uid {uid} does not exist"));
+                    };
+                    let Some(item) = tab.entries.get_mut(*entry as usize) else {
+                        return wrong(format!(
+                            "crontab entry {entry} for uid {uid} does not exist"
+                        ));
+                    };
+                    item.last_slot = Some(*slot);
+                    item.last_job = Some(*job);
+                }
+            },
+            Event::Trigger(event) => {
+                if let Err(why) = self.triggers.apply(event) {
+                    return wrong(why.to_string());
+                }
             }
             Event::Purged(jobs) => {
                 for id in jobs {
+                    self.cancelled_at.remove(id);
+                    let base = self
+                        .jobs
+                        .get(*id)
+                        .and_then(|j| j.array)
+                        .map(|a| a.base)
+                        .filter(|b| self.services.contains_key(b));
+                    self.sweeps.remove(id);
                     if self.jobs.remove(*id).is_none() {
                         return wrong(format!("purged job {id} does not exist"));
                     }
+                    if let Some(base) = base
+                        && self.services[&base]
+                            .slots()
+                            .all(|slot| self.jobs.get(slot).is_none())
+                    {
+                        self.services.remove(&base);
+                    }
                 }
             }
-            Event::NodeSet { node, status } => match self.nodes.get_mut(node.idx()) {
-                Some(n) => n.status = status.clone(),
-                None => return wrong(format!("node {node} does not exist")),
-            },
+            Event::NodeSet { node, status, at } => {
+                match self.nodes.get_mut(node.idx()) {
+                    Some(n) => n.status = status.clone(),
+                    None => return wrong(format!("node {node} does not exist")),
+                }
+                if let Some(at) = at {
+                    match crate::node_history::NodeSpanKind::from_admin(status.admin) {
+                        Some(kind) => {
+                            let reason = status.reason.as_ref().map(|r| r.text.clone());
+                            match self.node_spans.entry(*node) {
+                                std::collections::btree_map::Entry::Vacant(slot) => {
+                                    slot.insert(crate::node_history::OpenNodeSpan {
+                                        kind,
+                                        start: *at,
+                                        reason,
+                                    });
+                                }
+                                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                                    if slot.get().kind != kind {
+                                        slot.insert(crate::node_history::OpenNodeSpan {
+                                            kind,
+                                            start: *at,
+                                            reason,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            self.node_spans.remove(node);
+                        }
+                    }
+                }
+            }
             Event::NodeSeen {
                 node,
                 hardware,
@@ -384,6 +845,24 @@ impl State {
                 Some(p) => *p = Some(*state),
                 None => return wrong(format!("partition {part} does not exist")),
             },
+            Event::Accounts(change) => {
+                if let Err(why) = Arc::make_mut(&mut self.accounts).apply(change) {
+                    return wrong(why);
+                }
+                Arc::make_mut(&mut self.usage).apply(&self.accounts, change);
+            }
+            Event::Accrual(list) => {
+                for (run, clock) in list {
+                    let job = self.current(*run)?;
+                    if job.state != JobState::Pending
+                        || clock.banked.0 < 0
+                        || clock.since.is_some() && clock.waiting.is_none()
+                    {
+                        return wrong(format!("invalid age interval for {run}"));
+                    }
+                    job.accrual = Some(Box::new(*clock));
+                }
+            }
             Event::Reprioritized(list) => {
                 for (id, priority) in list {
                     self.job(*id)?.priority = *priority;
@@ -462,6 +941,68 @@ impl State {
         }
     }
 
+    /// Takes back the cancellation of a job. One that is still on its way out goes back to the
+    /// queue once it is gone. One that never ran waits again as it did, with its age. One that
+    /// ran is queued for another attempt, as after a requeue.
+    fn undone(&mut self, run: Run, at: Time) -> Result<(), Inconsistent> {
+        let job = self.current(run)?;
+        if let Some(ending) = &mut job.ending {
+            if !matches!(ending.cause, EndCause::Cancelled(_)) {
+                return wrong(format!("run {run} is not being cancelled"));
+            }
+            ending.cause = EndCause::Requeue { hold: false };
+            job.state = if job.suspended.is_some() {
+                JobState::Suspended
+            } else {
+                JobState::Running
+            };
+            job.cancelled_by = None;
+            // A replacement may have taken and released the key while the
+            // original attempt was stopping. Reclaim it before we requeue.
+            let spec = Arc::clone(&job.spec);
+            let first = job.array.map_or(job.id, |a| a.base);
+            self.reclaim_undo_key(&spec, first, at);
+            return Ok(());
+        }
+        if job.state != JobState::Cancelled || job.end.is_none() || !job.active.is_empty() {
+            return wrong(format!("job {} was not cancelled", run.job));
+        }
+        // What the scopes of the job noted when it ended does not stand.
+        let ended = Job::clone(job);
+        let hold = match job.hold {
+            Some(Hold::User | Hold::SpecialExit) => Reason::JobHeldUser,
+            Some(Hold::Admin) => Reason::JobHeldAdmin,
+            None => Reason::None,
+        };
+        if job.alloc.is_some() {
+            queue_again(job, None, hold, at);
+        } else {
+            if let Some(clock) = &mut job.accrual {
+                **clock = clock.decide(job.end.unwrap_or(at), false, false);
+            }
+            job.state = JobState::Pending;
+            job.reason = hold;
+            (job.start, job.end, job.cancelled_by) = (None, None, None);
+            job.exit = Exit::default();
+            untie(job);
+        }
+        job.note = None;
+        self.outcomes.remove(&run.job);
+        self.scopes.unnote(&ended);
+        self.reserve_credits(&ended.spec, 1)?;
+        let first = ended.array.map_or(ended.id, |a| a.base);
+        self.reclaim_undo_key(&ended.spec, first, at);
+        Ok(())
+    }
+
+    fn reclaim_undo_key(&mut self, spec: &JobSpec, first: JobId, at: Time) {
+        if let Some(key) = &spec.key
+            && self.keys.find(spec.cred.uid, key).is_none()
+        {
+            self.keys.insert(spec.cred.uid, first, key.clone(), at);
+        }
+    }
+
     fn scope(&mut self, uid: u32, path: &str) -> Result<&mut Scope, Inconsistent> {
         let scope = self.scopes.get_mut(uid, path);
         scope.ok_or_else(|| Inconsistent(format!("scope {path} of user {uid} does not exist")))
@@ -494,10 +1035,26 @@ impl State {
         if first.0 < self.next_job {
             return wrong(format!("job id {first} was used before"));
         }
+        self.reserve_credits(spec, count)?;
+        if let Some(dispatch) = &spec.dispatch {
+            if count != 1 || dispatch.cancel || dispatch.seal != [0; 32] {
+                return wrong("invalid federated submission".to_owned());
+            }
+            self.federation
+                .record(spec.cred.uid, &dispatch.route, false, Some(first))?;
+        }
         if let Some(key) = &spec.key {
             self.keys.insert(spec.cred.uid, first, key.clone(), at);
         }
         let hold = spec.hold.then_some(Hold::User);
+        if let Some(plan) = spec.service {
+            if !plan.accepts(spec) || count != plan.capacity || first.0.checked_add(count).is_none()
+            {
+                return wrong("invalid service slots");
+            }
+            self.services
+                .insert(first, crate::service::Membership::new(first, plan));
+        }
         let blank = Job {
             id: first,
             array: None,
@@ -533,6 +1090,11 @@ impl State {
             node_end: NodeEnd::Ended,
             suspended: None,
             suspended_for: Span(0),
+            work: None,
+            trace: None,
+            accrual: None,
+            suspend_cause: None,
+            resumed_at: None,
         };
         if tasks.is_empty() {
             self.jobs.insert(blank);
@@ -573,6 +1135,9 @@ impl State {
             return wrong(format!("node {rank} of run {} was done before", report.run));
         }
         job.active.remove(rank as usize);
+        if let Some(trace) = &report.trace {
+            job.trace.get_or_insert_default().receive(rank, trace);
+        }
         job.usage = job.usage.plus(report.usage);
         for step in &report.steps {
             merge_step(&mut job.steps, step);
@@ -603,10 +1168,31 @@ impl State {
             None | Some(EndCause::Yield | EndCause::ClientGone) => false,
             Some(_) => gone || matches!(end, NodeEnd::ClientGone | NodeEnd::Yielded),
         };
-        if job.node_end == NodeEnd::Ended && !too_late {
+        // A cooperative batch retry must count a lost secondary even if the
+        // script reported first. A client step has no retry and its first
+        // terminal report must keep its original result.
+        let saving = job.spec.kind == crate::spec::JobKind::Batch
+            && cause == Some(EndCause::Yield)
+            && (job.spec.save_and_yield
+                || job
+                    .work
+                    .as_ref()
+                    .and_then(|w| w.displaced)
+                    .is_some_and(|d| d.attempt == job.attempt));
+        let lost_while_saving = saving && job.node_end == NodeEnd::Yielded && gone;
+        let first_result = job.node_end == NodeEnd::Ended && !too_late;
+        // The peer's launch failed before the script host was lost. We
+        // cannot infer that its script never ran, even with no step record.
+        let leader_lost = rank == 0
+            && job.spec.kind == crate::spec::JobKind::Batch
+            && job.node_end == NodeEnd::BadNode
+            && end == NodeEnd::Lost;
+        // Any agent may report a failed reset, including the last peer
+        // after a failure elsewhere would normally trigger a batch retry.
+        if first_result || lost_while_saving || leader_lost || end == NodeEnd::CleanupFailed {
             job.node_end = end;
         }
-        if job.note.is_none() {
+        if job.note.is_none() || end == NodeEnd::CleanupFailed {
             job.note.clone_from(&report.note);
         }
         // What processes did on their own counts. What ending them did to them does not: a
@@ -632,10 +1218,14 @@ impl State {
             && job.spec.kind == crate::spec::JobKind::Batch
             && let Some(ending) = &mut job.ending
         {
-            ending.cause = EndCause::Done;
-            if matches!(job.node_end, NodeEnd::Yielded | NodeEnd::ClientGone) {
+            // A natural script result that preceded the yield takes priority
+            // over a secondary node lost while responding to that order.
+            if matches!(job.node_end, NodeEnd::Yielded | NodeEnd::ClientGone)
+                || saving && matches!(job.node_end, NodeEnd::Lost | NodeEnd::BadNode)
+            {
                 job.node_end = report.end;
             }
+            ending.cause = EndCause::Done;
         }
         Ok(())
     }
@@ -668,18 +1258,94 @@ impl State {
             JobChange::Name(n) => Arc::make_mut(spec).name.clone_from(n),
             JobChange::Comment(c) => Arc::make_mut(spec).comment.clone_from(c),
             JobChange::Begin(t) => Arc::make_mut(spec).begin = Some(*t),
+            JobChange::Deadline(t) => Arc::make_mut(spec).deadline = *t,
+            JobChange::Specialization(request) => {
+                let spec = Arc::make_mut(spec);
+                spec.res.exclusive = true;
+                spec.res.set_extras(|e| e.specialization = Some(*request));
+            }
             JobChange::Dependency(d) => Arc::make_mut(spec).dependency.clone_from(d),
             JobChange::Partitions(p) => Arc::make_mut(spec).partitions.clone_from(p),
             JobChange::Requeue(r) => Arc::make_mut(spec).requeue = Some(*r),
             JobChange::Reservation(r) => Arc::make_mut(spec).res.reservation.clone_from(r),
+            JobChange::Account { name, assoc } => {
+                let spec = Arc::make_mut(spec);
+                (spec.account, spec.assoc) = (Some(name.clone()), *assoc);
+            }
+            JobChange::Qos(name) => Arc::make_mut(spec).qos = Some(name.clone()),
+            JobChange::Outcome(entries) => outcome::merge(&mut Arc::make_mut(spec).labels, entries),
+            JobChange::Licenses(l) => Arc::make_mut(spec)
+                .res
+                .set_extras(|extras| extras.licenses.clone_from(l)),
+            JobChange::Switches(s) => Arc::make_mut(spec)
+                .res
+                .set_extras(|extras| extras.switches = *s),
             JobChange::Throttle(_) => {}
         }
         Ok(())
     }
 }
 
+/// Whoever waited for a job that had ended has had an answer. Now it runs for its own sake.
+fn untie(job: &mut Job) {
+    if job.spec.tied {
+        Arc::make_mut(&mut job.spec).tied = false;
+    }
+}
+
+/// Node measurements belong to one attempt. The previous record has
+/// already been copied for history before the next attempt is created.
+fn clear_run_data(job: &mut Job) {
+    job.note = None;
+    job.usage = Usage::default();
+    job.steps.clear();
+    job.tail = None;
+    job.machines.clear();
+    job.node_end = NodeEnd::Ended;
+    job.suspended = None;
+    job.suspended_for = Span(0);
+    job.suspend_cause = None;
+    job.resumed_at = None;
+}
+
+/// Puts a job that holds nothing back into the queue as its next attempt.
+fn queue_again(job: &mut Job, hold: Option<Hold>, reason: Reason, at: Time) {
+    clear_run_data(job);
+    job.state = JobState::Pending;
+    job.attempt += 1;
+    job.trace = None;
+    if let Some(work) = &mut job.work {
+        work.pause = crate::work::Pause::default();
+        work.artifacts.clear();
+        work.warnings.clear();
+        work.idle_warning = None;
+    }
+    job.ending = None;
+    job.reason = reason;
+    job.hold = hold.or(job.hold);
+    job.limit = job.uncut.take().unwrap_or(job.limit);
+    if job.end.is_some() {
+        untie(job);
+    }
+    // What the last attempt found is not what the next one will.
+    if outcome::of(&job.spec.labels).next().is_some() {
+        outcome::forget(&mut Arc::make_mut(&mut job.spec).labels);
+    }
+    job.alloc = None;
+    job.start = None;
+    job.end = None;
+    job.submit = at;
+    job.eligible = at;
+    job.accrual = None;
+    if job.hold != Some(Hold::SpecialExit) {
+        job.exit = Exit::default();
+    }
+    job.cancelled_by = None;
+    job.suspended = None;
+}
+
 /// Adds a node's part of a step to what other nodes reported about it.
-fn merge_step(steps: &mut Vec<crate::job::Step>, step: &crate::job::Step) {
+pub fn merge_step(steps: &mut Vec<crate::job::Step>, step: &crate::job::Step) {
     if let Some(s) = steps.iter_mut().find(|s| s.id == step.id) {
         s.start = s.start.min(step.start);
         s.end = s.end.max(step.end);

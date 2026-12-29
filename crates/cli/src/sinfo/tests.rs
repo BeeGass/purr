@@ -48,6 +48,27 @@ fn drained() -> ClusterView {
 }
 
 #[test]
+fn soak_and_quarantine_are_never_idle_capacity() {
+    let mut view = cluster();
+    view.nodes[0] = node(0, 0);
+    view.nodes[0].status.admin = NodeAdmin::Soak;
+    view.nodes[1].status.admin = NodeAdmin::Quarantine;
+    let nodes: Vec<_> = view.nodes.iter().collect();
+    assert_eq!(columns::cpu_counts(&nodes), [0, 0, 32, 32]);
+    assert_eq!(columns::node_counts(&nodes), [0, 0, 2, 2]);
+    let idle = options(&["-t", "idle"]).unwrap();
+    assert!(
+        nodes
+            .iter()
+            .all(|n| !options::matches(&idle.states, n, &view))
+    );
+    for (state, name) in [("soak", "n1"), ("quarantine", "n2")] {
+        let text = list(&["-h", "-t", state, "-o", "%T %n"], &view);
+        assert!(text.contains(&format!("{state} {name}")), "{text}");
+    }
+}
+
+#[test]
 fn the_default_listing_groups_nodes_by_partition_and_state() {
     assert_eq!(
         list(&[], &cluster()),
@@ -119,7 +140,7 @@ fn state_filters_combine_and_negate() {
         panic!("foo is no state");
     };
     assert!(text.starts_with("sinfo: error: Bad state string: \"foo\"\n"));
-    assert!(text.ends_with("dynamic_norm\n"));
+    assert!(text.ends_with("dynamic_norm,soak,quarantine\n"));
 }
 
 #[test]

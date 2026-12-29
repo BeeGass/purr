@@ -63,6 +63,14 @@ impl std::fmt::Debug for Key {
     }
 }
 
+impl Drop for Key {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        let _ = std::hint::black_box(self.0.as_mut_slice());
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl Key {
     /// Draws a new key.
     pub fn generate() -> io::Result<Self> {

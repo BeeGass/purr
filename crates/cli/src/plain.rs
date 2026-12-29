@@ -34,17 +34,28 @@ fn failed(cmd: &str, why: impl std::fmt::Display) -> i32 {
 fn cluster(cmd: &str, args: &Args) -> Result<Target, i32> {
     let named = args.get("clusters").map(str::to_owned);
     let named = multi::list(named, &|name| std::env::var(name).ok());
+    if args.has("glob") && args.has("clusters") {
+        return multi::select_one(cmd, named.as_deref(), true);
+    }
     multi::single(cmd, named.as_deref())
 }
 
 /// The jobs named on a command line, at least one.
 fn jobs(cmd: &str, args: &Args) -> Result<Vec<JobSel>, Stop> {
-    let words = args.operands.iter().flat_map(|word| word.split(','));
+    let words = args
+        .operands
+        .iter()
+        .map(|word| grammar::job_items(word).map_err(|why| Stop::error(cmd, why)))
+        .collect::<Result<Vec<_>, _>>()?;
     let read = |word: &str| {
         let bad = |_| Stop::error(cmd, format_args!("\"{word}\" is not the id of a job"));
         grammar::job_sel(word).map_err(bad)
     };
-    let jobs: Vec<JobSel> = words.map(read).collect::<Result<_, _>>()?;
+    let jobs: Vec<JobSel> = words
+        .into_iter()
+        .flatten()
+        .map(read)
+        .collect::<Result<_, _>>()?;
     if jobs.is_empty() {
         return Err(Stop::error(cmd, "Which job? Its id is missing"));
     }

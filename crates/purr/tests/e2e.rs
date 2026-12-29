@@ -39,6 +39,64 @@ fn what_a_user_has_seen_survives_kill_9() {
 }
 
 #[test]
+fn array_dependency_ranges_survive_restart_and_wait_only_for_selected_tasks() {
+    let mut site = Site::one_node("");
+    let controller = site.start("ctld", "a", &[]);
+    let array = submit(
+        &site,
+        &[
+            "-a",
+            "1-4",
+            "--hold",
+            "--wrap",
+            "test $SLURM_ARRAY_TASK_ID != 2",
+        ],
+    );
+    let wait = |selection: &str| {
+        let after = format!("--dependency=afterok:{array}_[{selection}]");
+        submit(&site, &[&after, "--wrap", "true"])
+    };
+    let odd = wait("1-3:2");
+    let all = wait("1-3");
+    let change = wait("1,4");
+    let reason = |site: &Site, id: &str| site.text("squeue", &["-h", "-j", id, "-o", "%r"]);
+    assert_eq!(reason(&site, &odd), "Dependency\n");
+    let update = |selection: &str| {
+        let job = format!("JobId={change}");
+        let after = format!("Dependency=afterok:{array}_[{selection}]");
+        site.run("scontrol", &["update", &job, &after])
+    };
+    assert!(update("1,3").status.success());
+    let missing = update("1-5");
+    assert!(!missing.status.success());
+    let why = String::from_utf8_lossy(&missing.stderr);
+    assert!(why.contains(&format!("{array}_5")), "{why}");
+
+    // The valid update and the two original selections must all survive a crash.
+    site.signal(controller, Signal::KILL);
+    site.reap(controller);
+    site.start("daemon", "a", &[]);
+    let release = |task| {
+        site.text("scontrol", &["release", &format!("{array}_{task}")]);
+    };
+    let finished = |id: &str| {
+        site.finish(id);
+        site.text("sacct", &["-XnP", "-j", id, "-o", "State"])
+    };
+    release(1);
+    assert_eq!(finished(&format!("{array}_1")), "COMPLETED\n");
+    assert_eq!(reason(&site, &odd), "Dependency\n");
+    release(3);
+    assert_eq!(finished(&odd), "COMPLETED\n");
+    assert_eq!(finished(&change), "COMPLETED\n");
+    assert_eq!(reason(&site, &all), "Dependency\n");
+    release(2);
+    assert_eq!(finished(&format!("{array}_2")), "FAILED\n");
+    assert_eq!(reason(&site, &all), "DependencyNeverSatisfied\n");
+    assert_eq!(reason(&site, &format!("{array}_4")), "JobHeldUser\n");
+}
+
+#[test]
 fn a_directory_whose_sockets_could_not_be_reached_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let long = dir.path().join("x".repeat(100));

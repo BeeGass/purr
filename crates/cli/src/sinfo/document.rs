@@ -10,7 +10,7 @@ use super::print::lines;
 use crate::facts::People;
 use crate::json::{Json, Num};
 use crate::table::{self, Layout};
-use crate::{nodes, text};
+use crate::{limits, nodes, text};
 
 /// The partition object of `sinfo --json` and `scontrol show partition --json`.
 pub(crate) fn partition_json(
@@ -43,8 +43,8 @@ pub(crate) fn partition_json(
         j.raw("total", members.len());
     });
     j.obj("accounts", |j| {
-        j.str("allowed", "");
-        j.str("deny", "");
+        j.str("allowed", &p.allow_accounts.join(","));
+        j.str("deny", &p.deny_accounts.join(","));
     });
     j.obj("groups", |j| {
         let all = p.allow_gids.is_empty();
@@ -58,14 +58,17 @@ pub(crate) fn partition_json(
         );
     });
     j.obj("qos", |j| {
-        j.str("allowed", "");
-        j.str("deny", "");
-        j.str("assigned", "");
+        j.str("allowed", &p.allow_qos.join(","));
+        j.str("deny", &p.deny_qos.join(","));
+        j.str("assigned", p.qos.as_deref().unwrap_or(""));
     });
     j.str("alternate", "");
     j.obj("tres", |j| {
         let tres = partition_tres(p, view).listing(true, true);
-        j.str("billing_weights", "");
+        j.str(
+            "billing_weights",
+            &limits::billing_weights(&p.billing_weights),
+        );
         j.str("configured", &tres);
     });
     j.str("cluster", "");
@@ -114,7 +117,7 @@ pub(crate) fn partition_json(
             j.arr("flags", |_| {});
         });
         j.num("time", minutes(p.max_time));
-        j.num("over_time_limit", Num::Unset);
+        j.num("over_time_limit", p.over_time.map_or(Num::Unset, minutes));
     });
     j.obj("minimums", |j| j.raw("nodes", p.min_nodes));
     j.str("name", &p.name);

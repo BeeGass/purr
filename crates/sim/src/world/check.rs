@@ -1,5 +1,9 @@
 //! The promises, and the facts needed to hold the controller to them.
 
+pub(super) mod budgets;
+pub(super) mod licenses;
+mod limits;
+mod network;
 mod records;
 mod starts;
 mod waiting;
@@ -18,6 +22,8 @@ use purr_core::time::Time;
 
 use super::{World, client, ids};
 
+pub(super) use licenses::handed_out;
+pub(super) use limits::{Grants, decision as within_limits, settled as counts_right};
 pub(super) use starts::decision;
 pub(super) use waiting::disturbs;
 
@@ -59,6 +65,10 @@ pub(super) struct Facts {
     pub(super) losing: BTreeMap<NodeIdx, Time>,
     /// Owners that should not have to wait much longer for guests, and since when.
     pub(super) held_up: BTreeMap<JobId, Time>,
+    /// Runs whose cancellation was taken back, whose result may be another one now, and how
+    /// many more records than one each of them may have.
+    undone: BTreeSet<Run>,
+    superseded: BTreeMap<Run, u32>,
 }
 
 /// A planned start and when it was given.
@@ -106,7 +116,60 @@ impl Facts {
                     self.heard.insert((report.run, *rank), before);
                 }
             }
-            _ => {}
+            Event::Named(_, _)
+            | Event::Started { .. }
+            | Event::Finished { .. }
+            | Event::Held { .. }
+            | Event::Changed { .. }
+            | Event::Suspended { .. }
+            | Event::Resumed { .. }
+            | Event::Purged(_)
+            | Event::NodeSet { .. }
+            | Event::NodeSeen { .. }
+            | Event::PartitionSet { .. }
+            | Event::Reprioritized(_)
+            | Event::Layouts(_)
+            | Event::ScopeOpened { .. }
+            | Event::ScopeEnded { .. }
+            | Event::ScopeResumed { .. }
+            | Event::ScopeSpent { .. }
+            | Event::ScopesForgotten { .. }
+            | Event::Reserved(_)
+            | Event::Unreserved(_)
+            | Event::Accounts(_)
+            | Event::Relicensed { .. }
+            | Event::Undone { .. }
+            | Event::Work { .. }
+            | Event::Service(_)
+            | Event::Sweep { .. }
+            | Event::GpuProfile { .. }
+            | Event::PowerProfile { .. }
+            | Event::Routed { .. }
+            | Event::Artifact(_)
+            | Event::Phase { .. }
+            | Event::Accrual(_)
+            | Event::Eligible { .. }
+            | Event::Mail(_)
+            | Event::Reboot(_, _)
+            | Event::MemoryReleased(_, _)
+            | Event::Crontab(_)
+            | Event::Trigger(_)
+            | Event::SuspendUpdated { .. } => {}
+        }
+    }
+
+    /// What a cancellation that was taken back changes, seen in the state after it: a job
+    /// that had run has another attempt, one that was still ending goes back to the queue.
+    pub(super) fn took_back(&mut self, run: Run, job: Option<&Job>) {
+        let Some(job) = job else {
+            return;
+        };
+        if job.attempt > run.attempt {
+            self.attempts.insert(run.job, job.attempt);
+        }
+        if job.ending.is_some() && job.run() == run {
+            let again = EndCause::Requeue { hold: false };
+            self.causes.insert(run, again);
         }
     }
 
@@ -147,7 +210,7 @@ fn lends(core: &Core, job: &Job) -> bool {
     part.is_some_and(|p| p.sharing.lends(&job.spec.res))
 }
 
-/// How two states differ, leaving out what is derived: reasons and eligible times.
+/// How two states differ, leaving out derived waiting reasons.
 pub(super) fn difference(a: &State, b: &State) -> Option<String> {
     let names = |s: &State| {
         (
@@ -184,13 +247,27 @@ pub(super) fn difference(a: &State, b: &State) -> Option<String> {
     if a.outcomes != b.outcomes {
         return Some(format!("outcomes {:?} and {:?}", a.outcomes, b.outcomes));
     }
+    if a.accounts != b.accounts {
+        return Some("accounts".into());
+    }
+    if a.sizing != b.sizing {
+        return Some("sizing measurements".into());
+    }
+    if a.usage != b.usage {
+        return Some(format!("usage {:?} and {:?}", a.usage, b.usage));
+    }
+    if a.gpu_profiles != b.gpu_profiles {
+        return Some("learned GPU workload profiles".into());
+    }
+    if a.federation != b.federation {
+        return Some("federation records".into());
+    }
     if a.jobs.len() != b.jobs.len() {
         return Some(format!("{} and {} jobs", a.jobs.len(), b.jobs.len()));
     }
     a.jobs.iter().zip(b.jobs.iter()).find_map(|(x, y)| {
         let mut x = Job::clone(x);
         x.reason = y.reason;
-        x.eligible = y.eligible;
         (x != **y).then(|| format!("job {}: {x:?} and {y:?}", x.id))
     })
 }
@@ -230,7 +307,7 @@ impl World<'_> {
 
     /// A node whose daemon keeps knocking, if only to be turned away, is not given up.
     pub(super) fn check_silenced(&mut self, event: &Event) {
-        let Event::NodeSet { node, status } = event else {
+        let Event::NodeSet { node, status, .. } = event else {
             return;
         };
         if status.admin != NodeAdmin::Down || !status.reason.as_ref().is_some_and(|r| r.silent) {

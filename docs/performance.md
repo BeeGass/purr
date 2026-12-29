@@ -1,5 +1,8 @@
 # Performance
 
+The tables and figures here describe 0.1.0. See [development checks](development-checks.md)
+for the later paired scheduler comparison.
+
 Everything on this page was measured on one machine with [scripts](../bench/README.md) that anybody
 can run: a private Slurm and purr by turns, each with one node, two rounds of everything. The
 [tables](../bench/results) behind the figures are in the repository.
@@ -77,7 +80,84 @@ to work meanwhile:
 
 With 5,000 jobs in its queue, tuned Slurm starts `srun` at the next turn of its timer, which is one
 second. Slurm with its default settings takes half a minute for each start and was left out.
-Queries are answered from a snapshot on another thread in purr, so they never hold up scheduling.
+Large listings use two reader threads. They can share an immutable snapshot
+and the first brief local listing up to 1 MiB. The current
+[snapshot rules](design/architecture.md#reading-snapshots) also permit reuse
+across turns within one clock millisecond when the underlying data has
+not changed. Responses still wait for their own commit ticket. Socket
+handling and snapshot construction cost controller time, and readers
+and the controller compete for CPU and memory bandwidth.
+
+### Concurrent array queries in development
+
+In one [private-controller run](../crates/ctld/tests/query_storm.rs),
+eight concurrent readers completed 50,000 brief queries of a held
+64-task array in 3.623 s. Each reply was checked for membership and state.
+The writer timed 64 submissions before the storm and 64 spaced through
+it. Timing starts before sending the request and ends when a simulated
+node receives the launch after durable admission.
+
+| Load | Median | p95 | p99 | Maximum |
+|---|---:|---:|---:|---:|
+| No readers | 3.720 ms | 3.900 ms | 7.351 ms | 14.493 ms |
+| Eight readers | 4.038 ms | 4.282 ms | 4.319 ms | 5.134 ms |
+
+The median increased by 0.318 ms. One run with 64 probes per condition
+cannot establish a tail bound or a reduction in the worst case. This
+workload measures local request handling and dispatch, excluding process
+startup, and differs from the 5,000-job test above.
+
+A repeat during other builds used a separate round with
+`TracePhases=yes`. Samples came from the selecting scheduler pass,
+retrieved after all 50,000 queries had finished. The results below are
+from this repeat. Each condition has 64 probes.
+
+| Measurement | Median idle | Median loaded | p95 idle | p95 loaded | Maximum loaded |
+|---|---:|---:|---:|---:|---:|
+| Dispatch, tracing off | 7.913 ms | 4.264 ms | 14.684 ms | 5.992 ms | 698.839 ms |
+| Dispatch, tracing on | 8.391 ms | 4.444 ms | 13.404 ms | 5.167 ms | 61.002 ms |
+| Scheduler pass, tracing on | 1 µs | 11 µs | 4 µs | 15 µs | 16 µs |
+
+The two query rounds took 4.411 and 4.111 seconds. Scheduler time
+increased under load even though median dispatch time decreased.
+The large outlier and changing idle baseline make this a contention
+check. It cannot establish a general speedup or zero interference.
+
+The [format 4 trials](development-checks.md#concurrent-reads-and-cancellations)
+repeat the workload with and without 5,000 unrelated held tasks and compare
+the full scan with a bounded array lookup. They also measure the interval
+from a winning report to receipt of the last cancellation order.
+
+### Reader handoff and reuse
+
+A subsequent development run used the same 64-task array with eight
+readers and 64 admission probes per condition. Both builds used optimized
+test code, a four-CPU, 5 GiB lease and the same local node simulator.
+The baseline already had the bounded array lookup. The second build
+added a shared job directory, bounded reader completions and exact cache
+reuse. The runs were sequential on a shared machine.
+
+| Other held tasks | Phase tracing | 50,000 queries before | 50,000 queries after | Direct cache hits after | Median loaded dispatch before / after | Maximum loaded dispatch after |
+|---:|---|---:|---:|---:|---:|---:|
+| 0 | Off | 3.543 s | 2.839 s | 38,743 | 4.007 / 4.256 ms | 39.590 ms |
+| 0 | On | 3.852 s | 3.690 s | 37,540 | 4.166 / 4.323 ms | 358.716 ms |
+| 5,000 | Off | 3.563 s | 2.842 s | 38,268 | 4.138 / 4.270 ms | 35.625 ms |
+| 5,000 | On | 3.790 s | 3.736 s | 37,043 | 4.188 / 4.305 ms | 203.628 ms |
+
+The untraced query rounds finished about 20% sooner. Median loaded
+dispatch increased slightly between runs. With tracing and 5,000
+unrelated tasks the selecting pass took a median 3 µs at idle and
+16 µs under load, with a loaded maximum of 25 µs. Dispatch includes
+the commit and its sync. These observations show substantial reuse and
+continued interference. They do not establish a latency limit.
+
+Direct hits, counted as `query jobs cached`, require an already durable
+view, a local brief request of at most 4 KiB, a response of at most
+64 KiB and room within the first 16 queued answers of the turn. Larger
+responses can still be reused on readers. An idle or changed clock
+millisecond starts another view. Run both ignored cases in
+[`query_storm`](../crates/ctld/tests/query_storm.rs) with one test thread
+to collect another sample. See also the [process exit timings](agents.md#race-cancellation-latency).
 
 ## The scheduler on large clusters
 

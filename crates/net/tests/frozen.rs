@@ -3,7 +3,7 @@
 
 use purr_core::ids::JobId;
 use purr_core::msg::{CtlMsg, Hardware, NodeHello};
-use purr_net::{Hello, Role, ServerMsg, encode};
+use purr_net::{ClientMsg, ControlOperation, Hello, Role, ServerMsg, encode};
 use serde::Serialize;
 
 fn framed(message: &impl Serialize) -> Vec<u8> {
@@ -17,6 +17,23 @@ fn frame(body: &[u8]) -> Vec<u8> {
     let mut frame = u32::try_from(body.len()).map_or(Vec::new(), |n| n.to_le_bytes().to_vec());
     frame.extend_from_slice(body);
     frame
+}
+
+#[test]
+fn administrative_orders_keep_their_tags_and_text_replies() {
+    for (old, tag, op, index) in [
+        (ClientMsg::Reconfigure, 3, ControlOperation::Reconfigure, 0),
+        (ClientMsg::Shutdown, 4, ControlOperation::Shutdown, 1),
+        (ClientMsg::ResetStats, 6, ControlOperation::ResetStats, 2),
+    ] {
+        assert_eq!(framed(&old), frame(&[tag]));
+        assert_eq!(framed(&ClientMsg::DetailedControl(op)), frame(&[13, index]));
+    }
+    assert_eq!(framed(&ServerMsg::Done(Ok(()))), frame(&[3, 0]));
+    assert_eq!(
+        framed(&ServerMsg::Done(Err("no".into()))),
+        frame(&[3, 1, 2, b'n', b'o'])
+    );
 }
 
 #[test]
@@ -45,6 +62,12 @@ fn the_answers_that_another_version_reads() {
     // What the holder of an interactive job hears.
     assert_eq!(framed(&true), frame(&[1]));
     assert_eq!(framed(&false), frame(&[0]));
+}
+
+#[test]
+fn credentials_are_distinct_from_plugin_messages() {
+    assert_eq!(framed(&ServerMsg::Note("x".into())), frame(&[4, 1, b'x']));
+    assert_eq!(framed(&ServerMsg::Token("x".into())), frame(&[5, 1, b'x']));
 }
 
 #[test]

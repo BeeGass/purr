@@ -49,6 +49,7 @@ fn listing(
     right: &[&str],
 ) -> String {
     let mut head: Vec<&str> = head.to_vec();
+    // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=bounded by already-materialized rows.len() + 1
     let mut all = Vec::with_capacity(rows.len() + 1);
     if whose {
         head.insert(1, "USER");
@@ -157,6 +158,7 @@ pub(super) fn render_queue(facts: &Facts<'_>) -> String {
 }
 
 /// `purr queue`.
+#[must_use]
 pub fn queue(args: Vec<String>) -> i32 {
     const CMD: &str = "purr queue";
     let options = "clusters=M help:h json? me: version:V";
@@ -232,7 +234,7 @@ that ran out of time or memory, and purr logs JOB what it printed.
 pub(super) struct Wanted {
     pub(super) count: usize,
     /// In lower case.
-    pub(super) name: Option<String>,
+    pub(super) name: Option<Vec<String>>,
     pub(super) failed: bool,
     pub(super) since: Time,
 }
@@ -244,7 +246,10 @@ pub(super) fn wanted(args: &Args, now: Time) -> Result<Wanted, String> {
         count: count
             .parse()
             .map_err(|_| format!("--count takes a number, not \"{count}\""))?,
-        name: args.get("name").map(str::to_lowercase),
+        name: args
+            .get("name")
+            .map(|value| crate::glob::list(Some(&value.to_lowercase())))
+            .transpose()?,
         failed: args.has("failed"),
         since: grammar::instant(since, now, true).map_err(|_| {
             format!("--since is written as in 2026-12-24 or now-2days, not as \"{since}\"")
@@ -262,11 +267,20 @@ pub(super) fn chosen<'a>(view: &'a JobsView, wanted: &Wanted) -> Vec<&'a Job> {
         )
     };
     let keep = |job: &&Job| {
-        let called = |part: &String| job.spec.name.to_lowercase().contains(part);
+        let called = |part: &String| {
+            if crate::glob::magic(part) {
+                crate::glob::matches(part, &job.spec.name, true)
+            } else {
+                job.spec.name.to_lowercase().contains(part)
+            }
+        };
         job.end.is_some()
             && job.ending.is_none()
             && (!wanted.failed || broke(job))
-            && wanted.name.as_ref().is_none_or(called)
+            && wanted
+                .name
+                .as_ref()
+                .is_none_or(|names| names.iter().any(called))
     };
     let mut jobs: Vec<&Job> = view.jobs.iter().map(|j| &**j).filter(keep).collect();
     jobs.sort_by_key(|job| Reverse((job.end, job.id)));
@@ -338,6 +352,7 @@ pub(super) fn render_history(facts: &Facts<'_>, jobs: &[&Job]) -> String {
 }
 
 /// `purr history`.
+#[must_use]
 pub fn history(args: Vec<String>) -> i32 {
     const CMD: &str = "purr history";
     let options = "all:a clusters=M count=n failed: help:h json? name= since=S version:V";

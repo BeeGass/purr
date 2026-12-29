@@ -42,6 +42,7 @@ impl Amd {
         let links = self.0.path().join(format!("proc/{pid}/fd"));
         std::fs::create_dir_all(&links).unwrap();
         let node = self.0.path().join("dev/dri/renderD128");
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=test fixture symlink may already exist when reopening same fd
         let _ = symlink(node, links.join(fd.to_string()));
         self.write(&format!("proc/{pid}/fdinfo/{fd}"), info);
     }
@@ -96,6 +97,7 @@ fn an_amd_card_is_read_from_the_kernel() {
         busy: Some(35),
         temp: 54,
         clock: 2304,
+        energy_mj: None,
         slowed: false,
         blind: false,
     };

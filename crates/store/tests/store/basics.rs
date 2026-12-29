@@ -12,6 +12,36 @@ use tempfile::tempdir;
 use crate::world::*;
 
 #[test]
+fn news_survives_log_rotation_a_snapshot_and_a_second_restart() {
+    let dir = tempdir().expect("a directory");
+    let (mut store, _) = open(dir.path(), options(1));
+    let mut world = World::new(42, &mut store);
+    // Initial records written by an older controller have no projection.
+    let first = world.state.applied;
+    let mut expected = Vec::new();
+    for round in 0..2 {
+        for tick in 0..100 {
+            world.advance(&mut store);
+            store.append_news(&world.pending.events, &world.state, &world.news);
+            expected.extend(world.news.iter().cloned());
+            world.commit(&mut store);
+            if tick == 70 && round == 0 {
+                store.maybe_snapshot(&world.state);
+            }
+        }
+        drop(store);
+        let (again, state) = open(dir.path(), options(1));
+        assert_same(&state, &world.state);
+        assert_eq!(again.journal().oldest(), first);
+        assert_eq!(again.journal().position(), state.applied);
+        assert_ne!(expected, []);
+        assert!(again.journal().entries().iter().eq(&expected));
+        store = again;
+    }
+    assert_eq!(files(dir.path(), "snap-", ".bin").len(), 1);
+}
+
+#[test]
 fn recovers_what_a_controller_did() {
     let dir = tempdir().expect("a directory");
     let (mut store, state) = open(dir.path(), options(3000));

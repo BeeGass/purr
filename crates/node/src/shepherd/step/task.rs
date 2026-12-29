@@ -1,14 +1,15 @@
 //! One task of a step: starting its process, what it says before its program takes over, and
 //! how it ends.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use purr_core::job::{Exit, JobState, NodeEnd, StepId};
 use purr_core::spec::JobKind;
-use purr_core::step::{FromStep, StepNode};
+use purr_core::step::{FromStep, StepNode, TaskUsage};
 use purr_sys::process::Exited;
 use purr_sys::spawn::{self, Command, Identity, Note, Stage, Stream};
 use rustix::fs::FileType;
@@ -24,6 +25,17 @@ use crate::shepherd::{Shepherd, Source, log, reason, shorten};
 const OPEN_FILES: u32 = 7;
 
 impl Shepherd {
+    /// Keep the shepherd's higher descriptor limit out of tasks and their plugins.
+    pub(in crate::shepherd) fn task_limits(&self) -> Vec<(u32, u64)> {
+        let mut limits = self.info.spec.rlimits.clone();
+        if let Some(files) = self.open_files
+            && !limits.iter().any(|l| l.0 == OPEN_FILES)
+        {
+            limits.push((OPEN_FILES, files));
+        }
+        limits
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "one call, from the loop over the tasks"
@@ -40,6 +52,7 @@ impl Shepherd {
         shared: &mut [Option<OwnedFd>; 3],
         share: bool,
         placed: Placed,
+        keep: Option<BorrowedFd<'_>>,
     ) -> Result<(), Failed> {
         let plan = &step.plan;
         let number = match plan.id {
@@ -70,6 +83,7 @@ impl Shepherd {
                 // Only the first task has the terminal; the others are heard by no one.
                 Some(_) if rank == 0 => Wire::Terminal,
                 _ => {
+                    // exhaustive-ok: Option<&OwnedFd> with rank == 0 guard
                     let found = match plan.tasks.pty {
                         Some(_) => Target::Nowhere,
                         None => target(plan, stream, &names),
@@ -137,26 +151,45 @@ impl Shepherd {
             wires.push(wire);
         }
         let (strings, [pid_entry, tmp_entry]) = env.strings(["SLURM_TASK_PID", "TMPDIR"]);
-        let Some(command) = plan.argv.first() else {
+        // With `--multi-prog` each task has its own, and the arguments of the step after it.
+        let argv = match &plan.programs {
+            Some(programs) => {
+                let mine = programs.argv(rank);
+                let mut argv = mine.ok_or_else(|| io::Error::other("no program for this task"))?;
+                argv.extend(plan.argv.iter().skip(1).cloned());
+                Cow::Owned(argv)
+            }
+            None => match plan.sent_program(&self.info.peers[self.rank].name) {
+                Some(program) => {
+                    let mut argv = plan.argv.clone();
+                    if let Some(first) = argv.first_mut() {
+                        *first = program;
+                    }
+                    Cow::Owned(argv)
+                }
+                None => Cow::Borrowed(&plan.argv[..]),
+            },
+        };
+        let Some(command) = argv.first() else {
             return Err(io::Error::other("no command").into());
         };
-        let program = candidates(command, env.get("PATH"))?;
-        let args = plan
-            .argv
+        let mut program = candidates(command, env.get("PATH"))?;
+        // As `srun` does for its command: in the working directory if `PATH` has none.
+        if plan.programs.is_some() && !command.contains('/') {
+            program.push(c_string(format!("./{command}"))?);
+        }
+        let args = argv
             .iter()
             .map(|a| c_string(a.as_str()))
             .collect::<io::Result<_>>()?;
         let cred = &self.info.spec.cred;
-        let mut limits = self.info.spec.rlimits.clone();
-        if let Some(files) = self.open_files
-            && !limits.iter().any(|l| l.0 == OPEN_FILES)
-        {
-            limits.push((OPEN_FILES, files));
-        }
+        let limits = self.task_limits();
         let group = step.group.as_ref().map(Group::dir).transpose();
         let group = group.map_err(node_trouble)?;
         let prolog = self.order.params.task_prolog.as_deref().map(c_string);
         let prolog = prolog.transpose()?;
+        let user_prolog = plan.extras.task_prolog.as_deref().map(c_string);
+        let user_prolog = user_prolog.transpose()?;
         let mut stdio = Vec::with_capacity(3);
         for wire in &wires {
             stdio.push(match wire {
@@ -188,7 +221,7 @@ impl Shepherd {
         let Ok(stdio) = <[Stream<'_>; 3]>::try_from(stdio) else {
             return Err(io::Error::other("three streams").into());
         };
-        let child = spawn::spawn(&Command {
+        let mut request = Command {
             program,
             args,
             env: strings,
@@ -202,6 +235,7 @@ impl Shepherd {
             umask: plan.umask,
             limits,
             cpus: placed.cpus,
+            memory: placed.memory,
             niceness: self.niceness,
             cgroup: group.as_ref().map(AsFd::as_fd),
             terminal: matches!(wires[0], Wire::Terminal),
@@ -217,9 +251,61 @@ impl Shepherd {
             read_back: plan.id == StepId::Batch && self.info.spec.tail > 0,
             view: self.view.as_ref(),
             prolog: prolog.as_deref(),
+            user_prolog: user_prolog.as_deref(),
             announce: placed.announce,
-        })
-        .map_err(node_trouble)?;
+            keep,
+        };
+        // Revalidate after any site hooks, immediately before the only
+        // operation that can create a process for this shell.
+        if let Some(slot) = step.plan.extras.rank_slot
+            && !self.live_slot(slot, true)
+        {
+            return Err(io::Error::other("the selected rank has ended").into());
+        }
+        let packet;
+        if let Some(bundle) = plan.oci(&self.info.spec) {
+            self.check_oci(plan).map_err(io::Error::other)?;
+            let runtime = self
+                .order
+                .params
+                .oci_runtime
+                .as_deref()
+                .ok_or_else(|| io::Error::other("OCI runtime missing"))?;
+            let group = step
+                .group
+                .as_ref()
+                .ok_or_else(|| io::Error::other("OCI step cgroup missing"))?;
+            let work = self.dir.join(format!("oci-{serial}-{rank}"));
+            packet = crate::oci::stage(
+                &mut request,
+                bundle,
+                runtime,
+                group,
+                &work,
+                plan.id == StepId::Batch,
+            )?;
+            request.keep = Some(packet.as_fd());
+        }
+        let child = if let Some(pin) = plan.extras.debug_pin {
+            let slot = plan
+                .extras
+                .rank_slot
+                .ok_or_else(|| io::Error::other("missing debug rank"))?;
+            let runtime = self.debug_runtime(slot, pin)?;
+            request.cpus = runtime.cpus();
+            let (child, debug) = runtime.spawn(&request)?;
+            step.debug = Some(debug);
+            step.debug_check = Some(std::time::Instant::now());
+            child
+        } else {
+            spawn::spawn(&request).map_err(node_trouble)?
+        };
+        let binding = if step.group.is_some() && step.plan.extras.rank_slot.is_none() {
+            let previous = step.tasks.last().map(|t| &t.binding);
+            super::rank::Binding::new(request.cpus, request.memory, env, previous)
+        } else {
+            super::rank::Binding::default()
+        };
         drop(wires);
         // Tasks that write to one file get the descriptor the first one opened. Other nodes
         // are only told to write to it once this one says that it has started.
@@ -283,9 +369,11 @@ impl Shepherd {
         step.tasks.push(Task {
             rank,
             pid: child.pid,
+            binding,
             pidfd: Some(pidfd),
             status: Some(status),
             exit: None,
+            used: None,
             output,
             input,
         });
@@ -356,7 +444,11 @@ impl Shepherd {
                     Stage::Stdin => Some(0),
                     Stage::Stdout => Some(1),
                     Stage::Stderr => Some(2),
-                    Stage::Setup | Stage::Cgroup | Stage::Exec => None,
+                    Stage::Setup
+                    | Stage::Cgroup
+                    | Stage::Exec
+                    | Stage::CpuBind
+                    | Stage::MemBind => None,
                 };
                 let text = match stream.and_then(|s| pattern_of(&step.plan.stdio, s)) {
                     Some(path) => format!("cannot open {path}: {}", reason(&e)),
@@ -370,6 +462,18 @@ impl Shepherd {
                     None if stage == Stage::Exec => {
                         let command = step.plan.argv.first().map_or("", String::as_str);
                         format!("cannot execute {command}: {}", reason(&e))
+                    }
+                    None if stage == Stage::CpuBind => {
+                        format!("cannot bind task CPUs: {}", reason(&e))
+                    }
+                    None if stage == Stage::MemBind => {
+                        format!("cannot bind task memory: {}", reason(&e))
+                    }
+                    None if stage == Stage::Setup && step.plan.extras.debug_pin.is_some() => {
+                        format!(
+                            "cannot enter the pinned rank runtime with its owner and limits ({})",
+                            reason(&e)
+                        )
                     }
                     None if stage == Stage::Cgroup => {
                         format!("cannot enter the job's cgroup: {}", reason(&e))
@@ -386,7 +490,13 @@ impl Shepherd {
                 if job_step {
                     let end = match stage {
                         Stage::Cgroup => node_trouble(e).end,
-                        _ => NodeEnd::BadJob,
+                        Stage::Setup
+                        | Stage::Stdin
+                        | Stage::Stdout
+                        | Stage::Stderr
+                        | Stage::Exec
+                        | Stage::CpuBind
+                        | Stage::MemBind => NodeEnd::BadJob,
                     };
                     if self.end == NodeEnd::Ended {
                         self.end = end;
@@ -410,6 +520,16 @@ impl Shepherd {
                 if let Some(at) = step.epilogs.iter().position(|e| e.0 == pid) {
                     let (_, token, pidfd) = step.epilogs.swap_remove(at);
                     self.watcher.remove(token, &pidfd);
+                    // Of `--task-epilog`, whoever asked for it is told.
+                    let status = match exited.signal {
+                        0 => exited.code,
+                        signal => 128 + signal,
+                    };
+                    if step.own_epilog && status != 0 {
+                        let line =
+                            format!("slurmstepd: error: TaskEpilog failed status={status}\n");
+                        step.tell(&mut self.watcher, self.rank, &line);
+                    }
                 }
             }
             return;
@@ -418,9 +538,15 @@ impl Shepherd {
             return;
         };
         self.read_status(&mut step, task);
-        let exit = Exit {
-            code: exited.code,
-            signal: exited.signal,
+        let exit = if let Some(debug) = step.debug.take() {
+            step.debug_check = None;
+            let (code, signal) = debug.result().unwrap_or((1, 0));
+            Exit { code, signal }
+        } else {
+            Exit {
+                code: exited.code,
+                signal: exited.signal,
+            }
         };
         step.used.user_us += exited.user_us;
         step.used.sys_us += exited.sys_us;
@@ -428,9 +554,21 @@ impl Shepherd {
         step.used.read_bytes += io.0;
         step.used.write_bytes += io.1;
         step.exit = step.exit.worst(exit);
+        if !exit.success() && self.order.params.soak.is_some() {
+            self.tell_daemon(crate::proto::FromShepherd::TaskFailed);
+        }
         let mut failed = false;
         if let Some(t) = step.tasks.get_mut(task) {
             t.exit = Some(exit);
+            t.binding = super::rank::Binding::default();
+            t.used = Some(TaskUsage {
+                task: t.rank,
+                cpu_us: exited.user_us + exited.sys_us,
+                rss_kb: exited.max_rss_kb,
+                read_bytes: io.0,
+                write_bytes: io.1,
+                ..TaskUsage::default()
+            });
             if let Some((token, pidfd)) = t.pidfd.take() {
                 self.watcher.remove(token, &pidfd);
             }

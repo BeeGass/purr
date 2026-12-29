@@ -91,6 +91,8 @@ fn cluster(machines: &[Machine], periods: &[Period], plain: bool) -> Scheduler {
             period: *period,
             nodes: nodes.map(|(n, _)| NodeIdx(n)).collect(),
             maintenance: false,
+            anywhere: false,
+            licenses: Vec::new(),
         }
     });
     s.set_reservations(holders.collect());

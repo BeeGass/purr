@@ -47,6 +47,7 @@ fn a_signal_at_once_reaches_the_program() {
             umask: 0o22,
             limits: Vec::new(),
             cpus: Vec::new(),
+            memory: None,
             niceness: None,
             cgroup: None,
             terminal: false,
@@ -57,7 +58,9 @@ fn a_signal_at_once_reaches_the_program() {
             read_back: false,
             view: None,
             prolog: None,
+            user_prolog: None,
             announce: None,
+            keep: None,
         })
         .unwrap();
         process::kill(child.pid as i32, libc::SIGUSR1).unwrap();

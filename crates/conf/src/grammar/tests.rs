@@ -1,6 +1,8 @@
 //! Tests of the small languages of Slurm's options, a module for each sort. The clock that
 //! instants are read by is here.
 
+use purr_core::outcome::Condition;
+use purr_core::spec::{DepJob, DepTerm, Dependency};
 use purr_core::time::Time;
 use purr_sys::localtime::{self, Local};
 

@@ -7,13 +7,18 @@ use std::sync::Arc;
 use purr_core::ids::{JobId, NodeIdx};
 use purr_core::job::Job;
 use purr_core::machine::Core;
-use purr_core::msg::JobSel;
+use purr_core::msg::{ErrorCode, JobSel};
 use purr_core::scope::is_within;
 use purr_core::state::{JobTable, State};
 use purr_core::time::Time;
-use purr_core::view::{ClusterView, HistoryFilter, JobFilter, JobsView, Names, NodeView};
+use purr_core::view::{
+    Answer, Bundle, ClusterView, HistoryFilter, JobFilter, JobsView, LicenseView, Names, NodeView,
+};
+use purr_net::ServerMsg;
+use purr_store::{Bundles, History};
 
 use crate::absent::{Absent, Nodes};
+use crate::requests::refused;
 use crate::sight::Viewer;
 
 /// What answers about jobs say about the cluster. It changes only with the configuration.
@@ -85,6 +90,21 @@ fn users<'a>(jobs: impl Iterator<Item = &'a Arc<Job>>, viewer: &Viewer) -> Vec<(
     uids.into_iter().filter_map(name).collect()
 }
 
+/// Only index a singleton when it cannot be an older array whose metadata
+/// has been evicted. Its base can disappear before the remaining tasks.
+pub(crate) fn small_selection(st: &State, sel: &JobSel, limit: usize) -> bool {
+    if let Some(ids) = st.array_ids(sel.job) {
+        return ids.len() <= limit;
+    }
+    if let Some(row) = st.jobs.get(sel.job) {
+        return row.array.is_none_or(|task| task.base != sel.job);
+    }
+    st.arrays
+        .keys()
+        .next()
+        .is_none_or(|first| sel.job >= *first)
+}
+
 /// The jobs of a table that selectors name, without looking at all the others.
 pub(crate) fn pick(st: &State, selectors: &[JobSel]) -> Vec<Arc<Job>> {
     let mut picked = BTreeMap::new();
@@ -105,7 +125,7 @@ pub(crate) fn pick(st: &State, selectors: &[JobSel]) -> Vec<Arc<Job>> {
 /// Answers `Query::Jobs` from `candidates`, which hold at least all the jobs the filter's
 /// selectors name, by increasing id.
 pub(crate) fn jobs<'a>(
-    cx: Context,
+    cx: &Context,
     candidates: impl Iterator<Item = &'a Arc<Job>>,
     f: &JobFilter,
     viewer: &Viewer,
@@ -145,16 +165,24 @@ pub(crate) fn jobs<'a>(
         }
     }
     let missing = f.jobs.iter().zip(exists).filter(|(_, e)| !e);
-    let mut planned = cx.planned;
-    planned.retain(|(id, _)| jobs.binary_search_by_key(id, |j| j.id).is_ok());
+    let mut planned: Vec<_> = cx
+        .planned
+        .iter()
+        .copied()
+        .filter(|(id, _)| jobs.binary_search_by_key(id, |j| j.id).is_ok())
+        .collect();
     planned.sort_unstable();
     let listed: HashSet<JobId> = jobs.iter().filter_map(|j| Some(j.array?.base)).collect();
-    let mut throttles = cx.throttles;
-    throttles.retain(|(id, _)| listed.contains(id));
+    let throttles = cx
+        .throttles
+        .iter()
+        .copied()
+        .filter(|(id, _)| listed.contains(id))
+        .collect();
     JobsView {
         now: cx.now,
-        names: cx.layout.names,
-        threads: cx.layout.threads,
+        names: cx.layout.names.clone(),
+        threads: Arc::clone(&cx.layout.threads),
         missing: missing.map(|(sel, _)| sel.clone()).collect(),
         users: users(jobs.iter(), viewer),
         jobs,
@@ -176,10 +204,60 @@ fn recorded(job: &Job, f: &HistoryFilter, names: &Names) -> bool {
         && f.until.is_none_or(|t| job.submit < t)
 }
 
+/// Answers `Query::Bundle` for a job that has left memory: its record says which script and
+/// environment it had, and those of jobs submitted with `--bundle` are kept.
+pub(crate) fn bundle(
+    job: JobId,
+    history: &History,
+    bundles: &Bundles,
+    names: &Names,
+    viewer: &Viewer,
+) -> ServerMsg {
+    let filter = HistoryFilter {
+        jobs: vec![JobSel::job(job)],
+        ..HistoryFilter::default()
+    };
+    let records = match history.query(&filter, names) {
+        Ok(records) => records,
+        Err(e) => {
+            return refused(
+                ErrorCode::Internal,
+                &format!("the history cannot be read: {e}"),
+            );
+        }
+    };
+    let last = records
+        .iter()
+        .filter(|r| r.id == job)
+        .max_by_key(|r| r.attempt);
+    let Some(record) = last.filter(|r| viewer.sees(r, true)) else {
+        return refused(ErrorCode::InvalidJobId, "");
+    };
+    if !viewer.may_rerun(record) {
+        return refused(ErrorCode::AccessDenied, "");
+    }
+    let read = |id| bundles.read(id);
+    let script = record.spec.script.map(read).transpose();
+    match (script, read(record.spec.env)) {
+        (Ok(Some(script)), Ok(Some(env))) => {
+            let script = Some(script).flatten();
+            ServerMsg::Answer(Answer::Bundle(Box::new(Bundle { script, env })))
+        }
+        (Err(e), _) | (_, Err(e)) => refused(
+            ErrorCode::Internal,
+            &format!("the job's files cannot be read: {e}"),
+        ),
+        _ => refused(
+            ErrorCode::JobState,
+            "its script and environment were not kept: submit with --bundle to keep them",
+        ),
+    }
+}
+
 /// Answers `Query::History`: the stored records, and the jobs still in memory that match. An
 /// attempt that is in both is shown once, as it is in memory.
 pub(crate) fn history(
-    cx: Context,
+    cx: &Context,
     table: &JobTable,
     records: Vec<Arc<Job>>,
     f: &HistoryFilter,
@@ -201,8 +279,8 @@ pub(crate) fn history(
     let jobs = all.values().map(|j| viewer.shown(j, named_by_id)).collect();
     JobsView {
         now: cx.now,
-        names: cx.layout.names,
-        threads: cx.layout.threads,
+        names: cx.layout.names.clone(),
+        threads: Arc::clone(&cx.layout.threads),
         jobs,
         planned: Vec::new(),
         throttles: Vec::new(),
@@ -212,15 +290,45 @@ pub(crate) fn history(
     }
 }
 
-/// Answers `Query::Cluster`. The nodes and partitions are everybody's; what single jobs do
-/// with the GPUs is only shown to who may see those jobs.
-pub(crate) fn cluster(core: &Core, now: Time, viewer: &Viewer) -> ClusterView {
+/// How many of each licence there are, are held and are reserved.
+fn licenses(core: &Core, now: Time) -> Vec<LicenseView> {
+    let st = core.state();
+    let mut configured = core.config().params.pools();
+    for (name, total) in st.accounts.effective_licenses() {
+        if !configured.iter().any(|(existing, _)| *existing == name) {
+            configured.push((name, total));
+        }
+    }
+    if configured.is_empty() {
+        return Vec::new();
+    }
+    let mut views: Vec<LicenseView> = configured
+        .iter()
+        .map(|(name, total)| LicenseView {
+            name: name.clone(),
+            total: *total,
+            ..LicenseView::default()
+        })
+        .collect();
+    let at = |name: &str| configured.iter().position(|c| c.0 == name);
+    let on = st.reservations.values().filter(|r| r.period.is_on(now));
+    for (name, n) in on.flat_map(|r| &r.licenses) {
+        if let Some(i) = at(name) {
+            views[i].reserved = views[i].reserved.saturating_add(*n);
+        }
+    }
+    views
+}
+
+/// Capture live fields once per turn. This unfiltered view never goes on
+/// the wire. Allocation totals and per-viewer masking run on the readers.
+pub(crate) fn inventory(core: &Core, now: Time) -> ClusterView {
     let st = core.state();
     let nodes = (0..st.nodes.len()).filter_map(|i| {
         let node = NodeIdx(i as u32);
         let config = core.node_config(node)?;
         let (record, link) = (&st.nodes[i], core.link(node));
-        let mut view = NodeView {
+        Some(NodeView {
             node,
             config: Arc::clone(config),
             status: core.node_status(node),
@@ -236,36 +344,16 @@ pub(crate) fn cluster(core: &Core, now: Time, viewer: &Viewer) -> ClusterView {
             planned: core.scheduler().is_planned(node),
             free_mem_mb: link.map_or(0, |l| l.free_mem_mb),
             load: link.map_or(0, |l| l.load),
+            health: link.and_then(|l| l.health),
+            reboot: st
+                .reboots
+                .get(&node)
+                .filter(|r| r.phase != purr_core::reboot::Phase::Blocked)
+                .map(|r| (r.order.after, r.phase != purr_core::reboot::Phase::Waiting)),
             gpus: link
                 .filter(|l| l.conn.is_some())
                 .and_then(|l| l.gpus.clone()),
-        };
-        if let Some(report) = &mut view.gpus {
-            let job = |run: purr_core::ids::Run| st.jobs.get(run.job);
-            report
-                .runs
-                .retain(|u| job(u.run).is_some_and(|j| viewer.sees(j, false)));
-        }
-        for job in core.jobs_on(node).filter_map(|id| st.jobs.get(id)) {
-            view.jobs += 1;
-            view.completing |= job.is_completing();
-            let held = job.alloc.iter().flat_map(|a| &a.nodes);
-            for alloc in held.filter(|a| a.node == node) {
-                view.alloc_cpus += alloc.cpus;
-                view.alloc_mem_mb += alloc.mem_mb;
-                for d in &alloc.devices {
-                    if let Some(units) = view.alloc_devices.get_mut(usize::from(d.device)) {
-                        *units += d.units;
-                    }
-                }
-                for c in &alloc.counts {
-                    if let Some(units) = view.alloc_counts.get_mut(usize::from(c.item)) {
-                        *units += c.units;
-                    }
-                }
-            }
-        }
-        Some(view)
+        })
     });
     let partitions = core.config().partitions.iter().filter_map(|p| {
         let current = st.part(&p.name).and_then(|i| core.part_config(i));
@@ -277,6 +365,60 @@ pub(crate) fn cluster(core: &Core, now: Time, viewer: &Viewer) -> ClusterView {
         nodes: nodes.collect(),
         partitions: partitions.collect(),
         reservations: st.reservations.values().cloned().collect(),
+        licenses: licenses(core, now),
+    }
+}
+
+/// Visit a wide allocation once, not once per participating node. Only
+/// ranks that still hold their allocation contribute to node totals.
+pub(crate) fn cluster(view: &mut ClusterView, jobs: &JobTable, viewer: &Viewer) {
+    let len = view.nodes.last().map_or(0, |n| n.node.idx() + 1);
+    let mut slots = vec![usize::MAX; len];
+    for (i, node) in view.nodes.iter_mut().enumerate() {
+        slots[node.node.idx()] = i;
+        if let Some(report) = &mut node.gpus {
+            report
+                .runs
+                .retain(|u| jobs.get(u.run.job).is_some_and(|j| viewer.sees(j, false)));
+        }
+    }
+    for job in jobs.iter().filter(|j| j.holds_resources()) {
+        let Some(alloc) = &job.alloc else { continue };
+        for (name, n) in &alloc.licenses {
+            if let Some(license) = view.licenses.iter_mut().find(|l| l.name == *name) {
+                license.used = license.used.saturating_add(*n);
+            }
+        }
+        for (rank, grant) in alloc.nodes.iter().enumerate() {
+            if !job.active.contains(rank) {
+                continue;
+            }
+            let Some(node) = slots
+                .get(grant.node.idx())
+                .and_then(|i| view.nodes.get_mut(*i))
+            else {
+                continue;
+            };
+            node.jobs += 1;
+            node.completing |= job.is_completing();
+            // Show occupied capacity, independently of a smaller job charge.
+            node.alloc_cpus += if grant.application.is_some() {
+                node.config.usable_cpus()
+            } else {
+                grant.cpus
+            };
+            node.alloc_mem_mb += grant.mem_mb;
+            for d in &grant.devices {
+                if let Some(units) = node.alloc_devices.get_mut(usize::from(d.device)) {
+                    *units += d.units;
+                }
+            }
+            for c in &grant.counts {
+                if let Some(units) = node.alloc_counts.get_mut(usize::from(c.item)) {
+                    *units += c.units;
+                }
+            }
+        }
     }
 }
 

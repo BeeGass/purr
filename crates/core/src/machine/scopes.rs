@@ -8,6 +8,7 @@ use crate::event::Event;
 use crate::ids::{ConnId, JobId, NodeIdx};
 use crate::job::{EndCause, Job, JobState, Reason};
 use crate::msg::{ApiError, ErrorCode, JobEvent, Remedy};
+use crate::outcome;
 use crate::sched::Change;
 use crate::scope::{self, Cost, End, Limits, ScopeView, is_within, outwards};
 use crate::spec::{JobSpec, Per, Resources};
@@ -31,7 +32,7 @@ type Key = (u32, String);
 
 /// What is known about scopes that nobody has to remember: who is there, and what has happened
 /// within the last minute.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Presence {
     /// The scopes that each connection keeps alive: the user, and the one that it is in with those
     /// around it.
@@ -64,9 +65,10 @@ impl Presence {
     }
 
     /// Jobs of a scope that wait, those that have started, and what all of them may take at most.
-    fn load(&self, uid: u32, path: &str) -> (u32, u32, Cost) {
+    fn load(&self, uid: u32, path: &str, except: Option<JobId>) -> (u32, u32, Cost) {
         let none = (0, 0, Cost::default());
         self.jobs(uid, path)
+            .filter(|(id, ..)| Some(*id) != except)
             .fold(none, |(pending, running, all), (_, runs, most)| {
                 let (runs, all) = (u32::from(runs), all.plus(most));
                 (pending + 1 - runs, running + runs, all)
@@ -92,7 +94,7 @@ struct Rate {
 const WHOLE: u64 = 1_000_000;
 
 /// What has to be known about all nodes to tell what a request takes.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Yardstick {
     /// How much of a GPU one unit of a resource is. If cards are divided into different numbers of
     /// shares, a share counts as one of the largest. What is not in here is something else.
@@ -133,7 +135,13 @@ impl Rate {
 
 /// What is left of a budget; less than nothing if it is overdrawn.
 fn rest(budget: Option<Span>, spent: Span, promised: Span) -> Option<Span> {
-    budget.map(|b| Span(b.0.saturating_sub(spent.0).saturating_sub(promised.0)))
+    budget.map(|b| {
+        if promised.is_unlimited() {
+            Span(0)
+        } else {
+            Span(b.0.saturating_sub(spent.0).saturating_sub(promised.0))
+        }
+    })
 }
 
 impl Core {
@@ -141,11 +149,27 @@ impl Core {
 
     /// True if a job is not hidden from a caller, because the caller is not in a scope, or the job
     /// is in there too.
-    pub(super) fn is_in_reach(who: &Caller, job: &Job) -> bool {
+    pub(super) fn is_in_reach(&self, who: &Caller, job: &Job) -> bool {
+        if !crate::tenant::visible(
+            self.cfg.params.node.require_tenant && !self.is_operator(who),
+            job.spec.tenant.is_some(),
+            job.spec.cred.uid,
+            who.cred.uid,
+        ) {
+            return false;
+        }
+        if who.scoped_token
+            && !self.cfg.params.node.tenants.is_empty()
+            && (who.scope.is_none() || job.spec.tenant.is_none())
+        {
+            return false;
+        }
         who.scope.as_deref().is_none_or(|outer| {
             let path = job.spec.scope.as_deref();
             // Somebody else's scope of the same name is another one.
-            job.spec.cred.uid == who.cred.uid && path.is_some_and(|path| is_within(path, outer))
+            job.spec.cred.uid == who.cred.uid
+                && who.scope_opened.is_none_or(|opened| job.submit >= opened)
+                && path.is_some_and(|path| is_within(path, outer))
         })
     }
 
@@ -157,7 +181,7 @@ impl Core {
                 let why = format!("this connection is confined to scope {outer}");
                 Err(ApiError::new(ErrorCode::AccessDenied, why))
             }
-            _ => Ok(()),
+            _ => Ok(()), // exhaustive-ok: Option match with guard
         }
     }
 
@@ -167,7 +191,7 @@ impl Core {
             let why = match why {
                 End::Stopped(_) => "somebody ended it".into(),
                 End::LeaseExpired => "nobody was there for longer than its lease".into(),
-                End::Won(job) => format!("job {job} was the first to succeed"),
+                End::Won(job) => format!("job {job} was the first to meet the winning rule"),
                 End::Unused => "nothing had happened there for a day".into(),
             };
             let why = format!("scope {path} is over: {why}");
@@ -207,8 +231,22 @@ impl Core {
         if let Some(outer) = around {
             self.is_open(uid, outer)?;
         }
-        if self.st.scopes.get(uid, &path).is_some() {
-            return self.is_open(uid, &path);
+        limits
+            .race
+            .check()
+            .map_err(|why| ApiError::new(ErrorCode::Invalid, why))?;
+        if let Some(existing) = self.st.scopes.get(uid, &path) {
+            self.is_open(uid, &path)?;
+            // An idempotent retry cannot silently join a pass-only race when
+            // the caller asked for a threshold, or change an existing rule.
+            let old = &existing.limits.race;
+            if (old.conditional() || limits.race.conditional()) && old != &limits.race {
+                return Err(ApiError::new(
+                    ErrorCode::Invalid,
+                    "the scope has a different winning rule",
+                ));
+            }
+            return Ok(());
         }
         if self.st.scopes.count(uid) >= MOST {
             let why = format!("a user can have {MOST} scopes");
@@ -283,6 +321,33 @@ impl Core {
 
     // --- submissions ----------------------------------------------------------------
 
+    /// On an opted-in cluster a scoped credential must belong to a branch
+    /// restricted to protected partitions, including inherited restrictions.
+    /// Ending the branch must not stop any ordinary work left by an earlier policy.
+    #[must_use]
+    pub fn token_scope_allowed(&self, uid: u32, path: &str) -> bool {
+        let tenants = &self.cfg.params.node.tenants;
+        if tenants.is_empty() {
+            return true;
+        }
+        let mut protected = false;
+        for part in &self.cfg.partitions {
+            if self.may_use_from(uid, Some(path), part).is_ok() {
+                if !tenants.iter().any(|t| t.partition == part.name) {
+                    return false;
+                }
+                protected = true;
+            }
+        }
+        protected
+            && self.presence.jobs(uid, path).all(|(id, _, _)| {
+                self.st
+                    .jobs
+                    .get(id)
+                    .is_some_and(|j| j.spec.tenant.is_some())
+            })
+    }
+
     /// Checks that jobs of a scope, or of none, can use a partition.
     pub(super) fn may_use_from(
         &self,
@@ -307,6 +372,14 @@ impl Core {
         Ok(())
     }
 
+    /// Only direct members of this user's race can report a winning outcome.
+    pub(super) fn needs_outcome(&self, uid: u32, path: &str) -> bool {
+        self.st
+            .scopes
+            .get(uid, path)
+            .is_some_and(|s| s.limits.race.conditional())
+    }
+
     /// Checks that `count` more jobs like this fit into the scope they are for.
     pub(super) fn admit_to_scope(
         &self,
@@ -315,11 +388,36 @@ impl Core {
         limit: Span,
         count: usize,
     ) -> Result<(), ApiError> {
+        // The client may have crossed a wait, a filter or an asynchronous
+        // policy hook since inspecting this race. Compare in the same
+        // controller turn as admission, before consuming rate or job quota.
+        if let Some(join) = &spec.race_join {
+            self.may_enter(who, &join.path)?;
+            if spec.scope.as_ref() != Some(&join.path)
+                || join.rule == crate::scope::Race::None
+                || !self
+                    .st
+                    .scopes
+                    .get(who.cred.uid, &join.path)
+                    .is_some_and(|s| s.opened == join.opened && s.limits.race == join.rule)
+            {
+                return Err(ApiError::new(
+                    ErrorCode::Invalid,
+                    "race scope or winning rule changed before admission",
+                ));
+            }
+        }
         let Some(path) = &spec.scope else {
             return Ok(());
         };
         self.may_enter(who, path)?;
         let uid = who.cred.uid;
+        if self.needs_outcome(uid, path) && outcome::of(&spec.labels).next().is_some() {
+            return Err(ApiError::new(
+                ErrorCode::Invalid,
+                "a race outcome must be reported by a running job",
+            ));
+        }
         self.may_start(uid, path)?;
         for path in outwards(path) {
             let Some(scope) = self.st.scopes.get(uid, path) else {
@@ -345,7 +443,7 @@ impl Core {
                 }
             }
         }
-        self.can_afford(uid, path, spec, limit, count as u64)
+        self.can_afford(uid, path, spec, limit, count as u64, None)
     }
 
     /// Checks that a scope has not been stopped after too many failures.
@@ -373,8 +471,10 @@ impl Core {
         spec: &JobSpec,
         limit: Span,
         count: u64,
+        replacing: Option<JobId>,
     ) -> Result<(), ApiError> {
         let one = self.rate_of_request(&spec.res);
+        let unpriced = self.has_unpriced_gpu_shares(&spec.res);
         let all = Rate {
             gpu: one.gpu.saturating_mul(count),
             cpus: one.cpus.saturating_mul(count),
@@ -388,7 +488,13 @@ impl Core {
             if most.gpu.is_none() && most.cpu.is_none() {
                 continue;
             }
-            let (_, _, promised) = self.presence.load(uid, path);
+            if most.gpu.is_some() && unpriced {
+                return Err(ApiError::new(
+                    ErrorCode::Gres,
+                    "no positive GPU share rate is configured for this request",
+                ));
+            }
+            let (_, _, promised) = self.presence.load(uid, path, replacing);
             for (what, left, wanted, held, whole) in [
                 (
                     "GPU",
@@ -429,7 +535,24 @@ impl Core {
     }
 
     /// Checks whether somebody can have a job run once more.
-    pub(super) fn may_repeat(&self, job: &Job) -> Result<(), ErrorCode> {
+    pub(super) fn may_repeat(&mut self, job: &Job) -> Result<(), ErrorCode> {
+        self.can_fund_retry(job)?;
+        // An explicit retry of a cached failure is a new submission with fresh inputs.
+        if job.spec.dispatch.is_some()
+            || job.spec.content_key().is_some()
+            || job.attempt == u32::MAX
+        {
+            return Err(ErrorCode::NotRequeueable);
+        }
+        // Undo, restoration of a dependent and explicit requeue must all pass the same
+        // admission rules. A recreated association with the same name has a new id.
+        if job.spec.assoc != 0 && self.st.accounts.assoc(job.spec.assoc).is_none() {
+            return Err(ErrorCode::InvalidAccount);
+        }
+        if job.end.is_some() {
+            self.check_submit(&job.spec, &job.parts, job.uncut.unwrap_or(job.limit), 1)
+                .map_err(|e| e.code)?;
+        }
         let uid = job.spec.cred.uid;
         let Some(path) = &job.spec.scope else {
             return Ok(());
@@ -458,7 +581,10 @@ impl Core {
             .and_then(|()| {
                 // Whatever a reservation left of this run, the next one has all of its limit.
                 let limit = job.uncut.unwrap_or(job.limit);
-                self.can_afford(uid, path, &job.spec, limit, 1)
+                // At the end of a run the old attempt has just been charged. The
+                // next one replaces the same job's reservation in the scope.
+                let replacing = (job.end.is_none() && !job.holds_resources()).then_some(job.id);
+                self.can_afford(uid, path, &job.spec, limit, 1, replacing)
             })
             .map_err(|e| e.code)
     }
@@ -474,7 +600,7 @@ impl Core {
         let around = spec.scope.iter().flat_map(|p| outwards(p));
         let rests = around.filter_map(|path| {
             let scope = self.st.scopes.get(uid, path)?;
-            let (_, _, promised) = self.presence.load(uid, path);
+            let (_, _, promised) = self.presence.load(uid, path, None);
             Some((
                 rest(scope.limits.gpu, scope.spent.gpu, promised.gpu),
                 rest(scope.limits.cpu, scope.spent.cpu, promised.cpu),
@@ -502,6 +628,23 @@ impl Core {
 
     // --- what jobs cost -------------------------------------------------------------
 
+    pub(super) fn credit_units(&self, res: &Resources) -> (u64, u64) {
+        let rate = self.rate_of_request(res);
+        (rate.cpus, rate.gpu)
+    }
+
+    fn has_unpriced_gpu_shares(&self, res: &Resources) -> bool {
+        res.gres.iter().any(|g| {
+            g.count > 0
+                && matches!(g.kind.as_str(), "shard" | "mps")
+                && self
+                    .yardstick
+                    .parts
+                    .get(&g.kind)
+                    .is_none_or(|&rate| rate == 0)
+        })
+    }
+
     fn rate_of_request(&self, res: &Resources) -> Rate {
         let nodes = u64::from(res.min_nodes.max(1));
         let tasks = match (res.ntasks, res.ntasks_per_node) {
@@ -511,6 +654,9 @@ impl Core {
         };
         let tasks = tasks.max(nodes);
         let mut cpus = tasks.saturating_mul(res.cpus_per_task.unwrap_or(1).max(1).into());
+        cpus = cpus
+            .max(res.gpu_cpus(nodes, tasks))
+            .max(nodes * u64::from(res.min_cpus()));
         if res.exclusive {
             cpus = cpus.max(nodes.saturating_mul(self.yardstick.largest.into()));
         }
@@ -575,7 +721,13 @@ impl Core {
         };
         let key = (job.spec.cred.uid, path.clone());
         if job.end.is_none() {
-            let most = self.rate_of(job).over(job.limit);
+            let mut most = self.rate_of(job).over(job.limit);
+            if self.has_unpriced_gpu_shares(&job.spec.res) {
+                // A reload can remove the only share definition while a
+                // promise is outstanding. Reserve all remaining GPU budget
+                // until its cost can be determined or the job ends.
+                most.gpu = Span::UNLIMITED;
+            }
             let what = (job.holds_resources(), most);
             self.presence.jobs.entry(key).or_default().insert(id, what);
         } else if let Some(jobs) = self.presence.jobs.get_mut(&key) {
@@ -605,10 +757,20 @@ impl Core {
                 self.look_after_scopes(self.now + QUIET);
             }
         }
-        let first_wins = |s: &scope::Scope| s.limits.first_wins;
-        let won = job.state == JobState::Completed && !over;
-        if won && self.st.scopes.get(uid, path).is_some_and(first_wins) {
+        let won = job.state == JobState::Completed && job.exit.success() && !over;
+        if won
+            && self
+                .st
+                .scopes
+                .get(uid, path)
+                .is_some_and(|s| s.limits.race.accepts(&job.spec.labels))
+        {
             return self.end_scope(uid, path, End::Won(job.id));
+        }
+        // A cancellation leaves an existing streak intact. Reapplying its
+        // threshold for every loser would revisit all remaining siblings.
+        if !crate::scope::Failure::counts(job.state) {
+            return;
         }
         for path in outwards(path) {
             let scope = self.st.scopes.get(uid, path);
@@ -620,7 +782,7 @@ impl Core {
     }
 
     /// Looks again at the jobs of a scope that wait, since it has stopped or goes on.
-    fn refresh_scope(&mut self, uid: u32, path: &str) {
+    pub(super) fn refresh_scope(&mut self, uid: u32, path: &str) {
         for id in self.presence.ids(uid, path) {
             self.refresh(id);
             let stopped = |j: &std::sync::Arc<Job>| j.reason == Reason::ScopeStopped;
@@ -630,7 +792,7 @@ impl Core {
         }
     }
 
-    fn end_scope(&mut self, uid: u32, path: &str, why: End) {
+    pub(super) fn end_scope(&mut self, uid: u32, path: &str, why: End) {
         self.emit(Event::ScopeEnded {
             uid,
             path: path.to_owned(),
@@ -646,7 +808,7 @@ impl Core {
             let may_succeed = matches!(cause, None | Some(EndCause::ClientGone | EndCause::Yield));
             if !job.holds_resources() {
                 self.finish_pending(&job, None, Reason::ScopeEnded);
-            } else if may_succeed || Self::requeues(&job) {
+            } else if may_succeed || self.requeues(&job) {
                 self.end(&job, EndCause::ScopeEnded);
             }
         }
@@ -677,7 +839,9 @@ impl Core {
                     // The last of its jobs will come back here.
                     continue;
                 }
-                at + keep
+                // Token issue times have second precision. Reusing a name
+                // within the same second would make two lifetimes indistinguishable.
+                (at + keep).max(Time::from_secs(at.secs() + 1))
             } else if attended.contains(&(uid, path)) || (scope.limits.lease.is_none() && busy()) {
                 continue;
             } else {
@@ -721,6 +885,7 @@ impl Core {
     // --- looking --------------------------------------------------------------------
 
     /// Scopes as they are now.
+    #[must_use]
     pub fn scopes(&self, filter: &ScopeFilter) -> Vec<ScopeView> {
         let attended = self.presence.attended();
         let wanted = |(uid, path, _): &(u32, &str, &scope::Scope)| {
@@ -729,7 +894,7 @@ impl Core {
         };
         let scopes = self.st.scopes.iter().filter(wanted);
         let view = |(uid, path, scope): (u32, &str, &scope::Scope)| {
-            let (pending, running, promised) = self.presence.load(uid, path);
+            let (pending, running, promised) = self.presence.load(uid, path, None);
             let here = attended.contains(&(uid, path));
             let seen = self.presence.seen.get(&(uid, path.to_owned()));
             let seen = seen.copied().unwrap_or(self.started).max(scope.opened);

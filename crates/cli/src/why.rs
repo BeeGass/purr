@@ -11,6 +11,7 @@ use purr_core::msg::JobSel;
 use purr_core::sched::Explanation;
 use purr_core::spec::DepTerm;
 use purr_core::time::{Span, Time};
+use purr_core::view::accounting::AccountsView;
 use purr_core::view::{Answer, ClusterView, JobsView, Query};
 
 use crate::agent;
@@ -21,6 +22,7 @@ use crate::json::Json;
 use crate::{Stop, text};
 
 mod document;
+mod limits;
 mod report;
 mod words;
 
@@ -98,6 +100,8 @@ struct Missing<'a> {
 struct World<'a> {
     facts: Facts<'a>,
     cluster: &'a ClusterView,
+    /// The accounts, when a limit holds one of the jobs.
+    accounts: Option<&'a AccountsView>,
 }
 
 impl<'a> World<'a> {
@@ -186,7 +190,8 @@ fn answer(controller: &mut Controller, options: &Options) -> Result<(String, i32
             | DepTerm::AfterAny(t)
             | DepTerm::AfterOk(t)
             | DepTerm::AfterNotOk(t)
-            | DepTerm::AfterCorr(t) => Some(JobSel::job(t.job)),
+            | DepTerm::AfterCorr(t)
+            | DepTerm::AfterIf(t, _) => Some(JobSel::job(t.job)),
             DepTerm::Singleton => None,
         }));
         if considered(job) {
@@ -206,19 +211,42 @@ fn answer(controller: &mut Controller, options: &Options) -> Result<(String, i32
         ctl::latest(&mut view.jobs);
     }
     let (config, cluster) = (controller.config()?, controller.cluster()?);
-    Ok(render(
-        &view,
-        (&config, &cluster),
-        &people,
-        options,
-        &explained,
-    ))
+    let limited = explained
+        .iter()
+        .flat_map(|(_, parts)| parts)
+        .any(|e| e.limit.is_some());
+    let accounts = if limited {
+        match controller.ask(Query::Accounts)? {
+            Answer::Accounts(view) => Some(view),
+            Answer::Jobs(_)
+            | Answer::Cluster(_)
+            | Answer::Config(_)
+            | Answer::Stats(_)
+            | Answer::History(_)
+            | Answer::Script(_)
+            | Answer::Pong { .. }
+            | Answer::Explained(_)
+            | Answer::News(_)
+            | Answer::Scopes(_, _)
+            | Answer::Priorities(_)
+            | Answer::Report(_)
+            | Answer::Accounting(_)
+            | Answer::Bundle(_)
+            | Answer::ConfigFile(_, _, _)
+            | Answer::Crontab(_)
+            | Answer::Triggers(_) => return Err(CtlError::Unexpected),
+        }
+    } else {
+        None
+    };
+    let cluster = (&*config, &cluster, accounts.as_deref());
+    Ok(render(&view, cluster, &people, options, &explained))
 }
 
-/// The output and the exit status.
+/// The output and the exit status. Ids that name nothing are told to standard error.
 fn render(
     view: &JobsView,
-    (config, cluster): (&ClusterConfig, &ClusterView),
+    (config, cluster, accounts): (&ClusterConfig, &ClusterView, Option<&AccountsView>),
     people: &People,
     options: &Options,
     explained: &[(JobId, Vec<Explanation>)],
@@ -228,7 +256,11 @@ fn render(
         config: Some(config),
         people,
     };
-    let world = World { facts, cluster };
+    let world = World {
+        facts,
+        cluster,
+        accounts,
+    };
     let mut reports = Vec::new();
     let mut status = 0;
     for sel in &options.jobs {
@@ -268,7 +300,18 @@ pub(crate) fn told(controller: &mut Controller, job: &JobSel) -> Result<String, 
     Ok(answer(controller, &options)?.0)
 }
 
+/// What `purr why` says about a job, for `purr top`; nothing if there is no such job.
+pub(crate) fn words_for(controller: &mut Controller, job: JobSel) -> Result<String, CtlError> {
+    // Whoever asks for a job that is gone would be told on standard error, which is
+    // somebody's screen here.
+    if controller.look_up(vec![job.clone()])?.jobs.is_empty() {
+        return Ok(String::new());
+    }
+    told(controller, &job)
+}
+
 /// Runs the command and returns its exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     let options = match parse(args) {
         Ok(options) => options,

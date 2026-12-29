@@ -17,6 +17,8 @@ Runs INPUT_DIR/SCRIPT as root inside a fresh VM, with INPUT_DIR mounted
 read-only at /in. Files the script writes to /out land in the output directory.
 
   --cpus N           guest CPUs (default 4)
+  --sockets N        split guest CPUs into N equal physical packages
+  --threads N        guest threads per core, with --sockets (default 1)
   --mem MB           guest memory in MiB (default 2048)
   --timeout SECONDS  limit for boot plus script (default 300)
   --out DIR          output directory (default: a new one, reported if used)
@@ -36,11 +38,13 @@ die() {
 image=${PURR_VM_IMAGE:-purr-vmtest}
 # Container memory on top of guest memory: QEMU itself and page cache.
 overhead_mb=512
-cpus=4 mem=2048 limit=300 out='' console=0 systemd=0
+cpus=4 sockets='' threads=1 mem=2048 limit=300 out='' console=0 systemd=0
 
 while (($#)); do
     case $1 in
         --cpus) cpus=${2:?--cpus needs a value} && shift 2 ;;
+        --sockets) sockets=${2:?--sockets needs a value} && shift 2 ;;
+        --threads) threads=${2:?--threads needs a value} && shift 2 ;;
         --mem) mem=${2:?--mem needs a value} && shift 2 ;;
         --timeout) limit=${2:?--timeout needs a value} && shift 2 ;;
         --out) out=${2:?--out needs a value} && shift 2 ;;
@@ -61,6 +65,15 @@ input=$1 script=$2
 for number in "$cpus" "$mem" "$limit"; do
     [[ $number =~ ^[1-9][0-9]*$ ]] || die "not a positive integer: $number"
 done
+smp=$cpus
+if [[ -n $sockets ]]; then
+    if [[ ! $sockets =~ ^[1-9][0-9]{0,3}$ || ! $threads =~ ^[1-9][0-9]{0,3}$ ]] || ((cpus % (sockets * threads) != 0)); then
+        die "the product of --sockets and --threads must divide --cpus"
+    fi
+    smp="$cpus,sockets=$sockets,cores=$((cpus / sockets / threads)),threads=$threads"
+elif [[ $threads != 1 ]]; then
+    die "--threads requires --sockets"
+fi
 [[ -d $input ]] || die "not a directory: $input"
 input=$(realpath -- "$input")
 script=${script#./}
@@ -119,7 +132,7 @@ timeout --kill-after=10 "$((limit + 60))" \
     --pids-limit 1024 --ulimit fsize=$((4 << 30)) \
     --mount "type=bind,source=$input,target=/input,readonly" \
     --mount "type=bind,source=$out,target=/output" \
-    "$image" "$cpus" "$mem" "$limit" "$script" "$console" "$systemd" &
+    "$image" "$smp" "$mem" "$limit" "$script" "$console" "$systemd" &
 
 rc=0
 wait $! || rc=$?

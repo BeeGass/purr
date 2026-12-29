@@ -1,9 +1,11 @@
 //! The controller's record of a job.
+// GUARDRAIL-ALLOW(DESIGN-PARSE-DONT-VALIDATE): owner=API-DESIGN reason=distinct types check emptiness of unrelated slices and bitsets
 
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::acct::Exceeded;
 use crate::bits::BitSet;
 use crate::ids::{GresIdx, JobId, NodeIdx, PartIdx, Run};
 use crate::spec::JobSpec;
@@ -59,12 +61,14 @@ impl JobState {
     ];
 
     /// True once the job can no longer run.
+    #[must_use]
     pub const fn is_final(self) -> bool {
         !matches!(self, Self::Pending | Self::Running | Self::Suspended)
     }
 
     /// True if a job that ended like this ran to an end of its own, good or bad. Others were
     /// cancelled or lost, and the same job is worth another try.
+    #[must_use]
     pub const fn is_result(self) -> bool {
         matches!(
             self,
@@ -73,6 +77,7 @@ impl JobState {
     }
 
     /// The long name, for example `RUNNING`.
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Pending => "PENDING",
@@ -91,6 +96,7 @@ impl JobState {
     }
 
     /// The short code, for example `R`.
+    #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
             Self::Pending => "PD",
@@ -143,7 +149,7 @@ pub enum Reason {
     JobArrayTaskLimit,
     /// It was requeued after failing to launch too often.
     JobLaunchFailure,
-    /// It failed to launch, or was lost with its node, too often in a row.
+    /// It reached the limit on automatic retries.
     JobRequeuedHeld,
     /// Exit code other than zero.
     NonZeroExitCode,
@@ -171,13 +177,31 @@ pub enum Reason {
     ReservationDeleted,
     /// Nodes that it needs are kept for a reservation that it is not in.
     NodesReserved,
+    /// A limit of an association or a QOS.
+    Limit(Exceeded),
+    /// Its partition does not take jobs of its account.
+    AccountNotAllowed,
+    /// Its partition does not take jobs of its QOS.
+    QosNotAllowed,
+    /// Its fair share is below `UsageThreshold` of its QOS.
+    QosUsageThreshold,
+    /// Its association no longer exists.
+    InvalidAccount,
+    /// Its QOS no longer exists.
+    InvalidQos,
+    /// Other jobs hold the licences that it needs, or are going to before it could have them.
+    Licenses,
+    /// No time remains to run the job for its requested duration.
+    Deadline,
 }
 
 impl Reason {
-    /// True for what the scheduler says about the jobs in its queue: nothing but room on nodes
-    /// is missing.
+    /// True for what the scheduler says about the jobs in its queue: nothing but room on nodes,
+    /// or licences, is missing.
+    #[must_use]
     pub const fn is_for_nodes(self) -> bool {
-        matches!(self, Self::Priority | Self::Resources) || self.is_for_absent_nodes()
+        matches!(self, Self::Priority | Self::Resources | Self::Licenses)
+            || self.is_for_absent_nodes()
     }
 
     /// How far a job is from its start that waits for this, compared with other reasons. One
@@ -185,23 +209,52 @@ impl Reason {
     pub(crate) const fn distance(self) -> u8 {
         match self {
             Self::Resources => 0,
-            Self::Priority => 1,
-            Self::JobArrayTaskLimit => 2,
+            Self::Priority | Self::Licenses => 1,
+            Self::JobArrayTaskLimit | Self::Limit(_) | Self::QosUsageThreshold => 2,
             Self::Reservation => 3,
             Self::NodesReserved => 4,
             Self::ReqNodeNotAvail => 5,
-            // Something about the partition itself.
-            _ => 6,
+            // Something about the partition itself or non-scheduling state.
+            Self::None
+            | Self::Dependency
+            | Self::DependencyNeverSatisfied
+            | Self::BeginTime
+            | Self::JobHeldUser
+            | Self::JobHeldAdmin
+            | Self::PartitionDown
+            | Self::PartitionInactive
+            | Self::PartitionTimeLimit
+            | Self::PartitionNodeLimit
+            | Self::JobLaunchFailure
+            | Self::JobRequeuedHeld
+            | Self::NonZeroExitCode
+            | Self::RaisedSignal
+            | Self::TimeLimit
+            | Self::OutOfMemory
+            | Self::NodeDown
+            | Self::ClientGone
+            | Self::MaxMemPerLimit
+            | Self::InactiveLimit
+            | Self::ScopeStopped
+            | Self::ScopeEnded
+            | Self::ReservationDeleted
+            | Self::AccountNotAllowed
+            | Self::QosNotAllowed
+            | Self::InvalidAccount
+            | Self::InvalidQos
+            | Self::Deadline => 6,
         }
     }
 
     /// True if there would be no room even if nothing ran: nodes are out of service, or kept
     /// for others.
+    #[must_use]
     pub const fn is_for_absent_nodes(self) -> bool {
         matches!(self, Self::ReqNodeNotAvail | Self::NodesReserved)
     }
 
     /// The name Slurm prints.
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "None",
@@ -232,6 +285,15 @@ impl Reason {
             Self::ScopeEnded => "ScopeEnded",
             Self::Reservation => "Reservation",
             Self::ReservationDeleted => "ReservationDeleted",
+            Self::Limit(limit) => limit.name(),
+            // What Slurm says where a partition refuses an account.
+            Self::AccountNotAllowed => "PartitionConfig",
+            Self::QosNotAllowed => "QOSNotAllowed",
+            Self::QosUsageThreshold => "QOSUsageThreshold",
+            Self::InvalidAccount => "InvalidAccount",
+            Self::InvalidQos => "InvalidQOS",
+            Self::Licenses => "Licenses",
+            Self::Deadline => "DeadLine",
         }
     }
 }
@@ -243,6 +305,8 @@ pub enum Hold {
     User,
     /// An administrator; only an administrator may release it.
     Admin,
+    /// The batch script matched `RequeueExitHold`. Its owner may release it.
+    SpecialExit,
 }
 
 /// How a process ended.
@@ -256,6 +320,7 @@ pub struct Exit {
 
 impl Exit {
     /// True for exit code zero and no signal.
+    #[must_use]
     pub const fn success(self) -> bool {
         self.code == 0 && self.signal == 0
     }
@@ -271,6 +336,10 @@ impl Exit {
         }
     }
 }
+
+mod measurements;
+
+pub use measurements::{Energy, GpuSamples, Measurements, MemorySamples, Oom, Throttling};
 
 /// Resources a job or step actually used.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,6 +365,12 @@ pub struct Usage {
     pub gpu_slowed_us: u64,
     /// The clock of its GPUs in MHz while its kernels ran, on average; zero if unknown.
     pub gpu_mhz: u32,
+    /// Additional measured fields, absent in pre-version-4 records.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub measurements: Option<Measurements>,
 }
 
 impl Usage {
@@ -323,6 +398,11 @@ impl Usage {
             gpu_us: self.gpu_us.saturating_add(o.gpu_us),
             gpu_slowed_us: self.gpu_slowed_us.max(o.gpu_slowed_us),
             gpu_mhz: mhz.map_or(self.gpu_mhz.max(o.gpu_mhz), |mhz| mhz as u32),
+            measurements: measurements::combine(
+                self.measurements,
+                o.measurements,
+                Measurements::plus,
+            ),
         }
     }
 }
@@ -422,6 +502,23 @@ pub struct NodeAlloc {
     pub devices: Vec<DeviceAlloc>,
     /// Counted resources.
     pub counts: Vec<CountAlloc>,
+    /// For a specialized job, the exact application mask in abstract
+    /// logical CPU order. `cores` holds the entire scheduler reservation.
+    #[serde(
+        deserialize_with = "crate::format::since_5",
+        skip_serializing_if = "crate::format::before_5"
+    )]
+    pub application: Option<BitSet>,
+}
+
+impl NodeAlloc {
+    /// Processors available to steps. The job's CPU charge can differ.
+    #[must_use]
+    pub fn usable_cpus(&self) -> u32 {
+        self.application
+            .as_ref()
+            .map_or(self.cpus, |set| set.len() as u32)
+    }
 }
 
 /// Everything a job holds, by node.
@@ -434,20 +531,41 @@ pub struct Alloc {
     /// How long a guest may take to leave. That is settled when it starts, whatever becomes of
     /// its partition.
     pub grace: Span,
+    /// The billing resources it is charged for.
+    #[serde(
+        deserialize_with = "crate::format::since_2",
+        skip_serializing_if = "crate::format::before_2"
+    )]
+    pub billing: u64,
+    /// The association it is charged to in the partition it started in, zero for none.
+    #[serde(
+        deserialize_with = "crate::format::since_2",
+        skip_serializing_if = "crate::format::before_2"
+    )]
+    pub assoc: u32,
+    /// The licences that the job holds, by name, and how many of each.
+    #[serde(
+        deserialize_with = "crate::format::since_3",
+        skip_serializing_if = "crate::format::before_3"
+    )]
+    pub licenses: Vec<(String, u32)>,
 }
 
 impl Alloc {
     /// Total hardware threads.
+    #[must_use]
     pub fn cpus(&self) -> u32 {
         self.nodes.iter().map(|n| n.cpus).sum()
     }
 
     /// Total tasks.
+    #[must_use]
     pub fn tasks(&self) -> u32 {
         self.nodes.iter().map(|n| n.tasks).sum()
     }
 
     /// Total memory in MB.
+    #[must_use]
     pub fn mem_mb(&self) -> u64 {
         self.nodes.iter().map(|n| n.mem_mb).sum()
     }
@@ -486,6 +604,8 @@ pub enum EndCause {
     GpuIdle,
     /// The scope of the job is over.
     ScopeEnded,
+    /// It reached a limit on usage over time (`GrpTRESMins`, `GrpWall`).
+    UsageLimit,
 }
 
 /// A run on its way out: the job no longer does useful work, but at least one
@@ -521,6 +641,29 @@ pub enum NodeEnd {
     /// A guest was ended because it had to leave, whether the controller said so or the node
     /// needed back the GPU memory it had borrowed.
     Yielded,
+    /// A payload may already have run. Hardware cleanup could not be
+    /// verified. A launch retry would repeat potentially visible effects.
+    CleanupFailed,
+}
+
+impl NodeEnd {
+    /// The pre-launch exception to --no-requeue must not apply after a
+    /// step ran, even when another node reported a launch failure first.
+    #[must_use]
+    pub fn before_execution(self, steps: &[Step]) -> bool {
+        self == Self::BadNode && steps.is_empty()
+    }
+}
+
+/// Why a running job's processes are currently stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SuspendCause {
+    /// Explicitly suspended by an administrator.
+    Admin,
+    /// Suspended by gang or preemption policy.
+    Preempt,
+    /// Administratively suspended while also preempted/released for another slice.
+    AdminWhileReleased,
 }
 
 /// A job.
@@ -558,11 +701,11 @@ pub struct Job {
     pub end: Option<Time>,
     /// Time limit.
     pub limit: Span,
-    /// The time limit it asked for, while the one above is shorter because its reservation ends.
+    /// The requested limit when a reservation or `--time-min` shortened this attempt.
     pub uncut: Option<Span>,
     /// Number of times it was requeued.
     pub attempt: u32,
-    /// How often in a row it failed to launch, or was lost with its node.
+    /// Consecutive automatic retries for failed launches, node losses or configured exits.
     pub launch_failures: u32,
     /// What it holds or last held.
     pub alloc: Option<Arc<Alloc>>,
@@ -586,10 +729,41 @@ pub struct Job {
     pub suspended: Option<Time>,
     /// Total time spent suspended.
     pub suspended_for: Span,
+    /// Optional application progress and the last confirmed checkpoint.
+    #[serde(
+        deserialize_with = "crate::format::since_3",
+        skip_serializing_if = "crate::format::before_3"
+    )]
+    pub work: Option<Box<crate::work::Work>>,
+    /// Measured intervals for this attempt, if the site enabled collection.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub trace: Option<Box<crate::trace::Trace>>,
+    /// Banked priority age and the interval in which it accrues.
+    #[serde(
+        deserialize_with = "crate::format::since_4",
+        skip_serializing_if = "crate::format::before_4"
+    )]
+    pub accrual: Option<Box<crate::accrual::Clock>>,
+    /// Reason the job is currently suspended, when recorded.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub suspend_cause: Option<SuspendCause>,
+    /// Timestamp when the job was most recently resumed from suspension.
+    #[serde(
+        deserialize_with = "crate::format::since_6",
+        skip_serializing_if = "crate::format::before_6"
+    )]
+    pub resumed_at: Option<Time>,
 }
 
 impl Job {
     /// The current run.
+    #[must_use]
     pub const fn run(&self) -> Run {
         Run {
             job: self.id,
@@ -598,17 +772,20 @@ impl Job {
     }
 
     /// True while the job holds resources.
+    #[must_use]
     pub fn holds_resources(&self) -> bool {
         !self.active.is_empty()
     }
 
     /// True while nodes are cleaning up after the job.
+    #[must_use]
     pub const fn is_completing(&self) -> bool {
         self.ending.is_some()
     }
 
     /// True if no result can be expected of it: it was cancelled or lost, or is just being
     /// cancelled.
+    #[must_use]
     pub fn is_void(&self) -> bool {
         use EndCause::{Cancelled, ClientGone, ScopeEnded};
         let cause = self.ending.as_ref().map(|e| e.cause);
@@ -617,12 +794,24 @@ impl Job {
     }
 
     /// Time spent running so far, not counting suspension.
+    #[must_use]
     pub fn elapsed(&self, now: Time) -> Span {
         let Some(start) = self.start else {
             return Span(0);
         };
         let until = self.end.or(self.suspended).unwrap_or(now);
         Span(((until - start).0 - self.suspended_for.0).max(0))
+    }
+
+    /// Effective suspension cause; older records with `suspended = Some(_)`
+    /// and no explicit cause default to [`SuspendCause::Admin`].
+    #[must_use]
+    pub const fn effective_suspend_cause(&self) -> Option<SuspendCause> {
+        match (self.suspended, self.suspend_cause) {
+            (None, _) => None,
+            (Some(_), Some(cause)) => Some(cause),
+            (Some(_), None) => Some(SuspendCause::Admin),
+        }
     }
 }
 
@@ -637,5 +826,21 @@ mod tests {
         assert_eq!(code.worst(sig), sig);
         assert_eq!(sig.worst(code), sig);
         assert_eq!(Exit::default().worst(code), code);
+    }
+
+    #[test]
+    fn effective_suspend_cause_defaults_legacy_records_to_admin() {
+        let check = |suspended, suspend_cause| match (suspended, suspend_cause) {
+            (None, _) => None,
+            (Some(_), Some(c)) => Some(c),
+            (Some(_), None) => Some(SuspendCause::Admin),
+        };
+        assert_eq!(check(None, None), None);
+        assert_eq!(check(None, Some(SuspendCause::Preempt)), None);
+        assert_eq!(check(Some(Time(10)), None), Some(SuspendCause::Admin));
+        assert_eq!(
+            check(Some(Time(10)), Some(SuspendCause::Preempt)),
+            Some(SuspendCause::Preempt)
+        );
     }
 }

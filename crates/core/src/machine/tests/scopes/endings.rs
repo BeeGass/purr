@@ -142,7 +142,7 @@ fn the_first_to_succeed_wins() {
     w.open(
         "race",
         Limits {
-            first_wins: true,
+            race: crate::scope::Race::FirstSuccess,
             ..Limits::default()
         },
     );
@@ -278,13 +278,18 @@ fn a_job_that_may_run_again_after_all_does_not_come_back_to_a_scope_that_is_over
 #[test]
 fn a_job_is_not_run_again_in_another_scope_of_the_same_name() {
     let mut cfg = config(1);
-    // Finished jobs are kept, and a scope that is over is forgotten at once.
+    // Finished jobs are kept. Even at zero, a new scope cannot have a
+    // token issue second in common with the previous lifetime.
     cfg.params.min_job_age = Span(0);
     let mut w = World::with(cfg);
     w.open("a", Limits::default());
     let id = w.submit_to("a", batch(1));
     w.done(id);
     assert_eq!(w.ask(USER, Request::EndScope("a".into())), OK);
+    assert_eq!(
+        failed(&w.try_open("a", Limits::default())),
+        Some(ErrorCode::ScopeEnded)
+    );
     w.wait(1);
     assert!(w.view("a").is_none());
     w.open("a", Limits::default());
@@ -323,10 +328,65 @@ fn a_failure_in_a_scope_that_is_over_still_stops_the_one_around_it() {
 }
 
 #[test]
+fn a_winner_cancels_a_stopped_subtree_without_repeating_its_stop() {
+    let mut w = World::new();
+    w.open(
+        "race",
+        Limits {
+            race: crate::scope::Race::FirstSuccess,
+            ..Limits::default()
+        },
+    );
+    w.open(
+        "race/child",
+        Limits {
+            failures: Some(1),
+            ..Limits::default()
+        },
+    );
+    let winner = w.submit_to("race", batch(16));
+    let failed = w.submit_to("race/child", batch(16));
+    let losers = (0..32)
+        .map(|i| {
+            let id = w.submit_to("race/child", batch(32));
+            w.ask_on(300 + i, USER, Request::Watch(id));
+            id
+        })
+        .collect::<Vec<_>>();
+    w.said();
+    w.fail(failed, 1);
+    let stops = |effects: &[Effect]| {
+        effects
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    Effect::Reply(_, Reply::Event(JobEvent::Waiting(Reason::ScopeStopped)))
+                )
+            })
+            .count()
+    };
+    assert_eq!(stops(&w.said()), losers.len());
+    w.done(winner);
+    let effects = w.said();
+    assert_eq!(stops(&effects), 0);
+    for id in losers {
+        assert_eq!(w.state(id), (JobState::Cancelled, Reason::ScopeEnded));
+        assert_eq!(
+            effects
+                .iter()
+                .filter(|e| matches!(e, Effect::History(job) if job.id == id))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
 fn whoever_is_on_the_way_out_does_not_succeed_after_the_winner() {
     let mut w = World::new();
     let limits = Limits {
-        first_wins: true,
+        race: crate::scope::Race::FirstSuccess,
         ..Limits::default()
     };
     w.open("a", limits);
@@ -351,7 +411,7 @@ fn whoever_is_on_the_way_out_does_not_succeed_after_the_winner() {
 fn nobody_wins_a_scope_that_is_over() {
     let mut w = World::with(config(2));
     let limits = Limits {
-        first_wins: true,
+        race: crate::scope::Race::FirstSuccess,
         ..Limits::default()
     };
     w.open("a", limits);

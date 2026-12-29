@@ -1,17 +1,21 @@
 //! The records of `scontrol show`. Each is a list of lines; the caller indents them or joins
 //! them into one.
 
+use std::fmt::Write as _;
+
+use purr_core::acct::Enforce;
 use purr_core::cluster::{ClusterConfig, EnforceLimits, PartitionConfig, PartitionState, SelectBy};
 use purr_core::job::{Job, NodeAlloc, Step, StepId};
 use purr_core::msg::GpuUse;
+use purr_core::outcome;
 use purr_core::spec::{JobKind, MemReq, Per};
 use purr_core::time::{Span, Time};
 use purr_core::view::{ClusterView, NodeView};
 
-use crate::facts::{self, Facts, People, QOS, Row, Stream};
+use crate::facts::{self, Facts, People, Row, Stream};
 use crate::json::{Json, Num};
 use crate::nodes::{self, State};
-use crate::{jobjson, sinfo, text};
+use crate::{jobjson, limits, sinfo, text};
 
 fn or_null(value: impl Into<String>) -> String {
     let value = value.into();
@@ -61,10 +65,11 @@ pub(super) fn job(row: &Row<'_>, facts: &Facts<'_>, details: bool) -> Vec<String
         "UserId={user}({uid}) GroupId={group}({gid}) MCS_label=N/A"
     ));
     out.push(format!(
-        "Priority={} Nice={} Account={} QOS={QOS}",
+        "Priority={} Nice={} Account={} QOS={}",
         facts::priority(job),
         spec.nice,
         or_null(spec.account.as_deref().unwrap_or_default()),
+        facts::qos(job),
     ));
     out.push(format!(
         "JobState={} Reason={} Dependency={}",
@@ -88,18 +93,26 @@ pub(super) fn job(row: &Row<'_>, facts: &Facts<'_>, details: bool) -> Vec<String
     }
     let ran = job.elapsed(now).secs();
     out.push(format!(
-        "RunTime={} TimeLimit={} TimeMin=N/A",
+        "RunTime={} TimeLimit={} TimeMin={}",
         text::long_duration(ran),
         text::long_limit(job.limit),
+        spec.res
+            .time_min()
+            .map_or_else(|| "N/A".to_owned(), text::long_limit),
     ));
     let eligible = at(facts.eligible(job), "Unknown");
     let submit = text::timestamp(job.submit);
     out.push(format!("SubmitTime={submit} EligibleTime={eligible}"));
-    out.push(format!("AccrueTime={eligible}"));
+    let accrue = at(job.accrue_time(), "Unknown");
+    out.push(format!("AccrueTime={accrue}"));
+    if job.accrual.is_some() {
+        out.push(format!("AccruedSeconds={}", job.accrued(now).secs()));
+    }
     out.push(format!(
-        "StartTime={} EndTime={} Deadline=N/A",
+        "StartTime={} EndTime={} Deadline={}",
         at(facts.start(job), "Unknown"),
         at(facts.end(job), "Unknown"),
+        at(spec.deadline, "N/A"),
     ));
     out.push(format!(
         "SuspendTime={} SecsPreSuspend={} LastSchedEval={} Scheduler=Main",
@@ -128,8 +141,14 @@ pub(super) fn job(row: &Row<'_>, facts: &Facts<'_>, details: bool) -> Vec<String
     if let Some(most) = most.filter(|_| job.alloc.is_none()) {
         count = format!("{count}-{most}");
     }
+    let minimum = spec.res.node_minimum();
+    let topology = if minimum.sockets == 0 && minimum.cores == 0 && minimum.threads == 0 {
+        "0:*:*".to_owned()
+    } else {
+        facts::topology(job)
+    };
     out.push(format!(
-        "NumNodes={count} NumCPUs={} NumTasks={} CPUs/Task={} ReqB:S:C:T=0:0:*:*",
+        "NumNodes={count} NumCPUs={} NumTasks={} CPUs/Task={} ReqB:S:C:T=0:{topology}",
         facts.cpus(job),
         facts.tasks(job),
         asked.cpus_per_task,
@@ -146,8 +165,17 @@ pub(super) fn job(row: &Row<'_>, facts: &Facts<'_>, details: bool) -> Vec<String
     } else {
         "*"
     };
+    let socket = spec
+        .res
+        .socket_placement()
+        .filter(|s| s.tasks > 0)
+        .map_or_else(|| "*".to_owned(), |s| s.tasks.to_string());
+    let special = spec.res.specialization().map_or_else(
+        || "CoreSpec=*".to_owned(),
+        |r| format!("{}={}", r.name(), r.count()),
+    );
     out.push(format!(
-        "Socks/Node=* NtasksPerN:B:S:C={}:0:*:{core} CoreSpec=*",
+        "Socks/Node=* NtasksPerN:B:S:C={}:0:{socket}:{core} {special}",
         spec.res.ntasks_per_node.unwrap_or(0),
     ));
     if let (true, Some(held), Some(alloc)) = (details, held, &job.alloc) {
@@ -166,7 +194,10 @@ pub(super) fn job(row: &Row<'_>, facts: &Facts<'_>, details: bool) -> Vec<String
                 .cores
                 .iter()
                 .flat_map(|core| (0..threads).map(move |t| core as u32 * threads + t));
-            let cpus: Vec<u32> = cpus.take(node.cpus as usize).collect();
+            let cpus: Vec<u32> = node.application.as_ref().map_or_else(
+                || cpus.take(node.cpus as usize).collect(),
+                |m| m.iter().map(|i| i as u32).collect(),
+            );
             // A job that is over no longer holds devices.
             let devices = if job.state.is_final() {
                 String::new()
@@ -194,20 +225,31 @@ pub(super) fn job(row: &Row<'_>, facts: &Facts<'_>, details: bool) -> Vec<String
         text::mem(memory)
     };
     out.push(format!(
-        "MinCPUsNode={} MinMemory{per}={memory} MinTmpDiskNode=0",
-        asked.node_cpus
+        "MinCPUsNode={} MinMemory{per}={memory} MinTmpDiskNode={}",
+        asked.node_cpus,
+        if minimum.tmp_mb == 0 {
+            "0".to_owned()
+        } else {
+            text::mem(minimum.tmp_mb)
+        }
     ));
     let features = spec.res.constraint.as_ref().map(ToString::to_string);
     out.push(format!(
         "Features={} DelayBoot=00:00:00",
         or_null(features.unwrap_or_default())
     ));
+    if let Some(prefer) = spec.res.prefer() {
+        out.push(format!("Prefer={prefer}"));
+    }
     if let Some(reservation) = &spec.res.reservation {
         out.push(format!("Reservation={reservation}"));
     }
     let shares = if spec.res.exclusive { "NO" } else { "OK" };
     out.push(format!(
-        "OverSubscribe={shares} Contiguous=0 Licenses=(null) LicensesAlloc=(null) Network=(null)"
+        "OverSubscribe={shares} Contiguous={} Licenses={} LicensesAlloc={} Network=(null)",
+        u8::from(spec.res.contiguous()),
+        or_null(spec.res.licenses().unwrap_or_default().to_owned()),
+        or_null(facts::licenses_held(job).unwrap_or_default()),
     ));
     out.push(format!(
         "Command={}",
@@ -216,7 +258,66 @@ pub(super) fn job(row: &Row<'_>, facts: &Facts<'_>, details: bool) -> Vec<String
     if !spec.submit_line.is_empty() {
         out.push(format!("SubmitLine={}", spec.submit_line));
     }
+    if let Some((most, wait)) = facts.switches(job) {
+        let wait = text::long_duration(wait.secs());
+        out.push(format!("Switches={most}@{wait}"));
+    }
+    if spec.res.spread() {
+        out.push("SpreadJob=Yes".to_owned());
+    }
+    if let Some(segment) = spec.res.segment() {
+        out.push(format!("SegmentSize={segment}"));
+    }
+    if let Some(profile) = spec.res.hardware_profile() {
+        out.push(format!("HardwareProfile={profile}"));
+    }
+    if let Some(policy) = &spec.tenant {
+        out.push(format!("Tenant={policy}"));
+    }
+    let capacity = facts::declared_capacity(job)
+        .map(|(key, _, n)| format!("{key}={n}"))
+        .collect::<Vec<_>>();
+    if !capacity.is_empty() {
+        out.push(capacity.join(" "));
+    }
+    if let Some(price) = job.spec.price() {
+        let mut line = format!(
+            "CreditRate={} CreditReservation={}",
+            price.rate, price.reserve
+        );
+        if let Some(end) = job.end {
+            let cost = price.debit(job.elapsed(end));
+            let _ = write!(
+                line,
+                " CreditsSpent={cost} CreditsRefunded={}",
+                price.reserve - cost
+            );
+        }
+        out.push(line);
+    }
+    if let Some(c) = spec.res.gpu_consent() {
+        out.push(format!("GpuSharing={}", c.class.name()));
+    }
     out.push(format!("WorkDir={}", spec.cwd));
+    if let Some(plan) = &spec.mail {
+        let events = plan
+            .events
+            .iter()
+            .map(|k| k.name())
+            .collect::<Vec<_>>()
+            .join(",");
+        out.push(format!(
+            "MailUser={} MailType={events}",
+            plan.recipient.as_deref().unwrap_or("(private)")
+        ));
+    }
+    if let Some(bundle) = &spec.oci {
+        out.push(format!(
+            "Container={} ContainerId={}",
+            bundle.path,
+            bundle.id.as_deref().unwrap_or("(generated)")
+        ));
+    }
     if let Some(comment) = &spec.comment {
         out.push(format!("Comment={comment}"));
     }
@@ -226,12 +327,19 @@ pub(super) fn job(row: &Row<'_>, facts: &Facts<'_>, details: bool) -> Vec<String
     if let Some(key) = &spec.key {
         out.push(format!("Key={key}"));
     }
-    if !spec.labels.is_empty() {
-        let each = spec
-            .labels
-            .iter()
-            .map(|(name, value)| format!("{name}={value}"));
-        out.push(format!("Labels={}", each.collect::<Vec<_>>().join(",")));
+    let labels = spec.labels.iter();
+    let labels = labels.filter(|l| !l.0.starts_with(outcome::PREFIX));
+    let labels: Vec<String> = labels
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    if !labels.is_empty() {
+        out.push(format!("Labels={}", labels.join(",")));
+    }
+    let found: Vec<String> = outcome::of(&spec.labels)
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    if !found.is_empty() {
+        out.push(format!("Outcome={}", found.join(",")));
     }
     if batch {
         for (name, stream) in [
@@ -252,6 +360,7 @@ pub(super) fn job(row: &Row<'_>, facts: &Facts<'_>, details: bool) -> Vec<String
     for (name, value) in [
         ("TresPerJob", facts::gres_per(job, Per::Job)),
         ("TresPerNode", facts::gres_per(job, Per::Node)),
+        ("TresPerSocket", facts::tres_per_socket(job)),
         ("TresPerTask", facts::tres_per_task(job)),
     ] {
         if !value.is_empty() {
@@ -345,6 +454,17 @@ fn not_enforced(node: &NodeView) -> Vec<&'static str> {
     all.into_iter().filter(|c| !c.0).map(|c| c.1).collect()
 }
 
+fn specialized_cpus(cfg: &purr_core::cluster::NodeConfig) -> String {
+    let width = u32::from(cfg.threads_per_core);
+    let mut ids = cfg
+        .specialized
+        .iter()
+        .flat_map(|i| *i * width..(*i + 1) * width)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    text::number_set(&ids)
+}
+
 /// `scontrol show node`; `details` is `-d`.
 pub(super) fn node(
     node: &NodeView,
@@ -363,11 +483,19 @@ pub(super) fn node(
             config.name, config.cores_per_socket
         ),
         format!(
-            "CPUAlloc={} CPUEfctv={cpus} CPUTot={cpus} CPULoad={:.2}",
+            "CPUAlloc={} CPUEfctv={} CPUTot={cpus} CPULoad={:.2}",
             node.alloc_cpus,
+            config.usable_cpus(),
             f64::from(node.load) / 100.0
         ),
     ];
+    if !config.specialized.is_empty() {
+        out.push(format!(
+            "CoreSpecCount={} CPUSpecList={}",
+            config.specialized.len(),
+            specialized_cpus(config)
+        ));
+    }
     let features = or_null(config.features.join(","));
     out.push(format!("AvailableFeatures={features}"));
     out.push(format!("ActiveFeatures={features}"));
@@ -399,6 +527,18 @@ pub(super) fn node(
         config.tmp_mb,
         config.weight
     ));
+    if let Some((after, issued)) = node.reboot {
+        use purr_core::reboot::After;
+        let next = match after {
+            After::Down => "DOWN",
+            After::Resume => "RESUME",
+            After::Preserve => "PRESERVE",
+        };
+        out.push(format!(
+            "Reboot={} NextState={next}",
+            if issued { "ISSUED" } else { "REQUESTED" }
+        ));
+    }
     if !partitions.is_empty() {
         out.push(format!("Partitions={} ", partitions.join(",")));
     }
@@ -413,6 +553,20 @@ pub(super) fn node(
     let allocated = nodes::allocated(node).listing(false, false);
     out.push(format!("AllocTRES={allocated}"));
     out.push("CurrentWatts=0 AveWatts=0".to_owned());
+    if let Some(health) = node.health {
+        let result = match health.result {
+            Ok(v) => format!(
+                "OK TempMilliC={} AvailableMiB={} Carrier={}",
+                v.milli_c, v.free_mib, v.carrier
+            ),
+            Err(fault) => format!("{fault:?}"),
+        };
+        out.push(format!(
+            "HealthAt={} Check={:?} Health={result}",
+            text::timestamp(health.at),
+            health.occasion
+        ));
+    }
     let gpus = config.devices.iter().enumerate();
     for (index, (at, _)) in gpus.filter(|(_, d)| d.kind == "gpu").enumerate() {
         let report = node.gpus.as_ref();
@@ -445,7 +599,7 @@ pub(super) fn node(
 }
 
 /// An element of `nodes` in `scontrol show node --json`.
-pub(super) fn node_json(
+pub(crate) fn node_json(
     j: &mut Json,
     node: &NodeView,
     view: &ClusterView,
@@ -466,13 +620,28 @@ pub(super) fn node_json(
     j.arr("cert_flags", |_| {});
     j.str("cluster_name", "");
     j.raw("cores", config.cores_per_socket);
-    j.raw("specialized_cores", 0);
+    j.raw("specialized_cores", config.specialized.len());
     j.raw("cpu_binding", 0);
     j.raw("cpu_load", node.load);
     j.num("free_mem", hardware.map(|_| node.free_mem_mb as i64));
+    if let Some(health) = node.health {
+        j.obj("health", |j| {
+            j.raw("observed_at_ms", health.at.0);
+            j.str("check", &format!("{:?}", health.occasion));
+            j.raw("ok", health.result.is_ok());
+            match health.result {
+                Ok(v) => {
+                    j.raw("temperature_millicelsius", v.milli_c);
+                    j.raw("free_mib", v.free_mib);
+                    j.raw("carrier", v.carrier);
+                }
+                Err(fault) => j.str("fault", &format!("{fault:?}")),
+            }
+        });
+    }
     j.raw("cpus", config.cpus());
-    j.raw("effective_cpus", config.cpus());
-    j.str("specialized_cpus", "");
+    j.raw("effective_cpus", config.usable_cpus());
+    j.str("specialized_cpus", &specialized_cpus(config));
     j.obj("energy", |j| {
         j.raw("average_watts", 0);
         j.raw("base_consumed_energy", 0);
@@ -496,7 +665,13 @@ pub(super) fn node_json(
     j.str("mcs_label", "");
     j.raw("specialized_memory", 0);
     j.str("name", &config.name);
-    j.strs("next_state_after_reboot", ["INVALID"]);
+    let next = match node.reboot {
+        Some((purr_core::reboot::After::Down, _)) => "DOWN",
+        Some((purr_core::reboot::After::Resume, _)) => "RESUME",
+        Some(_) => "PRESERVE",
+        None => "INVALID",
+    };
+    j.strs("next_state_after_reboot", [next]);
     j.str("address", &config.addr);
     j.str("hostname", &config.hostname);
     j.strs("state", State::in_view(node, view).list());
@@ -519,7 +694,7 @@ pub(super) fn node_json(
     j.raw("alloc_cpus", node.alloc_cpus);
     j.raw(
         "alloc_idle_cpus",
-        config.cpus().saturating_sub(node.alloc_cpus),
+        config.usable_cpus().saturating_sub(node.alloc_cpus),
     );
     j.str("tres_used", &nodes::allocated(node).listing(false, false));
     j.raw("tres_weighted", "0.0");
@@ -554,6 +729,15 @@ fn memory(which: &str, mem: Option<MemReq>) -> (String, String) {
     (format!("{which}MemPer{per}"), value)
 }
 
+/// `AllowX=a,b`, or `DenyX=c` where only that says who is kept out.
+fn allowed(what: &str, allow: &[String], deny: &[String]) -> String {
+    if allow.is_empty() && !deny.is_empty() {
+        return format!("Deny{what}={}", deny.join(","));
+    }
+    let listed = Some(allow.join(",")).filter(|a| !a.is_empty());
+    format!("Allow{what}={}", listed.unwrap_or_else(|| "ALL".to_owned()))
+}
+
 /// `scontrol show partition`.
 pub(super) fn partition(p: &PartitionConfig, view: &ClusterView, people: &People) -> Vec<String> {
     let groups = if p.allow_gids.is_empty() {
@@ -571,24 +755,32 @@ pub(super) fn partition(p: &PartitionConfig, view: &ClusterView, people: &People
         .map_or_else(|| "UNLIMITED".to_owned(), |n| n.to_string());
     let (def_key, def_value) = memory("Def", p.def_mem);
     let (max_key, max_value) = memory("Max", p.max_mem);
-    // Only guests are given time to leave.
     let grace = if p.sharing.spare {
         p.sharing.grace.secs()
     } else {
-        0
+        p.preempt_grace.secs()
     };
     let mut out = vec![
         format!("PartitionName={}", p.name),
-        format!("AllowGroups={groups} AllowAccounts=ALL AllowQos=ALL"),
-        format!("AllocNodes=ALL Default={} QoS=N/A", yes(p.default)),
+        format!(
+            "AllowGroups={groups} {} {}",
+            allowed("Accounts", &p.allow_accounts, &p.deny_accounts),
+            allowed("Qos", &p.allow_qos, &p.deny_qos)
+        ),
+        format!(
+            "AllocNodes=ALL Default={} QoS={}",
+            yes(p.default),
+            p.qos.as_deref().unwrap_or("N/A")
+        ),
         format!(
             "DefaultTime={default_time} DisableRootJobs=NO ExclusiveUser=NO ExclusiveTopo=NO GraceTime={grace} Hidden={}",
             yes(p.hidden)
         ),
         format!(
-            "MaxNodes={most} MaxTime={} MinNodes={} LLN=NO MaxCPUsPerNode=UNLIMITED MaxCPUsPerSocket=UNLIMITED",
+            "MaxNodes={most} MaxTime={} MinNodes={} LLN={} MaxCPUsPerNode=UNLIMITED MaxCPUsPerSocket=UNLIMITED",
             text::long_limit(p.max_time),
-            p.min_nodes
+            p.min_nodes,
+            yes(p.lln)
         ),
         format!("Nodes={}", or_null(text::node_list(&p.nodes))),
         format!(
@@ -599,7 +791,21 @@ pub(super) fn partition(p: &PartitionConfig, view: &ClusterView, people: &People
             yes(p.require_reservation),
             if p.exclusive { "EXCLUSIVE" } else { "NO" }
         ),
-        "OverTimeLimit=NONE PreemptMode=OFF".to_owned(),
+        format!(
+            "OverTimeLimit={} PreemptMode={}{}",
+            p.over_time.map_or_else(
+                || "NONE".to_owned(),
+                |s| {
+                    if s.is_unlimited() {
+                        "UNLIMITED".to_owned()
+                    } else {
+                        (s.secs() / 60).to_string()
+                    }
+                }
+            ),
+            p.preempt.name(),
+            if p.preempt_gang { ",GANG" } else { "" },
+        ),
         format!(
             "State={} TotalCPUs={} TotalNodes={} SelectTypeParameters=NONE",
             state_name(p.state),
@@ -608,10 +814,25 @@ pub(super) fn partition(p: &PartitionConfig, view: &ClusterView, people: &People
         ),
         "JobDefaults=(null)".to_owned(),
         format!("{def_key}={def_value} {max_key}={max_value}"),
-        format!("TRES={}", tres.listing(true, true)),
+        format!(
+            "TRES={},billing={}",
+            tres.listing(true, false),
+            limits::billing(&p.billing_weights, &tres)
+        ),
     ];
+    if !p.billing_weights.is_empty() {
+        let weights = limits::billing_weights(&p.billing_weights);
+        out.push(format!("TRESBillingWeights={weights}"));
+    }
     // What `purr.conf` adds, where it differs from the default.
     let sharing = &p.sharing;
+    if let purr_core::gpu_mode::Rule::Packed(pool) = &p.gpu_mode {
+        out.push(format!(
+            "GpuPacking={} GpuWorkload={}",
+            pool.backend.name(),
+            pool.class.name()
+        ));
+    }
     let lasts =
         |key: &str, span: Option<Span>| span.map(|s| format!("{key}={}", text::long_limit(s)));
     let own = [
@@ -620,12 +841,36 @@ pub(super) fn partition(p: &PartitionConfig, view: &ClusterView, people: &People
         lasts("IdleGpuWarn", sharing.idle_warn),
         lasts("IdleGpuEnd", sharing.idle_end),
         p.require_scope.then(|| "RequireScope=YES".to_owned()),
+        p.gpu_pairing.then(|| "GpuPairing=YES".to_owned()),
     ];
     let own: Vec<String> = own.into_iter().flatten().collect();
     if !own.is_empty() {
         out.push(own.join(" "));
     }
     out
+}
+
+/// Adds what the configuration says about accounts and fair share, if it says anything.
+fn add_accounting(main: &mut Vec<(&str, String)>, config: &ClusterConfig) {
+    let p = &config.params;
+    let (acct, w) = (&p.accounting, &p.weights);
+    let weighed = w.fairshare > 0 || w.qos > 0 || w.assoc > 0 || !acct.tres_weights.is_empty();
+    if acct.enforce == Enforce::default() && !weighed {
+        return;
+    }
+    for (name, value) in purr_conf::accounting_settings(config) {
+        let before = match name {
+            "AccountingStorageEnforce" => "AccountingStorageType",
+            "FairShareDampeningFactor" => "FirstJobId",
+            "PriorityDecayHalfLife" | "PriorityCalcPeriod" => "PriorityFavorSmall",
+            "PriorityFlags" => "PriorityMaxAge",
+            "PriorityUsageResetPeriod" => "PriorityWeightAge",
+            "PriorityWeightAssoc" | "PriorityWeightFairShare" => "PriorityWeightJobSize",
+            _ => "PrologSlurmctld[0]",
+        };
+        let at = main.iter().position(|(k, _)| *k == before);
+        main.insert(at.unwrap_or(main.len()), (name, value));
+    }
 }
 
 /// `scontrol show config`: the settings purr has, under Slurm's names.
@@ -678,6 +923,19 @@ pub(super) fn config(config: &ClusterConfig, host: &str, started: Time, now: Tim
         (max_key.as_str(), max_value),
         ("MinJobAge", secs(p.min_job_age)),
         ("OverTimeLimit", format!("{} min", p.over_time.secs() / 60)),
+        ("PreemptType", fixed(p.preempt_type.name())),
+        (
+            "PreemptMode",
+            format!(
+                "{}{}",
+                p.preempt_mode.name(),
+                if p.preempt_gang { ",GANG" } else { "" }
+            ),
+        ),
+        (
+            "PreemptExemptTime",
+            text::long_duration(p.preempt_exempt.secs()),
+        ),
         ("PriorityFavorSmall", flag(p.weights.favor_small)),
         (
             "PriorityMaxAge",
@@ -688,7 +946,17 @@ pub(super) fn config(config: &ClusterConfig, host: &str, started: Time, now: Tim
         ("PriorityWeightJobSize", p.weights.job_size.to_string()),
         ("PriorityWeightPartition", p.weights.partition.to_string()),
         ("PrologSlurmctld[0]", list(&p.ctld_prolog)),
+        ("RequeueExit", purr_conf::exit_codes(&p.requeue_exit)),
+        (
+            "RequeueExitHold",
+            purr_conf::exit_codes(&p.requeue_exit_hold),
+        ),
         ("ReturnToService", p.return_to_service.to_string()),
+        ("SchedulerParameters", purr_conf::scheduler_parameters(p)),
+        (
+            "AllowSpecResourcesUsage",
+            flag(p.allow_spec_resources_usage),
+        ),
         ("SchedulerType", fixed("sched/backfill")),
         ("SelectType", fixed("select/cons_tres")),
         ("SelectTypeParameters", fixed(select)),
@@ -719,6 +987,93 @@ pub(super) fn config(config: &ClusterConfig, host: &str, started: Time, now: Tim
         let each = entries.iter().map(|(k, v)| format!("{k:<23} = {v}\n"));
         each.collect::<String>()
     };
+    let mut main = main.to_vec();
+    if node.placement_meter.is_some() {
+        main.push(("PlacementMeter", "enabled".into()));
+    }
+    if node.balance_fabric {
+        main.push(("BalanceFabric", "YES".into()));
+    }
+    if node.learn_power {
+        main.push(("LearnPower", "YES".into()));
+    }
+    if p.launch_tree > 0 {
+        main.push(("LaunchTree", p.launch_tree.to_string()));
+    }
+    if let Some(policy) = &node.soak {
+        main.push(("Soak", purr_conf::soak_settings(policy)));
+    }
+    if !node.hardware.is_empty() {
+        let names = node
+            .hardware
+            .iter()
+            .map(|p| format!("{}:{}", p.partition, p.name));
+        main.push(("HardwareProfiles", names.collect::<Vec<_>>().join(",")));
+    }
+    if node.require_tenant {
+        main.push(("RequireTenant", "yes".to_owned()));
+    }
+    for (name, scrub) in &node.gpu_scrub {
+        main.push((
+            "GpuScrub",
+            format!(
+                "{} Node={name} TimeoutSeconds={}",
+                scrub.partition, scrub.seconds
+            ),
+        ));
+    }
+    if !node.tenants.is_empty() {
+        let names = node
+            .tenants
+            .iter()
+            .map(|p| format!("{}:{}", p.partition, p.name));
+        main.push(("TenantPartitions", names.collect::<Vec<_>>().join(",")));
+    }
+    if let Some(path) = &node.oci_runtime {
+        main.push(("OciRuntime", path.clone()));
+    }
+    if node.trace_phases {
+        main.push(("TracePhases", "yes".into()));
+    }
+    for (key, value) in [
+        ("SlowLaunchMs", node.slow.launch_ms),
+        ("SlowFenceMs", node.slow.fence_ms),
+        ("SlowClockMHz", node.slow.clock_mhz),
+    ] {
+        if value > 0 {
+            main.push((key, value.to_string()));
+        }
+    }
+    if let Some(cpus) = p.def_cpu_per_gpu {
+        main.push(("DefCpuPerGPU", cpus.to_string()));
+    }
+    if p.reclaim_licenses {
+        main.push(("PreemptParameters", "reclaim_licenses".into()));
+    }
+    if p.preempt_gang || p.scheduler_time_slice != purr_core::time::Span(0) {
+        main.push(("SchedulerTimeSlice", secs(p.scheduler_time_slice)));
+    }
+    if p.scron_enabled {
+        main.push(("ScronParameters", "enable".into()));
+    }
+    if let Some(path) = &p.mail_program {
+        main.push(("MailProg", path.clone()));
+    }
+    if let Some(domain) = &p.mail_domain {
+        main.push(("MailDomain", domain.clone()));
+    }
+    if let Some(window) = p.undo_window {
+        main.push(("UndoWindow", secs(window)));
+    }
+    add_accounting(&mut main, config);
+    main.extend(p.budgets.iter().map(|d| ("Budget", d.describe())));
+    main.extend(
+        p.node
+            .memory_pools
+            .iter()
+            .map(|d| ("CxlPool", d.describe())),
+    );
+    main.extend(p.market.map(|m| ("Credits", m.describe())));
     format!(
         "Configuration data as of {}\n{}\nCgroup Support Configuration:\n{}\nSlurmctld(primary) at {host} is UP\n",
         text::timestamp(now),

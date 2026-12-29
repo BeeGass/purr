@@ -42,7 +42,7 @@ if ($Service) {
 
 Write-Host "Installing the commands in $there"
 New-Item -ItemType Directory -Force $there | Out-Null
-foreach ($name in "purr", "sacct", "salloc", "sbatch", "scancel", "scontrol", "sdiag", "sinfo", "squeue", "srun") {
+foreach ($name in "purr", "sacct", "sacctmgr", "salloc", "sattach", "sbatch", "sbcast", "scancel", "scontrol", "sdebug", "sdiag", "sinfo", "sprio", "squeue", "sreport", "sshare", "srun", "sstat") {
     Copy-Item -Force (Join-Path $here "purr.exe") (Join-Path $there "$name.exe")
 }
 $path = [Environment]::GetEnvironmentVariable("Path", "User")

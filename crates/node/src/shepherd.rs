@@ -6,6 +6,7 @@
 //! It may run as root while talking to users, so it opens, executes and signals nothing on
 //! a user's word: files are opened by processes that already are the user.
 
+mod adopt;
 mod bind;
 mod client;
 mod end;
@@ -13,12 +14,19 @@ mod hooks;
 mod input;
 mod measured;
 mod orders;
+mod outcome;
+mod phases;
+mod plugins;
 mod requests;
 mod start;
 mod step;
 mod tail;
+mod temporary;
 mod throwaway;
 mod timers;
+mod transfer;
+mod usage;
+mod watch;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
@@ -63,6 +71,11 @@ enum Source {
     Input(u32, usize),
     Terminal(u32),
     Feed(u32),
+    /// The PMI server of a step.
+    Pmi(u32),
+    /// The socket of a task that has not spoken to the server yet.
+    PmiTask(u32, u32),
+    Transfer(u32),
 }
 
 /// Processes on their way out: signalled at first, killed once the grace time is over.
@@ -98,12 +111,17 @@ impl Watcher {
     fn remove(&mut self, token: u64, fd: impl AsFd) {
         self.sources.remove(&token);
         // It may not have been added.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort poller deregister; fd may not have been added
         let _ = self.poller.remove(fd);
     }
 }
 
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (root, ready, suspended, paused, warned, attached, terminated, unkillable, done)
 struct Shepherd {
     order: Order,
+    equipment: Option<crate::equipment::Claim>,
+    scrub: Option<crate::gpu_scrub::Claim>,
+    tenant: Option<crate::tenant::Lease>,
     info: Arc<RunInfo>,
     rank: usize,
     dir: PathBuf,
@@ -121,16 +139,26 @@ struct Shepherd {
     passed: VecDeque<OwnedFd>,
     /// Messages of clients that came before the job was ready.
     early: Vec<(ToShepherd, Vec<OwnedFd>)>,
+    /// Connections that are closed once what they are still to take is gone, and until when.
+    leaving: Vec<(u32, client::Client, Instant)>,
+    /// Files on their way here.
+    transfers: Vec<transfer::Transfer>,
+    /// What was sent for the time of the job.
+    sent: transfer::Sent,
     /// Signals that came before the script, or the tasks of an `srun`, had started.
     owed: Vec<(i32, SignalScope)>,
     ready: bool,
+    /// Changes from the site's job plugins, applied to each step on this node.
+    plugin_env: plugins::Changes,
     group: Option<Group>,
     /// CPUs to bind to, where cores are constrained without the cpuset controller.
     affinity: Vec<usize>,
     /// The limit on open files that tasks get; ours is higher.
     open_files: Option<u64>,
     gpus: Gpus,
+    gpu_lease: Option<crate::gpu_mode::Lease>,
     measured: Measured,
+    phases: phases::Phases,
     /// The niceness of the tasks, for a guest without `cpu.idle`.
     niceness: Option<i32>,
     steps: BTreeMap<u32, Step>,
@@ -162,6 +190,8 @@ struct Shepherd {
     io_before: (u64, u64),
     /// The batch script's output, open for reading, if its end goes into the job's record.
     output: Option<File>,
+    /// Where the job records what it found: on its first node.
+    outcome_file: Option<PathBuf>,
     /// What tasks see of the working directory of a throwaway job.
     view: Option<View>,
     /// Somebody ends every process here, as systemd does when the machine is shut down.
@@ -183,7 +213,7 @@ fn reason(error: &io::Error) -> String {
     }
 }
 
-fn now() -> Time {
+pub(crate) fn now() -> Time {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     Time(since.map_or(0, |d| d.as_millis() as i64))
 }
@@ -223,6 +253,7 @@ fn clock(d: Duration) -> String {
 
 /// Runs the shepherd of the run whose directory is the last argument. The daemon starts it,
 /// with the socket to listen on as its standard input.
+#[must_use]
 pub fn main(args: Vec<String>) -> i32 {
     if let [.., word, note] = &args[..]
         && word == "--keep"
@@ -264,7 +295,9 @@ impl Shepherd {
         listener.set_nonblocking(true)?;
         rustix::stdio::dup2_stdin(std::fs::File::open("/dev/null")?)?;
         // Nothing that reaches the daemon's session or terminal reaches us.
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort setsid; shepherd may already lead its session
         let _ = rustix::process::setsid();
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort process name decoration
         let _ = rustix::thread::set_name(c"purr-shepherd");
         let me = rustix::process::getpid();
         rustix::process::set_child_subreaper(Some(me))?;
@@ -318,13 +351,23 @@ impl Shepherd {
             daemon: None,
             passed: VecDeque::new(),
             early: Vec::new(),
+            leaving: Vec::new(),
+            transfers: Vec::new(),
+            sent: transfer::Sent::default(),
             owed: Vec::new(),
             ready: false,
+            plugin_env: Vec::new(),
             group: None,
             affinity: Vec::new(),
             open_files,
             gpus: Gpus::default(),
+            gpu_lease: None,
             measured: Measured::default(),
+            phases: phases::Phases::for_job(
+                order.params.trace_phases,
+                info.spec.audit_inputs(),
+                order.launch.script.as_deref(),
+            ),
             niceness: None,
             steps: BTreeMap::new(),
             serial: 0,
@@ -351,12 +394,16 @@ impl Shepherd {
             used: Usage::default(),
             io_before: procfs::io_bytes(std::process::id()),
             output: None,
+            outcome_file: None,
             view: None,
             terminated: false,
             unkillable: false,
             done: false,
             info,
             order,
+            equipment: None,
+            scrub: None,
+            tenant: None,
             dir,
         };
         shepherd.watcher.add(&shepherd.listener, Source::Listener)?;
@@ -394,16 +441,20 @@ impl Shepherd {
             // Collected after every wait.
             Source::Exit | Source::Prolog => {}
             Source::Client(s) => self.client_ready(s, event),
+            Source::Transfer(s) => self.transfer_ready(s),
             Source::Status(s, t) => self.status_ready(s, t),
             Source::Output(s, t, o) => self.output_ready(s, t, o),
             Source::Input(s, t) => self.input_ready(s, t),
             Source::Terminal(s) => self.terminal_ready(s, event),
             Source::Feed(s) => self.feed_ready(s),
+            Source::Pmi(s) => self.pmi_ready(s, event),
+            Source::PmiTask(s, t) => self.pmi_task_ready(s, t),
         }
     }
 
     fn running_steps(&self) -> impl Iterator<Item = (&u32, &Step)> {
-        self.steps.iter().filter(|(_, s)| !s.waiting && !s.recorded)
+        let runs = |s: &Step| !s.waiting && !s.recorded && !s.holder;
+        self.steps.iter().filter(move |(_, s)| runs(s))
     }
 
     // --- collecting ---------------------------------------------------------------------
@@ -423,7 +474,9 @@ impl Shepherd {
             self.used.user_us += exited.user_us;
             self.used.sys_us += exited.sys_us;
             self.used.max_rss_kb = self.used.max_rss_kb.max(exited.max_rss_kb);
-            self.task_exited(pid, exited, io);
+            if !self.transfer_exited(pid, &exited) {
+                self.task_exited(pid, exited, io);
+            }
         }
     }
 }

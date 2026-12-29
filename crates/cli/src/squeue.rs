@@ -4,6 +4,7 @@ mod columns;
 mod options;
 mod print;
 
+use std::sync::Arc;
 use std::thread;
 
 use purr_core::cluster::ClusterConfig;
@@ -17,7 +18,8 @@ use crate::ctl::{Controller, CtlError, Target};
 use crate::facts::{Facts, People};
 use crate::json::Json;
 use crate::text::TimeStyle;
-use crate::{jobjson, multi};
+use crate::{facts, jobjson, multi, running};
+use purr_core::job::{Job, JobState, StepId};
 
 pub(crate) const OPTIONS: &str = "account=A all:a array:r array-unique: cluster-constraint= clusters=M \
 expand-patterns: federation: help: helpformat: helpFormat: hide: iterate=i jobs?j json? \
@@ -27,7 +29,14 @@ sibling: sort=S start: states=t steps?s usage: user=u verbose:v version:V yaml? 
 
 /// Columns whose values depend on the configuration.
 fn needs_config(options: &Options) -> bool {
-    let columns = ["MinMemory", "tres-alloc", "Tres", "Requeue", "SchedNodes"];
+    let columns = [
+        "MinMemory",
+        "tres-alloc",
+        "Tres",
+        "Requeue",
+        "SchedNodes",
+        "Wait4Switch",
+    ];
     let asked = options.layout.keys().any(|c| columns.contains(&c.name));
     options.json || options.agent || shuts_out(options) || asked
 }
@@ -54,6 +63,85 @@ fn ask(controller: &mut Controller, options: &Options) -> Result<Answered, CtlEr
 /// What one cluster answered.
 type Answered = (JobsView, Option<Box<ClusterConfig>>, Option<ClusterView>);
 
+impl Options {
+    fn wants_step(&self, job: &Job, step: StepId) -> bool {
+        self.step_ids.is_empty()
+            || self
+                .step_ids
+                .iter()
+                .any(|(sel, wanted)| *wanted == step && facts::covers(sel, job))
+    }
+}
+
+/// Only a job's owner or root may ask its nodes about its live steps.
+/// The ordinary job listing never needs a connection to a node.
+fn live_steps(home: &Target, view: &mut JobsView, options: &Options) {
+    let privileged = rustix::process::getuid().is_root() && !options.jobs.is_empty();
+    for job in &mut view.jobs {
+        if !matches!(job.state, JobState::Running | JobState::Suspended)
+            || job.spec.cred.uid != view.me && !privileged
+            || !options.step_ids.is_empty()
+                && !options
+                    .step_ids
+                    .iter()
+                    .any(|(id, _)| facts::covers(id, job))
+        {
+            continue;
+        }
+        let names = job
+            .alloc
+            .iter()
+            .flat_map(|a| &a.nodes)
+            .filter_map(|n| view.names.nodes.get(n.node.idx()).map(String::as_str))
+            .collect::<Vec<_>>();
+        let heard = running::ask(home, job.id, &names, false);
+        running::fill(Arc::make_mut(job), &heard, view.now);
+    }
+}
+
+fn steps_json(looks: &[Look<'_>], command: &[&str]) -> String {
+    Json::document(|j| {
+        j.arr("steps", |j| {
+            for look in looks {
+                for row in select(look) {
+                    let job = row.job;
+                    if !matches!(job.state, JobState::Running | JobState::Suspended) {
+                        continue;
+                    }
+                    for step in facts::steps(job, look.facts.view.now) {
+                        if step.state.is_final() || !look.options.wants_step(job, step.id) {
+                            continue;
+                        }
+                        j.obj("", |j| {
+                            j.str("cluster", &look.facts.view.names.cluster);
+                            j.raw("job_id", job.id);
+                            if let Some(array) = job.array {
+                                j.raw("array_job_id", array.base);
+                                j.raw("array_task_id", array.task);
+                            }
+                            let id = match step.id {
+                                StepId::Batch => "batch".to_owned(),
+                                StepId::Num(n) => n.to_string(),
+                            };
+                            j.str("step_id", &id);
+                            j.str("name", &step.name);
+                            j.str("state", step.state.name());
+                            j.raw("start", step.start.secs());
+                            j.raw("tasks", step.tasks);
+                            j.raw("cpus", step.cpus);
+                            j.raw("nodes", step.nodes);
+                        });
+                    }
+                }
+            }
+        });
+        j.trailer(
+            command,
+            looks.first().map_or("", |l| &l.facts.view.names.cluster),
+        );
+    })
+}
+
 /// The jobs of one cluster for a program.
 fn lines(look: &Look<'_>, nodes: Option<&ClusterView>, cluster: Option<&str>) -> String {
     let each = select(look).into_iter().map(|row| {
@@ -79,7 +167,10 @@ fn listing(
         eprintln!("slurm_load_jobs error: Invalid job id specified");
         return Err(1);
     }
-    let unknown = options.nodes.iter().find(|n| !view.names.nodes.contains(n));
+    let unknown = options
+        .nodes
+        .iter()
+        .find(|n| !crate::glob::magic(n) && !view.names.nodes.contains(n));
     if let Some(node) = unknown {
         crate::complain!("squeue", "Invalid node name {node}");
         return Err(1);
@@ -130,7 +221,12 @@ fn list_once(targets: &[Target], options: &Options, style: &TimeStyle, command: 
             eprintln!("slurm_load_jobs error: {why}");
         }
     };
-    let (answers, mut status) = multi::ask_all(targets, |c| ask(c, options), complain);
+    let (mut answers, mut status) = multi::ask_all(targets, |c| ask(c, options), complain);
+    if options.steps {
+        for (home, answer) in &mut answers {
+            live_steps(home, &mut answer.0, options);
+        }
+    }
     let people = People::default();
     let out = if options.json {
         let looks: Vec<Look<'_>> = answers
@@ -140,6 +236,8 @@ fn list_once(targets: &[Target], options: &Options, style: &TimeStyle, command: 
         let parts: Vec<_> = looks.iter().map(|l| (select(l), l.facts)).collect();
         if parts.is_empty() {
             String::new()
+        } else if options.steps {
+            steps_json(&looks, command)
         } else {
             jobjson::document(&parts, command)
         }
@@ -164,6 +262,7 @@ fn list_once(targets: &[Target], options: &Options, style: &TimeStyle, command: 
 }
 
 /// Runs the command and returns its exit status.
+#[must_use]
 pub fn run(args: Vec<String>) -> i32 {
     let flags = args.iter().filter(|a| a.starts_with('-')).cloned();
     let command: Vec<String> = std::iter::once("squeue".to_owned()).chain(flags).collect();

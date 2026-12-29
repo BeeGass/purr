@@ -1,24 +1,33 @@
 //! What clients send: who they are, submissions, requests and questions.
 
+mod artifact;
+mod identity;
+mod jwt;
+mod scron;
+
+use std::sync::Arc;
 use std::time::Instant;
 
 use purr_core::cluster::ClusterConfig;
-use purr_core::ids::{BlobId, ConnId, JobId};
-use purr_core::machine::{Caller, Input};
+use purr_core::ids::{BlobId, ConnId, JobId, NodeIdx};
+use purr_core::machine::{Caller, Core, Input};
 use purr_core::msg::{ApiError, CtlMsg, ErrorCode, PROTOCOL, Reply, Request};
 use purr_core::news::NewsFilter;
 use purr_core::sched::Explanation;
 use purr_core::spec::{JobKind, JobSpec};
 use purr_core::time::Time;
-use purr_core::view::{Answer, Query, StatsView};
+use purr_core::view::{Answer, Bundle, Query, StatsView};
 use purr_net::tunnel::address;
-use purr_net::{ClientMsg, Hello, Role, ServerMsg};
+use purr_net::{ClientMsg, ControlOperation, Hello, Role, ServerMsg};
 
 use crate::absent::Nodes;
 use crate::admit;
+use crate::plugins::job::Submission;
+use crate::plugins::{Subject, Waiting};
 use crate::query::{self, Context};
 use crate::quota::{self, Size};
 use crate::reader::{Question, Work};
+use crate::report;
 use crate::server::{Is, Server, now};
 use crate::sight::{self, Viewer};
 
@@ -39,8 +48,14 @@ const FOLLOWERS: usize = 64;
 /// What a question that waits for a reader is noted with, besides 16 times its own length.
 const QUESTION: usize = 64 << 10;
 
+/// Pre-encoded reply frame awaiting durability fencing before delivery.
+pub(crate) enum OutFrame {
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
 /// Answers the state machine does not give: each connection and its frame.
-pub(crate) type Answers = Vec<(u64, Vec<u8>)>;
+pub(crate) type Answers = Vec<(u64, OutFrame)>;
 
 /// Questions to answer once the batch is over, with the length each came with.
 pub(crate) type Asked = Vec<(u64, Query, Caller, usize)>;
@@ -53,14 +68,16 @@ pub(crate) fn refused(code: ErrorCode, why: &str) -> ServerMsg {
 
 fn kind_of(request: &Request) -> &'static str {
     match request {
-        Request::Submit(_) | Request::TestSubmit(_) => "submit",
+        Request::Submit(_) | Request::Group(_) | Request::TestSubmit(_) => "submit",
         Request::Cancel { .. } => "cancel",
         Request::Hold { .. } => "hold",
         Request::Release(_) => "release",
+        Request::Top(_) => "top",
         Request::Requeue { .. } => "requeue",
         Request::Suspend { .. } => "suspend",
         Request::Update { .. } => "update job",
         Request::UpdateNode { .. } => "update node",
+        Request::Reboot(..) => "reboot",
         Request::UpdatePartition { .. } => "update partition",
         Request::Watch(_) => "watch",
         Request::Reattach(_) => "reattach",
@@ -70,6 +87,16 @@ fn kind_of(request: &Request) -> &'static str {
         Request::ResumeScope(_) => "resume scope",
         Request::Reserve(_) => "reserve",
         Request::Unreserve(_) => "delete reservation",
+        Request::Account { .. } => "accounts",
+        Request::Undo(_) => "undo",
+        Request::Work { .. } => "work",
+        Request::Service(..) => "service",
+        Request::Sweep { .. } => "sweep",
+        Request::Federation(_) => "federation",
+        Request::SetCrontab(_) => "set crontab",
+        Request::RemoveCrontab(_) => "remove crontab",
+        Request::SetTrigger(_) => "set trigger",
+        Request::ClearTrigger(_) => "clear trigger",
     }
 }
 
@@ -86,6 +113,33 @@ pub(crate) fn operators(
     cluster
 }
 
+/// What a submission may be, whoever wrote it: a user, or a plugin that changed it. Drops what
+/// is said twice, and returns the length of its description.
+pub(crate) fn within_bounds(
+    core: &Core,
+    spec: &mut JobSpec,
+    script: Option<&[u8]>,
+    env: &[u8],
+) -> Result<usize, String> {
+    if script.is_some_and(|s| s.len() > MAX_FILE) {
+        return Err("the batch script is larger than 4 MiB".to_owned());
+    }
+    if env.len() > MAX_FILE {
+        return Err("the environment is larger than 4 MiB".to_owned());
+    }
+    purr_net::bundle::checked(spec, script.unwrap_or_default())?;
+    let most = core.config().params.max_array as usize + 1;
+    let tasks = spec.array.as_ref().and_then(|a| a.tasks(most));
+    let tasks = tasks.map_or(1, |t| t.len().max(1));
+    admit::job(spec, env, tasks)?;
+    let mut encoded = Vec::new();
+    purr_net::encode(spec, &mut encoded);
+    if encoded.len() > MAX_SPEC {
+        return Err("the job description is larger than 1 MiB".to_owned());
+    }
+    Ok(encoded.len())
+}
+
 /// Whether a user of another cluster, matched by name to one of this one, may not be served:
 /// root, and whoever has an operator's rights here, for their jobs would have them.
 fn barred(uid: u32, own: u32, operators: &[u32]) -> bool {
@@ -93,8 +147,22 @@ fn barred(uid: u32, own: u32, operators: &[u32]) -> bool {
 }
 
 impl Server {
+    /// The login name of a user, which accounts go by.
+    fn login_name(&mut self, uid: u32) -> Option<Arc<str>> {
+        if let Some(name) = self.names.get(&uid) {
+            return Some(Arc::clone(name));
+        }
+        let name: Arc<str> = purr_sys::user::by_uid(uid)?.name.into();
+        self.names.insert(uid, Arc::clone(&name));
+        Some(name)
+    }
+
     /// The first frame of a connection says what it is for.
     pub(crate) fn greet(&mut self, id: u64, hello: Hello) {
+        let Some(uid) = self.peers.get(&id).map(|p| p.end.cred().uid) else {
+            return;
+        };
+        let name = self.login_name(uid);
         let Some(peer) = self.peers.get_mut(&id) else {
             return;
         };
@@ -105,8 +173,23 @@ impl Server {
         let served = (self.uid == 0 || cred.uid == self.uid) && !barred;
         let node = !guest && (cred.uid == 0 || cred.uid == self.uid);
         let current = hello.protocol == PROTOCOL;
+        if !current
+            && crate::previous::supported(hello.protocol)
+            && served
+            && !guest
+            && hello.role == Role::Client
+        {
+            peer.protocol = hello.protocol;
+            peer.role = Is::Client(Caller {
+                guest,
+                name,
+                ..cred.into()
+            });
+            return;
+        }
         let caller = Caller {
             guest,
+            name,
             ..cred.clone().into()
         };
         peer.role = match hello.role {
@@ -121,6 +204,21 @@ impl Server {
                 return self.close(id);
             }
             _ if !current => return self.wrong_version(id),
+            Role::SiteSummary(probe) => {
+                // Only an authenticated guest tunnel plus controller proof
+                // may use the single-response path. Never grant a client role.
+                let cfg = self.core.config();
+                if guest
+                    && let Some(policy) = &cfg.params.federation
+                    && let Some(key) = &self.federation_key
+                    && let Some(signed) =
+                        self.sites
+                            .answer(probe, key.key(), policy, &cfg.name, now())
+                {
+                    self.send(id, &signed);
+                }
+                return self.close(id);
+            }
             Role::Client if served => Is::Client(caller),
             Role::Client => Is::Foreign,
             Role::Step if served && cred.uid != u32::MAX => Is::Step(cred),
@@ -203,25 +301,83 @@ impl Server {
         asked: &mut Asked,
         answers: &mut Answers,
     ) {
+        self.lapse(id);
         let Some(peer) = self.peers.get_mut(&id) else {
             return;
         };
+        if !crate::previous::allowed(peer.protocol, &message) {
+            return self.wrong_version(id);
+        }
         // One that does more than hold a scope open is not sent away when it ends.
-        peer.visiting &= matches!(message, ClientMsg::Enter { .. });
+        let entering = matches!(message, ClientMsg::Enter { .. } | ClientMsg::Token { .. });
+        peer.visiting &= entering;
+        let first = !std::mem::replace(&mut peer.spoke, true);
         let caller = match &peer.role {
             Is::Client(caller) => caller.clone(),
             Is::Refused(why) => {
                 let why = (**why).clone();
                 return self.turn_away(id, &message, why, answers);
             }
-            _ => {
+            Is::New
+            | Is::Foreign
+            | Is::Arriving
+            | Is::Node(_)
+            | Is::Step(_)
+            | Is::Holder(_)
+            | Is::Outdated
+            | Is::TurnedAway => {
                 let why = "this controller serves only its own user";
                 let why = ApiError::new(ErrorCode::WrongUser, why);
                 return self.turn_away(id, &message, why, answers);
             }
         };
+        let detailed = matches!(message, ClientMsg::DetailedSubmit { .. });
+        if matches!(message, ClientMsg::Request(Request::Reboot(..)))
+            && (peer.by_token.is_some() || peer.confined || peer.end.is_guest())
+        {
+            return self.owe(
+                id,
+                &refused(
+                    ErrorCode::AccessDenied,
+                    "a reboot needs an unconfined local operator",
+                ),
+                answers,
+            );
+        }
         match message {
-            ClientMsg::Submit {
+            ClientMsg::SiteDirectory { summaries } => {
+                let cfg = self.core.config();
+                let reply = if caller.scope.is_some()
+                    || caller.scoped_token
+                    || peer.confined
+                    || peer.by_token.is_some()
+                    || caller.cred.uid < 1000
+                    || caller.cred.uid == u32::MAX
+                    || !caller
+                        .name
+                        .as_deref()
+                        .is_some_and(purr_core::federation::valid)
+                {
+                    refused(
+                        ErrorCode::AccessDenied,
+                        "site discovery requires an unconfined federation login",
+                    )
+                } else if let Some(policy) = &cfg.params.federation {
+                    let view = self.sites.directory(policy, &cfg.name, summaries, now());
+                    ServerMsg::SiteDirectory(Box::new(view))
+                } else {
+                    refused(ErrorCode::Invalid, "this site has no federated queue")
+                };
+                self.owe(id, &reply, answers);
+            }
+            ClientMsg::DetailedSubmit {
+                spec,
+                script,
+                env,
+                test,
+                strict,
+            }
+            | ClientMsg::Submit {
                 spec,
                 script,
                 env,
@@ -232,25 +388,113 @@ impl Server {
                     let answer = refused(ErrorCode::WrongUser, "this cluster has no such user");
                     return self.owe(id, &answer, answers);
                 }
-                let never = |spec: &JobSpec| self.core.never_starts(&caller, spec.clone());
-                if let Some(why) = strict.then(|| never(&spec)).flatten() {
-                    return self.owe(id, &ServerMsg::Reply(Reply::Refused(why)), answers);
+                let mut caller = Caller { detailed, ..caller };
+                let mut spec = spec;
+                let mut env = env;
+                if spec.res.extras.as_ref().is_some_and(|e| e.run_as.is_some()) {
+                    let local_root = self.uid == 0
+                        && peer.user == 0
+                        && peer.end.cred().uid == 0
+                        && !peer.end.is_guest()
+                        && peer.by_token.is_none()
+                        && !peer.confined;
+                    if let Err(e) = identity::resolve(&mut caller, &mut spec, &mut env, local_root)
+                    {
+                        return self.owe(id, &ServerMsg::Reply(Reply::Refused(e)), answers);
+                    }
                 }
-                match self.prepare(&caller, spec, script, env, test) {
-                    Ok(spec) => {
-                        let request = if test {
-                            Request::TestSubmit(spec)
-                        } else {
-                            Request::Submit(spec)
-                        };
-                        self.request(id, caller, request);
+                match self.check_submission(&caller, spec, script, env) {
+                    Ok((job, bytes)) => {
+                        let subject = Subject::Submit { job, test, strict };
+                        self.consult(Waiting::new(id, caller, subject, bytes), answers);
                     }
                     Err(e) => self.owe(id, &ServerMsg::Reply(Reply::Refused(e)), answers),
                 }
             }
-            ClientMsg::Request(Request::Submit(_) | Request::TestSubmit(_)) => {
+            ClientMsg::Publish(run, name, data) => {
+                let reply = self
+                    .publish(&caller, run, name, &data)
+                    .unwrap_or_else(Reply::Refused);
+                self.owe(id, &ServerMsg::Reply(reply), answers);
+            }
+            ClientMsg::Fetch(job, name) => {
+                let reply = self
+                    .fetch(&caller, job, &name)
+                    .unwrap_or_else(Reply::Refused);
+                self.owe(id, &ServerMsg::Reply(reply), answers);
+            }
+            ClientMsg::Group(components) => {
+                if caller.cred.uid == u32::MAX || caller.cred.gid == u32::MAX {
+                    return self.owe(
+                        id,
+                        &refused(ErrorCode::WrongUser, "this cluster has no such user"),
+                        answers,
+                    );
+                }
+                if !(2..=purr_core::spec::Group::MAX).contains(&components.len()) {
+                    return self.owe(
+                        id,
+                        &refused(ErrorCode::Invalid, "a group needs 2 to 32 components"),
+                        answers,
+                    );
+                }
+                let mut bytes = 0;
+                let mut jobs = std::collections::VecDeque::new();
+                for c in components {
+                    if c.spec.dispatch.is_some()
+                        || c.spec.service.is_some()
+                        || c.spec
+                            .res
+                            .extras
+                            .as_ref()
+                            .is_some_and(|e| e.run_as.is_some())
+                    {
+                        return self.owe(
+                            id,
+                            &refused(
+                                ErrorCode::Invalid,
+                                "a service, delegated identity or federation dispatch cannot be a group component",
+                            ),
+                            answers,
+                        );
+                    }
+                    match self.check_submission(&caller, c.spec, Some(c.script), c.env) {
+                        Ok((job, size)) => {
+                            bytes += size;
+                            jobs.push_back((job, size));
+                        }
+                        Err(e) => {
+                            return self.owe(id, &ServerMsg::Reply(Reply::Refused(e)), answers);
+                        }
+                    }
+                }
+                if let Some((job, size)) = jobs.pop_front() {
+                    let subject = Subject::Submit {
+                        job,
+                        test: false,
+                        strict: true,
+                    };
+                    let mut pending = Waiting::new(id, caller, subject, bytes);
+                    pending.group = Some(Box::new(crate::plugins::Components {
+                        checked: Vec::new(),
+                        sibling_bytes: bytes - size,
+                        pending: jobs,
+                    }));
+                    self.consult(pending, answers);
+                }
+            }
+            ClientMsg::Request(Request::Submit(_) | Request::Group(_) | Request::TestSubmit(_)) => {
                 let why = "jobs are submitted with their script and environment";
                 self.owe(id, &refused(ErrorCode::Invalid, why), answers);
+            }
+            ClientMsg::Request(Request::Update { jobs, changes }) => {
+                self.consult_change(id, caller, jobs, changes, answers);
+            }
+            ClientMsg::Request(Request::SetCrontab(mut upload)) => {
+                match self.store_crontab_blobs(&caller, &mut upload) {
+                    Ok(()) => self.request(id, caller, Request::SetCrontab(upload)),
+                    Err(e) => self.owe(id, &ServerMsg::Reply(Reply::Refused(e)), answers),
+                }
             }
             ClientMsg::Request(mut request) => match self.admit(id, &caller, &mut request) {
                 Ok(()) => self.request(id, caller, request),
@@ -265,23 +509,34 @@ impl Server {
                     asked.push((id, query, caller, length));
                 }
             }
-            ClientMsg::Reconfigure | ClientMsg::Shutdown | ClientMsg::ResetStats
+            ClientMsg::Reconfigure
+            | ClientMsg::Shutdown
+            | ClientMsg::ResetStats
+            | ClientMsg::DetailedControl(_)
                 if !self.core.is_operator(&caller) =>
             {
                 let why = ErrorCode::AccessDenied.into();
                 self.turn_away(id, &message, why, answers);
             }
-            ClientMsg::Reconfigure => {
+            ClientMsg::Reconfigure | ClientMsg::DetailedControl(ControlOperation::Reconfigure) => {
                 let result = self.reload();
                 self.owe(id, &ServerMsg::Done(result), answers);
             }
-            ClientMsg::ResetStats => {
+            ClientMsg::ResetStats | ClientMsg::DetailedControl(ControlOperation::ResetStats) => {
                 let (sched, log) = (self.core.scheduler().stats(), self.store.stats());
                 self.counters.reset(now(), sched, log);
                 self.owe(id, &ServerMsg::Done(Ok(())), answers);
             }
             ClientMsg::Enter { scope, job } => self.enter(id, caller, scope, job, answers),
-            ClientMsg::Shutdown => {
+            ClientMsg::Token { token, user } => {
+                self.token(id, caller, first, &token, user.as_deref(), answers);
+            }
+            ClientMsg::MintToken {
+                user,
+                lifespan,
+                scope,
+            } => self.mint(id, &caller, user, lifespan, scope, answers),
+            ClientMsg::Shutdown | ClientMsg::DetailedControl(ControlOperation::Shutdown) => {
                 let uid = caller.cred.uid;
                 self.log
                     .line(format_args!("user {uid} asked the controller to stop"));
@@ -291,14 +546,25 @@ impl Server {
         }
     }
 
-    /// Answers a message that is not carried out: a command with the words of the error,
-    /// anything else with the error itself.
+    /// Only the three legacy orders flatten the error to text. DetailedControl
+    /// retains the same refusal as every other structured request.
     fn turn_away(&mut self, id: u64, message: &ClientMsg, why: ApiError, answers: &mut Answers) {
         let answer = match message {
             ClientMsg::Reconfigure | ClientMsg::Shutdown | ClientMsg::ResetStats => {
                 ServerMsg::Done(Err(why.to_string()))
             }
-            _ => ServerMsg::Reply(Reply::Refused(why)),
+            ClientMsg::Submit { .. }
+            | ClientMsg::Request(_)
+            | ClientMsg::Query(_)
+            | ClientMsg::Enter { .. }
+            | ClientMsg::Token { .. }
+            | ClientMsg::MintToken { .. }
+            | ClientMsg::Group(_)
+            | ClientMsg::DetailedSubmit { .. }
+            | ClientMsg::Publish(..)
+            | ClientMsg::Fetch(..)
+            | ClientMsg::DetailedControl(_)
+            | ClientMsg::SiteDirectory { .. } => ServerMsg::Reply(Reply::Refused(why)),
         };
         self.owe(id, &answer, answers);
     }
@@ -327,8 +593,16 @@ impl Server {
             return self.owe(id, &ServerMsg::Reply(Reply::Refused(why)), answers);
         }
         let uid = caller.cred.uid;
+        let scope_opened = self
+            .core
+            .state()
+            .scopes
+            .get(uid, &scope)
+            .filter(|_| caller.scoped_token)
+            .map(|s| s.opened);
         peer.role = Is::Client(Caller {
             scope: Some(scope.clone()),
+            scope_opened,
             ..caller
         });
         // Whoever it is, it is now bounded like any other user: what is in a scope is a
@@ -345,7 +619,7 @@ impl Server {
         self.owe(id, &ServerMsg::Done(Ok(())), answers);
     }
 
-    fn request(&mut self, id: u64, caller: Caller, request: Request) {
+    pub(crate) fn request(&mut self, id: u64, caller: Caller, request: Request) {
         let kind = kind_of(&request);
         let input = Input::Request {
             conn: ConnId(id),
@@ -356,7 +630,21 @@ impl Server {
     }
 
     /// Checks a change before the state machine sees it.
-    fn admit(&mut self, id: u64, caller: &Caller, request: &mut Request) -> Result<(), ApiError> {
+    pub(crate) fn admit(
+        &mut self,
+        id: u64,
+        caller: &Caller,
+        request: &mut Request,
+    ) -> Result<(), ApiError> {
+        if let Request::Federation(action) = request {
+            let mut frame = Vec::new();
+            if !purr_net::encode_within(action, &mut frame, 4096) {
+                return Err(ErrorCode::Invalid.into());
+            }
+            if let purr_core::federation::Action::Fence(grant) = &mut **action {
+                self.authorize(caller, grant, true)?;
+            }
+        }
         let cost = admit::request(request, self.core.state());
         let cost = cost.map_err(|why| ApiError::new(ErrorCode::Invalid, why))?;
         // Finding the jobs is work, of which a user gets only so much in a turn.
@@ -392,45 +680,157 @@ impl Server {
         added.map_err(|why| ApiError::new(ErrorCode::TooManyJobs, why))
     }
 
-    /// Checks a submission and stores its script and environment.
-    fn prepare(
+    fn authorize(
+        &self,
+        caller: &Caller,
+        grant: &mut purr_core::federation::Dispatch,
+        cancel: bool,
+    ) -> Result<(), ApiError> {
+        let cfg = self.core.config();
+        let valid = self
+            .federation_key
+            .as_ref()
+            .is_some_and(|k| purr_net::federation::open(k.key(), grant));
+        if !valid
+            || grant.route.site != cfg.name
+            || grant.cancel != cancel
+            || grant.until <= now()
+            || caller.name.as_deref() != Some(grant.route.owner.as_str())
+            || caller.scope.is_some()
+            || caller.scoped_token
+            || !cfg
+                .params
+                .federation
+                .as_ref()
+                .is_some_and(|p| grant.route.allowed(p))
+        {
+            return Err(ErrorCode::AccessDenied.into());
+        }
+        Ok(())
+    }
+
+    /// Checks a submission before anybody else sees it. Returns it with what it takes up.
+    fn check_submission(
         &mut self,
         caller: &Caller,
         mut spec: Box<JobSpec>,
         script: Option<Vec<u8>>,
         env: Vec<u8>,
-        test: bool,
-    ) -> Result<Box<JobSpec>, ApiError> {
+    ) -> Result<(Submission, usize), ApiError> {
         let invalid = |why: &str| Err(ApiError::new(ErrorCode::Invalid, why));
-        if script.as_ref().is_some_and(|s| s.len() > MAX_FILE) {
-            return invalid("the batch script is larger than 4 MiB");
+        if spec
+            .labels
+            .iter()
+            .any(|l| l.0 == purr_core::sizing::RECEIPT)
+        {
+            return invalid("a sizing receipt can be assigned only by the controller");
         }
-        if env.len() > MAX_FILE {
-            return invalid("the environment is larger than 4 MiB");
+        if (spec.dispatch.is_some() || spec.service.is_some())
+            && spec
+                .labels
+                .iter()
+                .any(|l| l.0 == purr_core::sizing::REQUEST)
+        {
+            return invalid("automatic sizing needs a local batch submission");
+        }
+        if let Some(mut grant) = spec.dispatch.take() {
+            if spec.group.is_some() || spec.service.is_some() {
+                return invalid("a federation dispatch cannot also be a group or service");
+            }
+            self.authorize(caller, &mut grant, false)?;
+            let raw = script.as_deref().ok_or(ErrorCode::BatchOnly)?;
+            if raw.len() > MAX_FILE
+                || env.len() > MAX_FILE
+                || !purr_net::encode_within(&spec, &mut Vec::new(), MAX_SPEC)
+            {
+                return invalid("federation payload too large");
+            }
+            let digest = purr_net::federation::fingerprint(&spec, raw, &env)
+                .map_err(|e| ApiError::new(ErrorCode::Invalid, e))?;
+            if digest != grant.route.digest {
+                return invalid("federation dispatch does not match the approved request");
+            }
+            spec.dispatch = Some(grant);
         }
         // Whoever the client says it is, the state machine writes who it is.
         spec.cred = caller.cred.clone();
-        let most = self.core.config().params.max_array as usize + 1;
-        let tasks = spec.array.as_ref().and_then(|a| a.tasks(most));
-        let tasks = tasks.map_or(1, |t| t.len().max(1));
-        if let Err(why) = admit::job(&mut spec, &env, tasks) {
-            return invalid(&why);
+        if spec.group.is_some() {
+            return invalid("group identity is assigned by the controller");
         }
-        let mut encoded = Vec::new();
-        purr_net::encode(&spec, &mut encoded);
-        if encoded.len() > MAX_SPEC {
-            return invalid("the job description is larger than 1 MiB");
+        spec.res.bind_gpu_owner(
+            caller.cred.uid,
+            !self.core.config().params.node.gpu_pools.is_empty(),
+        );
+        // A new submission always goes through this site's active filters.
+        // Saved jobs and callers cannot manufacture a controller approval.
+        if spec.res.policy_nodes().is_some() {
+            spec.res.set_extras(|extras| extras.policy_nodes = None);
         }
+        let size = within_bounds(&self.core, &mut spec, script.as_deref(), &env);
+        let size = size.map_err(|why| ApiError::new(ErrorCode::Invalid, why))?;
         if spec.kind == JobKind::Batch && script.is_none() {
             return invalid("a batch job needs a script");
         }
+        // Plugins see the scope that the job is going to be in.
+        spec.scope = spec.scope.or_else(|| caller.scope.clone());
+        let bytes = size + script.as_ref().map_or(0, Vec::len) + env.len();
+        Ok((Submission { spec, script, env }, bytes))
+    }
+
+    /// Stores the script and environment of a submission that is about to reach the state
+    /// machine.
+    pub(crate) fn keep_submission(
+        &mut self,
+        caller: &Caller,
+        job: Submission,
+        test: bool,
+        strict: bool,
+    ) -> Result<Box<JobSpec>, ApiError> {
+        let Submission {
+            mut spec,
+            script,
+            env,
+        } = job;
+        // Dry runs and strict checks need the same workload identity as
+        // admission. Never accept a client-supplied script identifier.
+        spec.script = if self.core.config().params.node.learn_power {
+            script.as_deref().map(|s| self.store.preview_blob(s))
+        } else {
+            None
+        };
+        // Check what the plugins left us, before charging for or storing any files.
+        let opened = spec
+            .scope
+            .as_deref()
+            .and_then(|path| self.core.state().scopes.get(caller.cred.uid, path))
+            .map(|scope| scope.opened);
+        purr_net::bundle::stamp(
+            &mut spec,
+            script.as_deref().unwrap_or_default(),
+            &self.core.config().name,
+            opened,
+        )
+        .map_err(|why| ApiError::new(ErrorCode::Invalid, why))?;
+        let mut encoded = Vec::new();
+        if !purr_net::encode_within(&spec, &mut encoded, MAX_SPEC) {
+            return Err(ApiError::new(
+                ErrorCode::Invalid,
+                "job metadata including provenance exceeds 1 MiB",
+            ));
+        }
+        if strict && let Some(why) = self.core.never_starts(caller, (*spec).clone()) {
+            return Err(why);
+        }
         // Only the controller says where these are.
-        (spec.script, spec.env) = (None, BlobId::default());
+        spec.env = BlobId::default();
         if !test {
             if !self.core.is_operator(caller) {
                 let files = script.as_ref().map_or(0, Vec::len) + env.len();
                 // What is kept of the output counts as what is kept of the description.
                 let kept = encoded.len() + spec.tail as usize;
+                let most = self.core.config().params.max_array as usize + 1;
+                let tasks = spec.array.as_ref().and_then(|a| a.tasks(most));
+                let tasks = tasks.map_or(1, |t| t.len().max(1));
                 let more = Size {
                     descriptions: (kept * tasks) as u64,
                     files: files as u64,
@@ -453,44 +853,165 @@ impl Server {
         caller: &Caller,
         answers: &mut Answers,
     ) {
+        // Core::take has already committed this turn's accrual decisions
+        // to its output. Answering must not create another journal event.
         let started = Instant::now();
         let now = now();
         let operator = self.core.is_operator(caller);
-        let viewer = Viewer::new(caller, operator);
+        let mut viewer = Viewer::new(caller, operator);
+        viewer.protocol = self.peers.get(&id).map_or(PROTOCOL, |p| p.protocol);
+        let protected = self.core.config().params.node.require_tenant && !operator;
+        viewer.tenant_only =
+            protected || caller.scoped_token && !self.core.config().params.node.tenants.is_empty();
+        // A token for one scope cannot be used to enumerate accounts or inspect
+        // cluster-wide reports, even if its user is an administrator.
+        if (protected || caller.scoped_token) && matches!(query, Query::Accounts | Query::Report(_))
+        {
+            let message = if caller.scoped_token {
+                "a scoped token cannot read the accounting catalog"
+            } else {
+                "this identity cannot read the accounting catalog"
+            };
+            let error = refused(ErrorCode::AccessDenied, message);
+            return self.owe(id, &error, answers);
+        }
         let mut query = query;
         sight::restrict(&mut query, caller, operator);
+        if protected {
+            match &mut query {
+                Query::News(f) => sight::only(&mut f.uids, viewer.uid),
+                Query::History(f) => sight::only(&mut f.uids, viewer.uid),
+                Query::Jobs(_)
+                | Query::Cluster
+                | Query::Config
+                | Query::Stats
+                | Query::Script(_)
+                | Query::Ping
+                | Query::Explain(_)
+                | Query::Scopes(_)
+                | Query::Accounts
+                | Query::Priorities
+                | Query::Report(_)
+                | Query::Accounting
+                | Query::Bundle(_)
+                | Query::ExportConfig
+                | Query::Crontab(_)
+                | Query::Triggers(_) => {}
+            }
+        }
+        // Reuse only an already encoded, byte-identical local projection.
+        // Keep copying on the controller bounded even when many peers ask
+        // at once. `owe_shared_frame` queues the cached reply in `Batch {
+        // ticket: self.committed, answers, ... }`, fenced by `flow::ready`.
+        // `ReadBatch::lookup` currently returns `&[u8]`, so `Arc::from` still
+        // makes one copy until `ReadBatch` exposes a shared `Arc<[u8]>` getter.
+        if let Query::Jobs(filter) = &query
+            && filter.brief
+            && !viewer.guest
+            && length <= 4096
+            && answers.len() < 16
+            && let Some(frame) = self
+                .read_batch
+                .as_ref()
+                .and_then(|b| b.lookup_shared(&viewer, filter, now))
+            && frame.len() <= 64 << 10
+        {
+            self.owe_shared_frame(id, frame, answers);
+            self.counters
+                .request("query jobs cached", started.elapsed());
+            return;
+        }
         let (answer, kind) = match query {
             // To look up the names of users, which a guest is told, may take long.
             Query::Jobs(filter)
-                if !filter.jobs.is_empty() && filter.jobs.len() <= INLINE && !viewer.guest =>
+                if !filter.jobs.is_empty()
+                    && filter.jobs.len() <= INLINE
+                    && !viewer.guest
+                    && filter
+                        .jobs
+                        .iter()
+                        .all(|sel| query::small_selection(self.core.state(), sel, INLINE)) =>
             {
                 let picked = query::pick(self.core.state(), &filter.jobs);
                 // Whole arrays make a listing of their own.
                 if picked.len() > INLINE_JOBS {
-                    let question = Question::Jobs(filter);
+                    let question = Question::jobs(self.core.state(), filter);
                     return self.ask_reader(id, question, viewer, now, length);
                 }
                 let mut arrays: Vec<JobId> =
                     picked.iter().filter_map(|j| Some(j.array?.base)).collect();
                 arrays.dedup();
                 let context = self.context(now, arrays.into_iter());
-                let view = query::jobs(context, picked.iter(), &filter, &viewer);
+                let view = query::jobs(&context, picked.iter(), &filter, &viewer);
                 (ServerMsg::Answer(Answer::Jobs(view)), "query jobs")
             }
             Query::Jobs(filter) => {
-                return self.ask_reader(id, Question::Jobs(filter), viewer, now, length);
+                let question = Question::jobs(self.core.state(), filter);
+                return self.ask_reader(id, question, viewer, now, length);
             }
             Query::History(filter) => {
                 let history = self.store.history();
                 let question = Question::History(filter, history);
                 return self.ask_reader(id, question, viewer, now, length);
             }
+            Query::Report(filter) => {
+                let snapshot = Box::new(self.report_snapshot(now));
+                let question = Question::Report(
+                    filter,
+                    self.store.history(),
+                    self.store.node_history(),
+                    snapshot,
+                );
+                return self.ask_reader(id, question, viewer, now, length);
+            }
             Query::Cluster => {
-                let view = query::cluster(&self.core, now, &viewer);
-                (ServerMsg::Answer(Answer::Cluster(view)), "query cluster")
+                let snapshot = self
+                    .inventory
+                    .get_or_insert_with(|| Arc::new(query::inventory(&self.core, now)));
+                let question = Question::Cluster(Arc::clone(snapshot));
+                return self.ask_reader(id, question, viewer, now, length);
+            }
+            Query::ExportConfig => {
+                let allowed = self.peers.get(&id).is_some_and(|peer| {
+                    !peer.confined
+                        && !peer.end.is_guest()
+                        && peer.by_token.is_none()
+                        && (peer.user == 0 || peer.user == self.uid)
+                        && peer.user == caller.cred.uid
+                }) && !caller.guest
+                    && !caller.scoped_token
+                    && caller.scope.is_none();
+                if !allowed {
+                    return self.owe(
+                        id,
+                        &refused(
+                            ErrorCode::AccessDenied,
+                            "configuration export requires the local controller owner or root",
+                        ),
+                        answers,
+                    );
+                }
+                let Some(source) = self.config_source.clone() else {
+                    return self.owe(
+                        id,
+                        &refused(ErrorCode::Invalid, "no loaded configuration file to export"),
+                        answers,
+                    );
+                };
+                let snapshot = self
+                    .inventory
+                    .get_or_insert_with(|| Arc::new(query::inventory(&self.core, now)));
+                let question = Question::Export(source, Arc::clone(snapshot));
+                return self.ask_reader(id, question, viewer, now, length);
             }
             Query::Config => {
-                let config = Box::new(self.core.config().clone());
+                let mut config = Box::new(self.core.config().clone());
+                for tenant in &mut config.params.node.tenants {
+                    tenant.redact();
+                }
+                for policy in config.params.node.gpu_scrub.values_mut() {
+                    policy.redact();
+                }
                 (ServerMsg::Answer(Answer::Config(config)), "query config")
             }
             Query::Scopes(filter) => {
@@ -501,15 +1022,47 @@ impl Server {
                 )
             }
             Query::Stats => {
-                let stats = Box::new(self.stats(now));
-                (ServerMsg::Answer(Answer::Stats(stats)), "query stats")
+                let question = Question::Stats(Box::new(self.stats(now)));
+                return self.ask_reader(id, question, viewer, now, length);
+            }
+            Query::Accounts => {
+                let mut view = Box::new(self.core.accounts_view());
+                view.reader = caller.name.as_deref().map(str::to_owned);
+                view.operator = operator;
+                view.may_coordinate = !caller.guest && caller.scope.is_none();
+                (ServerMsg::Answer(Answer::Accounts(view)), "query accounts")
+            }
+            Query::Priorities => {
+                let view = Box::new(self.core.priorities(|job| viewer.sees(job, false)));
+                (
+                    ServerMsg::Answer(Answer::Priorities(view)),
+                    "query priorities",
+                )
+            }
+            Query::Accounting => {
+                let active = Answer::Accounting(self.core.accounting_active());
+                (ServerMsg::Answer(active), "query accounting")
             }
             Query::Script(job) => (self.script(job, &viewer, caller), "query script"),
-            Query::News(filter) => return self.follow(id, filter, answers),
+            Query::Bundle(job) => {
+                if self.core.state().jobs.get(job).is_none() {
+                    // It has left memory: its record says what it was made of.
+                    let history = self.store.history();
+                    let question = Question::Bundle(job, history, self.store.bundles());
+                    return self.ask_reader(id, question, viewer, now, length);
+                }
+                (self.bundle(job, &viewer), "query bundle")
+            }
+            Query::News(filter) => return self.follow(id, filter, caller.scope_opened, answers),
             Query::Explain(job) => {
                 let why = Answer::Explained(self.explain(job, &viewer, now));
                 (ServerMsg::Answer(why), "query explain")
             }
+            Query::Crontab(target) => (self.read_crontab(caller, target), "query crontab"),
+            Query::Triggers(filter) => (
+                ServerMsg::Answer(Answer::Triggers(self.core.filter_triggers(caller, &filter))),
+                "query triggers",
+            ),
             Query::Ping => {
                 let pong = Answer::Pong {
                     cluster: self.core.config().name.clone(),
@@ -527,12 +1080,18 @@ impl Server {
         self.owe(id, &answer, answers);
     }
 
-    fn follow(&mut self, id: u64, filter: NewsFilter, answers: &mut Answers) {
+    fn follow(
+        &mut self,
+        id: u64,
+        filter: NewsFilter,
+        scope_opened: Option<Time>,
+        answers: &mut Answers,
+    ) {
         let Some(peer) = self.peers.get(&id) else {
             return;
         };
         let most = (!peer.trusted).then_some(FOLLOWERS);
-        if !self.feed.follow(id, peer.user, filter, most) {
+        if !self.feed.follow(id, peer.user, filter, scope_opened, most) {
             let why = format!("no more than {FOLLOWERS} connections can follow for one user");
             self.owe(id, &refused(ErrorCode::Invalid, &why), answers);
         }
@@ -557,13 +1116,49 @@ impl Server {
         if !self.peers.contains_key(&id) {
             return;
         }
-        let arrays = self.core.state().arrays.keys().copied();
+        let snapshot = if matches!(
+            question,
+            Question::Cluster(_) | Question::Stats(_) | Question::Export(..)
+        ) {
+            // This path needs only the job directory. Avoid copying plans,
+            // throttles and absent-node lists for a node-only question.
+            let context = Context {
+                now,
+                layout: self.layout.clone(),
+                nodes: Nodes::default(),
+                planned: Vec::new(),
+                throttles: Vec::new(),
+            };
+            Arc::new(crate::reader::ReadBatch::new(
+                context,
+                self.core.state().jobs.clone(),
+                self.core.state().applied,
+            ))
+        } else if let Some(batch) = &self.read_batch {
+            Arc::clone(batch)
+        } else {
+            let mut context = self.context(now, std::iter::empty());
+            context.throttles = self
+                .core
+                .state()
+                .arrays
+                .iter()
+                .filter_map(|(&id, meta)| Some((id, meta.max_running?)))
+                .collect();
+            let shared = Arc::new(crate::reader::ReadBatch::new(
+                context,
+                self.core.state().jobs.clone(),
+                self.core.state().applied,
+            ));
+            self.read_batch = Some(Arc::clone(&shared));
+            shared
+        };
         let work = Work {
             conn: id,
             user,
             ticket: self.committed,
-            context: self.context(now, arrays),
-            jobs: self.core.state().jobs.clone(),
+            now,
+            snapshot,
             question,
             viewer,
         };
@@ -581,6 +1176,20 @@ impl Server {
             throttles: arrays
                 .filter_map(|id| Some((id, meta.get(&id)?.max_running?)))
                 .collect(),
+        }
+    }
+
+    /// What a report needs of the state besides the jobs.
+    fn report_snapshot(&self, now: Time) -> report::Snapshot {
+        let nodes = (0..self.core.state().node_names.len())
+            .map(|i| self.core.node_config(NodeIdx(i as u32)).cloned())
+            .collect();
+        report::Snapshot {
+            now,
+            names: self.layout.names.clone(),
+            nodes,
+            reservations: self.core.state().reservations.values().cloned().collect(),
+            node_spans: self.core.state().node_spans.clone(),
         }
     }
 
@@ -607,7 +1216,9 @@ impl Server {
             return refused(ErrorCode::AccessDenied, "");
         }
         match job.spec.script.map(|id| self.store.blob(id)).transpose() {
-            Ok(script) => ServerMsg::Answer(Answer::Script(script)),
+            Ok(script) => ServerMsg::Answer(Answer::Script(
+                script.map(|bytes| purr_net::bundle::script(&bytes).to_vec()),
+            )),
             Err(e) => refused(
                 ErrorCode::Internal,
                 &format!("the script cannot be read: {e}"),
@@ -615,10 +1226,28 @@ impl Server {
         }
     }
 
+    fn bundle(&self, job: JobId, viewer: &Viewer) -> ServerMsg {
+        let job = self.core.state().jobs.get(job);
+        let Some(job) = job.filter(|job| viewer.sees(job, true)) else {
+            return refused(ErrorCode::InvalidJobId, "");
+        };
+        if !viewer.may_rerun(job) {
+            return refused(ErrorCode::AccessDenied, "");
+        }
+        let script = job.spec.script.map(|id| self.store.blob(id)).transpose();
+        match (script, self.store.blob(job.spec.env)) {
+            (Ok(script), Ok(env)) => {
+                let bundle = Bundle { script, env };
+                ServerMsg::Answer(Answer::Bundle(Box::new(bundle)))
+            }
+            (Err(e), _) | (_, Err(e)) => refused(
+                ErrorCode::Internal,
+                &format!("the job's files cannot be read: {e}"),
+            ),
+        }
+    }
+
     fn stats(&self, now: Time) -> StatsView {
-        use purr_core::job::JobState;
-        let jobs = &self.core.state().jobs;
-        let count = |state| jobs.iter().filter(|j| j.state == state).count() as u64;
         let scheduler = self.core.scheduler();
         StatsView {
             now,
@@ -629,11 +1258,13 @@ impl Server {
             submitted: self.counters.submitted,
             started_jobs: self.counters.started,
             finished: self.counters.finished,
-            pending: count(JobState::Pending),
-            running: count(JobState::Running),
+            // The reader counts both states in one pass over this snapshot.
+            pending: 0,
+            running: 0,
             requests: self.counters.requests(),
             log: self.counters.log_since(self.store.stats()),
             rss_kb: rss_kb(),
+            mail: self.core.state().mail.summary(),
         }
     }
 }

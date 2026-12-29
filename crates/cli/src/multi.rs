@@ -9,6 +9,7 @@ use std::fmt::Write;
 use crate::ctl::{self, Controller, CtlError, Target};
 
 /// The list to use: the option, else `SLURM_CLUSTERS`.
+#[must_use]
 pub fn list(option: Option<String>, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     option
         .or_else(|| env("SLURM_CLUSTERS"))
@@ -17,6 +18,10 @@ pub fn list(option: Option<String>, env: &dyn Fn(&str) -> Option<String>) -> Opt
 
 /// The clusters to act on, in the order of their names: those listed, or this one. `Err` is
 /// the exit status after an unknown name.
+///
+/// # Errors
+///
+/// Returns `Err(1)` after reporting an error if `list` names an unknown cluster.
 pub fn targets(cmd: &str, list: Option<&str>) -> Result<Vec<Target>, i32> {
     let Some(list) = list else {
         return Ok(vec![Target::own()]);
@@ -30,7 +35,35 @@ pub fn targets(cmd: &str, list: Option<&str>) -> Result<Vec<Target>, i32> {
 }
 
 /// The one cluster scontrol and sdiag are to act on.
+///
+/// # Errors
+///
+/// Returns `Err(1)` after reporting an error if `list` contains a glob pattern for a mutating
+/// command, names an unknown cluster, or does not resolve to exactly one cluster.
 pub fn single(cmd: &str, list: Option<&str>) -> Result<Target, i32> {
+    // Commands that change a single cluster must not acquire a different
+    // target merely because an environment variable matches one socket.
+    let read_only = matches!(
+        cmd,
+        "sshare"
+            | "sprio"
+            | "sreport"
+            | "purr history"
+            | "purr queue"
+            | "purr status"
+            | "purr logs"
+            | "purr wait"
+            | "purr events"
+            | "purr stacks"
+    );
+    select_one(cmd, list, read_only)
+}
+
+pub(crate) fn select_one(cmd: &str, list: Option<&str>, patterns: bool) -> Result<Target, i32> {
+    if !patterns && list.is_some_and(crate::glob::magic) {
+        crate::complain!(cmd, "name one cluster explicitly for this command");
+        return Err(1);
+    }
     let mut found = targets(cmd, list)?;
     match found.pop() {
         Some(target) if found.is_empty() => Ok(target),
@@ -52,6 +85,11 @@ pub fn unreachable(cmd: &str, target: &Target, why: &CtlError) {
 
 /// Puts the same question to every cluster, one after the other, and returns what they said.
 /// `complain` tells of those that could not be asked, and then the status is 1.
+///
+/// # Errors
+///
+/// This function does not return `Err`; failures from connecting to a target or calling `ask`
+/// are passed to `complain` and cause the returned status to be `1`.
 pub fn ask_all<T>(
     targets: &[Target],
     mut ask: impl FnMut(&mut Controller) -> Result<T, CtlError>,
@@ -73,6 +111,7 @@ pub fn ask_all<T>(
 /// What squeue and sinfo write for several clusters: each part under a `CLUSTER:` line, or
 /// with `-h` and a default layout, the cluster's name in front of each row, written by
 /// `column`. `parts` holds the text of each cluster.
+#[must_use]
 pub fn combine(
     parts: &[(&Target, String)],
     header: bool,

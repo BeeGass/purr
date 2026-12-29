@@ -7,8 +7,6 @@ use std::os::unix::fs::PermissionsExt;
 
 use purr_conf::{DaemonConfig, PeerCluster};
 
-#[cfg(target_os = "linux")]
-use super::roles::load_for;
 use super::*;
 
 /// A key file in `dir` that only its owner may read.
@@ -130,4 +128,38 @@ fn changed_keys_and_peers_are_told() {
     assert_eq!(trust.changed(&daemon), None);
     key_file(dir.path(), "own", 4);
     assert!(trust.changed(&daemon).is_some(), "the cluster's key is new");
+}
+
+#[test]
+fn what_the_commands_have_to_do_with_is_left_for_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slurm.conf");
+    let conf = "ClusterName=site\nNodeName=n1 CPUs=4\nPartitionName=main Nodes=ALL\n";
+    std::fs::write(&path, conf).unwrap();
+    let own = "Plugin=rules Program=/bin/sh Hooks=submit,cli_submit Option=fast\n\
+               Plugin=nodes Program=/bin/sh Hooks=job_start\n";
+    std::fs::write(dir.path().join("purr.conf"), own).unwrap();
+    let me = rustix::process::geteuid().as_raw();
+    let loaded = load_for(me, Some(&path)).unwrap();
+    assert_eq!(loaded.cluster.params.plugins.len(), 2);
+    let run_dir = tempfile::tempdir().unwrap();
+    let file = run_dir.path().join(listing::FILE);
+    list_plugins(run_dir.path(), &loaded).unwrap();
+    let listed = listing::read(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "rules");
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o644);
+    // Somebody else's daemon runs none of them, and takes back what was left.
+    let loaded = load_for(me + 1, Some(&path)).unwrap();
+    assert_eq!(loaded.cluster.params.plugins, []);
+    assert_eq!(loaded.cluster.params.node.plugins, []);
+    assert!(
+        loaded.notices.iter().any(|n| n.key == "Plugin"),
+        "{:?}",
+        loaded.notices
+    );
+    list_plugins(run_dir.path(), &loaded).unwrap();
+    assert!(!file.exists());
+    list_plugins(run_dir.path(), &loaded).unwrap();
 }

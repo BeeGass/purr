@@ -5,7 +5,8 @@ use purr_core::ids::{ConnId, JobId};
 use purr_core::job::Exit;
 use purr_core::machine::Caller;
 use purr_core::msg::{JobChange, JobSel, Request, ReserveSpec, SignalScope};
-use purr_core::scope::Limits;
+use purr_core::outcome::{Condition, Op};
+use purr_core::scope::{Limits, Race};
 use purr_core::spec::{
     ArraySpec, Constraint, Cred, DepJob, DepTerm, Dependency, GresReq, JobKind, JobSpec, MemReq,
     Per, Resources, TaskRange, WarnSignal,
@@ -13,6 +14,7 @@ use purr_core::spec::{
 use purr_core::time::{Span, Time};
 
 use super::{Fuzz, MEM_MB};
+use crate::network;
 
 impl Fuzz {
     fn number(&mut self) -> u32 {
@@ -158,6 +160,8 @@ impl Fuzz {
         });
         caller.guest = self.rng.percent(5);
         caller.scope = self.rng.percent(10).then(|| self.scope_path());
+        // Now and then the host knows no name for the user.
+        caller.name = (!self.rng.percent(3)).then(|| crate::login_name(uid));
         caller
     }
 
@@ -248,12 +252,13 @@ impl Fuzz {
     fn dependency(&mut self) -> Dependency {
         let n = *self.rng.pick(&[0, 1, 1, 2, 3, 500]).unwrap_or(&1);
         let terms = (0..n)
-            .map(|_| match self.rng.weighted(&[20, 20, 20, 20, 10, 10]) {
+            .map(|_| match self.rng.weighted(&[20, 20, 20, 20, 10, 10, 10]) {
                 0 => DepTerm::After(self.dep_job(), self.span()),
                 1 => DepTerm::AfterAny(self.dep_job()),
                 2 => DepTerm::AfterOk(self.dep_job()),
                 3 => DepTerm::AfterNotOk(self.dep_job()),
                 4 => DepTerm::AfterCorr(self.dep_job()),
+                5 => DepTerm::AfterIf(self.dep_job(), self.conditions()),
                 _ => DepTerm::Singleton,
             })
             .collect();
@@ -333,6 +338,10 @@ impl Fuzz {
             reservation: self.rng.percent(10).then(|| self.reservation_name()),
             ..Resources::default()
         };
+        let mut res = res;
+        let licenses = self.rng.percent(15).then(|| self.licenses());
+        res.set_extras(|extras| extras.licenses = licenses);
+        res.set_extras(|extras| network::placement(&mut self.rng, extras));
         let array = (kind == JobKind::Batch && self.rng.percent(10)).then(|| ArraySpec {
             ranges: vec![TaskRange {
                 first: 0,
@@ -439,8 +448,54 @@ impl Fuzz {
         Box::new(spec)
     }
 
+    fn conditions(&mut self) -> Vec<Condition> {
+        // More than are taken, and not so many that copying them is all a step does.
+        let n = *self.rng.pick(&[0, 1, 1, 2, 40]).unwrap_or(&1);
+        (0..n)
+            .map(|_| {
+                let ops = [Op::Lt, Op::Le, Op::Gt, Op::Ge, Op::Eq, Op::Ne];
+                Condition {
+                    key: self.text(),
+                    op: *self.rng.pick(&ops).unwrap_or(&Op::Eq),
+                    value: self.text(),
+                }
+            })
+            .collect()
+    }
+
+    /// Licences as typed, sensible or not.
+    fn licenses(&mut self) -> String {
+        if self.rng.percent(10) {
+            return self.text();
+        }
+        let items: Vec<String> = (0..=self.rng.below(3))
+            .map(|_| {
+                let name = *self
+                    .rng
+                    .pick(&["tool", "disk", "nosuch", ""])
+                    .unwrap_or(&"tool");
+                match self.rng.below(3) {
+                    0 => name.to_owned(),
+                    1 => format!("{name}:{}", self.rng.below(6)),
+                    _ => format!("{name}:{}", self.number()),
+                }
+            })
+            .collect();
+        let between = *self.rng.pick(&[",", ";", "|"]).unwrap_or(&",");
+        items.join(between)
+    }
+
     fn change(&mut self) -> JobChange {
-        match self.rng.below(12) {
+        match self.rng.below(15) {
+            13 => {
+                let wait = self.rng.percent(50).then(|| self.span());
+                JobChange::Switches(self.rng.percent(80).then(|| (self.number(), wait)))
+            }
+            12 => JobChange::Licenses(self.rng.percent(80).then(|| self.licenses())),
+            14 => {
+                let n = *self.rng.pick(&[0, 1, 2, 3, 40]).unwrap_or(&1);
+                JobChange::Outcome((0..n).map(|_| (self.text(), self.text())).collect())
+            }
             11 => JobChange::Reservation(self.rng.percent(80).then(|| self.reservation_name())),
             0 => JobChange::Limit(self.span()),
             1 => JobChange::Priority(self.number()),
@@ -468,7 +523,11 @@ impl Fuzz {
             rate: some(self).then(|| self.number()),
             failures: some(self).then(|| self.number()),
             lease: some(self).then(|| self.span()),
-            first_wins: some(self),
+            race: match self.rng.below(10) {
+                0 => Race::FirstMatch(self.conditions()),
+                1 | 2 => Race::FirstSuccess,
+                _ => Race::None,
+            },
             partitions: if some(self) {
                 vec![self.text(), "main".into()]
             } else {
@@ -514,16 +573,29 @@ impl Fuzz {
             gids: (self.rng.percent(20)).then(|| users(self)),
             maintenance: some(self).then(|| some(self)),
             every: (self.rng.percent(30)).then(|| (self.rng.percent(80)).then(|| self.span())),
+            licenses: self.rng.percent(20).then(|| {
+                let name = *self
+                    .rng
+                    .pick(&["tool", "disk", "nosuch"])
+                    .unwrap_or(&"tool");
+                vec![(name.to_owned(), self.number())]
+            }),
             ignore_jobs: some(self),
             overlap: some(self),
+            ..ReserveSpec::default()
         }
     }
 
     pub(super) fn random_request(&mut self, caller: &Caller) -> Request {
         match self
             .rng
-            .weighted(&[35, 4, 10, 4, 4, 4, 4, 10, 1, 1, 4, 2, 3, 8, 2, 2, 8, 3])
+            .weighted(&[35, 4, 10, 4, 4, 4, 4, 10, 1, 1, 4, 2, 3, 8, 2, 2, 8, 3, 6])
         {
+            18 => Request::Undo(if self.rng.percent(30) {
+                Vec::new()
+            } else {
+                self.selections()
+            }),
             0 => Request::Submit(self.spec(caller)),
             1 => Request::TestSubmit(self.spec(caller)),
             2 => Request::Cancel {

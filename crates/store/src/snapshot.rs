@@ -11,19 +11,21 @@ use std::sync::atomic::Ordering;
 use purr_core::ids::BlobId;
 use purr_core::state::State;
 
-use crate::StoreError;
 use crate::blobs::{Blobs, Place, Source, locked};
 use crate::format::{
-    BLOB, Frames, HEAD, HEADER, Kind, Next, OpenFile, STATE, create, decode, encode, header,
+    BLOB, Frames, HEAD, HEADER, Kind, Next, OpenFile, STATE, create, decode_as, encode, header,
     is_full, must, note, random, seal, sync_dir,
 };
 use crate::history::Position;
 use crate::writer::Progress;
+use crate::{Journal, StoreError};
 
 /// What the controller thread decided should go into a snapshot.
 #[derive(Debug)]
 pub(crate) struct Cut {
+    pub keep_events: bool,
     pub state: State,
+    pub journal: Journal,
     /// Blobs put from this epoch on stay, even if no job in `state` refers to them.
     pub epoch: u64,
 }
@@ -36,6 +38,8 @@ pub(crate) struct Task {
     pub last: u64,
     /// Where the history ended then.
     pub history: Position,
+    /// Where the node/reservation history ended then.
+    pub node_history: Position,
     pub cut: Cut,
     pub blobs: Arc<Blobs>,
     pub progress: Arc<Progress>,
@@ -59,8 +63,16 @@ impl Task {
     fn live_blobs(&self) -> Vec<(BlobId, Place)> {
         let jobs = self.cut.state.jobs.iter();
         let used: HashSet<BlobId> = jobs
-            .flat_map(|j| [Some(j.spec.env), j.spec.script])
-            .flatten()
+            .flat_map(|j| {
+                [Some(j.spec.env), j.spec.script]
+                    .into_iter()
+                    .flatten()
+                    .chain(
+                        j.work
+                            .iter()
+                            .flat_map(|w| w.artifacts.iter().map(|a| a.blob)),
+                    )
+            })
             .collect();
         let mut blobs = locked(&self.blobs);
         blobs.retain(|id, place| place.epoch >= self.cut.epoch || used.contains(id));
@@ -79,7 +91,13 @@ impl Task {
             out.write_all(&header(Kind::Snapshot, self.last, salt))?;
             let mut frame = vec![0; HEAD];
             frame.push(STATE);
-            let head = (self.history, places.len() as u64, &self.cut.state);
+            let head = (
+                self.history,
+                self.node_history,
+                places.len() as u64,
+                &self.cut.state,
+                &self.cut.journal,
+            );
             encode(&head, &mut frame);
             seal(&mut frame, salt);
             out.write_all(&frame)?;
@@ -106,12 +124,20 @@ impl Task {
         }
         drop(blobs);
         self.progress.snapshot_len.store(len, Ordering::Relaxed);
-        remove_replaced(&self.dir, self.last, self.sync)
+        remove_replaced(&self.dir, self.last, self.sync, self.cut.keep_events)
     }
 }
 
 /// Removes the log segments and snapshots that the snapshot of ticket `last` replaces.
-pub(crate) fn remove_replaced(dir: &Path, last: u64, sync: bool) -> io::Result<()> {
+pub(crate) fn remove_replaced(
+    dir: &Path,
+    last: u64,
+    sync: bool,
+    keep_events: bool,
+) -> io::Result<()> {
+    if keep_events && last > 0 {
+        crate::timeline::preserve(dir, last, sync)?;
+    }
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let replaced = match entry.file_name().to_str().and_then(Kind::parse) {
@@ -133,7 +159,9 @@ pub(crate) fn remove_replaced(dir: &Path, last: u64, sync: bool) -> io::Result<(
 #[derive(Default)]
 pub(crate) struct Loaded {
     pub state: State,
+    pub journal: Journal,
     pub history: Position,
+    pub node_history: Position,
     pub blobs: HashMap<BlobId, Place>,
     pub len: u64,
 }
@@ -142,10 +170,27 @@ pub(crate) fn load(dir: &Path, last: u64) -> Result<Loaded, StoreError> {
     let path = Kind::Snapshot.path(dir, last);
     let mut frames = Frames::open(&path, Kind::Snapshot, last)?;
     // Blobs stay where they are and are read through this handle.
-    let file = Arc::new(OpenFile::open(path.clone()).map_err(StoreError::io(&path))?);
+    let file = Arc::new(OpenFile {
+        file: fs::File::open(&path).map_err(StoreError::io(&path))?,
+        path: path.clone(),
+    });
 
+    let version = frames.version;
     let (at, payload) = expect(&mut frames, STATE, &path)?;
-    let Some((history, count, state)) = decode::<(Position, u64, State)>(payload) else {
+    let decoded = if version < 3 {
+        decode_as::<(Position, u64, State)>(version, payload).map(|(history, count, state)| {
+            let journal = Journal::after(state.applied);
+            (history, (0, 0), count, state, journal)
+        })
+    } else if version < 6 {
+        decode_as::<(Position, u64, State, Journal)>(version, payload)
+            .map(|(history, count, state, journal)| (history, (0, 0), count, state, journal))
+    } else {
+        decode_as::<(Position, Position, u64, State, Journal)>(version, payload)
+    };
+    let Some((history, node_history, count, state, journal)) =
+        decoded.filter(|(_, _, _, s, j)| j.valid(s.applied))
+    else {
         return Err(StoreError::damaged(
             &path,
             at,
@@ -167,7 +212,9 @@ pub(crate) fn load(dir: &Path, last: u64) -> Result<Loaded, StoreError> {
     }
     Ok(Loaded {
         state,
+        journal,
         history,
+        node_history,
         blobs,
         len: frames.size,
     })

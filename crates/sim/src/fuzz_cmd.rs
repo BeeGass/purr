@@ -3,8 +3,8 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use purr_sim::fuzz;
@@ -60,17 +60,38 @@ pub(crate) fn run(args: &[String]) -> Result<bool, String> {
     }));
 
     let next = AtomicU64::new(from);
+    let poisoned = AtomicBool::new(false);
     let total = Mutex::new(Total::default());
     let begun = Instant::now();
     let working: Vec<Mutex<Option<(u64, Instant)>>> =
         (0..threads.max(1)).map(|_| Mutex::new(None)).collect();
-    let done = std::sync::atomic::AtomicBool::new(false);
+    let done = (Mutex::new(false), Condvar::new());
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            while !done.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(200));
+            // Bounded watchdog wait woken immediately on completion or after 200ms.
+            let Ok(mut finished) = done.0.lock() else {
+                poisoned.store(true, Ordering::Release);
+                return;
+            };
+            while !*finished {
+                let Ok((next_finished, _)) =
+                    done.1.wait_timeout(finished, Duration::from_millis(200))
+                else {
+                    poisoned.store(true, Ordering::Release);
+                    return;
+                };
+                finished = next_finished;
+                if *finished {
+                    break;
+                }
                 for w in &working {
-                    if let Ok(Some((seed, since))) = w.lock().map(|w| *w)
+                    let Ok(guard) = w.lock() else {
+                        poisoned.store(true, Ordering::Release);
+                        return;
+                    };
+                    let slot = *guard;
+                    drop(guard);
+                    if let Some((seed, since)) = slot
                         && since.elapsed() > HANGS
                     {
                         eprintln!("seed {seed} has not ended after {HANGS:?}");
@@ -82,33 +103,53 @@ pub(crate) fn run(args: &[String]) -> Result<bool, String> {
         let workers: Vec<_> = working
             .iter()
             .map(|w| {
-                let (next, total) = (&next, &total);
+                let (next, total, poisoned) = (&next, &total, &poisoned);
                 scope.spawn(move || {
                     loop {
                         let seed = next.fetch_add(1, Ordering::Relaxed);
                         if seed >= from + seeds {
                             break;
                         }
-                        if let Ok(mut w) = w.lock() {
-                            *w = Some((seed, Instant::now()));
-                        }
+                        let Ok(mut slot) = w.lock() else {
+                            poisoned.store(true, Ordering::Release);
+                            break;
+                        };
+                        *slot = Some((seed, Instant::now()));
+                        drop(slot);
                         let outcome = play(seed, steps);
-                        if let Ok(mut w) = w.lock() {
-                            *w = None;
-                        }
-                        if let Ok(mut total) = total.lock() {
-                            total.add(seed, outcome);
-                        }
+                        let Ok(mut slot) = w.lock() else {
+                            poisoned.store(true, Ordering::Release);
+                            break;
+                        };
+                        *slot = None;
+                        drop(slot);
+                        let Ok(mut total) = total.lock() else {
+                            poisoned.store(true, Ordering::Release);
+                            break;
+                        };
+                        total.add(seed, outcome);
                     }
                 })
             })
             .collect();
         for w in workers {
             // A panic within a history is caught there.
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=panics inside worker histories are caught by catch_unwind inside play
             let _ = w.join();
         }
-        done.store(true, Ordering::Relaxed);
+        match done.0.lock() {
+            Ok(mut finished) => {
+                *finished = true;
+                done.1.notify_all();
+            }
+            Err(_) => {
+                poisoned.store(true, Ordering::Release);
+            }
+        }
     });
+    if poisoned.load(Ordering::Acquire) {
+        return Err("fuzz simulation lock poisoned".into());
+    }
     let total = total.into_inner().map_err(|e| e.to_string())?;
     let s = &total.stats;
     println!(

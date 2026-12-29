@@ -1,24 +1,27 @@
 //! The one thread that writes. It gathers the commits that are waiting into one frame,
 //! writes it, syncs once and only then calls them durable.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use purr_core::ids::BlobId;
 
 use crate::blobs::{Blobs, Source, locked};
+use crate::bundles::Bundles;
 use crate::format::{
     HEAD, HEADER, Kind, OpenFile, create, header, must, note, patiently, random, seal,
 };
 use crate::history::{Appender, Keys};
+use crate::node_history::{NodeAppender, NodeKeys};
 use crate::snapshot::{Cut, Task};
 
 /// Room at the front of a batch for the frame head and the first and last ticket.
@@ -41,6 +44,10 @@ pub(crate) struct Batch {
     pub blobs: Vec<(BlobId, usize)>,
     /// Jobs that ended: position of the record in `buf` and what the index needs.
     pub history: Vec<(Range<usize>, Keys)>,
+    /// Closed node/reservation spans: position of the record in `buf` and time bounds.
+    pub node_history: Vec<(Range<usize>, NodeKeys)>,
+    /// Blobs to keep with those records.
+    pub bundles: Vec<BlobId>,
 }
 
 impl Default for Batch {
@@ -49,6 +56,8 @@ impl Default for Batch {
             buf: vec![0; PREFIX],
             blobs: Vec::new(),
             history: Vec::new(),
+            node_history: Vec::new(),
+            bundles: Vec::new(),
         }
     }
 }
@@ -66,15 +75,41 @@ impl Batch {
         let history = next.history.into_iter();
         self.history
             .extend(history.map(|(r, keys)| (r.start + shift..r.end + shift, keys)));
+        let node_history = next.node_history.into_iter();
+        self.node_history
+            .extend(node_history.map(|(r, keys)| (r.start + shift..r.end + shift, keys)));
+        self.bundles.extend(next.bundles);
     }
 }
 
 #[derive(Debug)]
 pub(crate) enum Message {
-    /// The commit with this ticket.
-    Commit(u64, Batch),
+    /// The commit with this ticket, and whether it should flush promptly without
+    /// absorbing further queued non-urgent commits.
+    Commit {
+        ticket: u64,
+        batch: Batch,
+        urgent: bool,
+    },
     /// Take a snapshot of everything committed so far.
     Snapshot(Box<Cut>),
+}
+
+/// Latency and queue-depth telemetry for the store writer thread.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WriterTelemetry {
+    /// Maximum microseconds spent in a single `sync_data` call.
+    pub sync_max_us: u64,
+    /// Cumulative microseconds spent pre-filling the log with zeros.
+    pub fill_us: u64,
+    /// Maximum microseconds spent in a single zero pre-fill.
+    pub fill_max_us: u64,
+    /// Commits submitted to the writer queue and not yet durable.
+    pub pending_commits: u64,
+    /// Cumulative urgent commits durably written to the log.
+    pub urgent_commits: u64,
+    /// Age in microseconds of the oldest commit currently waiting to become durable.
+    pub oldest_pending_age_us: u64,
 }
 
 /// How far the writer is, for the controller to read.
@@ -84,10 +119,56 @@ pub(crate) struct Progress {
     pub batches: AtomicU64,
     pub bytes: AtomicU64,
     pub sync_us: AtomicU64,
+    pub sync_max_us: AtomicU64,
+    pub fill_us: AtomicU64,
+    pub fill_max_us: AtomicU64,
+    pub urgent_commits: AtomicU64,
+    /// Submitted tickets not yet durable, paired with submission time in strictly increasing order.
+    pending: Mutex<VecDeque<(u64, Instant)>>,
     /// A snapshot has been ordered and is not finished.
     pub snapshotting: AtomicBool,
     /// Size of the newest snapshot.
     pub snapshot_len: AtomicU64,
+}
+
+impl Progress {
+    pub(crate) fn record_submitted(&self, ticket: u64, at: Instant) {
+        locked(&self.pending).push_back((ticket, at));
+    }
+
+    pub(crate) fn record_flushed(&self, last: u64, urgent: bool) {
+        if urgent {
+            self.urgent_commits.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut pending = locked(&self.pending);
+        while pending.front().is_some_and(|&(ticket, _)| ticket <= last) {
+            if pending.pop_front().is_none() {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn telemetry(&self) -> WriterTelemetry {
+        let (pending_commits, oldest_pending_age_us) = {
+            let pending = locked(&self.pending);
+            let age = pending
+                .front()
+                .map_or(0, |&(_, at)| micros_u64(at.elapsed()));
+            (pending.len() as u64, age)
+        };
+        WriterTelemetry {
+            sync_max_us: self.sync_max_us.load(Ordering::Relaxed),
+            fill_us: self.fill_us.load(Ordering::Relaxed),
+            fill_max_us: self.fill_max_us.load(Ordering::Relaxed),
+            pending_commits,
+            urgent_commits: self.urgent_commits.load(Ordering::Relaxed),
+            oldest_pending_age_us,
+        }
+    }
+}
+
+fn micros_u64(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
 }
 
 /// The log segment being written.
@@ -120,16 +201,28 @@ impl Segment {
     }
 
     /// Writes a frame behind the last one. What a failed attempt leaves there is written over
-    /// by the next.
-    fn append(&mut self, frame: &[u8]) -> io::Result<()> {
+    /// by the next. When `prefill` is true and the frame passes the zero-filled tail, zeros
+    /// are written up to the next [`AHEAD`] boundary and the elapsed microseconds are returned.
+    /// Skipping pre-fill on urgent commits is recovery-safe: `Frames::next` stops on EOF as
+    /// well as trailing zeros, torn writes still fail salted frame CRCs and truncate at the
+    /// frame start, and `filled` advances only to `end` so the next non-urgent commit restores
+    /// the pre-filled tail.
+    fn append(&mut self, frame: &[u8], prefill: bool) -> io::Result<u64> {
         let file = &self.file.file;
         file.write_all_at(frame, self.len)?;
         let end = self.len + frame.len() as u64;
+        let mut fill_us = 0;
         if end > self.filled {
-            // If there is no room for that, the file grows as it is written.
-            self.filled = fill(file, end).unwrap_or(end);
+            if prefill {
+                let start = Instant::now();
+                // If there is no room for that, the file grows as it is written.
+                self.filled = fill(file, end).unwrap_or(end);
+                fill_us = micros_u64(start.elapsed());
+            } else {
+                self.filled = end;
+            }
         }
-        Ok(())
+        Ok(fill_us)
     }
 }
 
@@ -152,9 +245,11 @@ pub(crate) struct Writer {
     /// Last ticket written.
     pub last: u64,
     pub history: Appender,
+    pub node_history: NodeAppender,
     pub blobs: Arc<Blobs>,
     pub progress: Arc<Progress>,
     pub notify: Box<dyn Fn() + Send>,
+    pub bundles: Bundles,
 }
 
 impl Writer {
@@ -163,42 +258,61 @@ impl Writer {
         let mut snapshot = None;
         while let Some(message) = held.take().or_else(|| queue.recv().ok()) {
             match message {
-                Message::Commit(mut last, mut batch) => {
-                    while batch.buf.len() < GROUP {
+                Message::Commit {
+                    ticket: mut last,
+                    mut batch,
+                    mut urgent,
+                } => {
+                    while !urgent && batch.buf.len() < GROUP {
                         match queue.try_recv() {
-                            Ok(Message::Commit(ticket, more)) => {
+                            Ok(Message::Commit {
+                                ticket,
+                                batch: more,
+                                urgent: more_urgent,
+                            }) => {
                                 batch.absorb(more);
                                 last = ticket;
+                                urgent = more_urgent;
                             }
-                            Ok(other) => {
+                            Ok(other @ Message::Snapshot(_)) => {
                                 held = Some(other);
                                 break;
                             }
-                            Err(_) => break,
+                            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                         }
                     }
-                    self.write(batch, last);
+                    self.write(batch, last, urgent);
                 }
                 Message::Snapshot(cut) => self.start_snapshot(*cut, &mut snapshot),
             }
         }
         if let Some(thread) = snapshot {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=shutdown join of background snapshot thread; fatal I/O errors abort directly
             let _ = thread.join();
         }
     }
 
     /// Writes the commits up to ticket `last` as one frame.
-    fn write(&mut self, mut batch: Batch, last: u64) {
+    fn write(&mut self, mut batch: Batch, last: u64, urgent: bool) {
         batch.buf[HEAD..HEAD + 8].copy_from_slice(&(self.last + 1).to_le_bytes());
         batch.buf[HEAD + 8..PREFIX].copy_from_slice(&last.to_le_bytes());
         seal(&mut batch.buf, self.log.salt);
         let log = &Arc::clone(&self.log.file);
-        patiently("write", &log.path, || self.log.append(&batch.buf));
+        let fill_us = patiently("write", &log.path, || self.log.append(&batch.buf, !urgent));
+        if fill_us > 0 {
+            self.progress.fill_us.fetch_add(fill_us, Ordering::Relaxed);
+            self.progress
+                .fill_max_us
+                .fetch_max(fill_us, Ordering::Relaxed);
+        }
         if self.sync {
             let start = Instant::now();
             must(log.file.sync_data(), "sync", &log.path);
-            let micros = start.elapsed().as_micros() as u64;
+            let micros = micros_u64(start.elapsed());
             self.progress.sync_us.fetch_add(micros, Ordering::Relaxed);
+            self.progress
+                .sync_max_us
+                .fetch_max(micros, Ordering::Relaxed);
         }
         if !batch.blobs.is_empty() {
             let mut blobs = locked(&self.blobs);
@@ -210,13 +324,22 @@ impl Writer {
         }
         self.log.len += batch.buf.len() as u64;
         self.last = last;
+        // Before a snapshot can drop them from the log.
+        for &id in &batch.bundles {
+            let place = locked(&self.blobs).get(&id).cloned();
+            self.bundles.keep_place(id, place.as_ref(), self.sync);
+        }
         let records = batch.history.iter();
         let records = records.map(|(range, keys)| (&batch.buf[range.clone()], *keys));
         self.history.append(records, last);
+        let node_records = batch.node_history.iter();
+        let node_records = node_records.map(|(range, keys)| (&batch.buf[range.clone()], *keys));
+        self.node_history.append(node_records, last);
         let progress = &self.progress;
         progress.batches.fetch_add(1, Ordering::Relaxed);
         let bytes = batch.buf.len() as u64;
         progress.bytes.fetch_add(bytes, Ordering::Relaxed);
+        progress.record_flushed(last, urgent);
         progress.durable.store(last, Ordering::Release);
         (self.notify)();
     }
@@ -224,9 +347,11 @@ impl Writer {
     fn start_snapshot(&mut self, cut: Cut, running: &mut Option<JoinHandle<()>>) {
         // The previous one is over, or this one would not have been ordered.
         if let Some(done) = running.take() {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=reaping already-finished snapshot handle before spawning the next snapshot
             let _ = done.join();
         }
         let history = self.history.sync();
+        let node_history = self.node_history.sync();
         // What follows the snapshot goes into a new segment.
         if self.log.first <= self.last {
             self.log = patiently("create a log segment in", &self.dir, || {
@@ -238,6 +363,7 @@ impl Writer {
             sync: self.sync,
             last: self.last,
             history,
+            node_history,
             cut,
             blobs: Arc::clone(&self.blobs),
             progress: Arc::clone(&self.progress),
@@ -250,5 +376,204 @@ impl Writer {
                 self.progress.snapshotting.store(false, Ordering::Release);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::mpsc;
+
+    use super::*;
+
+    fn test_batch(payload: &[u8]) -> Batch {
+        let mut batch = Batch::default();
+        batch.buf.extend_from_slice(payload);
+        batch
+    }
+
+    fn test_writer(
+        dir: &Path,
+        sync: bool,
+        progress: Arc<Progress>,
+        notify: impl Fn() + Send + 'static,
+    ) -> Writer {
+        let log = Segment::create(dir, 1, sync).expect("creates log segment");
+        let history =
+            Appender::open(dir, sync, 4 << 10, (0, 0), &BTreeSet::new()).expect("opens history");
+        let node_history = NodeAppender::open(dir, sync, 4 << 10, (0, 0), &BTreeSet::new())
+            .expect("opens node history");
+        Writer {
+            dir: dir.into(),
+            sync,
+            log,
+            last: 0,
+            history,
+            node_history,
+            blobs: Arc::new(Mutex::default()),
+            progress,
+            notify: Box::new(notify),
+            bundles: Bundles::new(dir),
+        }
+    }
+
+    #[test]
+    fn urgent_commit_flushes_without_absorbing_non_urgent_commits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let progress = Arc::new(Progress::default());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_writer = Arc::clone(&seen);
+        let progress_writer = Arc::clone(&progress);
+        let writer = test_writer(dir.path(), false, Arc::clone(&progress), move || {
+            let t = progress_writer.telemetry();
+            locked(&seen_writer).push((
+                progress_writer.durable.load(Ordering::Acquire),
+                progress_writer.batches.load(Ordering::Relaxed),
+                progress_writer.bytes.load(Ordering::Relaxed),
+                t.urgent_commits,
+                t.pending_commits,
+            ));
+        });
+
+        let (tx, rx) = mpsc::channel();
+        let now = Instant::now();
+        let b1 = test_batch(b"urgent-1");
+        let b2 = test_batch(b"normal-2");
+        let b3 = test_batch(b"normal-3");
+        let b4 = test_batch(b"normal-4");
+        let b1_len = b1.buf.len() as u64;
+        let grouped_len = (b2.buf.len() + (b3.buf.len() - PREFIX) + (b4.buf.len() - PREFIX)) as u64;
+
+        for (ticket, batch, urgent) in [
+            (1, b1, true),
+            (2, b2, false),
+            (3, b3, false),
+            (4, b4, false),
+        ] {
+            progress.record_submitted(ticket, now);
+            tx.send(Message::Commit {
+                ticket,
+                batch,
+                urgent,
+            })
+            .expect("enqueues commit");
+        }
+        drop(tx);
+
+        writer.run(&rx);
+
+        let snapshots = locked(&seen).clone();
+        assert_eq!(
+            snapshots,
+            vec![(1, 1, b1_len, 1, 3), (4, 2, b1_len + grouped_len, 1, 0),]
+        );
+        let final_t = progress.telemetry();
+        assert_eq!(final_t.pending_commits, 0);
+        assert_eq!(final_t.urgent_commits, 1);
+        assert_eq!(final_t.oldest_pending_age_us, 0);
+    }
+
+    #[test]
+    fn non_urgent_batch_stops_absorbing_after_urgent_commit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let progress = Arc::new(Progress::default());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_writer = Arc::clone(&seen);
+        let progress_writer = Arc::clone(&progress);
+        let writer = test_writer(dir.path(), false, Arc::clone(&progress), move || {
+            let t = progress_writer.telemetry();
+            locked(&seen_writer).push((
+                progress_writer.durable.load(Ordering::Acquire),
+                progress_writer.batches.load(Ordering::Relaxed),
+                t.urgent_commits,
+                t.pending_commits,
+            ));
+        });
+
+        let (tx, rx) = mpsc::channel();
+        let now = Instant::now();
+        for (ticket, urgent) in [(1, false), (2, true), (3, false), (4, false)] {
+            progress.record_submitted(ticket, now);
+            tx.send(Message::Commit {
+                ticket,
+                batch: test_batch(b"payload"),
+                urgent,
+            })
+            .expect("enqueues commit");
+        }
+        drop(tx);
+
+        writer.run(&rx);
+
+        assert_eq!(*locked(&seen), vec![(2, 1, 1, 2), (4, 2, 1, 0)]);
+    }
+
+    #[test]
+    fn urgent_commit_skips_prefill_until_non_urgent_commit_restores_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let progress = Arc::new(Progress::default());
+        let mut writer = test_writer(dir.path(), false, Arc::clone(&progress), || {});
+
+        let first = test_batch(b"urgent");
+        let first_end = HEADER as u64 + first.buf.len() as u64;
+        writer.write(first, 1, true);
+        assert_eq!(writer.log.filled, first_end);
+        assert_eq!(
+            writer.log.file.file.metadata().expect("metadata").len(),
+            first_end
+        );
+        let after_urgent = progress.telemetry();
+        assert_eq!(after_urgent.fill_us, 0);
+        assert_eq!(after_urgent.fill_max_us, 0);
+        assert_eq!(after_urgent.urgent_commits, 1);
+
+        let second = test_batch(b"normal");
+        let second_end = first_end + second.buf.len() as u64;
+        writer.write(second, 2, false);
+        let expected_filled = second_end.next_multiple_of(AHEAD);
+        assert_eq!(writer.log.filled, expected_filled);
+        assert_eq!(
+            writer.log.file.file.metadata().expect("metadata").len(),
+            expected_filled
+        );
+        let after_normal = progress.telemetry();
+        assert!(
+            after_normal.fill_max_us <= after_normal.fill_us,
+            "{after_normal:?}"
+        );
+        assert_eq!(after_normal.urgent_commits, 1);
+    }
+
+    #[test]
+    fn oldest_pending_age_tracks_oldest_unflushed_commit() {
+        let progress = Progress::default();
+        let now = Instant::now();
+        let older = now
+            .checked_sub(Duration::from_secs(5))
+            .expect("monotonic clock past 5s");
+        let newer = now
+            .checked_sub(Duration::from_secs(1))
+            .expect("monotonic clock past 1s");
+
+        progress.record_submitted(1, older);
+        progress.record_submitted(2, newer);
+        let t_two = progress.telemetry();
+        assert_eq!(t_two.pending_commits, 2);
+        assert!(t_two.oldest_pending_age_us >= 4_500_000, "{t_two:?}");
+
+        progress.record_flushed(1, false);
+        let t_one = progress.telemetry();
+        assert_eq!(t_one.pending_commits, 1);
+        assert!(t_one.oldest_pending_age_us >= 900_000, "{t_one:?}");
+        assert!(
+            t_one.oldest_pending_age_us < t_two.oldest_pending_age_us,
+            "{t_one:?} vs {t_two:?}"
+        );
+
+        progress.record_flushed(2, true);
+        let t_done = progress.telemetry();
+        assert_eq!(t_done.pending_commits, 0);
+        assert_eq!(t_done.oldest_pending_age_us, 0);
+        assert_eq!(t_done.urgent_commits, 1);
     }
 }

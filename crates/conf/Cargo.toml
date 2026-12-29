@@ -11,6 +11,8 @@ publish.workspace = true
 [dependencies]
 purr-core.workspace = true
 purr-sys.workspace = true
+serde.workspace = true
+toml = { version = "1.1.8", default-features = false, features = ["std", "parse", "serde", "display"] }
 
 [dev-dependencies]
 proptest.workspace = true
