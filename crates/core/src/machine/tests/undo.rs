@@ -599,6 +599,51 @@ fn a_key_given_up_by_a_later_job_comes_back_with_the_earlier_one() {
 }
 
 #[test]
+fn undoing_a_still_stopping_job_reclaims_its_released_key() {
+    let mut w = World::new();
+    let spec = JobSpec {
+        key: Some("k".into()),
+        requeue: Some(true),
+        ..batch(32)
+    };
+    let first = w.submit(spec.clone());
+    assert_eq!(w.state(first).0, JobState::Running);
+    assert_eq!(w.ask(USER, cancel(first)), OK);
+    assert!(w.job(first).is_completing());
+
+    // A retry is allowed while the first attempt is stopping. Cancel the
+    // replacement before it starts so the original can recover the key.
+    let later = w.submit(JobSpec {
+        hold: true,
+        ..spec.clone()
+    });
+    assert_ne!(first, later);
+    assert_eq!(code(w.ask(USER, undo(&[first]))), [ErrorCode::KeyReused]);
+    assert_eq!(w.ask(USER, cancel(later)), OK);
+    assert!(w.job(later).end.is_some());
+    assert_eq!(
+        how(&undone(w.ask(USER, undo(&[first]))).0),
+        [(first.0, Back::Stopping, None)]
+    );
+    let retry = |w: &mut World| {
+        assert_eq!(
+            w.ask(USER, Request::Submit(Box::new(spec.clone()))),
+            Reply::Submitted {
+                job: first,
+                tasks: 0,
+                known: true,
+            }
+        );
+    };
+    retry(&mut w);
+    w.restart();
+    retry(&mut w);
+    w.report(0, first, NodeEnd::Ended, 0, 15);
+    assert_eq!(w.job(first).attempt, 1);
+    retry(&mut w);
+}
+
+#[test]
 fn a_tied_job_that_comes_back_needs_nobody_who_waits() {
     let mut w = World::new();
     w.submit(batch(32));

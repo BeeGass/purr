@@ -957,6 +957,11 @@ impl State {
                 JobState::Running
             };
             job.cancelled_by = None;
+            // A replacement may have taken and released the key while the
+            // original attempt was stopping. Reclaim it before we requeue.
+            let spec = Arc::clone(&job.spec);
+            let first = job.array.map_or(job.id, |a| a.base);
+            self.reclaim_undo_key(&spec, first, at);
             return Ok(());
         }
         if job.state != JobState::Cancelled || job.end.is_none() || !job.active.is_empty() {
@@ -985,15 +990,17 @@ impl State {
         self.outcomes.remove(&run.job);
         self.scopes.unnote(&ended);
         self.reserve_credits(&ended.spec, 1)?;
-        // The key stays with the job if nothing else was submitted with it meanwhile.
-        if let Some(key) = &ended.spec.key {
-            let uid = ended.spec.cred.uid;
-            let first = ended.array.map_or(ended.id, |a| a.base);
-            if self.keys.find(uid, key).is_none() {
-                self.keys.insert(uid, first, key.clone(), at);
-            }
-        }
+        let first = ended.array.map_or(ended.id, |a| a.base);
+        self.reclaim_undo_key(&ended.spec, first, at);
         Ok(())
+    }
+
+    fn reclaim_undo_key(&mut self, spec: &JobSpec, first: JobId, at: Time) {
+        if let Some(key) = &spec.key
+            && self.keys.find(spec.cred.uid, key).is_none()
+        {
+            self.keys.insert(spec.cred.uid, first, key.clone(), at);
+        }
     }
 
     fn scope(&mut self, uid: u32, path: &str) -> Result<&mut Scope, Inconsistent> {
