@@ -687,6 +687,9 @@ impl Scheduler {
         node_name: &dyn Fn(&str) -> Option<NodeIdx>,
         now: Time,
     ) -> Option<(Time, Vec<NodeIdx>, u32)> {
+        if now.is_far() {
+            return None;
+        }
         let over = self.ledger.over(profile);
         let mut shape = self
             .shape_as(part, res, limit, one_client, over, gres, node_name)

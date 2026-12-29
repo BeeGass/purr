@@ -106,11 +106,14 @@ impl Scheduler {
         let arriving = self.go_on_waiting(now);
         // Jobs past their limit are being ended, so what they hold is expected back at once.
         // Any later guess would let others slip in ahead of the first waiting job.
-        while let Some(&(until, job)) = self.by_end.first() {
-            if until > now {
-                break;
+        // At or past `Time::FAR`, `now + INSTANT` saturates to `Time::FAR` and cannot advance.
+        if !now.is_far() {
+            while let Some(&(until, job)) = self.by_end.first() {
+                if until > now {
+                    break;
+                }
+                self.set_end(job, now, now + INSTANT);
             }
-            self.set_end(job, now, now + INSTANT);
         }
         // Guests hold licences too, and may be past their limit.
         self.pool.stretch_overdue(now);

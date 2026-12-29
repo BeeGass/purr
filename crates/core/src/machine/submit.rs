@@ -881,6 +881,9 @@ impl Core {
         let profiles = self.profiles(&spec, &parts);
         let (st, ids) = (&self.st, &self.node_ids);
         let from = self.now.max(spec.begin.unwrap_or(self.now));
+        if from.is_far() {
+            return Err(ErrorCode::NodeConfig.into());
+        }
         // Quoting at a future begin time must not extend the real scheduler's
         // accounting of jobs whose limits would then be past.
         let mut future = (from > self.now || credits.is_some()).then(|| self.sched.clone());
