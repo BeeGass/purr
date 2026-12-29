@@ -783,6 +783,14 @@ impl Scheduler {
         owner.chain(guest).min_by_key(|r| r.distance())
     }
 
+    /// The current reason of each waiting owner entry, before combining
+    /// alternative partitions into a single displayed reason.
+    pub fn owner_reasons(&self) -> impl Iterator<Item = (JobId, PartIdx, Reason)> + '_ {
+        self.queue
+            .iter()
+            .map(|e| (e.job, self.shapes[e.shape as usize].part, e.reason))
+    }
+
     /// Removes a job from the queue. Returns false if it was not queued.
     pub fn dequeue(&mut self, job: JobId) -> bool {
         if self.groups.remove(&job).is_some() {

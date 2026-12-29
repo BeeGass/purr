@@ -245,7 +245,7 @@ impl World<'_> {
         if st.jobs.iter().any(held_unseen) {
             return;
         }
-        let first = head_of_queue(core).and_then(|id| st.jobs.get(id).map(Arc::clone));
+        let first = head_of_queue(core).and_then(|(id, _)| st.jobs.get(id).map(Arc::clone));
         // Of a job in several partitions the reason may be that of one in which others are
         // ahead of it.
         // A job that has become impossible keeps its old reason; the scheduler gives none.

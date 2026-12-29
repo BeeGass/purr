@@ -574,6 +574,15 @@ fn ids(job: JobId, tasks: u32) -> BTreeSet<JobId> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_blocked_partition_does_not_promote_a_backfill_in_the_guest_check() {
+        // The job exceeds the high-tier partition's time limit. Its
+        // lower-tier entry can fit ahead of an owner's plan only without
+        // the additional time needed to reclaim guest resources.
+        let report = play(183_438, None);
+        assert_eq!(report.failure, None);
+    }
+
     /// A sample of the histories that `purr-sim faults` plays by the million.
     #[test]
     fn histories_keep_their_promises() {
