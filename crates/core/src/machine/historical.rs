@@ -6,7 +6,7 @@ use super::{Core, Timer};
 use crate::acct::Change;
 use crate::cluster::{ClusterConfig, NodeAdmin};
 use crate::event::Event;
-use crate::ids::{ConnId, JobId, NodeIdx, Run};
+use crate::ids::{ConnId, NodeIdx, Run};
 use crate::job::{EndCause, Exit, JobState, NodeEnd, Reason};
 use crate::msg::{JobChange, Report};
 use crate::state::{Inconsistent, State};
@@ -126,13 +126,7 @@ impl Historical {
                     priority,
                     at: *at,
                 });
-                for id in (first.0..first.0 + tasks.len().max(1) as u32).map(JobId) {
-                    if let Some(job) = c.job(id) {
-                        c.count_job(&job, 1);
-                        c.index_dependency(&job);
-                        c.refresh(id);
-                    }
-                }
+                c.register_submission(*first, tasks.len().max(1));
             }
             Event::NodeSeen { node, .. } | Event::NodeSet { node, .. } => {
                 if node.idx() >= c.nodes.len() {

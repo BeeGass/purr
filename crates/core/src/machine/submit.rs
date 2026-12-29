@@ -776,14 +776,24 @@ impl Core {
             priority,
             at: self.now,
         });
-        for id in (first.0..first.0 + count as u32).map(JobId) {
+        self.register_submission(first, count);
+        Ok((first, array))
+    }
+
+    /// The event installs the entire array at once. A first refresh can
+    /// finish a task and wake siblings or rebuild the queue. All members
+    /// must already be counted and indexed when that happens.
+    pub(super) fn register_submission(&mut self, first: JobId, count: usize) {
+        let ids = (first.0..first.0 + count as u32).map(JobId);
+        for id in ids.clone() {
             if let Some(job) = self.job(id) {
                 self.count_job(&job, 1);
                 self.index_dependency(&job);
-                self.refresh(id);
             }
         }
-        Ok((first, array))
+        for id in ids {
+            self.refresh(id);
+        }
     }
 
     /// Freeze defaults for a new bundle while their configuration is still

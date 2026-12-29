@@ -339,6 +339,74 @@ fn what_an_account_has_used_goes_with_it_when_it_moves() {
 }
 
 #[test]
+fn an_impossible_reserved_array_releases_every_submission_charge() {
+    for purge in [None, Some(Span(0)), Some(Span::from_mins(1))] {
+        let mut cfg = config(1);
+        cfg.partitions[0].qos = Some("queue".into());
+        let mut w = World::accounted_by(cfg);
+        w.administer(Op::AddQos {
+            names: vec!["queue".into()],
+            settings: Settings {
+                counts: vec![(Count::GrpSubmit, Some(4))],
+                ..Settings::default()
+            },
+        });
+        let parent = w.submit_of(ALICE, batch(1));
+        w.done(parent);
+        let reservation = crate::msg::ReserveSpec {
+            name: Some("r".into()),
+            start: Some(Time(0)),
+            duration: Some(Span::from_mins(60)),
+            nodes: Some(vec!["n0".into()]),
+            uids: Some(vec![USER]),
+            purge_comp: Some(purge),
+            ..crate::msg::ReserveSpec::default()
+        };
+        assert_eq!(
+            w.ask(ROOT, Request::Reserve(Box::new(reservation))),
+            Reply::Reserved("r".into())
+        );
+        // The parent completed without the required measurement. The
+        // first refresh can cancel the entire array during submission.
+        let mut request = killed(array(4, None));
+        request.res.reservation = Some("r".into());
+        let threshold = crate::outcome::Condition::parse("score.gt.1").unwrap();
+        request.dependency =
+            after(vec![DepTerm::AfterIf(parent.into(), vec![threshold])]).dependency;
+        let first = w.submit_of(ALICE, request);
+        for id in first.0..first.0 + 4 {
+            assert_eq!(
+                w.state(JobId(id)),
+                (JobState::Cancelled, Reason::DependencyNeverSatisfied)
+            );
+        }
+        let submitted = w.core.accounts_view().submitted;
+        assert!(
+            submitted.iter().all(|&(_, n)| n == 0),
+            "{purge:?}: {submitted:?}"
+        );
+        assert_eq!(
+            w.core.state().reservations.contains_key("r"),
+            purge != Some(Span(0))
+        );
+        // The very next admission can use the entire quota without a restart.
+        let replacement = w.submit_of(
+            BOB,
+            JobSpec {
+                hold: true,
+                ..array(4, None)
+            },
+        );
+        w.restart();
+        assert_eq!(w.state(replacement).0, JobState::Pending);
+        if purge.is_some() {
+            w.wait(60);
+            assert!(!w.core.state().reservations.contains_key("r"));
+        }
+    }
+}
+
+#[test]
 fn removing_an_association_ends_dependent_jobs_only_once() {
     let mut w = World::accounted();
     let first = w.submit_of(

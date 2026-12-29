@@ -812,8 +812,17 @@ impl Core {
         self.wake_dependents(&job);
         self.after_job(&job);
         self.observe_job_event(id, state);
-        if job.spec.res.reservation.is_some() {
-            self.turn_reservations();
+        if let Some(name) = &job.spec.res.reservation
+            && self
+                .st
+                .reservations
+                .get(name)
+                .is_some_and(|r| r.purge_comp.is_some())
+        {
+            // Coalesce completions and evaluate Purge_Comp before the next
+            // scheduling pass. Rebuilding here recurses through array siblings
+            // whose dependencies have already failed.
+            self.timer(self.now, Timer::Reservations);
         }
     }
 
