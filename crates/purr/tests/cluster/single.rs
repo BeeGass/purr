@@ -411,8 +411,9 @@ fn a_hundred_array_elements_and_their_followers_survive_a_controller_restart() {
         return;
     }
     let c = Cluster::new(Plan {
-        nodes: vec![16],
-        mem_mb: 4096,
+        // Twelve slots exceed the array throttle. Each node must still
+        // fit the physical CPU count reported by a four-CPU runner.
+        nodes: vec![4; 3],
         ..Plan::default()
     });
     let array = c.sbatch(&[], r#"#SBATCH --array=1-100%10
@@ -440,7 +441,7 @@ touch "ended-$SLURM_ARRAY_TASK_ID""#);
         &["--job-name=analysis", "--dependency=singleton"],
         "test \"$(ls ended-* | wc -l)\" = 100 && touch unique",
     );
-    let follow = c.sbatch(&["-n2", &format!("--dependency=afterok:{array}"), "-o", "ranks"],
+    let follow = c.sbatch(&["-N1", "-w", "n0", "-n2", &format!("--dependency=afterok:{array}"), "-o", "ranks"],
         r#"srun -n2 sh -c 'echo "$SLURM_JOB_ID $SLURM_PROCID $SLURM_LOCALID $SLURM_NTASKS $SLURM_NODELIST"'"#);
     let any = c.sbatch(
         &[&format!("--dependency=afterany:{unique}:{follow}")],
@@ -452,6 +453,9 @@ touch "ended-$SLURM_ARRAY_TASK_ID""#);
             .out
             .contains(&array.to_string())
     });
+    // Prove a slot is free after recovery while the array stays capped.
+    let probe = c.sbatch(&["-J", "probe", "-n1"], "true");
+    c.wait_state(probe, &["COMPLETED"]);
     assert_eq!(count("started-"), 10);
     for id in [unique, follow, any] {
         assert_eq!(c.shown(id, "JobState"), "PENDING");
@@ -460,23 +464,7 @@ touch "ended-$SLURM_ARRAY_TASK_ID""#);
     c.wait_state(any, &["COMPLETED"]);
     assert_eq!(count("ended-"), 100);
     assert!(c.path("unique").exists() && c.path("both").exists());
-    let mut job_ids = std::collections::BTreeSet::new();
-    for task in 1..=100 {
-        let output = c.read(&format!("task-{task}"));
-        let (job, rest) = output.trim().split_once(' ').unwrap();
-        assert!(job_ids.insert(job.parse::<u32>().unwrap()));
-        assert_eq!(rest, format!("{array} {task} 1 n0"));
-    }
-    let ranks = c.read("ranks");
-    let mut lines: Vec<_> = ranks.lines().collect();
-    lines.sort_unstable();
-    assert_eq!(
-        lines,
-        [format!("{follow} 0 0 2 n0"), format!("{follow} 1 1 2 n0")]
-    );
-    let states = c.sacct(array, "State");
-    assert_eq!(states, "COMPLETED");
-    let rows = c
+    let accounting = c
         .run(
             "sacct",
             &[
@@ -486,14 +474,27 @@ touch "ended-$SLURM_ARRAY_TASK_ID""#);
                 "-j",
                 &array.to_string(),
                 "-o",
-                "JobID,State",
+                "JobID,State,NodeList",
             ],
         )
         .ok();
+    let rows: std::collections::BTreeSet<_> = accounting.lines().collect();
+    assert_eq!(rows.len(), 100);
+    let mut job_ids = std::collections::BTreeSet::new();
+    for task in 1..=100 {
+        let output = c.read(&format!("task-{task}"));
+        let (job, rest) = output.trim().split_once(' ').unwrap();
+        assert!(job_ids.insert(job.parse::<u32>().unwrap()));
+        let (vars, node) = rest.rsplit_once(' ').unwrap();
+        assert_eq!(vars, format!("{array} {task} 1"));
+        assert!(matches!(node, "n0" | "n1" | "n2"));
+        assert!(rows.contains(format!("{array}_{task}|COMPLETED|{node}").as_str()));
+    }
+    let ranks = c.read("ranks");
+    let mut lines: Vec<_> = ranks.lines().collect();
+    lines.sort_unstable();
     assert_eq!(
-        rows.lines()
-            .filter(|line| line.ends_with("|COMPLETED"))
-            .count(),
-        100
+        lines,
+        [format!("{follow} 0 0 2 n0"), format!("{follow} 1 1 2 n0")]
     );
 }

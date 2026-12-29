@@ -14,7 +14,8 @@ fn a_person_is_told_when_the_last_runs_used_far_less() {
         return;
     }
     let c = Cluster::new(Plan {
-        mem_mb: 16_000,
+        // Enough for the three concurrent requests on a 16 GB runner.
+        mem_mb: 3 * 4000,
         ..Plan::default()
     });
     // Three runs of over a minute, which is what counts.
