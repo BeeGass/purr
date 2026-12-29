@@ -105,7 +105,7 @@ impl Server {
         let served = (self.uid == 0 || cred.uid == self.uid) && !barred;
         let node = !guest && (cred.uid == 0 || cred.uid == self.uid);
         let current = hello.protocol == PROTOCOL;
-        let compatible_client = (1..=PROTOCOL).contains(&hello.protocol);
+        let compatible_client = !guest && (1..=PROTOCOL).contains(&hello.protocol);
         let caller = Caller {
             guest,
             ..cred.clone().into()
@@ -122,8 +122,9 @@ impl Server {
                 return self.close(id);
             }
             Role::Client if served && compatible_client => Is::Client(caller),
-            Role::Client => Is::Foreign,
             _ if !current => return self.wrong_version(id),
+            Role::Client if served => Is::Client(caller),
+            Role::Client => Is::Foreign,
             Role::Step if served && cred.uid != u32::MAX => Is::Step(cred),
             Role::Step => {
                 let why = format!("asks for a node as user {}, who may not", cred.uid);

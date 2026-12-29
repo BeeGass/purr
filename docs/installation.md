@@ -226,8 +226,8 @@ Jobs keep running while daemons are replaced, and so do sessions of `srun`.
 - **Several machines:** the controller first, then the others in any order. A node that has not been
   upgraded gets no new jobs, but those it has go on, and they are not given up as long as its
   daemon keeps calling. The same holds if a node is upgraded first.
-- Commands of another version than the controller say so and end. Sessions of `srun` and `salloc`
-  that were started before go on.
+- Newer commands, and older commands that ask for a changed operation, say so and end. Sessions
+  of `srun` and `salloc` that were started before go on.
 
 Protocol 6 accepts protocol 1 through 5 local client messages and answers for the operations
 whose wire representation did not change. Node daemons and step connections still have to agree

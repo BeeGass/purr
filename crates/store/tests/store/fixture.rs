@@ -140,6 +140,44 @@ fn the_committed_fixture_still_decodes() {
     assert_eq!(stored_records(&store).expect("history").len(), 33);
 }
 
+#[test]
+fn each_earlier_format_can_be_recovered_and_continued() {
+    for version in 2..6 {
+        let dir = tempdir().expect("a directory");
+        copy(&fixture(), dir.path());
+        set_file_version(dir.path(), version);
+        let (mut store, before) = open(dir.path(), options(u64::MAX));
+        assert_eq!(before.applied, 50, "format {version}");
+        store.append(&Event::Held {
+            job: JobId(2),
+            hold: None,
+        });
+        let ticket = store.commit();
+        wait(&store, ticket);
+        drop(store);
+        let (_, after) = open(dir.path(), options(u64::MAX));
+        assert_eq!(after.applied, 51, "format {version}");
+        assert!(file_versions(dir.path(), "wal-", ".log").contains(&6));
+    }
+}
+
+fn set_file_version(dir: &std::path::Path, version: u32) {
+    for path in [
+        files(dir, "snap-", ".bin"),
+        files(dir, "wal-", ".log"),
+        files(dir, "history-", ".log"),
+        files(dir, "history-", ".idx"),
+    ]
+    .concat()
+    {
+        let mut bytes = fs::read(&path).expect("store file");
+        bytes[4..8].copy_from_slice(&version.to_le_bytes());
+        let crc = crc32c::crc32c(&bytes[..20]);
+        bytes[20..24].copy_from_slice(&crc.to_le_bytes());
+        fs::write(path, bytes).expect("changed fixture version");
+    }
+}
+
 fn file_versions(dir: &std::path::Path, prefix: &str, suffix: &str) -> Vec<u32> {
     let mut versions: Vec<u32> = files(dir, prefix, suffix)
         .iter()
