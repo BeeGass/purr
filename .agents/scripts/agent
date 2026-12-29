@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Session entrypoints. next, verify, and finish are the loop. The others support it.
+set -euo pipefail
+SCRIPT_DIR=${BASH_SOURCE[0]%/*}
+[[ "$SCRIPT_DIR" != "${BASH_SOURCE[0]}" ]] || SCRIPT_DIR=.
+# Fixture commands are explicitly selected. Replace the launcher directly
+# for installed and explicitly selected binaries, including error exits.
+# The port runs while the active plan is still v2, so it needs no keyring.
+if [[ ${1-} == port ]]; then
+  set -- p0a "$@"
+elif [[ ${1-} == cases ]]; then
+  # Lists a selection's cases in private scratch; needs no plan or keyring.
+  set -- p0b "$@"
+elif [[ ${1-} == rescope && -n ${TRACE_V3_KEYRING:-} ]]; then
+  set -- p0a "$@" "$TRACE_V3_KEYRING"
+elif [[ -n ${TRACE_V3_KEYRING:-} ]]; then
+  case "${1-}" in
+    capabilities|compile|settle|inspect|legacy|gc|put|probe|pytest|nextest)
+      set -- v3 "$@" ;;
+    bundle|evidence)
+      set -- v3 "$@" --keyring "$TRACE_V3_KEYRING" ;;
+    next|status|preflight|verify|explore|repeat|finish|archive|stop|plan-guard|study|policy-migrate|checkpoint|replay)
+      set -- v3 "$@" "$TRACE_V3_KEYRING" ;;
+  esac
+elif [[ -n ${TRACE_P0B_KEYRING:-} ]]; then
+  case "${1-}" in
+    bundle|study|policy-migrate)
+      set -- p0c "$@" "$TRACE_P0B_KEYRING" ;;
+    verify)
+      case "${2-}" in
+        --confirm|--explore|--external) set -- p0c "$@" "$TRACE_P0B_KEYRING" ;;
+        *) set -- p0b "$@" "$TRACE_P0B_KEYRING" ;;
+      esac ;;
+    next|status|preflight|explore|repeat|finish|archive|stop)
+      set -- p0b "$@" "$TRACE_P0B_KEYRING" ;;
+  esac
+fi
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib.sh
+source "$SCRIPT_DIR/lib.sh"
+case "${1-}" in
+  v3|p0a|p0b|p0c)
+    if agents_project_is_v3; then
+      agents_v3_runner || { echo "FAIL: $AGENTS_REFUSAL" >&2; exit 1; }
+      exec "$AGENTS_V3_BIN" ledger-v2 "$@"
+    elif [[ -n ${TRACE_BIN:-} && -x $TRACE_BIN ]]; then
+      exec "$TRACE_BIN" ledger-v2 "$@"
+    elif [[ -x $SCRIPT_DIR/trace ]]; then
+      exec "$SCRIPT_DIR/trace" ledger-v2 "$@"
+    fi
+    ;;
+esac
+
+usage() {
+  echo "Usage: agent {machine|assign|next|verify|guide|explore|finish|activate|status|slice|settle|files} [args]" >&2
+  exit 2
+}
+
+cmd="${1:-}"
+if [[ -z "$cmd" ]]; then
+  usage
+fi
+shift
+
+case "$cmd" in
+  v3|p0a|p0b|p0c) agents_exec_trace "$cmd" "$@" ;;
+  machine|assign|next|status|verify|activate|settle|files) agents_exec_trace "$cmd" "$@" ;;
+  guide|explore) agents_exec_trace verify "--$cmd" "$@" ;;
+  # finish closes without archiving; finish --again runs every check even
+  # while a closure stands. archive runs every check itself and archives only
+  # on that run: to close and archive, run archive alone.
+  finish) agents_exec_trace validate --close "$@" ;;
+  # These have no v2 meaning. A v3 plan selects them in the binary.
+  preflight|archive|stop|plan-guard|bundle|evidence|study|policy-migrate|rescope|checkpoint|replay|compile|inspect|legacy|setup|rotate-identity)
+    agents_exec_trace auto "$cmd" "$@" ;;
+  slice) exec "$SCRIPT_DIR/plan-slice" "$@" ;;
+  *) usage ;;
+esac

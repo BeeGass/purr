@@ -1,0 +1,1482 @@
+version = 1
+required_archetypes = []
+forms = ["anchor-file", "organizational-parent", "closure-tasks"]
+
+[lease]
+cpus = 8
+mem = "16G"
+time = "30m"
+
+[oracles]
+
+[implies]
+accounted = ["executed", "runner_observed"]
+executed = ["runner_observed"]
+hardware_verified = ["accounted", "executed", "runner_observed"]
+formal = ["proof_observed"]
+measured = ["study_observed"]
+reviewed = ["review_observed"]
+
+[projections.exp-t1-1-1]
+kind = "artifact"
+interface = "purr-t1-1-1"
+observer = "reviewer"
+
+[projections.exp-t1-1-2]
+kind = "validation"
+interface = "purr-t1-1-2"
+observer = "runner"
+
+[projections.exp-t1-1-3]
+kind = "validation"
+interface = "purr-t1-1-3"
+observer = "runner"
+
+[projections.exp-t1-2-1]
+kind = "artifact"
+interface = "purr-t1-2-1"
+observer = "reviewer"
+
+[projections.exp-t1-2-2]
+kind = "validation"
+interface = "purr-t1-2-2"
+observer = "runner"
+
+[projections.exp-t1-2-3]
+kind = "validation"
+interface = "purr-t1-2-3"
+observer = "runner"
+
+[projections.exp-t1-3-1-clippy]
+kind = "validation"
+interface = "purr-t1-3-1-clippy"
+observer = "runner"
+
+[projections.exp-t1-3-1-fmt]
+kind = "validation"
+interface = "purr-t1-3-1-fmt"
+observer = "runner"
+
+[projections.exp-t1-3-1-tests]
+kind = "validation"
+interface = "purr-t1-3-1-tests"
+observer = "runner"
+
+[projections.exp-t1-3-2-selftest]
+kind = "validation"
+interface = "purr-t1-3-2-selftest"
+observer = "runner"
+
+[projections.exp-t1-3-2-strict]
+kind = "validation"
+interface = "purr-t1-3-2-strict"
+observer = "runner"
+
+[projections.exp-t1-3-3-faults]
+kind = "behavioral"
+interface = "purr-t1-3-3-faults"
+observer = "sim-observer"
+
+[projections.exp-t1-3-3-fuzz]
+kind = "behavioral"
+interface = "purr-t1-3-3-fuzz"
+observer = "sim-observer"
+
+[projections.exp-t1-3-3-regressions]
+kind = "behavioral"
+interface = "purr-t1-3-3-regressions"
+observer = "sim-observer"
+
+[projections.exp-t1-3-4-hosted-ci]
+kind = "qualification"
+interface = "purr-t1-3-4-hosted-ci"
+observer = "ci-observer"
+
+[projections.exp-t1-3-4-main-clean]
+kind = "validation"
+interface = "purr-t1-3-4-main-clean"
+observer = "runner"
+
+[projections.exp-t1-4-1-1]
+kind = "validation"
+interface = "purr-t1-4-1-1"
+observer = "runner"
+
+[projections.exp-t1-4-1-2]
+kind = "validation"
+interface = "purr-t1-4-1-2"
+observer = "runner"
+
+[projections.exp-t1-4-1-3]
+kind = "validation"
+interface = "purr-t1-4-1-3"
+observer = "runner"
+
+[projections.exp-t1-4-2-1]
+kind = "validation"
+interface = "purr-t1-4-2-1"
+observer = "runner"
+
+[projections.exp-t1-4-2-2]
+kind = "validation"
+interface = "purr-t1-4-2-2"
+observer = "runner"
+
+[projections.exp-t1-4-3]
+kind = "artifact"
+interface = "purr-t1-4-3"
+observer = "reviewer"
+
+[projections.exp-t2-1-1-1]
+kind = "measurement"
+interface = "purr-t2-1-1-1"
+observer = "study-protocol"
+
+[projections.exp-t2-1-1-2]
+kind = "measurement"
+interface = "purr-t2-1-1-2"
+observer = "study-protocol"
+
+[projections.exp-t2-1-1-3]
+kind = "measurement"
+interface = "purr-t2-1-1-3"
+observer = "study-protocol"
+
+[projections.exp-t2-1-1-4]
+kind = "measurement"
+interface = "purr-t2-1-1-4"
+observer = "study-protocol"
+
+[projections.exp-t2-1-2-1]
+kind = "measurement"
+interface = "purr-t2-1-2-1"
+observer = "study-protocol"
+
+[projections.exp-t2-1-2-2]
+kind = "measurement"
+interface = "purr-t2-1-2-2"
+observer = "study-protocol"
+
+[projections.exp-t2-1-3-1]
+kind = "measurement"
+interface = "purr-t2-1-3-1"
+observer = "study-protocol"
+
+[projections.exp-t2-1-3-2]
+kind = "measurement"
+interface = "purr-t2-1-3-2"
+observer = "study-protocol"
+
+[projections.exp-t2-1-3-3]
+kind = "artifact"
+interface = "purr-t2-1-3-3"
+observer = "runner"
+
+[projections.exp-t2-2-1]
+kind = "validation"
+interface = "purr-t2-2-1"
+observer = "runner"
+
+[projections.exp-t2-2-2]
+kind = "validation"
+interface = "purr-t2-2-2"
+observer = "runner"
+
+[projections.exp-t2-2-3]
+kind = "measurement"
+interface = "purr-t2-2-3"
+observer = "study-protocol"
+
+[projections.exp-t2-3-1]
+kind = "measurement"
+interface = "purr-t2-3-1"
+observer = "study-protocol"
+
+[projections.exp-t2-3-2]
+kind = "artifact"
+interface = "purr-t2-3-2"
+observer = "runner"
+
+[projections.exp-t2-3-3]
+kind = "artifact"
+interface = "purr-t2-3-3"
+observer = "runner"
+
+[projections.exp-t3-1-1]
+kind = "artifact"
+interface = "purr-t3-1-1"
+observer = "runner"
+
+[projections.exp-t3-1-2]
+kind = "measurement"
+interface = "purr-t3-1-2"
+observer = "study-protocol"
+
+[projections.exp-t3-1-3]
+kind = "qualification"
+interface = "purr-t3-1-3"
+observer = "hw-observer"
+
+[projections.exp-t3-2-1]
+kind = "qualification"
+interface = "purr-t3-2-1"
+observer = "hw-observer"
+
+[projections.exp-t3-2-2]
+kind = "qualification"
+interface = "purr-t3-2-2"
+observer = "hw-observer"
+
+[projections.exp-t3-2-3]
+kind = "measurement"
+interface = "purr-t3-2-3"
+observer = "study-protocol"
+
+[projections.exp-t3-3-1]
+kind = "behavioral"
+interface = "purr-t3-3-1"
+observer = "runner"
+
+[projections.exp-t3-3-2]
+kind = "measurement"
+interface = "purr-t3-3-2"
+observer = "study-protocol"
+
+[projections.exp-t3-4-1]
+kind = "validation"
+interface = "purr-t3-4-1"
+observer = "runner"
+
+[projections.exp-t3-4-2]
+kind = "qualification"
+interface = "purr-t3-4-2"
+observer = "hw-observer"
+
+[projections.exp-t4-1-1]
+kind = "qualification"
+interface = "purr-t4-1-1"
+observer = "hw-observer"
+
+[projections.exp-t4-1-2]
+kind = "qualification"
+interface = "purr-t4-1-2"
+observer = "runner"
+
+[projections.exp-t4-1-3-1]
+kind = "measurement"
+interface = "purr-t4-1-3-1"
+observer = "study-protocol"
+
+[projections.exp-t4-1-3-2]
+kind = "measurement"
+interface = "purr-t4-1-3-2"
+observer = "study-protocol"
+
+[projections.exp-t4-2-1]
+kind = "qualification"
+interface = "purr-t4-2-1"
+observer = "hw-observer"
+
+[projections.exp-t4-2-2]
+kind = "qualification"
+interface = "purr-t4-2-2"
+observer = "hw-observer"
+
+[projections.exp-t4-2-3]
+kind = "qualification"
+interface = "purr-t4-2-3"
+observer = "hw-observer"
+
+[projections.exp-t4-3-1]
+kind = "qualification"
+interface = "purr-t4-3-1"
+observer = "hw-observer"
+
+[projections.exp-t4-3-2-1]
+kind = "qualification"
+interface = "purr-t4-3-2-1"
+observer = "hw-observer"
+
+[projections.exp-t4-3-2-2]
+kind = "qualification"
+interface = "purr-t4-3-2-2"
+observer = "hw-observer"
+
+[projections.exp-t4-3-3]
+kind = "qualification"
+interface = "purr-t4-3-3"
+observer = "hw-observer"
+
+[projections.exp-t4-4-1]
+kind = "qualification"
+interface = "purr-t4-4-1"
+observer = "runner"
+
+[projections.exp-t4-4-2]
+kind = "qualification"
+interface = "purr-t4-4-2"
+observer = "hw-observer"
+
+[projections.exp-t4-5-1]
+kind = "qualification"
+interface = "purr-t4-5-1"
+observer = "hw-observer"
+
+[projections.exp-t4-5-2]
+kind = "qualification"
+interface = "purr-t4-5-2"
+observer = "hw-observer"
+
+[projections.exp-t4-5-3]
+kind = "qualification"
+interface = "purr-t4-5-3"
+observer = "hw-observer"
+
+[projections.exp-t5-1-1]
+kind = "artifact"
+interface = "purr-t5-1-1"
+observer = "reviewer"
+
+[projections.exp-t5-1-2]
+kind = "validation"
+interface = "purr-t5-1-2"
+observer = "runner"
+
+[projections.exp-t5-1-3]
+kind = "validation"
+interface = "purr-t5-1-3"
+observer = "runner"
+
+[projections.exp-t5-1-4]
+kind = "behavioral"
+interface = "purr-t5-1-4"
+observer = "runner"
+
+[projections.exp-t5-2-1]
+kind = "artifact"
+interface = "purr-t5-2-1"
+observer = "reviewer"
+
+[projections.exp-t5-2-2]
+kind = "validation"
+interface = "purr-t5-2-2"
+observer = "runner"
+
+[projections.exp-t5-2-3-rest]
+kind = "validation"
+interface = "purr-t5-2-3-rest"
+observer = "runner"
+
+[projections.exp-t5-2-3-rest-tls]
+kind = "validation"
+interface = "purr-t5-2-3-rest-tls"
+observer = "runner"
+
+[projections.exp-t5-3-1]
+kind = "artifact"
+interface = "purr-t5-3-1"
+observer = "reviewer"
+
+[projections.exp-t5-3-2-storm]
+kind = "measurement"
+interface = "purr-t5-3-2-storm"
+observer = "study-protocol"
+
+[projections.exp-t5-3-2-tests]
+kind = "behavioral"
+interface = "purr-t5-3-2-tests"
+observer = "runner"
+
+[projections.exp-t5-4-1]
+kind = "validation"
+interface = "purr-t5-4-1"
+observer = "runner"
+
+[projections.exp-t5-4-2]
+kind = "measurement"
+interface = "purr-t5-4-2"
+observer = "study-protocol"
+
+[projections.exp-t6-1-1]
+kind = "artifact"
+interface = "purr-t6-1-1"
+observer = "reviewer"
+
+[projections.exp-t6-1-2]
+kind = "validation"
+interface = "purr-t6-1-2"
+observer = "runner"
+
+[projections.exp-t6-1-3]
+kind = "validation"
+interface = "purr-t6-1-3"
+observer = "runner"
+
+[projections.exp-t6-2-1-1]
+kind = "validation"
+interface = "purr-t6-2-1-1"
+observer = "runner"
+
+[projections.exp-t6-2-1-2]
+kind = "behavioral"
+interface = "purr-t6-2-1-2"
+observer = "runner"
+
+[projections.exp-t6-2-2]
+kind = "behavioral"
+interface = "purr-t6-2-2"
+observer = "runner"
+
+[projections.exp-t6-2-3]
+kind = "validation"
+interface = "purr-t6-2-3"
+observer = "runner"
+
+[projections.exp-t6-2-4]
+kind = "validation"
+interface = "purr-t6-2-4"
+observer = "runner"
+
+[projections.exp-t6-3-1]
+kind = "validation"
+interface = "purr-t6-3-1"
+observer = "runner"
+
+[projections.exp-t6-3-2]
+kind = "validation"
+interface = "purr-t6-3-2"
+observer = "runner"
+
+[projections.exp-t6-3-3]
+kind = "validation"
+interface = "purr-t6-3-3"
+observer = "runner"
+
+[projections.exp-t6-3-4-1]
+kind = "validation"
+interface = "purr-t6-3-4-1"
+observer = "runner"
+
+[projections.exp-t6-3-4-2]
+kind = "artifact"
+interface = "purr-t6-3-4-2"
+observer = "reviewer"
+
+[projections.exp-t6-4-1]
+kind = "validation"
+interface = "purr-t6-4-1"
+observer = "runner"
+
+[projections.exp-t6-4-2]
+kind = "qualification"
+interface = "purr-t6-4-2"
+observer = "vm-observer"
+
+[projections.exp-t6-5-1]
+kind = "behavioral"
+interface = "purr-t6-5-1"
+observer = "runner"
+
+[projections.exp-t6-5-2-1]
+kind = "behavioral"
+interface = "purr-t6-5-2-1"
+observer = "runner"
+
+[projections.exp-t6-5-2-2]
+kind = "behavioral"
+interface = "purr-t6-5-2-2"
+observer = "runner"
+
+[projections.exp-t6-5-2-3]
+kind = "behavioral"
+interface = "purr-t6-5-2-3"
+observer = "runner"
+
+[projections.exp-t7-1-1]
+kind = "formal"
+interface = "purr-t7-1-1"
+observer = "lean-kernel"
+
+[projections.exp-t7-1-2]
+kind = "formal"
+interface = "purr-t7-1-2"
+observer = "lean-kernel"
+
+[projections.exp-t7-1-3-audit]
+kind = "formal"
+interface = "purr-t7-1-3-audit"
+observer = "lean-kernel"
+
+[projections.exp-t7-1-3-conform]
+kind = "validation"
+interface = "purr-t7-1-3-conform"
+observer = "runner"
+
+[projections.exp-t7-2-1]
+kind = "formal"
+interface = "purr-t7-2-1"
+observer = "tlc-checker"
+
+[projections.exp-t7-2-2]
+kind = "formal"
+interface = "purr-t7-2-2"
+observer = "tlc-checker"
+
+[projections.exp-t7-2-3]
+kind = "formal"
+interface = "purr-t7-2-3"
+observer = "tlc-checker"
+
+[projections.exp-t7-2-4]
+kind = "formal"
+interface = "purr-t7-2-4"
+observer = "tlc-checker"
+
+[projections.exp-t7-3-1]
+kind = "validation"
+interface = "purr-t7-3-1"
+observer = "runner"
+
+[projections.exp-t7-3-2]
+kind = "validation"
+interface = "purr-t7-3-2"
+observer = "runner"
+
+[projections.exp-t7-3-3-selftest]
+kind = "validation"
+interface = "purr-t7-3-3-selftest"
+observer = "runner"
+
+[projections.exp-t7-3-3-strict]
+kind = "validation"
+interface = "purr-t7-3-3-strict"
+observer = "runner"
+
+[projections.exp-t8-1-1-1]
+kind = "qualification"
+interface = "purr-t8-1-1-1"
+observer = "vm-observer"
+
+[projections.exp-t8-1-1-2]
+kind = "qualification"
+interface = "purr-t8-1-1-2"
+observer = "vm-observer"
+
+[projections.exp-t8-1-2-1]
+kind = "qualification"
+interface = "purr-t8-1-2-1"
+observer = "vm-observer"
+
+[projections.exp-t8-1-2-2]
+kind = "qualification"
+interface = "purr-t8-1-2-2"
+observer = "vm-observer"
+
+[projections.exp-t8-1-3-1]
+kind = "qualification"
+interface = "purr-t8-1-3-1"
+observer = "vm-observer"
+
+[projections.exp-t8-1-3-2]
+kind = "artifact"
+interface = "purr-t8-1-3-2"
+observer = "runner"
+
+[projections.exp-t8-2-1]
+kind = "artifact"
+interface = "purr-t8-2-1"
+observer = "reviewer"
+
+[projections.exp-t8-2-2]
+kind = "artifact"
+interface = "purr-t8-2-2"
+observer = "reviewer"
+
+[projections.exp-t8-2-3]
+kind = "validation"
+interface = "purr-t8-2-3"
+observer = "runner"
+
+[projections.exp-t8-3-1-changelog]
+kind = "artifact"
+interface = "purr-t8-3-1-changelog"
+observer = "reviewer"
+
+[projections.exp-t8-3-1-clippy]
+kind = "validation"
+interface = "purr-t8-3-1-clippy"
+observer = "runner"
+
+[projections.exp-t8-3-1-deny]
+kind = "validation"
+interface = "purr-t8-3-1-deny"
+observer = "runner"
+
+[projections.exp-t8-3-1-fmt]
+kind = "validation"
+interface = "purr-t8-3-1-fmt"
+observer = "runner"
+
+[projections.exp-t8-3-2]
+kind = "validation"
+interface = "purr-t8-3-2"
+observer = "runner"
+
+[projections.exp-t8-3-3]
+kind = "qualification"
+interface = "purr-t8-3-3"
+observer = "ci-observer"
+
+[requirements.r-t1-1-1]
+path = "crates/purr/tests/cancel_tree.rs"
+anchor = { kind = "file" }
+claims = ["c-t1-1-1"]
+oracles = []
+assurance = ["reviewed"]
+
+[requirements.r-t1-1-2]
+path = "crates/purr/tests/cancel_tree.rs"
+anchor = { kind = "file" }
+claims = ["c-t1-1-2"]
+oracles = []
+assurance = ["compiler_observed"]
+
+[requirements.r-t1-1-3]
+path = "crates/purr/tests/cancel_tree.rs"
+anchor = { kind = "file" }
+claims = ["c-t1-1-3"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t1-2-1]
+path = "crates/node/tests/node/batch.rs"
+anchor = { kind = "file" }
+claims = ["c-t1-2-1"]
+oracles = []
+assurance = ["reviewed"]
+
+[requirements.r-t1-2-2]
+path = "crates/node/tests/node/batch.rs"
+anchor = { kind = "file" }
+claims = ["c-t1-2-2"]
+oracles = []
+assurance = ["compiler_observed"]
+
+[requirements.r-t1-2-3]
+path = "crates/node/tests/node/batch.rs"
+anchor = { kind = "file" }
+claims = ["c-t1-2-3"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t1-3-1-clippy]
+path = "justfile"
+anchor = { kind = "file" }
+claims = ["c-t1-3-1-clippy"]
+oracles = []
+assurance = ["compiler_observed"]
+
+[requirements.r-t1-3-1-fmt]
+path = "justfile"
+anchor = { kind = "file" }
+claims = ["c-t1-3-1-fmt"]
+oracles = []
+assurance = ["format_observed"]
+
+[requirements.r-t1-3-1-tests]
+path = "justfile"
+anchor = { kind = "file" }
+claims = ["c-t1-3-1-tests"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t1-3-2-selftest]
+path = "scripts/check_api_guardrails.py"
+anchor = { kind = "file" }
+claims = ["c-t1-3-2-selftest"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t1-3-2-strict]
+path = "scripts/check_api_guardrails.py"
+anchor = { kind = "file" }
+claims = ["c-t1-3-2-strict"]
+oracles = []
+assurance = ["structural"]
+
+[requirements.r-t1-3-3-faults]
+path = "crates/sim/Cargo.toml"
+anchor = { kind = "file" }
+claims = ["c-t1-3-3-faults"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t1-3-3-fuzz]
+path = "crates/sim/Cargo.toml"
+anchor = { kind = "file" }
+claims = ["c-t1-3-3-fuzz"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t1-3-3-regressions]
+path = "crates/sim/Cargo.toml"
+anchor = { kind = "file" }
+claims = ["c-t1-3-3-regressions"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t1-3-4-hosted-ci]
+path = "CONTRIBUTING.md"
+anchor = { kind = "file" }
+claims = ["c-t1-3-4-hosted-ci"]
+oracles = []
+assurance = ["reviewed"]
+
+[requirements.r-t1-3-4-main-clean]
+path = "CONTRIBUTING.md"
+anchor = { kind = "file" }
+claims = ["c-t1-3-4-main-clean"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t1-4-1-1]
+path = ".github/workflows/ci.yml"
+anchor = { kind = "file" }
+claims = ["c-t1-4-1-1"]
+oracles = []
+assurance = ["structural"]
+
+[requirements.r-t1-4-1-2]
+path = ".github/workflows/title.yml"
+anchor = { kind = "file" }
+claims = ["c-t1-4-1-2"]
+oracles = []
+assurance = ["structural"]
+
+[requirements.r-t1-4-1-3]
+path = ".github/workflows/models.yml"
+anchor = { kind = "file" }
+claims = ["c-t1-4-1-3"]
+oracles = []
+assurance = ["structural"]
+
+[requirements.r-t1-4-2-1]
+path = "CONTRIBUTING.md"
+anchor = { kind = "file" }
+claims = ["c-t1-4-2-1"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t1-4-2-2]
+path = "CONTRIBUTING.md"
+anchor = { kind = "file" }
+claims = ["c-t1-4-2-2"]
+oracles = []
+assurance = ["structural"]
+
+[requirements.r-t1-4-3]
+path = "CONTRIBUTING.md"
+anchor = { kind = "file" }
+claims = ["c-t1-4-3"]
+oracles = []
+assurance = ["reviewed"]
+
+[requirements.r-t2-1-1-1]
+path = "bench/srun_true.sh"
+anchor = { kind = "file" }
+claims = ["c-t2-1-1-1"]
+oracles = []
+assurance = ["measured"]
+
+[requirements.r-t2-1-1-2]
+path = "bench/sbatch_submit.sh"
+anchor = { kind = "file" }
+claims = ["c-t2-1-1-2"]
+oracles = []
+assurance = ["measured"]
+
+[requirements.r-t2-1-1-3]
+path = "bench/deep_queue.sh"
+anchor = { kind = "file" }
+claims = ["c-t2-1-1-3"]
+oracles = []
+assurance = ["measured"]
+
+[requirements.r-t2-1-1-4]
+path = "bench/backfill_latency.sh"
+anchor = { kind = "file" }
+claims = ["c-t2-1-1-4"]
+oracles = []
+assurance = ["measured"]
+
+[requirements.r-t2-1-2-1]
+path = "bench/burst.sh"
+anchor = { kind = "file" }
+claims = ["c-t2-1-2-1"]
+oracles = []
+assurance = ["measured"]
+
+[requirements.r-t2-1-2-2]
+path = "bench/storm.sh"
+anchor = { kind = "file" }
+claims = ["c-t2-1-2-2"]
+oracles = []
+assurance = ["measured"]
+
+[requirements.r-t2-1-3-1]
+path = "bench/crash_durability.sh"
+anchor = { kind = "file" }
+claims = ["c-t2-1-3-1"]
+oracles = []
+assurance = ["measured"]
+
+[requirements.r-t2-1-3-2]
+path = "bench/footprint.sh"
+anchor = { kind = "file" }
+claims = ["c-t2-1-3-2"]
+oracles = []
+assurance = ["measured"]
+
+[requirements.r-t2-1-3-3]
+path = "bench/README.md"
+anchor = { kind = "file" }
+claims = ["c-t2-1-3-3"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t2-2-1]
+path = "crates/ctld/tests/query_storm.rs"
+anchor = { kind = "file" }
+claims = ["c-t2-2-1"]
+oracles = []
+assurance = ["compiler_observed"]
+
+[requirements.r-t2-2-2]
+path = "crates/ctld/tests/query_storm.rs"
+anchor = { kind = "file" }
+claims = ["c-t2-2-2"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t2-2-3]
+path = "crates/ctld/src/reader.rs"
+anchor = { kind = "file" }
+claims = ["c-t2-2-3"]
+oracles = []
+assurance = ["measured"]
+
+[requirements.r-t2-3-1]
+path = "bench/README.md"
+anchor = { kind = "file" }
+claims = ["c-t2-3-1"]
+oracles = []
+assurance = ["measured"]
+
+[requirements.r-t2-3-2]
+path = "bench/results/size.tsv"
+anchor = { kind = "file" }
+claims = ["c-t2-3-2"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t2-3-3]
+path = "docs/performance.md"
+anchor = { kind = "file" }
+claims = ["c-t2-3-3"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t3-1-1]
+path = "tests/README.md"
+anchor = { kind = "file" }
+claims = ["c-t3-1-1"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t3-1-2]
+path = "docs/performance.md"
+anchor = { kind = "file" }
+claims = ["c-t3-1-2"]
+oracles = []
+assurance = ["measured"]
+
+[requirements.r-t3-1-3]
+path = "docs/operations.md"
+anchor = { kind = "file" }
+claims = ["c-t3-1-3"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t3-2-1]
+path = "tests/mpi/run.sh"
+anchor = { kind = "file" }
+claims = ["c-t3-2-1"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t3-2-2]
+path = "docs/mpi.md"
+anchor = { kind = "file" }
+claims = ["c-t3-2-2"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t3-2-3]
+path = "docs/mpi.md"
+anchor = { kind = "file" }
+claims = ["c-t3-2-3"]
+oracles = []
+assurance = ["measured"]
+
+[requirements.r-t3-3-1]
+path = "docs/agents.md"
+anchor = { kind = "file" }
+claims = ["c-t3-3-1"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t3-3-2]
+path = "docs/agents.md"
+anchor = { kind = "file" }
+claims = ["c-t3-3-2"]
+oracles = []
+assurance = ["measured"]
+
+[requirements.r-t3-4-1]
+path = "crates/purr/tests/cluster/upgrades.rs"
+anchor = { kind = "file" }
+claims = ["c-t3-4-1"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t3-4-2]
+path = "docs/installation.md"
+anchor = { kind = "file" }
+claims = ["c-t3-4-2"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t4-1-1]
+path = "tests/gpu/spare.sh"
+anchor = { kind = "file" }
+claims = ["c-t4-1-1"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t4-1-2]
+path = "crates/purr/tests/cluster/service_lending.rs"
+anchor = { kind = "file" }
+claims = ["c-t4-1-2"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t4-1-3-1]
+path = "docs/gpu-pairing.md"
+anchor = { kind = "file" }
+claims = ["c-t4-1-3-1"]
+oracles = []
+assurance = ["measured"]
+
+[requirements.r-t4-1-3-2]
+path = "docs/pools.md"
+anchor = { kind = "file" }
+claims = ["c-t4-1-3-2"]
+oracles = []
+assurance = ["measured"]
+
+[requirements.r-t4-2-1]
+path = "docs/mig-layout.md"
+anchor = { kind = "file" }
+claims = ["c-t4-2-1"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t4-2-2]
+path = "docs/mps-broker.md"
+anchor = { kind = "file" }
+claims = ["c-t4-2-2"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t4-2-3]
+path = "docs/gpu-scrub.md"
+anchor = { kind = "file" }
+claims = ["c-t4-2-3"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t4-3-1]
+path = "docs/hardware-profiles.md"
+anchor = { kind = "file" }
+claims = ["c-t4-3-1"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t4-3-2-1]
+path = "docs/placement.md"
+anchor = { kind = "file" }
+claims = ["c-t4-3-2-1"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t4-3-2-2]
+path = "docs/placement.md"
+anchor = { kind = "file" }
+claims = ["c-t4-3-2-2"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t4-3-3]
+path = "docs/placement.md"
+anchor = { kind = "file" }
+claims = ["c-t4-3-3"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t4-4-1]
+path = "crates/node/src/tenant_fabric.rs"
+anchor = { kind = "file" }
+claims = ["c-t4-4-1"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t4-4-2]
+path = "docs/tenant-isolation.md"
+anchor = { kind = "file" }
+claims = ["c-t4-4-2"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t4-5-1]
+path = "docs/soak.md"
+anchor = { kind = "file" }
+claims = ["c-t4-5-1"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t4-5-2]
+path = "docs/preemption.md"
+anchor = { kind = "file" }
+claims = ["c-t4-5-2"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t4-5-3]
+path = "docs/image-staging.md"
+anchor = { kind = "file" }
+claims = ["c-t4-5-3"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t5-1-1]
+path = "docs/design/architecture.md"
+anchor = { kind = "file" }
+claims = ["c-t5-1-1"]
+oracles = []
+assurance = ["reviewed"]
+
+[requirements.r-t5-1-2]
+path = "crates/store/src/writer.rs"
+anchor = { kind = "file" }
+claims = ["c-t5-1-2"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t5-1-3]
+path = "crates/ctld/src/server/flow.rs"
+anchor = { kind = "file" }
+claims = ["c-t5-1-3"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t5-1-4]
+path = "docs/operations.md"
+anchor = { kind = "file" }
+claims = ["c-t5-1-4"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t5-2-1]
+path = "docs/rest.md"
+anchor = { kind = "file" }
+claims = ["c-t5-2-1"]
+oracles = []
+assurance = ["reviewed"]
+
+[requirements.r-t5-2-2]
+path = "crates/cli/src/rest/serve/listen.rs"
+anchor = { kind = "file" }
+claims = ["c-t5-2-2"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t5-2-3-rest]
+path = "crates/purr/tests/rest.rs"
+anchor = { kind = "file" }
+claims = ["c-t5-2-3-rest"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t5-2-3-rest-tls]
+path = "crates/purr/tests/rest.rs"
+anchor = { kind = "file" }
+claims = ["c-t5-2-3-rest-tls"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t5-3-1]
+path = "crates/ctld/src/reader.rs"
+anchor = { kind = "file" }
+claims = ["c-t5-3-1"]
+oracles = []
+assurance = ["reviewed"]
+
+[requirements.r-t5-3-2-storm]
+path = "crates/ctld/src/reader.rs"
+anchor = { kind = "file" }
+claims = ["c-t5-3-2-storm"]
+oracles = []
+assurance = ["measured"]
+
+[requirements.r-t5-3-2-tests]
+path = "crates/ctld/src/reader.rs"
+anchor = { kind = "file" }
+claims = ["c-t5-3-2-tests"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t5-4-1]
+path = "crates/node/src/shepherd/end.rs"
+anchor = { kind = "file" }
+claims = ["c-t5-4-1"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t5-4-2]
+path = "docs/agents.md"
+anchor = { kind = "file" }
+claims = ["c-t5-4-2"]
+oracles = []
+assurance = ["measured"]
+
+[requirements.r-t6-1-1]
+path = "docs/plugins.md"
+anchor = { kind = "file" }
+claims = ["c-t6-1-1"]
+oracles = []
+assurance = ["reviewed"]
+
+[requirements.r-t6-1-2]
+path = "crates/plugin/src/lib.rs"
+anchor = { kind = "file" }
+claims = ["c-t6-1-2"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t6-1-3]
+path = "crates/purr/tests/plugins.rs"
+anchor = { kind = "file" }
+claims = ["c-t6-1-3"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t6-2-1-1]
+path = "crates/core/src/machine/nodes.rs"
+anchor = { kind = "file" }
+claims = ["c-t6-2-1-1"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t6-2-1-2]
+path = "crates/purr/tests/cluster/nodes.rs"
+anchor = { kind = "file" }
+claims = ["c-t6-2-1-2"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t6-2-2]
+path = "crates/core/src/machine/power.rs"
+anchor = { kind = "file" }
+claims = ["c-t6-2-2"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t6-2-3]
+path = "docs/feature-coverage.md"
+anchor = { kind = "file" }
+claims = ["c-t6-2-3"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t6-2-4]
+path = "crates/core/src/sched/license.rs"
+anchor = { kind = "file" }
+claims = ["c-t6-2-4"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t6-3-1]
+path = "crates/cli/src/sreport.rs"
+anchor = { kind = "file" }
+claims = ["c-t6-3-1"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t6-3-2]
+path = "crates/core/src/machine/scron.rs"
+anchor = { kind = "file" }
+claims = ["c-t6-3-2"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t6-3-3]
+path = "crates/core/src/preemption.rs"
+anchor = { kind = "file" }
+claims = ["c-t6-3-3"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t6-3-4-1]
+path = "crates/node/src/mpi.rs"
+anchor = { kind = "file" }
+claims = ["c-t6-3-4-1"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t6-3-4-2]
+path = "docs/compatibility.md"
+anchor = { kind = "file" }
+claims = ["c-t6-3-4-2"]
+oracles = []
+assurance = ["reviewed"]
+
+[requirements.r-t6-4-1]
+path = "crates/core/src/step.rs"
+anchor = { kind = "file" }
+claims = ["c-t6-4-1"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t6-4-2]
+path = "tests/vm/oci.sh"
+anchor = { kind = "file" }
+claims = ["c-t6-4-2"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t6-5-1]
+path = "docs/compatibility.md"
+anchor = { kind = "file" }
+claims = ["c-t6-5-1"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t6-5-2-1]
+path = "docs/compatibility.md"
+anchor = { kind = "file" }
+claims = ["c-t6-5-2-1"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t6-5-2-2]
+path = "docs/compatibility.md"
+anchor = { kind = "file" }
+claims = ["c-t6-5-2-2"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t6-5-2-3]
+path = "docs/compatibility.md"
+anchor = { kind = "file" }
+claims = ["c-t6-5-2-3"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t7-1-1]
+path = "proof/README.md"
+anchor = { kind = "file" }
+claims = ["c-t7-1-1"]
+oracles = []
+assurance = ["formal"]
+
+[requirements.r-t7-1-2]
+path = "proof/README.md"
+anchor = { kind = "file" }
+claims = ["c-t7-1-2"]
+oracles = []
+assurance = ["formal"]
+
+[requirements.r-t7-1-3-audit]
+path = "crates/core/tests/lean_conformance.rs"
+anchor = { kind = "file" }
+claims = ["c-t7-1-3-audit"]
+oracles = []
+assurance = ["formal"]
+
+[requirements.r-t7-1-3-conform]
+path = "crates/core/tests/lean_conformance.rs"
+anchor = { kind = "file" }
+claims = ["c-t7-1-3-conform"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t7-2-1]
+path = "proof/tla/README.md"
+anchor = { kind = "file" }
+claims = ["c-t7-2-1"]
+oracles = []
+assurance = ["formal"]
+
+[requirements.r-t7-2-2]
+path = "proof/tla/README.md"
+anchor = { kind = "file" }
+claims = ["c-t7-2-2"]
+oracles = []
+assurance = ["formal"]
+
+[requirements.r-t7-2-3]
+path = "proof/tla/README.md"
+anchor = { kind = "file" }
+claims = ["c-t7-2-3"]
+oracles = []
+assurance = ["formal"]
+
+[requirements.r-t7-2-4]
+path = "docs/correctness.md"
+anchor = { kind = "file" }
+claims = ["c-t7-2-4"]
+oracles = []
+assurance = ["formal"]
+
+[requirements.r-t7-3-1]
+path = "docs/API_AND_VERIFICATION.md"
+anchor = { kind = "file" }
+claims = ["c-t7-3-1"]
+oracles = []
+assurance = ["structural"]
+
+[requirements.r-t7-3-2]
+path = "docs/API_AND_VERIFICATION.md"
+anchor = { kind = "file" }
+claims = ["c-t7-3-2"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t7-3-3-selftest]
+path = "scripts/test_guardrails_non_vacuous.py"
+anchor = { kind = "file" }
+claims = ["c-t7-3-3-selftest"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t7-3-3-strict]
+path = "scripts/test_guardrails_non_vacuous.py"
+anchor = { kind = "file" }
+claims = ["c-t7-3-3-strict"]
+oracles = []
+assurance = ["structural"]
+
+[requirements.r-t8-1-1-1]
+path = "tests/vm/run-tests.sh"
+anchor = { kind = "file" }
+claims = ["c-t8-1-1-1"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t8-1-1-2]
+path = "tests/vm/run-tests.sh"
+anchor = { kind = "file" }
+claims = ["c-t8-1-1-2"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t8-1-2-1]
+path = "tests/vm/cxl.sh"
+anchor = { kind = "file" }
+claims = ["c-t8-1-2-1"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t8-1-2-2]
+path = "tests/vm/gpu-cleanup.sh"
+anchor = { kind = "file" }
+claims = ["c-t8-1-2-2"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t8-1-3-1]
+path = "tests/vm/run-policy.sh"
+anchor = { kind = "file" }
+claims = ["c-t8-1-3-1"]
+oracles = []
+assurance = ["hardware_verified"]
+
+[requirements.r-t8-1-3-2]
+path = "justfile"
+anchor = { kind = "file" }
+claims = ["c-t8-1-3-2"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t8-2-1]
+path = "docs/performance.md"
+anchor = { kind = "file" }
+claims = ["c-t8-2-1"]
+oracles = []
+assurance = ["reviewed"]
+
+[requirements.r-t8-2-2]
+path = "README.md"
+anchor = { kind = "file" }
+claims = ["c-t8-2-2"]
+oracles = []
+assurance = ["reviewed"]
+
+[requirements.r-t8-2-3]
+path = "README.md"
+anchor = { kind = "file" }
+claims = ["c-t8-2-3"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t8-3-1-changelog]
+path = "CHANGELOG.md"
+anchor = { kind = "file" }
+claims = ["c-t8-3-1-changelog"]
+oracles = []
+assurance = ["reviewed"]
+
+[requirements.r-t8-3-1-clippy]
+path = "CHANGELOG.md"
+anchor = { kind = "file" }
+claims = ["c-t8-3-1-clippy"]
+oracles = []
+assurance = ["compiler_observed"]
+
+[requirements.r-t8-3-1-deny]
+path = "CHANGELOG.md"
+anchor = { kind = "file" }
+claims = ["c-t8-3-1-deny"]
+oracles = []
+assurance = ["structural"]
+
+[requirements.r-t8-3-1-fmt]
+path = "CHANGELOG.md"
+anchor = { kind = "file" }
+claims = ["c-t8-3-1-fmt"]
+oracles = []
+assurance = ["format_observed"]
+
+[requirements.r-t8-3-2]
+path = "CONTRIBUTING.md"
+anchor = { kind = "file" }
+claims = ["c-t8-3-2"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t8-3-3]
+path = "CHANGELOG.md"
+anchor = { kind = "file" }
+claims = ["c-t8-3-3"]
+oracles = []
+assurance = ["reviewed"]

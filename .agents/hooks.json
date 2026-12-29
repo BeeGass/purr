@@ -1,0 +1,30 @@
+{
+  "plan-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|run_command|write_to_file|replace_file_content|multi_replace_file_content|run_terminal_command|Bash|Shell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec sh -c 'd=$(pwd -P); while :; do [ -f \"${d:-}/.agents/scripts/plan-guard\" ] && exec bash -- \"${d:-}/.agents/scripts/plan-guard\" antigravity pre-tool --ledger-auto=v3; [ -z \"${d:-}\" ] && exit 0; d=${d%/*}; done'",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "exec sh -c 'd=$(pwd -P); while :; do [ -f \"${d:-}/.agents/scripts/plan-guard\" ] && exec bash -- \"${d:-}/.agents/scripts/plan-guard\" antigravity brief --ledger-auto=v3; [ -z \"${d:-}\" ] && exit 0; d=${d%/*}; done'",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "exec sh -c 'd=$(pwd -P); while :; do [ -f \"${d:-}/.agents/scripts/plan-guard\" ] && exec bash -- \"${d:-}/.agents/scripts/plan-guard\" antigravity stop --ledger-auto=v3; [ -z \"${d:-}\" ] && exit 0; d=${d%/*}; done'",
+        "timeout": 20
+      }
+    ]
+  }
+}

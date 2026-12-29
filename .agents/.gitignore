@@ -1,0 +1,10 @@
+# Commit receipts (*.receipt.json) and failure lines (*.failures.jsonl).
+# Ignore raw command logs, lock files, and the installed trace binary.
+scripts/trace
+/.cache/v3/
+evidence/**/*.output.log
+plans/.lock/
+plans/write.lock
+plans/.plan.*
+memory/sessions/**
+!memory/sessions/.gitkeep

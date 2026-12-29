@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+shopt -s nullglob
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib.sh
+source "$SCRIPT_DIR/lib.sh"
+
+STRICT=0
+if [[ "${1:-}" == "--strict" ]]; then
+  STRICT=1
+fi
+
+# The ledger is plan state, not a cited fact. plan-archive moves it into
+# archive/, and while it is absent no plan is active. A citation of it is
+# still correct then.
+LEDGER=".agents/plans/active.jsonl"
+
+ERRORS=0
+
+note() {
+  echo "$*" >&2
+  ERRORS=$((ERRORS + 1))
+}
+
+check_lines() {
+  local file="$1"
+  local max="$2"
+  [[ -f "$file" ]] || return 0
+  local lines
+  lines=$(wc -l < "$file" | tr -d ' ')
+  if [[ "$lines" -gt "$max" ]]; then
+    note "BUDGET: $file has $lines lines (max $max)"
+  fi
+}
+
+check_lines ".agents/AGENTS.md" 120
+check_lines ".agents/invariants.md" 150
+check_lines ".agents/ARCHITECTURE.md" 150
+check_lines ".agents/MEMORY.md" 80
+check_lines ".agents/plans/HARNESS.md" 250
+for doc in .agents/docs/*.md; do
+  check_lines "$doc" 120
+done
+for play in .agents/playbooks/*.md; do
+  check_lines "$play" 200
+done
+for prompt in .agents/prompts/*.md; do
+  check_lines "$prompt" 120
+done
+for sub in .agents/subsystems/*.md; do
+  base=$(basename "$sub")
+  if [[ "$base" == "_template.md" ]]; then
+    continue
+  fi
+  check_lines "$sub" 200
+done
+
+for script in plan-status plan-next plan-verify plan-validate plan-archive plan-drift plan-snapshot plan-activate plan-guard plan-slice plan-settle agent doctor env-probe; do
+  path=".agents/scripts/$script"
+  if [[ ! -x "$path" ]]; then
+    note "MODE: $path is not executable"
+  fi
+done
+
+for hook in .agents/hooks.json .grok/hooks/plan-guard.json .codex/hooks.json .muse/hooks.json; do
+  if [[ ! -f "$hook" ]]; then
+    note "MISSING: $hook"
+  elif ! jq -e . "$hook" >/dev/null; then
+    note "JSON: $hook does not parse"
+  fi
+done
+
+if [[ -f .agents/plans/schema.json ]]; then
+  jq -e . .agents/plans/schema.json >/dev/null || note "JSON: .agents/plans/schema.json does not parse"
+else
+  note "MISSING: .agents/plans/schema.json"
+fi
+
+if [[ -f "$LEDGER" ]]; then
+  line_no=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line_no=$((line_no + 1))
+    if [[ -z "$line" ]]; then
+      note "JSONL: blank line $line_no in active.jsonl"
+      continue
+    fi
+    if ! jq -e . >/dev/null <<<"$line"; then
+      note "JSONL: active.jsonl line $line_no does not parse"
+    fi
+  done < "$LEDGER"
+fi
+
+fact_files=()
+for candidate in \
+  .agents/AGENTS.md \
+  .agents/invariants.md \
+  .agents/ARCHITECTURE.md \
+  .agents/MEMORY.md \
+  .agents/docs/*.md \
+  .agents/subsystems/*.md
+do
+  [[ -f "$candidate" ]] || continue
+  base=$(basename "$candidate")
+  if [[ "$base" == "_template.md" ]]; then
+    continue
+  fi
+  fact_files+=("$candidate")
+done
+
+if [[ "$STRICT" -eq 1 && "${#fact_files[@]}" -gt 0 ]]; then
+  if grep -n '{{TODO:' "${fact_files[@]}" >&2; then
+    note "PLACEHOLDER: double-brace TODO markers remain in project fact files"
+  fi
+fi
+
+if [[ "${#fact_files[@]}" -gt 0 ]]; then
+  # The backticks below are citation syntax, not a shell expansion.
+  # shellcheck disable=SC2016
+  citation_re='`[^`]+`'
+  while IFS= read -r token; do
+    [[ -z "$token" ]] && continue
+    case "$token" in
+      *'*'*|*'{'*|*'<'*|*' '*|*'|'*) continue ;;
+    esac
+    case "$token" in
+      .agents/*|src/*|crates/*|tests/*|xtask/*|lib/*|app/*|pkg/*) ;;
+      *) continue ;;
+    esac
+    if [[ ! -e "$token" && "$token" != "$LEDGER" ]]; then
+      note "PATH: '$token' is cited and does not exist"
+    fi
+  done < <(grep -hoE "$citation_re" "${fact_files[@]}" 2>/dev/null | tr -d '`' | sort -u || true)
+fi
+
+# Check for a stale/broken `.git` worktree pointer (copied worktree or moved parent).
+if [[ -f .git ]]; then
+  gitdir_line=$(head -n 1 .git 2>/dev/null || true)
+  if [[ "$gitdir_line" == gitdir:\ * ]]; then
+    gitdir_target="${gitdir_line#gitdir: }"
+    if [[ ! -d "$gitdir_target" ]]; then
+      note "WORKTREE: stale .git pointer '$gitdir_target' (run: git worktree repair)"
+    elif [[ -f "$gitdir_target/gitdir" ]]; then
+      back=$(head -n 1 "$gitdir_target/gitdir" 2>/dev/null || true)
+      back_dir=$(cd "$(dirname "$back")" 2>/dev/null && pwd -P || true)
+      here=$(pwd -P)
+      if [[ -n "$back" && "$back_dir" != "$here" ]]; then
+        note "WORKTREE: .git pointer '$gitdir_target' points back to '$back' (run: git worktree repair)"
+      fi
+    fi
+  fi
+fi
+
+# Run static code-only diagnostics when present (skip on raw uninitialized errors).
+if [[ -f .agents/scripts/audit_checks.py ]] && command -v python3 >/dev/null 2>&1; then
+  if ! python3 -B .agents/scripts/audit_checks.py --root . --check repo >&2; then
+    note "AUDIT: audit_checks.py --check repo reported ERROR findings"
+  fi
+fi
+
+# Fail-closed self-test for plan-guard allow/deny JSON shapes (skip on recursion).
+if [[ "${DOCTOR_SKIP_GUARD_SELFTEST:-0}" != "1" && -x .agents/scripts/plan-guard ]] && command -v jq >/dev/null 2>&1; then
+  if [[ -x .agents/scripts/trace ]] || { [[ -n "${TRACE_BIN:-}" && -x "${TRACE_BIN}" ]]; }; then
+    if ! DOCTOR_SKIP_GUARD_SELFTEST=1 .agents/scripts/plan-guard --self-test >/dev/null 2>&1; then
+      note "GUARD: plan-guard --self-test failed"
+    fi
+  fi
+fi
+
+if [[ "$ERRORS" -gt 0 ]]; then
+  echo "DOCTOR FAILED with $ERRORS error(s)." >&2
+  exit 1
+fi
+if [[ "$STRICT" -eq 1 ]]; then
+  echo "DOCTOR OK: strict budgets, paths, and placeholders"
+else
+  echo "DOCTOR OK: budgets and paths"
+fi

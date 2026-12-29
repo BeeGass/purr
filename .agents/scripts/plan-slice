@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Print the unblocked corpus frontier and the questions to ask before writing tasks.
+set -euo pipefail
+export LC_ALL=C
+
+SCRIPT_DIR=${BASH_SOURCE[0]%/*}
+[[ "$SCRIPT_DIR" != "${BASH_SOURCE[0]}" ]] || SCRIPT_DIR=.
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib.sh
+source "$SCRIPT_DIR/lib.sh"
+
+# A v3 plan is refused before anything else is read from it, and so is any
+# plan in a project on v3.
+if [[ -f .agents/plans/active.jsonl ]] &&
+  head -n 1 .agents/plans/active.jsonl | jq -e 'type == "object" and .kind == "meta" and has("version")' >/dev/null 2>&1; then
+  echo "agent slice reads only v2 plans: .agents/plans/active.jsonl is a v3 plan" >&2
+  exit 2
+fi
+if agents_outer_refusal; then
+  echo "agent slice reads only v2 plans: $AGENTS_REFUSAL" >&2
+  exit 2
+fi
+if agents_has_v3_state; then
+  echo "agent slice reads only v2 plans: this project is on v3, and no v2 command reads a plan here" >&2
+  exit 2
+fi
+
+CORPUS="${1:-}"
+if [[ -z "$CORPUS" && -d docs/plan ]]; then
+  CORPUS="docs/plan"
+fi
+if [[ -z "$CORPUS" || ! -d "$CORPUS" ]]; then
+  echo "Usage: agent slice <corpus-dir>" >&2
+  echo "No corpus directory. Pass the directory that holds the plan documents." >&2
+  exit 2
+fi
+
+LIMIT=6
+if [[ -f .agents/plans/active.jsonl ]]; then
+  got=$(jq -r 'select(.kind == "meta") | .slice_limit // empty' .agents/plans/active.jsonl || true)
+  if [[ -n "$got" ]]; then
+    LIMIT=$got
+  fi
+fi
+
+SCAN=$(python3 - "$CORPUS" <<'PY'
+import os, sys
+root = sys.argv[1]
+orient, roots, blocked, unordered = [], [], [], []
+
+def front(text):
+    if not text.startswith("---"):
+        return ""
+    parts = text.split("---", 2)
+    return parts[1] if len(parts) >= 3 else ""
+
+def parse(fm):
+    order, after, mode = None, [], None
+    for raw in fm.splitlines():
+        if mode == "after":
+            if raw.startswith("  - ") or raw.startswith("- "):
+                item = raw.strip()[2:].strip().strip("'\"")
+                if item:
+                    after.append(item)
+                continue
+            mode = None
+        if raw.startswith("execution_order:"):
+            val = raw.split(":", 1)[1].strip()
+            if val.lstrip("-").isdigit():
+                order = int(val)
+        elif raw.startswith("execution_after:"):
+            rest = raw.split(":", 1)[1].strip()
+            if rest in ("",):
+                mode = "after"
+                after = []
+            elif rest == "[]":
+                after = []
+            elif rest.startswith("["):
+                inner = rest.strip("[]")
+                after = [p.strip().strip("'\"") for p in inner.split(",") if p.strip()]
+    return order, after
+
+for dirpath, dirnames, filenames in os.walk(root):
+    dirnames[:] = []
+    for name in sorted(filenames):
+        if not name.endswith(".md"):
+            continue
+        path = os.path.join(dirpath, name)
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            order, after = parse(front(fh.read()))
+        if order is None:
+            unordered.append(name)
+        elif order <= 0:
+            orient.append(name)
+        elif not after:
+            roots.append(name)
+        else:
+            blocked.append((name, after))
+
+def emit(kind, items):
+    for item in items:
+        print(f"{kind}\t{item}")
+
+emit("ORIENT", orient)
+emit("ROOT", roots)
+for name, after in blocked:
+    print("BLOCKED\t" + name + "\t" + ", ".join(after))
+emit("UNORDERED", unordered)
+PY
+)
+
+echo "=== SLICE ==="
+echo "Corpus: $CORPUS"
+echo "Order fields: execution_order and execution_after. Filenames are not an order."
+echo "slice_limit: $LIMIT roots. Nested steps do not count."
+echo
+echo "Orientation (context, not tasks):"
+orient_n=0
+while IFS=$'\t' read -r kind rest; do
+  [[ "$kind" == "ORIENT" ]] || continue
+  echo "  $rest"
+  orient_n=$((orient_n + 1))
+done <<<"$SCAN"
+[[ "$orient_n" -gt 0 ]] || echo "  none"
+echo
+echo "Unblocked roots:"
+root_n=0
+while IFS=$'\t' read -r kind rest; do
+  [[ "$kind" == "ROOT" ]] || continue
+  echo "  $rest"
+  root_n=$((root_n + 1))
+done <<<"$SCAN"
+[[ "$root_n" -gt 0 ]] || echo "  none"
+echo
+echo "Blocked on another document:"
+block_n=0
+while IFS=$'\t' read -r kind name after; do
+  [[ "$kind" == "BLOCKED" ]] || continue
+  echo "  $name (after $after)"
+  block_n=$((block_n + 1))
+done <<<"$SCAN"
+[[ "$block_n" -gt 0 ]] || echo "  none"
+unordered_n=0
+unordered_list=""
+while IFS=$'\t' read -r kind rest; do
+  [[ "$kind" == "UNORDERED" ]] || continue
+  unordered_n=$((unordered_n + 1))
+  unordered_list+=" $rest"
+done <<<"$SCAN"
+if [[ "$unordered_n" -gt 0 ]]; then
+  echo
+  echo "No order field ($unordered_n):${unordered_list}"
+fi
+
+cat <<EOF
+
+Standing rules, already decided:
+- Read the unblocked roots and break them into a task tree. Do not wait for a questionnaire first.
+- A leaf is one behavior and one command that fails when that behavior is absent. A claim with no command of its own is an obligation on its parent.
+- Do not create a single child whose verify_cmd only repeats its parent. Make that node a leaf root instead.
+- Wiring a directory belongs on the behavior's node, or on one leaf whose command fails when the named tests did not run.
+- A production check depends_on the implementation it qualifies. Nesting does not make an earlier node wait on a later subsystem.
+- depends_on is only where one node consumes another's result. preferred_after is schedule only.
+- parallel is a shared token for tasks that may run together. depends_on still orders that set. Their may_change and files paths must not overlap. Leave it off when a task runs alone.
+- A study closes when its protocol ran and the result is recorded, including a negative or inconclusive result. An audit closes when the finding is recorded, including no change. A follow-on the result does not unlock stays pending until that receipt exists, then plan-drift skips it. Later work depends_on the gate.
+- Source documents stay the authority. Ask before a task changes a named algorithm, public name, format, or phase meaning. Do not paste the same rule onto every root.
+- Spell out the current branch. Later roots stay a title and a source. Do not renumber ids the user has already read.
+- Order 0 stays context. Do not make those files tasks.
+- slice_limit counts roots only.
+
+Draft:
+1. Write that tree to .agents/plans/active.jsonl. On a dirty tree, plan-snapshot first.
+2. Ask where evidence should be saved. The default is .agents/evidence. Another disk is allowed. Record the answer as meta.evidence_root. Receipts, failure lines, and command logs all go there.
+3. Ask: do you want to review the task list? If yes, run agent status and print that output. Do not replace it with a retelling. Revise only the change they asked for, then print status again.
+4. When they accept the list, run agent settle. That seals the contracts and evidence_root. Do not change them again unless the user explicitly asks. A later change is plan-drift --rescope.
+5. Show agent next and stop. Product code stays unedited until the next session follows that brief.
+EOF
