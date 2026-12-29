@@ -24,6 +24,12 @@ const INTENT: &str = "gpu-scrub-intent-v1";
 const RECEIPT: &str = "gpu-scrub-receipt-v1";
 const EPOCH: &str = "epoch";
 
+fn scrub_controller() -> Ctl {
+    // Root's clearance checks reject writable ancestors such as /tmp.
+    // /run also lets the unprivileged job traverse its fixture directory.
+    Ctl::in_dir(Path::new("/run"))
+}
+
 tests!(
     symlink_and_fifo_scrub_records_fail_daemon_startup,
     orphan_intent_or_receipt_without_binding_fails_daemon_startup,
@@ -153,7 +159,7 @@ impl Drop for DevGuard {
 const ERASE_SCRIPT: &str = r#"#!/bin/sh
 set -eu
 phase="$2"
-dev="$10"
+dev="${10}"
 state=$(dirname "$0")
 printf '%s\n' "$*" >> "$state/trace"
 if [ -f "$state/fail-erase-$phase" ]; then exit 11; fi
@@ -165,7 +171,7 @@ const VERIFY_SCRIPT: &str = r#"#!/bin/sh
 set -eu
 action="$1"
 phase="$2"
-dev="$10"
+dev="${10}"
 state=$(dirname "$0")
 printf '%s\n' "$*" >> "$state/trace"
 if [ "$action" = identify ]; then
@@ -193,9 +199,10 @@ fn hostname() -> String {
 }
 
 fn setup_scrub_node(ctl: &Ctl, cards: usize) -> (Node, DevGuard, Vec<PathBuf>, [u8; 32], [u8; 32]) {
-    let mut files = Vec::new();
+    let prefix = ctl.dir.path().file_name().unwrap().to_str().unwrap();
+    let mut devs = DevGuard(Vec::new());
     for i in 0..cards {
-        let path = PathBuf::from(format!("/dev/purr{}-scrub{i}", std::process::id()));
+        let path = PathBuf::from(format!("/dev/{prefix}-scrub{i}"));
         let mode = rustix::fs::Mode::from_raw_mode(0o666);
         let dev = rustix::fs::makedev(195, i as u32);
         rustix::fs::mknodat(
@@ -206,9 +213,10 @@ fn setup_scrub_node(ctl: &Ctl, cards: usize) -> (Node, DevGuard, Vec<PathBuf>, [
             dev,
         )
         .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
-        files.push(path);
+        devs.0.push(path.clone());
+        fs::set_permissions(path, fs::Permissions::from_mode(0o666)).unwrap();
     }
+    let files = devs.0.clone();
     let second = files
         .get(1)
         .map(|p| p.display().to_string())
@@ -237,7 +245,7 @@ fn setup_scrub_node(ctl: &Ctl, cards: usize) -> (Node, DevGuard, Vec<PathBuf>, [
         },
     );
     let node = ctl.start("n1", setup);
-    (node, DevGuard(files.clone()), files, prog_sha, verify_sha)
+    (node, devs, files, prog_sha, verify_sha)
 }
 
 fn gpu_job(node: &Node, files: &[PathBuf], script: &str) -> Job {
@@ -267,7 +275,7 @@ fn end_to_end_multi_card_scrub_writes_verified_receipt_and_blocks_deleted_state(
     if !root_with_users() {
         return;
     }
-    let ctl = Ctl::new();
+    let ctl = scrub_controller();
     let (mut node, _devs, files, prog_sha, verify_sha) = setup_scrub_node(&ctl, 2);
     let job = gpu_job(&node, &files, "#!/bin/sh\necho ok\n");
     let run = job.launch(&mut node);
@@ -312,7 +320,7 @@ fn enter_erase_and_verify_failures_never_start_the_task() {
         return;
     }
     for fault in ["fail-erase-enter", "dirty-enter"] {
-        let ctl = Ctl::new();
+        let ctl = scrub_controller();
         let (mut node, _devs, files, _, _) = setup_scrub_node(&ctl, 1);
         fs::write(ctl.path(fault), b"").unwrap();
         let job = gpu_job(&node, &files, "#!/bin/sh\ntouch started\n");
@@ -328,7 +336,7 @@ fn multi_card_partial_erase_on_leave_quarantines_and_recovers() {
     if !root_with_users() {
         return;
     }
-    let ctl = Ctl::new();
+    let ctl = scrub_controller();
     let (mut node, _devs, files, _, _) = setup_scrub_node(&ctl, 2);
     fs::write(ctl.path("fail-second-leave"), b"").unwrap();
     let job = gpu_job(&node, &files, "#!/bin/sh\necho ran\n");
@@ -363,7 +371,7 @@ fn binding_without_intent_and_receipt_before_intent_removal_recover_safely() {
     if !root_with_users() {
         return;
     }
-    let ctl = Ctl::new();
+    let ctl = scrub_controller();
     let (mut node, _devs, files, _, _) = setup_scrub_node(&ctl, 1);
     let first = gpu_job(
         &node,

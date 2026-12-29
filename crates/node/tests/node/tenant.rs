@@ -404,21 +404,37 @@ fn symlinked_or_damaged_intent_fences_the_node() {
     let mut node = ctl.start("n", setup(&ctl));
     node.stop_daemon(false);
     let intent = node.dir.join("spool/tenant-intent-v1");
+    // Recovery runs before registration. End stdin immediately so even
+    // a daemon that incorrectly accepts the record cannot wait for work.
+    let refused = |why: &str| {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["noded", "n"])
+            .arg(ctl.path("ctl.sock"))
+            .arg(node.dir.join("run"))
+            .arg(node.dir.join("spool"))
+            .arg("stop")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let diagnostic = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{diagnostic}");
+        assert!(diagnostic.contains(why), "{diagnostic}");
+    };
     let target = ctl.path("fake-intent");
     fs::write(&target, b"not-a-valid-intent").unwrap();
     fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
     std::os::unix::fs::symlink(&target, &intent).unwrap();
-    node.start_daemon();
-    let job = batch(&node, "#!/bin/sh\necho escaped\n");
-    let run = job.launch(&mut node);
-    assert_eq!(node.report(run).end, NodeEnd::BadNode);
-    node.stop_daemon(false);
+    refused(&format!("os error {}", libc::ELOOP));
+    assert_eq!(fs::read(&target).unwrap(), b"not-a-valid-intent");
     fs::remove_file(&intent).unwrap();
     fs::write(&intent, b"PRTI01\0\0short").unwrap();
     fs::set_permissions(&intent, fs::Permissions::from_mode(0o600)).unwrap();
+    refused("truncated tenant intent checksum");
+    assert_eq!(fs::read(&intent).unwrap(), b"PRTI01\0\0short");
+    fs::remove_file(&intent).unwrap();
     node.start_daemon();
-    let run = batch(&node, "#!/bin/sh\necho escaped\n").launch(&mut node);
-    assert_eq!(node.report(run).end, NodeEnd::BadNode);
+    let run = batch(&node, "#!/bin/sh\nexit 0\n").launch(&mut node);
+    assert_eq!(node.report(run).end, NodeEnd::Ended);
 }
 
 fn ib_pkey_sm_provider_enforces_membership_and_generation_fencing() {
