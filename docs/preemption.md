@@ -35,7 +35,7 @@ yield places the source on hold and retains the previous checkpoint.
 Only the blocked head of the ordinary queue can trigger a move. Eligible
 movers are unreserved single-node jobs in that partition with no higher
 priority, past the exemption time. The search minimizes the number moved
-for at most seven candidates. For eight through 64, it requires a set
+for at most seven candidates. For eight through 256, it requires a set
 from which it cannot remove any one job. A larger pool is skipped.
 Preference among candidates favors lower priority, less progress toward
 the next save, and less elapsed active time. This bounds search work and
@@ -152,9 +152,9 @@ For QOS policy, enable `AccountingStorageEnforce=qos` and
 incoming QOS's `Preempt` list, and configure priorities so the incoming job
 outranks the victim. The controller checks the victim's QOS for its action,
 exemption and grace. `WITHIN` allows a strictly higher priority in the same
-QOS. The cluster mode supplies the default action. A QOS configured for
-gang scheduling or suspension is protected. Cluster and partition requests
-for those unsupported modes fail configuration loading.
+QOS. The cluster mode supplies the default action. CPU-only `SUSPEND` and `GANG`
+modes are supported with `SchedulerTimeSlice > 0` (jobs holding GPUs, MPS,
+device leases, or backing locks remain protected from suspension).
 
 `CANCEL` ends the displaced job as `PREEMPTED` without automatic restart.
 `REQUEUE` can restart a repeatable batch job. Interactive and non-repeatable
@@ -180,9 +180,9 @@ over the order of tier, priority, fraction of the current checkpoint interval
 completed, reported steps, elapsed time and job ID. An undeclared interval
 has fraction zero. Nearer checkpoints get more protection within a tier and
 priority, independently of the number of previous intervals.
-For **eight to 64** victims it tries the entire set, removes dispensable jobs,
+For **eight to 256** victims it tries the entire set, removes dispensable jobs,
 then rechecks that removing any one survivor would prevent the start. If
-that check fails, or more than 64 jobs are eligible, it leaves them running.
+that check fails, or more than 256 jobs are eligible, it leaves them running.
 Ordinary scheduling continues. The trial establishes feasibility at decision
 time. Later cancellation, changes to availability or a new higher-priority
 job can change who starts next.

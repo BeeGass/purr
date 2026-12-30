@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 172" width="880" height="172" role="img" aria-labelledby="t d" font-family="system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title id="t">Small enough to forget about</title>
+<desc id="d">Memory, 10,000 jobs waiting, purr: 34. Memory, 10,000 jobs waiting, Slurm: 84. Wakes up when idle, purr: 0.1. Wakes up when idle, Slurm: 131. Daemons to run, purr: 1. Daemons to run, Slurm: 5. Lines of code, purr: 142,000. Lines of code, Slurm: 522,000.</desc>
+<text x="0.0" y="20.0" text-anchor="start" font-size="17" font-weight="600" fill="#f0f6fc">Small enough to forget about</text>
+<text x="0.0" y="41.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">One controller and one node on the same machine.</text>
+<text x="0.0" y="76.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">Memory, 10,000 jobs waiting</text>
+<text x="0.0" y="93.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">MB</text>
+<path d="M44.0 104.0L44.0 164.0" stroke="#444c56" stroke-width="1" fill="none"/>
+<text x="0.0" y="122.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">purr</text>
+<path d="M44.0 108.0h32.6a4.0 4.0 0 0 1 4.0 4.0v11.0a4.0 4.0 0 0 1 -4.0 4.0h-32.6z" fill="#ee7433"/>
+<text x="87.6" y="122.0" text-anchor="start" font-size="13.5" font-weight="600" fill="#f0f6fc">34</text>
+<text x="0.0" y="150.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">Slurm</text>
+<path d="M44.0 136.0h85.5a4.0 4.0 0 0 1 4.0 4.0v11.0a4.0 4.0 0 0 1 -4.0 4.0h-85.5z" fill="#7d8590"/>
+<text x="140.5" y="150.0" text-anchor="start" font-size="13.5" font-weight="600" fill="#f0f6fc">84</text>
+<text x="227.5" y="76.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">Wakes up when idle</text>
+<text x="227.5" y="93.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">times a second</text>
+<path d="M271.5 104.0L271.5 164.0" stroke="#444c56" stroke-width="1" fill="none"/>
+<text x="227.5" y="122.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">purr</text>
+<path d="M271.5 108.0h0.8a0.8 0.8 0 0 1 0.8 0.8v17.5a0.8 0.8 0 0 1 -0.8 0.8h-0.8z" fill="#ee7433"/>
+<text x="280.0" y="122.0" text-anchor="start" font-size="13.5" font-weight="600" fill="#f0f6fc">0.1</text>
+<text x="227.5" y="150.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">Slurm</text>
+<path d="M271.5 136.0h85.5a4.0 4.0 0 0 1 4.0 4.0v11.0a4.0 4.0 0 0 1 -4.0 4.0h-85.5z" fill="#7d8590"/>
+<text x="368.0" y="150.0" text-anchor="start" font-size="13.5" font-weight="600" fill="#f0f6fc">131</text>
+<text x="455.0" y="76.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">Daemons to run</text>
+<text x="455.0" y="93.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">with accounting</text>
+<path d="M499.0 104.0L499.0 164.0" stroke="#444c56" stroke-width="1" fill="none"/>
+<text x="455.0" y="122.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">purr</text>
+<path d="M499.0 108.0h13.9a4.0 4.0 0 0 1 4.0 4.0v11.0a4.0 4.0 0 0 1 -4.0 4.0h-13.9z" fill="#ee7433"/>
+<text x="523.9" y="122.0" text-anchor="start" font-size="13.5" font-weight="600" fill="#f0f6fc">1</text>
+<text x="455.0" y="150.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">Slurm</text>
+<path d="M499.0 136.0h85.5a4.0 4.0 0 0 1 4.0 4.0v11.0a4.0 4.0 0 0 1 -4.0 4.0h-85.5z" fill="#7d8590"/>
+<text x="595.5" y="150.0" text-anchor="start" font-size="13.5" font-weight="600" fill="#f0f6fc">5</text>
+<text x="682.5" y="76.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">Lines of code</text>
+<text x="682.5" y="93.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">without tests</text>
+<path d="M726.5 104.0L726.5 164.0" stroke="#444c56" stroke-width="1" fill="none"/>
+<text x="682.5" y="122.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">purr</text>
+<path d="M726.5 108.0h20.4a4.0 4.0 0 0 1 4.0 4.0v11.0a4.0 4.0 0 0 1 -4.0 4.0h-20.4z" fill="#ee7433"/>
+<text x="757.9" y="122.0" text-anchor="start" font-size="13.5" font-weight="600" fill="#f0f6fc">142,000</text>
+<text x="682.5" y="150.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">Slurm</text>
+<path d="M726.5 136.0h85.5a4.0 4.0 0 0 1 4.0 4.0v11.0a4.0 4.0 0 0 1 -4.0 4.0h-85.5z" fill="#7d8590"/>
+<text x="823.0" y="150.0" text-anchor="start" font-size="13.5" font-weight="600" fill="#f0f6fc">522,000</text>
+</svg>

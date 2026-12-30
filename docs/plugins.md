@@ -6,7 +6,8 @@ the controller. A command can help a user choose good options, but another clien
 For an approval rule that needs only numbers, see [isolated policies](policy.md).
 Those support import-free WebAssembly and local Unix sockets. A filter can
 remove nodes before job admission. A separate sink receives bounded accounting
-records after commit. The programs and Lua adapters below retain their usual
+records after commit (unacknowledged deliveries retry once and log cumulative
+delivered, retried, failed, and dropped counters). The programs and Lua adapters below retain their usual
 access and must be trusted.
 
 `purr run` and `purr batch` accept site options alongside their required CPU, memory and time

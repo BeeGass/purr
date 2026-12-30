@@ -261,3 +261,106 @@ The machine was at work with other things meanwhile, which both systems met by t
 **Not measured:** clusters of real machines, networks, jobs on many nodes, and Slurm in the hands of
 somebody who has tuned it for years. If you have any of that, we would like to
 [hear from you](https://github.com/BeeGass/purr/issues).
+
+## Format-6 measurements vs Slurm 25.11.2
+
+The tables and figures below were collected on `dev` at Format-6 (base commit `0008cef`,
+release `purr` SHA-256 `b70c0caf0e591c4f1efa763f7d704217e7bbb2ac321a8d9d49ebdfeab3f57798`)
+inside 16-thread Slurm cgroup leases on Manifold (`AMD` / `Linux 7.0.0-48-generic`, `rustc 1.101.0`,
+`slurm-wlm 25.11.2`), using [raw tables](../bench/results/format6) separate from the pinned
+`0.1.0` tables above. Note that host load averaged `8.8–18.3` with swap active during the storm
+runs (`storm-*.jsonl`).
+
+### Single-node latency and throughput
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/format6/latency-dark.svg">
+  <img src="assets/format6/latency-light.svg" width="100%" alt="Format-6 latency comparison against Slurm 25.11.2">
+</picture>
+
+| Metric (median ms, two rounds unless noted) | purr Format-6 | Slurm 25.11.2, tuned | Slurm 25.11.2, default |
+|---|--:|--:|--:|
+| `srun true` | **5.05–5.25** | 25.10–25.27 | 14.81–15.21 |
+| `sbatch` sequential (held) | **0.78–0.85** | 1.45–1.48 | 1.46–1.53 |
+| `sbatch` sequential (live) | **0.89–0.94** | 1.51–1.53 | 1.45–1.57 |
+| `squeue -j` (10k queue) | **0.63–0.67** | 1.27–1.31 | 1.27–1.68 |
+| `scontrol show job` (10k queue) | **0.70–0.78** | 1.25–1.30 | 1.27–1.49 |
+| `squeue` all (10k queue) | **21.57–26.53** | 26.02–29.44 | 31.65–32.88 |
+| `sinfo` (10k queue) | **0.59–0.62** | 1.15–1.15 | 1.15–1.32 |
+| `scancel` pending (10k queue) | **0.74–0.79** | 1.10–1.10 | 1.16–1.20 |
+| Start idle, quiet | **15.01–15.61** | 307.06–652.60 | 714.80–726.12 |
+| Start idle, back-to-back | **4.11–4.98** | 423.95–934.81 | 2,940.19–2,982.01 |
+| Start behind blocked job | **15.41–15.46** | 398.11–664.28 | 9,664.77–16,157.28 |
+| Storm (16x5,000 jobs, 1 round): `sbatch` | **1.55** | 28.73 | n/a |
+| Storm (16x5,000 jobs, 1 round): `srun` | **11.05** | 1,005.79 | n/a |
+| Storm queries/s (16x5,000 jobs, 1 round) | **1,243** | 489 | n/a |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/format6/throughput-dark.svg">
+  <img src="assets/format6/throughput-light.svg" width="100%" alt="Format-6 1,000-job burst throughput against Slurm 25.11.2">
+</picture>
+
+| Burst (1 round; default Slurm uses 200 jobs) | purr Format-6 | Slurm 25.11.2, tuned | Slurm 25.11.2, default |
+|---|--:|--:|--:|
+| Separate `sbatch`, idle (jobs/s) | **512.9** (1.95 s) | 319.4 (3.13 s) | 5.6 (35.8 s / 200) |
+| Job array, idle (jobs/s) | **505.4** (1.98 s) | 318.4 (3.14 s) | 5.6 (35.8 s / 200) |
+| Separate `sbatch`, drain (jobs/s) | **529.4** (1.89 s) | 424.7 (2.35 s) | 5.9 (34.0 s / 200) |
+| Job array, drain (jobs/s) | **528.6** (1.89 s) | 430.8 (2.32 s) | 6.1 (33.0 s / 200) |
+
+Compared to `0.1.0`, `storm_queries` improved `+53%` (`790–832` to `1,243` q/s), `storm_sbatch`
+improved from `5.59–6.62` ms to `1.55` ms, and `storm_srun` improved from `17.66–21.27` ms to
+`11.05` ms. Conversely, `srun true` rose from `1.88–1.99` ms to `5.05–5.25` ms and burst throughput
+fell from `0.32–0.42` s to `1.89–1.98` s under this loaded Linux 7.0 environment; attributing how
+much is host contention vs Format-6 overhead requires an idle isolated rerun.
+
+### Footprint, durability, and `query_storm`
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/format6/footprint-dark.svg">
+  <img src="assets/format6/footprint-light.svg" width="100%" alt="Format-6 memory, wakeups, daemons, and LOC against Slurm 25.11.2">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/format6/durability-dark.svg">
+  <img src="assets/format6/durability-light.svg" width="100%" alt="Format-6 kill -9 crash durability against Slurm 25.11.2">
+</picture>
+
+| Footprint / Durability | purr Format-6 | Slurm 25.11.2, tuned | Slurm 25.11.2, default |
+|---|--:|--:|--:|
+| Memory, empty queue (MB) | 9.3–9.6 | **7.5–7.6** | 7.5–7.7 |
+| Memory, 10,000 jobs waiting (MB) | **34.0–34.3** | 84.0–84.3 | 83.5–83.6 |
+| Idle wakeups/s (empty / 10k queue) | **0.1 / 0.1** | 224.6–239.1 / 129.3–132.2 | 129.1–132.0 / 128.5–129.2 |
+| CPU % at 10,000 jobs waiting | **0.00%** | 3.27–3.60% | 0.20% |
+| Daemons (with accounting) | **1** | 5 (incl. `slurmdbd` + DB) | 5 |
+| Release binary / installed (MB) | 16.3 (`purr` binary) | 15.7 (`0.1.0` package baseline) | 15.7 |
+| Non-test, non-comment LOC (11 workspace crates) | **142,484** | 521,727 | 521,727 |
+| `kill -9` lost jobs (all 16 trials: burst/single/paced/wait6s) | **0 (0 ID reuse)** | 99/100, 1/1, 13–14/120, 0/100 (ID reuse) | 99/100, 0–1/1, 13–17/120, 0/100 (ID reuse) |
+
+Empty-queue memory rose from `2.4 MB` in `0.1.0` to `9.3–9.6 MB` (above Slurm's `7.5–7.7 MB`) and
+the release binary grew from `5.9 MB` to `16.3 MB` alongside the Format-2..6 feature set; at
+10,000 queued jobs, purr still uses `2.45x` less memory (`34` vs `84` MB) and `1,300x` fewer idle
+wakeups. In the standalone [`query_storm`](../bench/results/format6/query-storm-analysis.md)
+harness (8 readers, 50,000 64-task array queries), all four runs finished in `855–865 ms`
+(`98.3–98.5%` cache hit rate) with loaded dispatch maxima of `1.406–3.687 ms` and selecting
+scheduler passes of `3 µs` median / `5 µs` max.
+
+### Scheduler scaling and verification totals (Format-6)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/format6/scheduler-dark.svg">
+  <img src="assets/format6/scheduler-light.svg" width="100%" alt="Format-6 purr-sim scheduler scaling across 10 to 10,000 nodes">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/format6/checks-dark.svg">
+  <img src="assets/format6/checks-light.svg" width="100%" alt="Format-6 verification counts across Lean, TLA+, simulation, and Cargo tests">
+</picture>
+
+At 10,000 nodes and 10,000 pending jobs (`purr-sim bench`, [scheduler.tsv](../bench/results/format6/scheduler.tsv)):
+- `many/1`: setup `0.013 s` (was `1.260 s` in `0.1.0`), submit `1.0 µs` (was `123.2 µs`, **123x faster**), full pass `4.164 ms` (`3.340 ms` in `0.1.0`), memory `18 MB` (was `259 MB`, **14x lower**).
+- `many/2-16`: submit `1.4 µs` (was `159.5 µs`, **114x faster**), full pass `44.744 ms` (`41.979 ms` in `0.1.0`), memory `14 MB` (was `468 MB`, **33x lower**).
+- `many/full`: submit `1.4 µs` (was `225.4 µs`, **161x faster**), full pass `142.339 ms` (`142.604 ms` in `0.1.0`), memory `15 MB` (was `419 MB`, **28x lower**).
+
+See [Format-6 metadata](../bench/results/format6/metadata.json) and the consolidated
+[Purr vs Slurm 25.11.2 scorecard](benchmarks/slurm-comparison.md) for axis-by-axis verdicts and
+unmeasured external gates.

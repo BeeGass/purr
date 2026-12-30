@@ -32,7 +32,14 @@ still start ordinary steps. They refuse steps that request MPI, including a new
   speak.
 - `pmix` needs libpmix (OpenPMIx, version 3 or later) on the nodes. Nothing else of purr needs
   it. `pmix_v3`, `pmix_v4` and `pmix_v5` ask for that major version.
-- `MPI_Comm_spawn` is refused by both.
+- `MPI_Comm_spawn`, `MPI_Comm_connect`/`MPI_Comm_accept`, and dynamic sessions are refused
+  fail-closed (never silently hanging):
+  - PMI-1 responds `cmd=spawn_result rc=-1 msg=not_supported` and `cmd=unsupported rc=1 msg=not_supported`
+    for other unoffered commands.
+  - PMI-2 responds `<command>-response;rc=1;errmsg=not_supported;` (including `spawn`, `job-connect`,
+    `job-disconnect`, and session requests).
+  - PMIx leaves the publish/spawn/connect/session slots null in `pmix_server_module_t` so `libpmix`
+    returns `PMIX_ERR_NOT_SUPPORTED` immediately.
 
 ## If every rank says it is rank 0
 

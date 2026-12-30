@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 104" width="880" height="104" role="img" aria-labelledby="t d" font-family="system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title id="t">How it is checked</title>
+<desc id="d">2,880 theorems, in Lean 4 (5,153 declarations, standard axioms only). 549 TLA+ configs, 65 modules, 549 cfgs (HaFailover + DynamicNodes verified). 200,000 random histories, purr-sim fault sweep (plus 10k fuzz, 0 failures). 2,055 tests, workspace cargo test (28 ignored, 0 failed).</desc>
+<text x="0.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#1f2328">2,880</text>
+<text x="0.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#1f2328">theorems</text>
+<text x="0.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">in Lean 4 (5,153 declarations, standard axioms only)</text>
+<path d="M202.0 8.0L202.0 96.0" stroke="#e4e8ec" stroke-width="1" fill="none"/>
+<text x="220.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#1f2328">549</text>
+<text x="220.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#1f2328">TLA+ configs</text>
+<text x="220.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">65 modules, 549 cfgs (HaFailover + DynamicNodes verified)</text>
+<path d="M422.0 8.0L422.0 96.0" stroke="#e4e8ec" stroke-width="1" fill="none"/>
+<text x="440.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#1f2328">200,000</text>
+<text x="440.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#1f2328">random histories</text>
+<text x="440.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">purr-sim fault sweep (plus 10k fuzz, 0 failures)</text>
+<path d="M642.0 8.0L642.0 96.0" stroke="#e4e8ec" stroke-width="1" fill="none"/>
+<text x="660.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#1f2328">2,055</text>
+<text x="660.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#1f2328">tests</text>
+<text x="660.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">workspace cargo test (28 ignored, 0 failed)</text>
+</svg>

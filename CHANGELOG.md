@@ -5,6 +5,33 @@ how something behaves; what it stores stays readable for every later version.
 
 ## Unreleased
 
+- Fixed node tunnel startup race (`NodeOptions::ready`) where a node could
+  register before binding its tunnel port and cause `UnexpectedEof` during
+  cancellation forwarding (`cancel_tree`), plus returning an explicit refusal
+  instead of silent EOF in `hand_over` when a run has no live shepherd.
+- Fixed loaded-CPU race in `batch.rs` freeze test (`limit = 5s` pre-freeze
+  headroom while keeping the post-thaw `2s` runtime assertion unchanged).
+- Raised preemption and checkpoint-defragmentation candidate limit from `64`
+  to `256` (`purr_core::preemption::MAX_CANDIDATES`) with regression tests for
+  `65..=256`, overflow refusal, and non-monotone placement refusal.
+- Added bounded single-retry delivery and cumulative `delivered`/`retried`/
+  `failed`/`dropped` diagnostics for accounting observer plugins in `purr-ctld`.
+- Documented PMI-1, PMI-2, and PMIx dynamic-op fail-closed refusals
+  (`docs/mpi.md`) and residual physical hardware limits for rootless OCI
+  (`docs/oci.md`).
+- Added CI harness guard (`scripts/check_no_harness.sh` and
+  `.github/workflows/no-harness-on-main.yml`), `dev` branch CI/title triggers,
+  nightly simulation workflow (`.github/workflows/nightly-assurance.yml`), and
+  private Slurm 25.11.2 differential CLI harness (`tests/slurm-diff/`, `12`
+  exact matches, `4` deliberate diffs, `0` unclassified diffs).
+- Added Format-6 vs Slurm 25.11.2 single-node benchmark tables and SVGs under
+  `bench/results/format6/` and `docs/assets/format6/` (leaving pinned `0.1.0`
+  data intact), root VM qualification receipt `bench/results/format6/vm-summary.json`
+  (`22/22` suites passed, `0` failures), and scorecard
+  `docs/benchmarks/slurm-comparison.md`.
+- Added Lean 4 proofs `Hospitality.lean` and `Reservations.lean` (`2,880`
+  theorems, `5,153` declarations, standard axioms only) and TLA+ specs
+  `HaFailover.tla` (`4/4` `ok`) and `DynamicNodes.tla` (`4/4` `ok`).
 - Format 5 reads stores 1–4 and accepts the [restricted local client
   operations](docs/installation.md#older-local-clients) from those versions.
   Back up state before upgrading. Finish prior managed equipment work and

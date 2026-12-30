@@ -1,0 +1,39 @@
+{
+  "image": "purr-vmtest:latest",
+  "initial_image_id": "09ad5e6caefd",
+  "rebuilt_image_id": "7156b4ecb217",
+  "host_kernel": "7.0.0-48-generic",
+  "git_sha": "0008cef1a750e97e5d824f9ee966a39a5a4ed360",
+  "total_suites": 22,
+  "passed_count": 22,
+  "failed_count": 0,
+  "deferred_external_count": 0,
+  "selftest": "0 failure(s)",
+  "passed_main": [
+    "node.sh (177 passed, 0 failed; image 09ad5e6caefd + fixture-openssl)",
+    "system.sh (47 passed, 0 failed; image 09ad5e6caefd)",
+    "ssh.sh (20 passed, 0 failed; rebuilt image 7156b4ecb217)",
+    "service.sh (19 passed, 0 failed; image 09ad5e6caefd)",
+    "hosts.sh (34 passed, 0 failed; rebuilt image 7156b4ecb217)",
+    "pool.sh (image 09ad5e6caefd)",
+    "usage.sh (image 09ad5e6caefd)",
+    "rank-shell.sh (image 09ad5e6caefd)",
+    "nic-affinity.sh (image 09ad5e6caefd)",
+    "hybrid.sh (image 09ad5e6caefd)",
+    "cxl.sh (image 09ad5e6caefd)",
+    "tenant-fabric.sh (image 09ad5e6caefd + fixture-openssl + 7.0.0-56-generic inet_diag/tcp_diag)",
+    "delegated.sh (image 09ad5e6caefd)",
+    "reboot.sh (image 09ad5e6caefd)",
+    "gpu-cleanup.sh (image 09ad5e6caefd)",
+    "mig-layout.sh (image 09ad5e6caefd)",
+    "mail.sh (image 09ad5e6caefd)"
+  ],
+  "passed_optional": [
+    "run-oci.sh (image 09ad5e6caefd)",
+    "run-gpu-mode.sh (9 passed, 0 failed; image 09ad5e6caefd)",
+    "run-sockets.sh (sockets:: 1 passed + socket-gpu.sh; rebuilt image 7156b4ecb217)",
+    "run-specialization.sh (image 09ad5e6caefd)",
+    "run-policy.sh (required_tenants_filter 1 passed + policy:: 4 passed; rebuilt image 7156b4ecb217)"
+  ],
+  "rebuilt_image_package_check": "PASS (openssl, ssh, ssh-keygen, sshd, pam_systemd.so, tcp_diag)"
+}

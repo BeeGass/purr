@@ -1,0 +1,13 @@
+scenario	metric	system	round	makespan_s	jobs	jobs_per_s
+burst	burst_separate_idle	purr	1	1.949856	1000	512.9
+burst	burst_array_idle	purr	1	1.978579	1000	505.4
+burst	burst_separate_drain	purr	1	1.888807	1000	529.4
+burst	burst_array_drain	purr	1	1.891618	1000	528.6
+burst	burst_separate_idle	tuned	1	3.130423	1000	319.4
+burst	burst_array_idle	tuned	1	3.141195	1000	318.4
+burst	burst_separate_drain	tuned	1	2.354586	1000	424.7
+burst	burst_array_drain	tuned	1	2.321134	1000	430.8
+burst	burst_separate_idle	slurm	1	35.774345	200	5.6
+burst	burst_array_idle	slurm	1	35.845406	200	5.6
+burst	burst_separate_drain	slurm	1	33.989976	200	5.9
+burst	burst_array_drain	slurm	1	33.031871	200	6.1

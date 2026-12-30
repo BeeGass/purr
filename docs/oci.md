@@ -206,3 +206,13 @@ batch and parallel steps, exit propagation, cancellation and rejection of
 unsafe input. `proof/tla/Oci.tla` checks an abstract single launch,
 including six faulty variants and their controls. Kernel enforcement and
 runtime behavior are covered by the guest test.
+
+### Residual hardware limits
+
+Rootless user/PID/mount/IPC/UTS/network namespaces and cgroup v2 controls do
+not protect against physical hardware or shared-kernel side-channel attacks:
+device DMA (without IOMMU/VFIO isolation), DRAM disturbance (Rowhammer),
+cold-boot or physical memory remanence, CPU microarchitectural side channels
+(Spectre/MDS/cache timing), and unpatched Linux kernel vulnerabilities remain
+outside this isolation boundary. Multi-tenant adversarial workloads require
+dedicated hosts, hardware virtualization, or explicit site isolation controls.

@@ -1,0 +1,19 @@
+{
+  "checked_docs": [
+    "docs/benchmarks/slurm-comparison.md",
+    "docs/performance.md",
+    "docs/compatibility.md",
+    "docs/feature-coverage.md",
+    "docs/API_AND_VERIFICATION.md",
+    "docs/preemption.md",
+    "docs/mpi.md",
+    "docs/oci.md",
+    "docs/plugins.md",
+    "proof/README.md",
+    "proof/tla/README.md",
+    "CHANGELOG.md"
+  ],
+  "links_checked": 489,
+  "broken": [],
+  "harness_leaks": []
+}
