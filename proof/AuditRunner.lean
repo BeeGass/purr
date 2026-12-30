@@ -63,6 +63,10 @@ import PurrProofs.WarmPool
 import PurrProofs.GpuScrub
 import PurrProofs.Hospitality
 import PurrProofs.Reservations
+import PurrProofs.HaFailover
+import PurrProofs.ReadReplicaOpt
+import PurrProofs.WireAndQueueOpt
+import PurrProofs.EcosystemOpt
 
 /-!
 # Audit

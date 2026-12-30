@@ -300,3 +300,29 @@ whole pass it holds only while every owner gets the nodes it would have got, as 
 document says: two nodes of one weight and different size (8 and 6 cores) are enough for a guest
 on the smaller to send an owner of 3 CPUs to the larger, where one of 7 behind it no longer
 fits.
+
+## Format-7 HA, replica, wire/store optimization, and ecosystem modules
+
+The following zero-Mathlib modules extend the audited Lean 4 corpus (`AuditRunner.lean`) to the
+Format-7 HA, read-replica, wire/store/CLI optimizations, and ecosystem state machines, paired
+with live Rust Stage-1 BFS/property conformance tests in
+`crates/core/tests/lean_format7_opt.rs` and `crates/ctld/tests/formal_trace_conformance.rs`:
+
+- [`PurrProofs/HaFailover.lean`](PurrProofs/HaFailover.lean) — unbounded $\forall N$ majority
+  quorum intersection and single-leader-per-epoch safety, 2-node + `WitnessArbiter` single-winner
+  tie-breaking, strict lexicographic `EpochCursor`, durable node `LeaderFence` reload safety,
+  standby WAL `truncation_floor` bounds, and `RedirectTracker` loop freedom and hop-bounded
+  termination.
+- [`PurrProofs/ReadReplicaOpt.lean`](PurrProofs/ReadReplicaOpt.lean) — monotonic out-of-order
+  `ReadReplica::publish`, causal `ReadBarrier` fencing, `ReadRouter` health selection and
+  primary fallback (`ReadYourWrites`), `ReadBatch` planned-start cache reuse soundness
+  (`cx.planned == sched.planned()`), and `4 MiB` zero-copy `owe_shared_frame` queue bounds.
+- [`PurrProofs/WireAndQueueOpt.lean`](PurrProofs/WireAndQueueOpt.lean) — single-flavor
+  `Bounded` postcard serializer byte equivalence and atomic overflow rollback
+  (`encode_raw_within` / `encode_within`), `Store` `Batch::absorb` offset-shifting associativity
+  and slice preservation (`QUEUE = 512`), and `squeue` printable-ASCII fast-path,
+  `partitions_cow`, and single-pass lexical sort strict-weak-order equivalence.
+- [`PurrProofs/EcosystemOpt.lean`](PurrProofs/EcosystemOpt.lean) — `BurstBufferBook` pool
+  capacity conservation and `StageOutFailed` unforced-teardown fencing, `PowerSaveTracker`
+  idle hysteresis and boot-timeout fail-closed transitions, `RemoteLicenseCache` non-oversubscription
+  under outage floors, and `WckeyBook` job/CPU-second rollup conservation.
