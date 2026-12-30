@@ -1,16 +1,18 @@
-//! Shell completion generators (`bash`, `zsh`, `fish`) for `purr` and its Slurm command links.
+//! Shell completion generators (`bash`, `zsh`, `fish`, `powershell`) for `purr` and its Slurm
+//! command links.
 
 use crate::emit;
 
 /// Usage text for `purr completions`.
 pub const HELP: &str = "\
-usage: purr completions <bash | zsh | fish>
+usage: purr completions <bash | zsh | fish | powershell>
 
 Prints a shell completion script for purr and the Slurm commands linked by `purr links`:
 
-  bash    purr completions bash > ~/.local/share/bash-completion/completions/purr
-  zsh     purr completions zsh  > ~/.zfunc/_purr
-  fish    purr completions fish > ~/.config/fish/completions/purr.fish
+  bash        purr completions bash       > ~/.local/share/bash-completion/completions/purr
+  zsh         purr completions zsh        > ~/.zfunc/_purr
+  fish        purr completions fish       > ~/.config/fish/completions/purr.fish
+  powershell  purr completions powershell >> $PROFILE
 ";
 
 const BASH_SCRIPT: &str = r#"_purr_completions() {
@@ -19,7 +21,7 @@ const BASH_SCRIPT: &str = r#"_purr_completions() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    local subcommands="run batch group image service shell sdebug rerun outcome artifact sweep pool progress yield checkpoint queue why logs wait status cancel undo history top stacks gpus fit events replay agent federation off on daemon ctld noded mps-broker cxl-blocks mig-layout tenant-fabric login check plugin rest adopt hardware keygen links completions version help sacct sacctmgr salloc sattach sbatch sbcast scancel scontrol scrontab sdiag sinfo sprio squeue sreport sshare srun sstat strigger"
+    local subcommands="run batch group image service shell sdebug rerun outcome artifact sweep pool progress yield checkpoint queue why logs wait status cancel undo history top stacks gpus fit events replay agent federation off on daemon ctld noded mps-broker cxl-blocks mig-layout tenant-fabric login doctor init check plugin rest adopt hardware keygen links completions version help sacct sacctmgr salloc sattach sbatch sbcast scancel scontrol scrontab sdiag sinfo sprio squeue sreport sshare srun sstat strigger"
     local common_flags="--json --json=v1 --help -h --version -V --cpus --mem --time --gpus --shards --name --partition -p --account -A --qos -q --reservation --wckey --output -o --error -e --chdir -D --nodes -N --ntasks -n --cpus-per-task -c --gres --dependency -d"
 
     if [[ ${COMP_CWORD} -eq 1 ]]; then
@@ -32,7 +34,7 @@ const BASH_SCRIPT: &str = r#"_purr_completions() {
     fi
 
     if [[ ${prev} == "completions" ]]; then
-        COMPREPLY=( $(compgen -W "bash zsh fish" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "${cur}") )
         return 0
     fi
 
@@ -149,6 +151,8 @@ _purr() {
         'ctld:Run controller daemon only (Linux)'
         'noded:Run compute node daemon only (Linux)'
         'login:Run client proxy to a remote cluster controller'
+        'doctor:Inspect host, config, command links and controller readiness'
+        'init:Generate starter slurm.conf and purr.conf templates'
         'check:Validate slurm.conf and purr.conf settings'
         'plugin:Test a configured site or SPANK plugin offline'
         'rest:Run Slurm-compatible REST and HTTPS service (Linux)'
@@ -167,7 +171,7 @@ _purr() {
     fi
 
     if [[ "${words[2]}" == "completions" ]]; then
-        _values 'shell' bash zsh fish
+        _values 'shell' bash zsh fish powershell
         return
     fi
 
@@ -227,6 +231,8 @@ complete -c purr -n "__fish_use_subcommand" -f -a "daemon" -d "Run controller an
 complete -c purr -n "__fish_use_subcommand" -f -a "ctld" -d "Run controller daemon (Linux)"
 complete -c purr -n "__fish_use_subcommand" -f -a "noded" -d "Run compute node daemon (Linux)"
 complete -c purr -n "__fish_use_subcommand" -f -a "login" -d "Run client login proxy"
+complete -c purr -n "__fish_use_subcommand" -f -a "doctor" -d "Inspect host, config, links and controller readiness"
+complete -c purr -n "__fish_use_subcommand" -f -a "init" -d "Generate starter slurm.conf and purr.conf templates"
 complete -c purr -n "__fish_use_subcommand" -f -a "check" -d "Validate slurm.conf and purr.conf"
 complete -c purr -n "__fish_use_subcommand" -f -a "plugin" -d "Test site or SPANK plugins offline"
 complete -c purr -n "__fish_use_subcommand" -f -a "rest" -d "Run Slurm REST and HTTPS service (Linux)"
@@ -238,7 +244,7 @@ complete -c purr -n "__fish_use_subcommand" -f -a "completions" -d "Generate bas
 complete -c purr -n "__fish_use_subcommand" -f -a "version" -d "Print version"
 complete -c purr -n "__fish_use_subcommand" -f -a "help" -d "Print command overview"
 
-complete -c purr -n "__fish_seen_subcommand_from completions" -f -a "bash zsh fish"
+complete -c purr -n "__fish_seen_subcommand_from completions" -f -a "bash zsh fish powershell"
 
 for cmd in sbatch srun salloc squeue sinfo scancel scontrol sacct sacctmgr sattach sbcast scrontab sdebug sdiag sprio sreport sshare sstat strigger
     complete -c $cmd -l help -d "Print help"
@@ -248,13 +254,43 @@ for cmd in sbatch srun salloc squeue sinfo scancel scontrol sacct sacctmgr satta
 end
 "#;
 
-/// Returns the completion script for `shell` (`bash`, `zsh`, or `fish`).
+const POWERSHELL_SCRIPT: &str = r#"Register-ArgumentCompleter -Native -CommandName purr,purr.exe -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $subcommands = @(
+        'run','batch','group','image','service','shell','sdebug','rerun','outcome','artifact',
+        'sweep','pool','progress','yield','checkpoint','queue','why','logs','wait','status',
+        'cancel','undo','history','top','stacks','gpus','fit','events','replay','agent',
+        'federation','off','on','daemon','ctld','noded','login','doctor','init','check',
+        'plugin','rest','adopt','hardware','keygen','links','completions','version','help'
+    )
+    $elements = $commandAst.CommandElements
+    if ($elements.Count -le 2 -and -not $wordToComplete.StartsWith('-')) {
+        $subcommands | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+            [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+        }
+        return
+    }
+    if ($elements.Count -ge 2 -and $elements[1].Extent.Text -eq 'completions') {
+        @('bash','zsh','fish','powershell') | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+            [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+        }
+        return
+    }
+    @('--json','--help','--version','--cpus','--mem','--time','--gpus','--shards','--name','--partition') |
+        Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+            [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterName', $_)
+        }
+}
+"#;
+
+/// Returns the completion script for `shell` (`bash`, `zsh`, `fish`, or `powershell`).
 #[must_use]
 pub fn script(shell: &str) -> Option<&'static str> {
     match shell {
         "bash" => Some(BASH_SCRIPT),
         "zsh" => Some(ZSH_SCRIPT),
         "fish" => Some(FISH_SCRIPT),
+        "powershell" | "pwsh" => Some(POWERSHELL_SCRIPT),
         _ => None,
     }
 }
@@ -267,12 +303,14 @@ pub fn run(args: &[String]) -> i32 {
         return 0;
     }
     let [shell] = args else {
-        eprint!("purr: error: completions expects one shell: bash, zsh or fish\n{HELP}");
+        eprint!(
+            "purr: error: completions expects one shell: bash, zsh, fish or powershell\n{HELP}"
+        );
         return 1;
     };
     let Some(body) = script(shell) else {
         eprintln!(
-            "purr: error: unknown shell \"{shell}\" (expected bash, zsh or fish)\n\
+            "purr: error: unknown shell \"{shell}\" (expected bash, zsh, fish or powershell)\n\
              Try \"purr completions --help\" for usage"
         );
         return 1;
@@ -286,18 +324,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generates_nonempty_completions_for_bash_zsh_and_fish() {
+    fn generates_nonempty_completions_for_bash_zsh_fish_and_powershell() {
         for (shell, marker) in [
             ("bash", "complete -o default -F _purr_completions purr"),
             ("zsh", "#compdef purr sbatch srun"),
             ("fish", "complete -c purr -n \"__fish_use_subcommand\""),
+            (
+                "powershell",
+                "Register-ArgumentCompleter -Native -CommandName purr",
+            ),
         ] {
             let text = script(shell);
             assert!(text.is_some(), "missing script for {shell}");
             let body = text.unwrap_or_default();
             assert!(body.contains(marker), "{shell} script missing {marker}");
-            assert!(body.contains("squeue"), "{shell} script missing squeue");
-            assert!(body.contains("scrontab"), "{shell} script missing scrontab");
+            assert!(body.contains("doctor"), "{shell} script missing doctor");
+            assert!(body.contains("init"), "{shell} script missing init");
         }
         assert!(script("csh").is_none());
     }

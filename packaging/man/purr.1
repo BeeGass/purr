@@ -54,6 +54,16 @@ Create bounded resource scopes and issue repeatable structured JSON v1 requests.
 .B purr daemon / \fBpurr ctld\fR / \fBpurr noded\fR / \fBpurr login\fR
 Run both controller and node daemons (single host), the controller only, the compute node daemon only, or a client login proxy.
 .TP
+.B purr doctor \fR[\fB\-\-config=\fIFILE\fR] [\fB\-\-strict\fR]
+Inspect local cgroup v2, systemd, configuration, key permissions, Slurm command links, GPUs/PMI shims, and live controller reachability.
+.TP
+.B purr init \fR[\fB\-\-mode=\fIsingle\fR|\fIcluster\fR|\fIclient\fR] [\fB\-\-write=\fIDIR\fR]
+Generate starter
+.I slurm.conf
+and
+.I purr.conf
+templates for a single host, a multi-node / HA cluster, or a laptop client.
+.TP
 .B purr check \fR[\fB\-\-config=\fIFILE\fR]
 Validate
 .I slurm.conf
@@ -68,7 +78,7 @@ Generate a 32-byte cluster or peer authentication key (mode 0600).
 Create symlinks for all Slurm commands in
 .IR DIR .
 .TP
-.B purr completions \fR(\fBbash\fR|\fBzsh\fR|\fBfish\fR)
+.B purr completions \fR(\fBbash\fR|\fBzsh\fR|\fBfish\fR|\fBpowershell\fR)
 Print shell completion scripts for
 .B purr
 and its Slurm command links.

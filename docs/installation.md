@@ -19,23 +19,25 @@ RHEL 9, Fedora, Arch and everything newer. For NVIDIA GPUs the driver is enough,
 
 From the [latest release](https://github.com/BeeGass/purr/releases/latest):
 
-| System | How |
+| System | Best Pinned Install |
 |---|---|
 | Debian, Ubuntu (`amd64`, `arm64`, `ppc64el`, `riscv64`) | `sudo apt install ./purr_0.2.0_amd64.deb` |
-| Fedora, RHEL, Rocky, Alma (`x86_64`, `aarch64`, `ppc64le`, `riscv64`) | `sudo dnf install ./purr-0.2.0-1.x86_64.rpm` |
+| Fedora, RHEL, Rocky, Alma (`x86_64`, `aarch64`, `ppc64le`, `riscv64`) | `sudo dnf install ./purr-0.2.0-1.x86_64.rpm` (RPM spec: [`packaging/rpm/purr.spec`](../packaging/rpm/purr.spec)) |
 | openSUSE | `sudo zypper install --allow-unsigned-rpm ./purr-0.2.0-1.x86_64.rpm` |
-| Arch Linux (`x86_64`, `aarch64`) | `sudo pacman -U purr-0.2.0-1-x86_64.pkg.tar.zst` |
-| Alpine Linux (`x86_64`, `aarch64`, static `musl`) | `sudo apk add --allow-untrusted ./purr_0.2.0_x86_64.apk` |
+| Arch Linux (`x86_64`, `aarch64`, `riscv64`) | `sudo pacman -U purr-0.2.0-1-x86_64.pkg.tar.zst` (AUR PKGBUILDs: [`packaging/arch/PKGBUILD`](../packaging/arch/PKGBUILD), [`PKGBUILD.bin`](../packaging/arch/PKGBUILD.bin)) |
+| Alpine Linux (`x86_64`, `aarch64`, static `musl`) | `sudo apk add --allow-untrusted ./purr_0.2.0_x86_64.apk` (APKBUILD: [`packaging/alpine/APKBUILD`](../packaging/alpine/APKBUILD)) |
+| Nix / NixOS (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`, `x86_64-darwin`) | `nix profile install "github:BeeGass/purr?dir=packaging/nix"` ([`packaging/nix/flake.nix`](../packaging/nix/flake.nix)) |
 | Any other Linux (`glibc` or static `musl`) | Unpack `purr-0.2.0-linux-x86_64.tar.gz` (or `-musl.tar.gz`), or run [`install.sh`](../install.sh) |
-| macOS, as a client (Universal2, `arm64`, `x86_64`) | `brew tap beegass/purr https://github.com/BeeGass/purr && brew install beegass/purr/purr`, or `purr-0.2.0-macos.tar.gz` |
-| Windows, through WSL 2 (`x86_64`, `arm64`) | Unpack `purr-0.2.0-windows.zip` (or `purr-0.2.0-windows-arm64.zip`) and run `install.ps1` in it |
+| macOS, as a client (Universal2, `arm64`, `x86_64`) | `brew tap beegass/purr https://github.com/BeeGass/purr && brew install beegass/purr/purr-bin` (prebuilt) or `brew install beegass/purr/purr` (from source), or `purr-0.2.0-macos.tar.gz` |
+| Windows, through WSL 2 (`x86_64`, `arm64`) | `scoop install https://raw.githubusercontent.com/BeeGass/purr/main/packaging/scoop/purr.json`, `winget install --manifest packaging/winget`, or unpack `purr-0.2.0-windows.zip` and run `install.ps1` |
 | Python 3 REST client SDK | `pip install ./purr_client-0.2.0-py3-none-any.whl` |
-| Just to look at it, anywhere | `docker run -it --rm ghcr.io/beegass/purr:0.2.0` |
+| Single-host or multi-node container sandbox | `docker run -it --rm ghcr.io/beegass/purr:0.2.0`, or 3-node cluster `docker compose -f packaging/container/compose.yaml up -d` |
 
 There are files for `arm64`/`aarch64`, static `musl`, `ppc64le`, and `riscv64` as well. `SHA256SUMS`
 has the checksums, and `gh attestation verify FILE --repo BeeGass/purr` proves that a file was built
 from this repository. Linux packages also install `purr-daemon`, `/usr/lib/purr/libpmi{,2}.so`,
-`purr(1)`, and shell completions (`purr completions bash|zsh|fish`).
+`purr(1)`, and shell completions (`purr completions bash|zsh|fish|powershell`). Run `purr doctor`
+after installing to verify host readiness, or `purr init` to print a starter `slurm.conf` / `purr.conf`.
 
 The Linux packages install the program and the units, start nothing, and leave the commands of
 an installed Slurm alone until you say `purr links`.

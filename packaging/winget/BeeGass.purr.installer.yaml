@@ -1,0 +1,22 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: BeeGass.purr
+PackageVersion: 0.2.0
+InstallerType: zip
+NestedInstallerType: portable
+Commands:
+  - purr
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/BeeGass/purr/releases/download/v0.2.0/purr-0.2.0-windows-x86_64.zip
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000 # PIN:purr-windows-x86_64.zip
+    NestedInstallerFiles:
+      - RelativeFilePath: purr-0.2.0-windows-x86_64\purr.exe
+        PortableCommandAlias: purr
+  - Architecture: arm64
+    InstallerUrl: https://github.com/BeeGass/purr/releases/download/v0.2.0/purr-0.2.0-windows-arm64.zip
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000 # PIN:purr-windows-arm64.zip
+    NestedInstallerFiles:
+      - RelativeFilePath: purr-0.2.0-windows-arm64\purr.exe
+        PortableCommandAlias: purr
+ManifestType: installer
+ManifestVersion: 1.6.0

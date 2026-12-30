@@ -1,0 +1,42 @@
+# Maintainer: BeeGass <BeeGass@users.noreply.github.com>
+# Alpine Linux APKBUILD for purr (or install the release purr_0.2.0_<arch>.apk directly)
+pkgname=purr
+pkgver=0.2.0
+pkgrel=0
+pkgdesc="Small, fast workload manager compatible with Slurm commands"
+url="https://github.com/BeeGass/purr"
+arch="x86_64 aarch64 riscv64 ppc64le"
+license="MIT"
+makedepends="cargo"
+subpackages="$pkgname-doc $pkgname-bash-completion $pkgname-zsh-completion $pkgname-fish-completion"
+source="$pkgname-$pkgver.tar.gz::https://github.com/BeeGass/purr/archive/refs/tags/v$pkgver.tar.gz"
+
+prepare() {
+	default_prepare
+	cargo fetch --target="$CTARGET" --locked
+}
+
+build() {
+	cargo build --frozen --release -p purr --bin purr --bin purr-daemon
+}
+
+check() {
+	target/release/purr version
+}
+
+package() {
+	install -Dm755 target/release/purr "$pkgdir"/usr/bin/purr
+	install -Dm755 target/release/purr-daemon "$pkgdir"/usr/bin/purr-daemon
+	install -Dm644 packaging/man/purr.1 "$pkgdir"/usr/share/man/man1/purr.1
+	install -Dm644 LICENSE "$pkgdir"/usr/share/licenses/$pkgname/LICENSE
+	target/release/purr completions bash > purr.bash
+	target/release/purr completions zsh > _purr
+	target/release/purr completions fish > purr.fish
+	install -Dm644 purr.bash "$pkgdir"/usr/share/bash-completion/completions/purr
+	install -Dm644 _purr "$pkgdir"/usr/share/zsh/site-functions/_purr
+	install -Dm644 purr.fish "$pkgdir"/usr/share/fish/vendor_completions.d/purr.fish
+}
+
+sha512sums="
+00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000  purr-0.2.0.tar.gz
+"

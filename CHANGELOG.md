@@ -5,9 +5,10 @@ how something behaves; what it stores stays readable for every later version.
 
 ## 0.2.0 (2026-12-30)
 
-- Expanded multi-architecture release packaging and user housekeeping:
-  - Added Linux `x86_64` and `aarch64` (`glibc >= 2.28` `.deb`, `.rpm`, Arch `.pkg.tar.zst`, `.tar.gz`), static `musl` archives + Alpine `.apk` (`x86_64` and `aarch64`), IBM POWER `ppc64le` and RISC-V `riscv64` (`.deb`, `.rpm`, `.tar.gz`), macOS Universal2 + Apple Silicon `arm64` + Intel `x86_64` archives, Windows `x86_64` + `arm64` WSL 2 launcher `.zip` archives, multi-arch `ghcr.io/beegass/purr:0.2.0` (`linux/amd64`, `linux/arm64`), and zero-dependency Python `purr_client-0.2.0` wheel/sdist.
-  - Bundled `purr`, slim `purr-daemon`, `/usr/lib/purr/libpmi{,2}.so`, `purr completions bash|zsh|fish`, `purr(1)` manpage, dedicated `purr-ctld.service` unit, and `CITATION.cff`, and updated `install.sh` to auto-detect architecture and static `musl` fallback.
+- Expanded multi-architecture release packaging, pinned per-OS package manager manifests, and user quality-of-life commands:
+  - Added 25 release artifacts across Linux `x86_64` and `aarch64` (`glibc >= 2.28` `.deb`, `.rpm`, Arch `.pkg.tar.zst`, `.tar.gz`), static `musl` archives + native Alpine `.apk` (`x86_64` and `aarch64`), IBM POWER `ppc64le` and RISC-V `riscv64` (`.deb`, `.rpm`, `.tar.gz`), macOS Universal2 + Apple Silicon `arm64` + Intel `x86_64` archives, Windows `x86_64` + `arm64` WSL 2 launcher `.zip` archives, multi-arch `ghcr.io/beegass/purr:0.2.0` (`linux/amd64`, `linux/arm64`), and zero-dependency Python `purr_client-0.2.0` wheel/sdist.
+  - Added pinned per-OS package manager manifests verified by `scripts/pin_release_manifests.py`: macOS/Linux Homebrew source (`HomebrewFormula/purr.rb`) and prebuilt binary (`HomebrewFormula/purr-bin.rb`) formulas, Windows Scoop (`packaging/scoop/purr.json`) and WinGet (`packaging/winget/BeeGass.purr*.yaml`), Nix flake/derivation (`packaging/nix/{flake,package}.nix`), Arch AUR (`packaging/arch/PKGBUILD` and `PKGBUILD.bin`), Alpine (`packaging/alpine/APKBUILD`), Fedora/RHEL RPM (`packaging/rpm/purr.spec`), and a 3-node Docker Compose cluster (`packaging/container/compose.yaml`).
+  - Added `purr doctor` (`--json` and `--strict` readiness diagnostics across cgroup v2, systemd, configuration, key permissions, Slurm command links, GPUs/PMI, and live controller socket), `purr init` (`--mode=single|cluster|client` `slurm.conf` and `purr.conf` generator), `purr completions <bash|zsh|fish|powershell>`, `purr(1)` manpage, dedicated `purr-ctld.service` unit, `install.ps1 -Uninstall`, and `CITATION.cff`.
 
 - Completed Format-7 Revision-12 end-to-end daemon, CLI, formal, and hardware
   qualification wave (`docs/benchmarks/slurm-comparison.md`,

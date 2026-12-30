@@ -97,6 +97,14 @@ if [ -f "$name/man/purr.1" ]; then
     mkdir -p "$PREFIX/share/man/man1"
     cp "$name/man/purr.1" "$PREFIX/share/man/man1/purr.1"
 fi
+if [ -d "$name/completions" ]; then
+    mkdir -p "$PREFIX/share/bash-completion/completions" \
+        "$PREFIX/share/zsh/site-functions" \
+        "$PREFIX/share/fish/vendor_completions.d"
+    [ ! -f "$name/completions/purr.bash" ] || cp "$name/completions/purr.bash" "$PREFIX/share/bash-completion/completions/purr"
+    [ ! -f "$name/completions/_purr" ] || cp "$name/completions/_purr" "$PREFIX/share/zsh/site-functions/_purr"
+    [ ! -f "$name/completions/purr.fish" ] || cp "$name/completions/purr.fish" "$PREFIX/share/fish/vendor_completions.d/purr.fish"
+fi
 if [ -d "$name/systemd" ] && [ "$(id -u)" = 0 ] && [ -d /etc/systemd/system ]; then
     for unit in purr.service purr-ctld.service purr-node.service purr-login.service; do
         if [ -f "$name/systemd/$unit" ]; then
@@ -110,4 +118,4 @@ case :$PATH: in
     *":$PREFIX/bin:"*) ;;
     *) echo "$PREFIX/bin is not in your PATH" ;;
 esac
-echo "how to go on: $repository/blob/main/docs/getting-started.md"
+echo "next: run '$PREFIX/bin/purr doctor' to check readiness, or see $repository/blob/main/docs/getting-started.md"
