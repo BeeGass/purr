@@ -597,25 +597,25 @@ kind = "validation"
 interface = "purr-t8-2-3"
 observer = "runner"
 
-[projections.exp-t8-3-1-changelog]
+[projections.exp-t8-3-1-1-clippy]
+kind = "validation"
+interface = "purr-t8-3-1-1-clippy"
+observer = "runner"
+
+[projections.exp-t8-3-1-1-fmt]
+kind = "validation"
+interface = "purr-t8-3-1-1-fmt"
+observer = "runner"
+
+[projections.exp-t8-3-1-2]
+kind = "validation"
+interface = "purr-t8-3-1-2"
+observer = "runner"
+
+[projections.exp-t8-3-1-3]
 kind = "artifact"
-interface = "purr-t8-3-1-changelog"
+interface = "purr-t8-3-1-3"
 observer = "reviewer"
-
-[projections.exp-t8-3-1-clippy]
-kind = "validation"
-interface = "purr-t8-3-1-clippy"
-observer = "runner"
-
-[projections.exp-t8-3-1-deny]
-kind = "validation"
-interface = "purr-t8-3-1-deny"
-observer = "runner"
-
-[projections.exp-t8-3-1-fmt]
-kind = "validation"
-interface = "purr-t8-3-1-fmt"
-observer = "runner"
 
 [projections.exp-t8-3-2]
 kind = "validation"
@@ -1439,33 +1439,33 @@ claims = ["c-t8-2-3"]
 oracles = []
 assurance = ["accounted"]
 
-[requirements.r-t8-3-1-changelog]
-path = "CHANGELOG.md"
+[requirements.r-t8-3-1-1-clippy]
+path = "Cargo.toml"
 anchor = { kind = "file" }
-claims = ["c-t8-3-1-changelog"]
-oracles = []
-assurance = ["reviewed"]
-
-[requirements.r-t8-3-1-clippy]
-path = "CHANGELOG.md"
-anchor = { kind = "file" }
-claims = ["c-t8-3-1-clippy"]
+claims = ["c-t8-3-1-1-clippy"]
 oracles = []
 assurance = ["compiler_observed"]
 
-[requirements.r-t8-3-1-deny]
-path = "CHANGELOG.md"
+[requirements.r-t8-3-1-1-fmt]
+path = "Cargo.toml"
 anchor = { kind = "file" }
-claims = ["c-t8-3-1-deny"]
+claims = ["c-t8-3-1-1-fmt"]
+oracles = []
+assurance = ["format_observed"]
+
+[requirements.r-t8-3-1-2]
+path = "deny.toml"
+anchor = { kind = "file" }
+claims = ["c-t8-3-1-2"]
 oracles = []
 assurance = ["structural"]
 
-[requirements.r-t8-3-1-fmt]
+[requirements.r-t8-3-1-3]
 path = "CHANGELOG.md"
 anchor = { kind = "file" }
-claims = ["c-t8-3-1-fmt"]
+claims = ["c-t8-3-1-3"]
 oracles = []
-assurance = ["format_observed"]
+assurance = ["reviewed"]
 
 [requirements.r-t8-3-2]
 path = "CONTRIBUTING.md"

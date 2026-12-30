@@ -1,8 +1,8 @@
 # Purr vs. Slurm 25.11 — Parallel Execution & Dependency Map
 
-- **Ledger:** `.agents/drafts/purr-ahead-of-slurm.v3.draft.jsonl` (revision 3, **unsettled draft — 0 open tasks, all concrete v3 claims**)
-- **Totals:** `161` contracts (`52` organizational parents, `109` concrete claim leaves; depth 1: 8, depth 2: 31, depth 3: 91, depth 4: 31)
-- **Verified `parallel` groups:** `28` (every group checked for zero `may_change`/`files` prefix overlap, zero ancestor/descendant overlap, and zero `depends_on` edges)
+- **Ledger:** `.agents/drafts/purr-ahead-of-slurm.v3.draft.jsonl` (revision 4, **settled-ready concrete v3 claims (0 open tasks)**)
+- **Totals:** `164` contracts (`53` organizational parents, `111` concrete claim leaves; depth 1: 8, depth 2: 31, depth 3: 91, depth 4: 34)
+- **Verified `parallel` groups:** `29` (every group checked for zero `may_change`/`files` prefix overlap, zero ancestor/descendant overlap, and zero `depends_on` edges)
 - **Foundation gate:** `T1` (must complete before `T2`-`T8` start)
 - **Closure task:** `T8.3.3` (filtered harness-free `dev -> main` PR passes hosted CI)
 - **`main` exclusion rule:** `AGENTS.md`, `CLAUDE.md`, `.agents/`, `.agent/`, `.codex/`, `.grok/`, `.muse/`, and `.claude/` must **never** enter `main`.
@@ -39,6 +39,7 @@
 | `t8-1-1-slices` | `T8.1.1` | leaf | `T8.1.1.1`, `T8.1.1.2` | `root-vm` |
 | `t8-1-2-slices` | `T8.1.2` | leaf | `T8.1.2.1`, `T8.1.2.2` | `root-vm` |
 | `t8-1-groups` | `T8.1` | subtask | `T8.1.1`, `T8.1.2` | `root-vm` |
+| `t8-3-1-slices` | `T8.3.1` | leaf | `T8.3.1.1`, `T8.3.1.2`, `T8.3.1.3` | `linux-x86_64` |
 
 ## Root-level `may_change` disjointness matrix (after `T1`, before `T8`)
 

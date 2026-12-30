@@ -1,8 +1,8 @@
 # Purr vs. Slurm 25.11 — Concrete v3 Claims Matrix
 
-- **Ledger:** `.agents/drafts/purr-ahead-of-slurm.v3.draft.jsonl` (revision 3, **unsettled draft**, `0` open tasks)
+- **Ledger:** `.agents/drafts/purr-ahead-of-slurm.v3.draft.jsonl` (revision 4, `0` open tasks, `47` `consumes` staleness-propagation bindings)
 - **Policy:** `.agents/verification/policy.toml` (`122` requirements, `122` projections, `open-tasks` form removed)
-- **Totals:** `161` contracts (`52` organizational parents, `109` leaf tasks, `122` concrete v3 claims)
+- **Totals:** `164` contracts (`53` organizational parents, `111` leaf tasks, `122` concrete v3 claims)
 
 > **Honest execution note:** All `109` leaf tasks now carry concrete, compile-valid v3 claims with real evaluators, typed exports, and strict assurance rules (`compiler_observed` and `format_observed` imply nothing). Claims outside the built-in Cargo/pytest local runner fail closed (`INSUFFICIENT_EVIDENCE` / `UNAVAILABLE`) until their target tests, files, `trace-lean-evaluator`, `[studies.*]`, or qualifying external hosts are available.
 
@@ -24,10 +24,10 @@
 | --- | ---: | --- |
 | `LOCAL_RUNNER_READY` | 9 | Existing Cargo `fmt` / `clippy` / `nextest` targets directly executable by `trace` v3 runner |
 | `NEEDS_NEW_TEST_OR_FILE` | 32 | Concrete claim declared for code/test/script/file to be created in the task; fails closed until written |
-| `NEEDS_SHELL_OR_STUDY` | 22 | Needs `harness=false`, standalone Python/YAML, `purr-sim`, `cargo-mutants`, TLC, or `[studies.*]` runner |
+| `NEEDS_SHELL_OR_STUDY` | 23 | Needs `harness=false`, standalone Python/YAML, `purr-sim`, `cargo-mutants`, TLC, or `[studies.*]` runner |
 | `NEEDS_LEAN_OR_PROVIDER` | 3 | Needs compiled & SHA-pinned `trace-lean-evaluator` in `[providers.*]` |
 | `NEEDS_EXTERNAL_HOST_OR_CI` | 32 | Requires multi-node, IB/RDMA, NVIDIA GPU, MIG/MPS, CXL, root VM, or hosted GitHub CI |
-| `REVIEW_OR_ADR` | 11 | Root-cause diagnosis, ADR, design alignment, changelog, or dossier review (`AuthorizedReview` / `ArtifactCheck`) |
+| `REVIEW_OR_ADR` | 12 | Root-cause diagnosis, ADR, design alignment, changelog, or dossier review (`AuthorizedReview` / `ArtifactCheck`) |
 
 ## Full claim table
 
@@ -149,9 +149,9 @@
 | `T8.2.1` | `c-t8-2-1` | `AuthorizedReview` | `dossier_verified` | `reviewed` | `artifact` | `reviewer` | `REVIEW_OR_ADR` | `linux-x86_64` | `docs/benchmarks/slurm-comparison.md` |
 | `T8.2.2` | `c-t8-2-2` | `AuthorizedReview` | `docs_consistent` | `reviewed` | `artifact` | `reviewer` | `REVIEW_OR_ADR` | `linux-x86_64` | `README.md` |
 | `T8.2.3` | `c-t8-2-3` | `ArtifactCheck` | `case_passed` | `accounted` | `validation` | `runner` | `NEEDS_NEW_TEST_OR_FILE` | `linux-x86_64` | `docs/benchmarks/link-check.json` |
-| `T8.3.1` | `c-t8-3-1-changelog` | `AuthorizedReview` | `changelog_complete` | `reviewed` | `artifact` | `reviewer` | `LOCAL_RUNNER_READY` | `linux-x86_64` | `CHANGELOG.md` |
-| `T8.3.1` | `c-t8-3-1-clippy` | `StructuralCheck` | `clean` | `compiler_observed` | `validation` | `runner` | `LOCAL_RUNNER_READY` | `linux-x86_64` | `Cargo.toml` |
-| `T8.3.1` | `c-t8-3-1-deny` | `StructuralCheck` | `license_and_advisory_clean` | `structural` | `validation` | `runner` | `LOCAL_RUNNER_READY` | `linux-x86_64` | `deny.toml` |
-| `T8.3.1` | `c-t8-3-1-fmt` | `StructuralCheck` | `formatted` | `format_observed` | `validation` | `runner` | `LOCAL_RUNNER_READY` | `linux-x86_64` | `Cargo.toml` |
+| `T8.3.1.1` | `c-t8-3-1-1-clippy` | `StructuralCheck` | `clean` | `compiler_observed` | `validation` | `runner` | `LOCAL_RUNNER_READY` | `linux-x86_64` | `Cargo.toml` |
+| `T8.3.1.1` | `c-t8-3-1-1-fmt` | `StructuralCheck` | `formatted` | `format_observed` | `validation` | `runner` | `LOCAL_RUNNER_READY` | `linux-x86_64` | `Cargo.toml` |
+| `T8.3.1.2` | `c-t8-3-1-2` | `StructuralCheck` | `license_and_advisory_clean` | `structural` | `validation` | `runner` | `NEEDS_SHELL_OR_STUDY` | `linux-x86_64` | `deny.toml` |
+| `T8.3.1.3` | `c-t8-3-1-3` | `AuthorizedReview` | `changelog_complete` | `reviewed` | `artifact` | `reviewer` | `REVIEW_OR_ADR` | `linux-x86_64` | `CHANGELOG.md` |
 | `T8.3.2` | `c-t8-3-2` | `ArtifactCheck` | `case_passed` | `accounted` | `validation` | `runner` | `NEEDS_NEW_TEST_OR_FILE` | `linux-x86_64` | `.github/workflows/release.yml` |
 | `T8.3.3` | `c-t8-3-3` | `AuthorizedReview` | `promotion_pr_green` | `reviewed` | `qualification` | `ci-observer` | `NEEDS_EXTERNAL_HOST_OR_CI` | `linux-x86_64` | `docs/benchmarks/release-receipt.json` |
