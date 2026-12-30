@@ -11,6 +11,7 @@ pub mod bpf;
 #[cfg(target_os = "macos")]
 pub mod kqueue;
 pub mod localtime;
+pub mod nocow;
 #[cfg(target_os = "linux")]
 pub mod nvml;
 pub mod os;

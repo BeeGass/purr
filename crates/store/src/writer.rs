@@ -110,6 +110,9 @@ pub struct WriterTelemetry {
     pub urgent_commits: u64,
     /// Age in microseconds of the oldest commit currently waiting to become durable.
     pub oldest_pending_age_us: u64,
+    /// Reserved compatibility field (always `0`); `FS_NOCOW_FL` is applied on the store
+    /// directory by `purr-ctld` before opening the store.
+    pub nocow_segments: u64,
 }
 
 /// How far the writer is, for the controller to read.
@@ -163,6 +166,7 @@ impl Progress {
             pending_commits,
             urgent_commits: self.urgent_commits.load(Ordering::Relaxed),
             oldest_pending_age_us,
+            nocow_segments: 0,
         }
     }
 }
@@ -284,7 +288,9 @@ impl Writer {
                     }
                     self.write(batch, last, urgent);
                 }
-                Message::Snapshot(cut) => self.start_snapshot(*cut, &mut snapshot),
+                Message::Snapshot(cut) => {
+                    self.start_snapshot(*cut, &mut snapshot);
+                }
             }
         }
         if let Some(thread) = snapshot {
@@ -345,6 +351,7 @@ impl Writer {
         (self.notify)();
     }
 
+    /// Starts a snapshot thread and rotates to a new WAL segment when needed.
     fn start_snapshot(&mut self, cut: Cut, running: &mut Option<JoinHandle<()>>) {
         // The previous one is over, or this one would not have been ordered.
         if let Some(done) = running.take() {

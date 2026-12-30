@@ -200,14 +200,10 @@ fn run_daemon(what: &str, args: &[String]) -> i32 {
 }
 
 fn main() -> ExitCode {
-    let mut args: Vec<String> = std::env::args_os()
+    let mut args = std::env::args_os()
         .skip(1)
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    let what = if args.is_empty() {
-        "daemon".to_owned()
-    } else {
-        args.remove(0)
-    };
-    ExitCode::from(u8::try_from(run_daemon(&what, &args)).unwrap_or(1))
+        .map(|a| a.to_string_lossy().into_owned());
+    let what = args.next().unwrap_or_else(|| "daemon".to_owned());
+    let rest: Vec<String> = args.collect();
+    ExitCode::from(u8::try_from(run_daemon(&what, &rest)).unwrap_or(1))
 }

@@ -215,7 +215,10 @@ pub(crate) fn run(roles: Roles, args: &[String]) -> Result<(), String> {
 
     let ran = if let (Roles::Node, Some(node)) = (roles, &node) {
         warn(list_plugins(&run_dir, &loaded));
+        drop(loaded);
+        drop(args);
         purr_sys::os::sd_notify("READY=1");
+        purr_sys::os::release_cold_startup_pages();
         let reload = || {
             read_again(path.as_deref(), ways.gate.as_deref(), &trust);
             if let Ok(loaded) = load_for(me, path.as_deref()) {
@@ -232,6 +235,8 @@ pub(crate) fn run(roles: Roles, args: &[String]) -> Result<(), String> {
             "/var/lib/purr",
             user_state(),
         );
+        drop(loaded);
+        drop(args);
         let commands = run_dir.join("bin");
         crate::admin::link(&commands).map_err(|e| format!("{}: {e}", commands.display()))?;
         let (tunnel, port) = ways.controller.unzip();
@@ -299,7 +304,7 @@ fn spawn_node(
     let stop = stop.clone();
     std::thread::Builder::new()
         .name("noded".into())
-        .stack_size(512 << 10)
+        .stack_size(384 << 10)
         .spawn(move || {
             let result = node::run(options, stop);
             finished.wake();
