@@ -1,6 +1,6 @@
 # Purr vs. Slurm 25.11 — Concrete v3 Claims Matrix
 
-- **Ledger:** `.agents/drafts/purr-ahead-of-slurm.v3.draft.jsonl` (revision 4, `0` open tasks, `47` `consumes` staleness-propagation bindings)
+- **Ledger:** `.agents/drafts/purr-ahead-of-slurm.v3.draft.jsonl` (revision 6, `0` open tasks, `47` `consumes` staleness-propagation bindings)
 - **Policy:** `.agents/verification/policy.toml` (`122` requirements, `122` projections, `open-tasks` form removed)
 - **Totals:** `164` contracts (`53` organizational parents, `111` leaf tasks, `122` concrete v3 claims)
 
@@ -51,7 +51,7 @@
 | `T1.3.4` | `c-t1-3-4-main-clean` | `ArtifactCheck` | `case_passed` | `accounted` | `validation` | `runner` | `NEEDS_EXTERNAL_HOST_OR_CI` | `linux-arm64, linux-x86_64` | `CONTRIBUTING.md` |
 | `T1.4.1.1` | `c-t1-4-1-1` | `StructuralCheck` | `yaml_branches_configured` | `structural` | `validation` | `runner` | `NEEDS_SHELL_OR_STUDY` | `linux-x86_64` | `.github/workflows/ci.yml` |
 | `T1.4.1.2` | `c-t1-4-1-2` | `StructuralCheck` | `yaml_branches_configured` | `structural` | `validation` | `runner` | `NEEDS_SHELL_OR_STUDY` | `linux-x86_64` | `.github/workflows/title.yml` |
-| `T1.4.1.3` | `c-t1-4-1-3` | `StructuralCheck` | `yaml_branches_configured` | `structural` | `validation` | `runner` | `NEEDS_SHELL_OR_STUDY` | `linux-x86_64` | `.github/workflows/models.yml` |
+| `T1.4.1.3` | `c-t1-4-1-3` | `StructuralCheck` | `yaml_schedule_manual_only` | `structural` | `validation` | `runner` | `NEEDS_SHELL_OR_STUDY` | `linux-x86_64` | `.github/workflows/models.yml` |
 | `T1.4.2.1` | `c-t1-4-2-1` | `ArtifactCheck` | `case_passed` | `accounted` | `validation` | `runner` | `NEEDS_NEW_TEST_OR_FILE` | `linux-x86_64` | `scripts/check_no_harness.sh` |
 | `T1.4.2.2` | `c-t1-4-2-2` | `StructuralCheck` | `yaml_branches_configured` | `structural` | `validation` | `runner` | `NEEDS_NEW_TEST_OR_FILE` | `linux-x86_64` | `.github/workflows/no-harness-on-main.yml` |
 | `T1.4.3` | `c-t1-4-3` | `AuthorizedReview` | `doc_policy_complete` | `reviewed` | `artifact` | `reviewer` | `REVIEW_OR_ADR` | `linux-x86_64` | `CONTRIBUTING.md` |

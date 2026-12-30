@@ -1,6 +1,6 @@
 # Purr vs. Slurm 25.11 — Parallel Execution & Dependency Map
 
-- **Ledger:** `.agents/drafts/purr-ahead-of-slurm.v3.draft.jsonl` (revision 4, **settled-ready concrete v3 claims (0 open tasks)**)
+- **Ledger:** `.agents/drafts/purr-ahead-of-slurm.v3.draft.jsonl` (revision 6, **settled-ready concrete v3 claims (0 open tasks)**)
 - **Totals:** `164` contracts (`53` organizational parents, `111` concrete claim leaves; depth 1: 8, depth 2: 31, depth 3: 91, depth 4: 34)
 - **Verified `parallel` groups:** `29` (every group checked for zero `may_change`/`files` prefix overlap, zero ancestor/descendant overlap, and zero `depends_on` edges)
 - **Foundation gate:** `T1` (must complete before `T2`-`T8` start)
