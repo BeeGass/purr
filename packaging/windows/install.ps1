@@ -6,7 +6,7 @@
 # With -Service the Linux side runs a cluster of one machine from now on. Without it only the
 # program is there, for example to submit jobs to a cluster elsewhere.
 param(
-    [string]$Version = "0.1.0",
+    [string]$Version = "0.2.0",
     [string]$Distro = "",
     [switch]$Service
 )
