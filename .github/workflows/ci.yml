@@ -145,12 +145,27 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      - run: |
-          curl -sSfL -o "$RUNNER_TEMP/tla2tools.jar" \
-            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+      - name: Cache TLA+ v1.8.0 tools jar
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/share/tlaplus/v1.8.0
+          key: tla2tools-jar-v1.8.0
+      - name: Cache content-addressed TLA+ model and trace verdicts
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/purr-tla
+          key: tla-verdicts-v1-${{ hashFiles('proof/tla/*.tla', 'proof/tla/*.cfg', 'proof/tla/check.sh', 'proof/tla/tools/trace.sh', 'proof/tla/tools/Cargo.toml', 'proof/tla/tools/Cargo.lock', 'proof/tla/tools/src/**', 'crates/core/**', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: |
+            tla-verdicts-v1-
+      - name: Ensure TLA+ v1.8.0 tools jar is installed
+        run: |
+          mkdir -p "$HOME/.local/share/tlaplus/v1.8.0"
+          if [ ! -s "$HOME/.local/share/tlaplus/v1.8.0/tla2tools.jar" ]; then
+            curl -sSfL -o "$HOME/.local/share/tlaplus/v1.8.0/tla2tools.jar" \
+              https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          fi
       - run: proof/tla/check.sh quick
         env:
-          TLA2TOOLS: ${{ runner.temp }}/tla2tools.jar
           TLC_JOBS: 4
 
   # Tests that need root run in a virtual machine of their own, so that they cannot hurt the

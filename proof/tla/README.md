@@ -12,8 +12,12 @@ proof/tla/check.sh NAME     # one configuration, NAME.cfg
 
 Each line of output names a configuration, the verdict it must give and the one
 it gave; for a mutant also the verdict of the same bounds without the mutation.
-The logs of the last run are put into `logs/`. Needs Java and `tla2tools.jar`
-(`TLA2TOOLS`), and cargo for the traces.
+The logs of the last run are put into `logs/`. Passing verdicts are cached by
+content hash (`tla2tools.jar`, scripts, transitive `.tla` dependencies, `.cfg`,
+and `crates/core` for trace checks) under `TLA_CACHE_DIR` (default
+`~/.cache/purr-tla`; pass `TLA_NO_CACHE=1` for a cold run or `TLA_CACHE_DIR=`
+to disable caching). Needs Java and `tla2tools.jar` (`TLA2TOOLS`), and cargo
+for the traces.
 
 | File | What it is |
 |---|---|
