@@ -539,8 +539,14 @@ mod tests {
                 PMI_SUCCESS
             );
             assert_eq!(initialized, 1);
-            assert_eq!(pmi1::PMI_Get_size(std::ptr::addr_of_mut!(size)), PMI_SUCCESS);
-            assert_eq!(pmi1::PMI_Get_rank(std::ptr::addr_of_mut!(rank)), PMI_SUCCESS);
+            assert_eq!(
+                pmi1::PMI_Get_size(std::ptr::addr_of_mut!(size)),
+                PMI_SUCCESS
+            );
+            assert_eq!(
+                pmi1::PMI_Get_rank(std::ptr::addr_of_mut!(rank)),
+                PMI_SUCCESS
+            );
             assert_eq!(
                 pmi1::PMI_Get_universe_size(std::ptr::addr_of_mut!(univ)),
                 PMI_SUCCESS
@@ -551,10 +557,7 @@ mod tests {
             );
             assert_eq!((size, rank, univ, appnum), (1, 0, 1, 0));
             let mut kvs = [0 as c_char; 64];
-            assert_eq!(
-                pmi1::PMI_KVS_Get_my_name(kvs.as_mut_ptr(), 64),
-                PMI_SUCCESS
-            );
+            assert_eq!(pmi1::PMI_KVS_Get_my_name(kvs.as_mut_ptr(), 64), PMI_SUCCESS);
             let key = c"hello";
             let val = c"world 123";
             assert_eq!(
@@ -619,15 +622,9 @@ mod tests {
                     b"cmd=init pmi_version=1 pmi_subversion=1".as_slice(),
                     b"cmd=response_to_init rc=0 pmi_version=1 pmi_subversion=1\n".as_slice(),
                 ),
-                (
-                    b"cmd=get_universe_size",
-                    b"cmd=universe_size rc=0 size=4\n",
-                ),
+                (b"cmd=get_universe_size", b"cmd=universe_size rc=0 size=4\n"),
                 (b"cmd=get_appnum", b"cmd=appnum rc=0 appnum=-1\n"),
-                (
-                    b"cmd=get_my_kvsname",
-                    b"cmd=my_kvsname rc=0 kvsname=9.1\n",
-                ),
+                (b"cmd=get_my_kvsname", b"cmd=my_kvsname rc=0 kvsname=9.1\n"),
                 (
                     b"cmd=put kvsname=9.1 key=p0 value=a b=c",
                     b"cmd=put_result rc=0\n",
@@ -754,10 +751,7 @@ mod tests {
             pmi2::info_get_node_attr_state(&mut c2, b"shm", true),
             Ok(Some(b"/dev/shm/x;y".to_vec()))
         );
-        assert_eq!(
-            pmi2::kvs_put_state(&mut c2, b"k1", b"v1;v2"),
-            PMI_SUCCESS
-        );
+        assert_eq!(pmi2::kvs_put_state(&mut c2, b"k1", b"v1;v2"), PMI_SUCCESS);
         assert_eq!(pmi2::kvs_fence_state(&mut c2), PMI_SUCCESS);
         assert_eq!(
             pmi2::kvs_get_state(&mut c2, None, -1, b"k1"),
