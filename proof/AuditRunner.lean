@@ -67,6 +67,9 @@ import PurrProofs.HaFailover
 import PurrProofs.ReadReplicaOpt
 import PurrProofs.WireAndQueueOpt
 import PurrProofs.EcosystemOpt
+import PurrProofs.ColumnarQueueOpt
+import PurrProofs.NocowGroupCommit
+import PurrProofs.Tls13AndIsolation
 
 /-!
 # Audit

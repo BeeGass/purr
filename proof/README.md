@@ -326,3 +326,20 @@ with live Rust Stage-1 BFS/property conformance tests in
   capacity conservation and `StageOutFailed` unforced-teardown fencing, `PowerSaveTracker`
   idle hysteresis and boot-timeout fail-closed transitions, `RemoteLicenseCache` non-oversubscription
   under outage floors, and `WckeyBook` job/CPU-second rollup conservation.
+- [`PurrProofs/ColumnarQueueOpt.lean`](PurrProofs/ColumnarQueueOpt.lean) — deduplicating
+  `StringPool` interning (`intern_lookup_exact`, `intern_preserves_existing`,
+  `intern_dedup_idempotent`, `intern_second_exact`), columnar `QueueRow` projection
+  filter/sort equivalence (`queue_projection_preserves_filter_and_order`), strict wire-size
+  reduction (`columnar_wire_bytes_strictly_smaller`), and dual-generation `(stateGen, plannedGen)`
+  `QueueFrame` cache soundness (`read_batch_queue_cache_sound`).
+- [`PurrProofs/NocowGroupCommit.lean`](PurrProofs/NocowGroupCommit.lean) — pre-zeroed
+  `FS_NOCOW_FL` WAL segment recovery (`prezeroed_tail_never_valid_frame`,
+  `nocow_inplace_crash_prefix_monotone`), contiguous batch coalescing
+  (`coalesce_absorbs_contiguous_tickets`), and adaptive group-commit durability
+  (`groupCommit_runOps_invariant`, `acked_ticket_survives_crash`).
+- [`PurrProofs/Tls13AndIsolation.lean`](PurrProofs/Tls13AndIsolation.lean) — RFC 8446
+  TLS 1.3 downgrade rejection (`downgrade_below_tls13_rejected`), `Finished` MAC transcript
+  binding (`established_implies_transcript_bound_finished`), 96-bit AEAD record nonce injectivity
+  (`seq_nonce_injective`), out-of-process SPANK crash/timeout daemon isolation
+  (`spank_crash_or_timeout_preserves_daemon_invariant`), and per-job X11 proxy-cookie/UID
+  isolation (`x11_proxy_cookie_uid_and_token_isolation`).
