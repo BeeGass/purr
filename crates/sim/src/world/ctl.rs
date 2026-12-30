@@ -381,7 +381,9 @@ impl World<'_> {
                 | Event::MemoryReleased(_, _)
                 | Event::Crontab(_)
                 | Event::Trigger(_)
-                | Event::SuspendUpdated { .. } => None,
+                | Event::SuspendUpdated { .. }
+                | Event::EpochFence { .. }
+                | Event::DynamicNode(_) => None,
             };
             let prior = match event {
                 Event::Relicensed { job, .. } if reload => {
@@ -429,7 +431,9 @@ impl World<'_> {
                 | Event::MemoryReleased(_, _)
                 | Event::Crontab(_)
                 | Event::Trigger(_)
-                | Event::SuspendUpdated { .. } => None,
+                | Event::SuspendUpdated { .. }
+                | Event::EpochFence { .. }
+                | Event::DynamicNode(_) => None,
             };
             if let Err(e) = ctl.replay.apply(event) {
                 return self.fail(e.to_string());
@@ -511,7 +515,9 @@ impl World<'_> {
                 | Event::MemoryReleased(_, _)
                 | Event::Crontab(_)
                 | Event::Trigger(_)
-                | Event::SuspendUpdated { .. } => Ok(()),
+                | Event::SuspendUpdated { .. }
+                | Event::EpochFence { .. }
+                | Event::DynamicNode(_) => Ok(()),
             };
             let checked = placed
                 .and_then(|()| {
@@ -642,7 +648,9 @@ impl World<'_> {
             | Event::MemoryReleased(_, _)
             | Event::Crontab(_)
             | Event::Trigger(_)
-            | Event::SuspendUpdated { .. } => return,
+            | Event::SuspendUpdated { .. }
+            | Event::EpochFence { .. }
+            | Event::DynamicNode(_) => return,
         };
         self.count(what);
     }

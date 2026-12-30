@@ -35,7 +35,10 @@ impl Shepherd {
     }
 
     pub(super) fn grace(&self) -> Kill {
-        self.kill_after(span(self.order.params.kill_wait).max(GRACE))
+        self.kill_after(effective_grace(
+            span(self.order.params.kill_wait),
+            self.order.params.shepherd_grace_floor,
+        ))
     }
 
     /// The notice Slurm writes into the output of what it ends.
@@ -320,6 +323,11 @@ impl Shepherd {
     }
 }
 
+fn effective_grace(kill_wait: Duration, floor: Option<purr_core::time::Span>) -> Duration {
+    let min_grace = floor.map_or(GRACE, span);
+    kill_wait.max(min_grace)
+}
+
 fn write_report_with(
     mut write: impl FnMut() -> io::Result<()>,
     mut wait: impl FnMut(),
@@ -340,8 +348,34 @@ fn write_report_with(
 
 #[cfg(test)]
 mod tests {
-    use super::write_report_with;
+    use super::{effective_grace, write_report_with};
+    use purr_core::time::Span;
     use std::io;
+    use std::time::Duration;
+
+    #[test]
+    fn shepherd_grace_floor_defaults_to_5s_and_respects_override() {
+        assert_eq!(
+            effective_grace(Duration::from_secs(1), None),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            effective_grace(Duration::from_secs(10), None),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            effective_grace(Duration::from_millis(100), Some(Span(250))),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            effective_grace(Duration::from_secs(2), Some(Span(250))),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            effective_grace(Duration::from_millis(0), Some(Span(0))),
+            Duration::from_millis(0)
+        );
+    }
 
     #[test]
     fn write_report_retries_disk_full_and_stops_on_other_errors() {

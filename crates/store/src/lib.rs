@@ -15,6 +15,7 @@
 mod blobs;
 mod bundles;
 mod format;
+pub mod ha;
 mod history;
 mod journal;
 pub use journal::{Journal, RETAINED};

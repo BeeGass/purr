@@ -12,8 +12,11 @@ use serde::{Deserialize, Deserializer};
 /// Version 4 added coordinated jobs and resource policies. Version 5
 /// adds machine reservations and shared memory pool bindings. Version 6 adds
 /// scron crontabs, triggers, node/reservation history spans, suspend causes,
+/// Version 6 adds scron crontabs, triggers, node/reservation history spans, suspend causes,
 /// extended reservations, accounting resources, and gang/license/over-time fields.
-pub const VERSION: u32 = 6;
+/// Version 7 adds HA epoch fencing, configurable shepherd grace floor, timezone-aware
+/// `scrontab` entries, and dynamic node lifecycle records.
+pub const VERSION: u32 = 7;
 
 thread_local! {
     static READING: Cell<u32> = const { Cell::new(VERSION) };
@@ -60,6 +63,9 @@ pub(crate) fn before_5<T>(_: &T) -> bool {
 }
 pub(crate) fn before_6<T>(_: &T) -> bool {
     STEP_GRANT.get() || REPLY.get() < 6
+}
+pub(crate) fn before_7<T>(_: &T) -> bool {
+    STEP_GRANT.get() || REPLY.get() < 7
 }
 
 /// Omit fields added since version 1 only in the direct reply to a step request.
@@ -157,6 +163,19 @@ where
     D: Deserializer<'de>,
 {
     if READING.get() < 6 {
+        Ok(T::default())
+    } else {
+        T::deserialize(d)
+    }
+}
+
+/// Fields introduced after the format 6 snapshot.
+pub(crate) fn since_7<'de, T, D>(d: D) -> Result<T, D::Error>
+where
+    T: Deserialize<'de> + Default,
+    D: Deserializer<'de>,
+{
+    if READING.get() < 7 {
         Ok(T::default())
     } else {
         T::deserialize(d)

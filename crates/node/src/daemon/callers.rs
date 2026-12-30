@@ -366,6 +366,7 @@ mod tests {
             complaint: String::new(),
             failing: None,
             epoch: [0; 16],
+            leader_fence: crate::daemon::epoch::LeaderFence::default(),
             listener,
             link: None,
             welcomed: false,

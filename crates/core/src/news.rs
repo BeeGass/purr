@@ -297,7 +297,9 @@ impl What {
             | Event::Relicensed { .. }
             | Event::Crontab(_)
             | Event::Trigger(_)
-            | Event::SuspendUpdated { .. } => return None,
+            | Event::SuspendUpdated { .. }
+            | Event::EpochFence { .. }
+            | Event::DynamicNode(_) => return None,
         };
         let known = st.jobs.get(job)?;
         let attempt = match event {

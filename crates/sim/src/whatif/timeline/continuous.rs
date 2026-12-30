@@ -299,7 +299,9 @@ impl Archive {
                 | Event::Service(_)
                 | Event::Sweep { .. }
                 | Event::Routed { .. }
-                | Event::SuspendUpdated { .. } => {
+                | Event::SuspendUpdated { .. }
+                | Event::EpochFence { .. }
+                | Event::DynamicNode(_) => {
                     let unsupported = match event {
                         Event::Requeued { .. } => "requeue",
                         Event::Suspended { .. }
@@ -309,6 +311,8 @@ impl Archive {
                         Event::Undone { .. } => "undo",
                         Event::Service(_) => "service",
                         Event::Sweep { .. } => "sweep",
+                        Event::EpochFence { .. } => "HA epoch fence",
+                        Event::DynamicNode(_) => "dynamic node",
                         _ => "federation",
                     };
                     return Err(format!(

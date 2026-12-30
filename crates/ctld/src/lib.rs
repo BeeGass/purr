@@ -20,6 +20,7 @@ use purr_net::tunnel::Tunnel;
 mod absent;
 mod admit;
 mod feed;
+pub mod ha;
 mod hooks;
 mod log;
 mod periods;

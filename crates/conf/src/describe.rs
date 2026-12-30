@@ -239,6 +239,9 @@ pub fn describe(cluster: &ClusterConfig, daemon: Option<&DaemonConfig>) -> Vec<(
         set("MailDomain", domain.clone());
     }
     set("KillWait", seconds(p.kill_wait));
+    if let Some(floor) = n.shepherd_grace_floor {
+        set("ShepherdGraceFloor", format!("{}ms", floor.0));
+    }
     let licenses = p.licenses.iter().map(|(name, n)| format!("{name}:{n}"));
     set(
         "Licenses",

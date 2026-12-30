@@ -346,4 +346,13 @@ pub enum Event {
         /// When the cause changed.
         at: Time,
     },
+    /// Monotonic HA leader election epoch fence (Format 7).
+    EpochFence {
+        /// New or confirmed leader epoch.
+        epoch: u64,
+        /// Controller time when fenced.
+        at: Time,
+    },
+    /// Dynamic node lifecycle transition (Format 7).
+    DynamicNode(crate::dynamic_nodes::DynamicNodeEvent),
 }

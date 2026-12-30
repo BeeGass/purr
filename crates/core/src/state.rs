@@ -169,6 +169,27 @@ pub struct State {
         skip_serializing_if = "crate::format::before_6"
     )]
     pub node_spans: BTreeMap<NodeIdx, crate::node_history::OpenNodeSpan>,
+    /// HA leader election epoch (`0` in single-node mode, added in Format 7).
+    #[serde(
+        default,
+        deserialize_with = "crate::format::since_7",
+        skip_serializing_if = "crate::format::before_7"
+    )]
+    pub ha_epoch: u64,
+    /// HA term sequence index within `ha_epoch` (added in Format 7).
+    #[serde(
+        default,
+        deserialize_with = "crate::format::since_7",
+        skip_serializing_if = "crate::format::before_7"
+    )]
+    pub ha_term_index: u64,
+    /// Dynamically registered nodes outside static configuration (added in Format 7).
+    #[serde(
+        default,
+        deserialize_with = "crate::format::since_7",
+        skip_serializing_if = "crate::format::before_7"
+    )]
+    pub dynamic_nodes: Vec<crate::dynamic_nodes::DynamicNodeRecord>,
 }
 
 pub use crate::table::JobTable;
@@ -310,7 +331,9 @@ impl State {
                 | Event::MemoryReleased(..)
                 | Event::Crontab(_)
                 | Event::Trigger(_)
-                | Event::SuspendUpdated { .. } => None,
+                | Event::SuspendUpdated { .. }
+                | Event::EpochFence { .. }
+                | Event::DynamicNode(_) => None,
             };
             if let Some(run) = withdrawing
                 && let Some(slot) = self.jobs.get(run.job).and_then(|j| j.array)
@@ -768,6 +791,27 @@ impl State {
             },
             Event::Trigger(event) => {
                 if let Err(why) = self.triggers.apply(event) {
+                    return wrong(why.to_string());
+                }
+            }
+            Event::EpochFence { epoch, at: _ } => {
+                if *epoch < self.ha_epoch {
+                    return wrong(format!(
+                        "stale HA epoch {epoch} < current {}",
+                        self.ha_epoch
+                    ));
+                }
+                if *epoch > self.ha_epoch {
+                    self.ha_epoch = *epoch;
+                    self.ha_term_index = 0;
+                } else {
+                    self.ha_term_index = self.ha_term_index.saturating_add(1);
+                }
+            }
+            Event::DynamicNode(ev) => {
+                if let Err(why) =
+                    crate::dynamic_nodes::apply(&mut self.dynamic_nodes, &self.node_names, ev)
+                {
                     return wrong(why.to_string());
                 }
             }

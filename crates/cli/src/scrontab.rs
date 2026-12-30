@@ -334,6 +334,7 @@ fn build_entry(
     schedule: Schedule,
     command: String,
     opts: Vec<Given>,
+    tz: Option<String>,
 ) -> Result<CrontabEntryUpload, String> {
     let mut set = Settings::default();
     set.apply_all(Cmd::Sbatch, Source::Script, &opts)
@@ -379,6 +380,7 @@ fn build_entry(
         schedule,
         command,
         spec,
+        tz,
     })
 }
 
@@ -391,11 +393,23 @@ fn parse_crontab(text: &str, target: Option<u32>) -> Result<CrontabUpload, Strin
         return Err("crontab contains DOS line breaks (\\r\\n); use UNIX line breaks (\\n)".into());
     }
     let mut pending: Vec<Given> = Vec::new();
+    let mut current_tz: Option<String> = None;
     let mut entries: Vec<CrontabEntryUpload> = Vec::new();
     for (idx, line) in text.lines().enumerate() {
         let lineno = idx + 1;
         let trimmed = line.trim_start();
         if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(val) = trimmed.strip_prefix("CRON_TZ=") {
+            let zone = val.trim();
+            if zone.is_empty() {
+                current_tz = None;
+            } else {
+                purr_core::scron::TzRule::parse(zone)
+                    .map_err(|err| format!("line {lineno}: {err}"))?;
+                current_tz = Some(zone.to_owned());
+            }
             continue;
         }
         if let Some(after) = trimmed.strip_prefix("#SCRON")
@@ -429,6 +443,7 @@ fn parse_crontab(text: &str, target: Option<u32>) -> Result<CrontabUpload, Strin
             schedule,
             command.to_owned(),
             opts,
+            current_tz.clone(),
         )?);
     }
     if !pending.is_empty() {

@@ -953,6 +953,13 @@ pub struct NodeParams {
         skip_serializing_if = "crate::format::before_6"
     )]
     pub part_over_time: std::collections::BTreeMap<String, Span>,
+    /// Optional minimum delay between SIGTERM and SIGKILL in the shepherd.
+    /// `None` preserves the historical 5-second floor.
+    #[serde(
+        deserialize_with = "crate::format::since_7",
+        skip_serializing_if = "crate::format::before_7"
+    )]
+    pub shepherd_grace_floor: Option<Span>,
 }
 
 impl Default for NodeParams {
@@ -998,6 +1005,7 @@ impl Default for NodeParams {
             gpu_scrub: std::collections::BTreeMap::new(),
             oci_runtime: None,
             part_over_time: std::collections::BTreeMap::new(),
+            shepherd_grace_floor: None,
         }
     }
 }

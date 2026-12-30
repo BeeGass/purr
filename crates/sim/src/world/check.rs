@@ -154,7 +154,9 @@ impl Facts {
             | Event::MemoryReleased(_, _)
             | Event::Crontab(_)
             | Event::Trigger(_)
-            | Event::SuspendUpdated { .. } => {}
+            | Event::SuspendUpdated { .. }
+            | Event::EpochFence { .. }
+            | Event::DynamicNode(_) => {}
         }
     }
 

@@ -11,7 +11,7 @@ use super::{Caller, Core, Timer};
 use crate::event::Event;
 use crate::ids::JobId;
 use crate::msg::{ApiError, ErrorCode, Reply};
-use crate::scron::{Crontab, CrontabEntry, CrontabUpload, ScronChange};
+use crate::scron::{Crontab, CrontabEntry, CrontabUpload, ScronChange, TzRule};
 use crate::spec::{Cred, JobKind, JobSpec};
 use crate::time::Time;
 
@@ -190,7 +190,20 @@ impl Core {
                     format!("crontab entry {idx} has an invalid command"),
                 ));
             }
-            if entry.schedule.next_slot_after(base).is_none() {
+            let tz_rule = match TzRule::parse_opt(entry.tz.as_deref()) {
+                Ok(rule) => rule,
+                Err(err) => {
+                    return Reply::Refused(ApiError::new(
+                        ErrorCode::Invalid,
+                        format!("crontab entry {idx}: {err}"),
+                    ));
+                }
+            };
+            if entry
+                .schedule
+                .next_slot_after_in_tz(base, &tz_rule)
+                .is_none()
+            {
                 return Reply::Refused(ApiError::new(
                     ErrorCode::Invalid,
                     format!("crontab entry {idx} has a schedule that never matches"),
@@ -206,6 +219,7 @@ impl Core {
                 spec: Arc::new(entry.spec),
                 last_slot: Some(base),
                 last_job: None,
+                tz: entry.tz,
             });
         }
         let crontab = Crontab {
@@ -249,7 +263,10 @@ impl Core {
         for (&uid, tab) in &self.st.crontabs {
             for (idx, entry) in tab.entries.iter().enumerate() {
                 let base = entry.last_slot.unwrap_or(fallback);
-                let Some(next) = entry.schedule.next_slot_after(base) else {
+                let Ok(tz_rule) = TzRule::parse_opt(entry.tz.as_deref()) else {
+                    continue;
+                };
+                let Some(next) = entry.schedule.next_slot_after_in_tz(base, &tz_rule) else {
                     continue;
                 };
                 if next <= self.now
@@ -318,7 +335,8 @@ impl Core {
             .flat_map(|tab| tab.entries.iter())
             .filter_map(|entry| {
                 let base = entry.last_slot.unwrap_or(fallback);
-                entry.schedule.next_slot_after(base)
+                let tz_rule = TzRule::parse_opt(entry.tz.as_deref()).ok()?;
+                entry.schedule.next_slot_after_in_tz(base, &tz_rule)
             })
             .min();
         if let Some(at) = earliest {
@@ -389,6 +407,7 @@ mod tests {
                 schedule,
                 command: command.into(),
                 spec,
+                tz: None,
             }],
         })
     }

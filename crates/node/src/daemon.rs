@@ -5,6 +5,7 @@
 mod adopt;
 mod callers;
 mod controller;
+mod epoch;
 mod launch;
 mod placement;
 mod probes;
@@ -144,6 +145,7 @@ struct Daemon {
     /// Since when the controller cannot be reached.
     failing: Option<Instant>,
     epoch: [u8; 16],
+    leader_fence: epoch::LeaderFence,
     listener: Listener,
     link: Option<Endpoint>,
     welcomed: bool,
@@ -306,6 +308,7 @@ impl Daemon {
             health,
             probes: probes::Probes::default(),
             epoch: spool::epoch(&options.spool_dir)?,
+            leader_fence: epoch::LeaderFence::load(&options.spool_dir),
             gpus,
             slices,
             options,

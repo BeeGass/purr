@@ -14,6 +14,7 @@ pub mod bundle;
 pub mod cluster;
 pub mod credits;
 pub mod domains;
+pub mod dynamic_nodes;
 pub mod equipment;
 pub mod event;
 pub mod fanout;

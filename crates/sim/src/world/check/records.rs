@@ -90,7 +90,9 @@ impl World<'_> {
             | Event::MemoryReleased(_, _)
             | Event::Crontab(_)
             | Event::Trigger(_)
-            | Event::SuspendUpdated { .. } => return,
+            | Event::SuspendUpdated { .. }
+            | Event::EpochFence { .. }
+            | Event::DynamicNode(_) => return,
         };
         let reported = self.facts.reported.get(&run.job);
         let stands = !self.facts.undone.contains(run);

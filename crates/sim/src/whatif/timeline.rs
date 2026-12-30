@@ -137,7 +137,9 @@ fn stamp(event: &Event) -> Option<Time> {
         | Event::MemoryReleased(_, _)
         | Event::Crontab(_)
         | Event::Trigger(_)
-        | Event::SuspendUpdated { .. } => None,
+        | Event::SuspendUpdated { .. }
+        | Event::EpochFence { .. }
+        | Event::DynamicNode(_) => None,
     }
 }
 
@@ -286,7 +288,9 @@ fn compare(trace: Timeline, configs: &[(String, ClusterConfig)]) -> Result<Strin
                     | Event::MemoryReleased(_, _)
                     | Event::Crontab(_)
                     | Event::Trigger(_)
-                    | Event::SuspendUpdated { .. } => {}
+                    | Event::SuspendUpdated { .. }
+                    | Event::EpochFence { .. }
+                    | Event::DynamicNode(_) => {}
                 }
                 state.apply(event).map_err(|e| e.to_string())?;
                 i += 1;
