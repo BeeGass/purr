@@ -445,6 +445,11 @@ impl Daemon {
     }
 
     fn serve(&mut self) -> io::Result<()> {
+        if let Some(ready) = self.options.ready.take()
+            && ready.recv().is_err()
+        {
+            return Ok(());
+        }
         let mut ready = Vec::new();
         loop {
             self.connect();

@@ -170,6 +170,7 @@ pub(crate) fn run(roles: Roles, args: &[String]) -> Result<(), String> {
     // The node daemon comes first. It moves this process into control groups of its own,
     // which no other process may have been started from before.
     let mut own_node = None;
+    let mut ready_tx = None;
     let node = if roles == Roles::Controller {
         None
     } else {
@@ -178,6 +179,13 @@ pub(crate) fn run(roles: Roles, args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("{}: {e}", run_dir.display()))?;
         let mut options =
             node_options(&args, path.is_some(), daemon, name.clone(), run_dir.clone());
+        // Wait to register with the controller until the node's tunnel exit
+        // port is bound, so clients notified of registration never hit EOF.
+        if roles == Roles::Node && keys.is_some() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            options.ready = Some(rx);
+            ready_tx = Some(tx);
+        }
         // Without its node daemon a single machine can run nothing: end both.
         let finished = if roles == Roles::Both {
             // The first job that comes finds the node there.
@@ -199,6 +207,11 @@ pub(crate) fn run(roles: Roles, args: &[String]) -> Result<(), String> {
     let trust = Trust::of(daemon);
     let ways = keys.map(|keys| tunnels(roles, &keys, &loaded, &name, &run_dir));
     let ways = ways.transpose()?.unwrap_or_default();
+    if let Some(ready_tx) = ready_tx {
+        ready_tx
+            .send(())
+            .map_err(|_| "node daemon stopped before its tunnel started".to_owned())?;
+    }
 
     let ran = if let (Roles::Node, Some(node)) = (roles, &node) {
         warn(list_plugins(&run_dir, &loaded));
@@ -273,6 +286,7 @@ fn node_options(
         controller: paths::controller(&run_dir),
         run_dir,
         link: None,
+        ready: None,
     }
 }
 

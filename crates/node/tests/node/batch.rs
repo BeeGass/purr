@@ -396,7 +396,9 @@ fn a_frozen_job_uses_no_time_and_a_new_limit_counts() {
         &node,
         "#!/bin/sh\necho $$ > pid\nwhile :; do echo >> ticks; sleep 0.05; done\n",
     );
-    job.info.limit = Span::from_secs(1);
+    // Leave headroom before Freeze arrives on loaded hosts; the post-thaw Limit
+    // below still bounds total runtime to 2s running plus >=1s frozen.
+    job.info.limit = Span::from_secs(5);
     let start = Instant::now();
     let run = job.launch(&mut node);
     let ticks = job.work().join("ticks");

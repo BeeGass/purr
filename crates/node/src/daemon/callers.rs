@@ -255,6 +255,9 @@ impl Daemon {
 
     /// Gives a client's connection to the shepherd of its run.
     fn hand_over(&mut self, token: u64, run: Run) {
+        if self.runs.get(&run).is_none_or(|r| r.shepherd.is_none()) {
+            return self.refuse(token, "Job/step already completing or completed");
+        }
         let Some(mut caller) = self.callers.remove(&token) else {
             return;
         };
@@ -278,6 +281,11 @@ impl Daemon {
         let Some((shepherd_token, shepherd)) =
             self.runs.get_mut(&run).and_then(|r| r.shepherd.as_mut())
         else {
+            caller.end.queue(&FromStep::Refused(
+                "Job/step already completing or completed".to_owned(),
+            ));
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort flush of Refused reply when shepherd disappeared
+            let _ = caller.end.flush();
             return;
         };
         let cred: Cred = caller.end.cred().clone();
@@ -296,5 +304,121 @@ impl Daemon {
         if push(&self.poller, shepherd, *shepherd_token).is_err() {
             self.shepherd_gone(run);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use purr_core::cluster::NodeParams;
+    use purr_core::ids::{JobId, Run};
+    use purr_core::msg::Hardware;
+    use purr_core::step::{FromStep, Knock};
+    use purr_net::poll::Poller;
+    use purr_net::{Conn, Endpoint, Listener};
+
+    use crate::NodeOptions;
+    use crate::daemon::{Caller, Daemon, Record};
+    use crate::hardware::Topology;
+    use crate::health::Health;
+    use crate::proto::Facts;
+    use crate::tenants::Tenants;
+
+    #[test]
+    fn hand_over_without_shepherd_refuses_instead_of_eof() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let listener = Listener::bind(&dir.path().join("node.sock"), 0o600)?;
+        let (server_end, client_end) = UnixStream::pair()?;
+        let mut client = Conn::new(client_end);
+        client
+            .stream()
+            .set_read_timeout(Some(Duration::from_secs(2)))?;
+        let end = Endpoint::new(server_end)?;
+        let poller = Poller::new()?;
+        let token = 42;
+        poller.add(&end, token, false)?;
+        let (bin, _bin_rx) = mpsc::channel();
+        let health = Health::new(4, "n1", dir.path(), None);
+        let run = Run {
+            job: JobId(1),
+            attempt: 0,
+        };
+        let mut daemon = Daemon {
+            options: NodeOptions {
+                name: "n1".into(),
+                controller: dir.path().join("ctl.sock"),
+                run_dir: dir.path().to_path_buf(),
+                spool_dir: dir.path().to_path_buf(),
+                link: None,
+                ready: None,
+            },
+            uid: rustix::process::geteuid().as_raw(),
+            poller,
+            cgroups: None,
+            hardware: Hardware::default(),
+            topology: Topology::default(),
+            gpus: Vec::new(),
+            slices: Vec::new(),
+            complaint: String::new(),
+            failing: None,
+            epoch: [0; 16],
+            listener,
+            link: None,
+            welcomed: false,
+            params: NodeParams::default(),
+            restart: None,
+            retry_at: Instant::now(),
+            backoff: Duration::from_millis(50),
+            vitals_at: Instant::now(),
+            placement_at: None,
+            relays: crate::daemon::relay::Relays::default(),
+            runs: BTreeMap::from([(
+                run,
+                Record {
+                    managed: false,
+                    scrub: false,
+                    tenant: false,
+                    dir: dir.path().to_path_buf(),
+                    facts: Facts::default(),
+                    enforce: None,
+                    shepherd: None,
+                    process: None,
+                    report: None,
+                },
+            )]),
+            hardware_owner: None,
+            hardware_fault: None,
+            scrub_enrolled: false,
+            scrub_recovery: None,
+            tenant_owner: None,
+            tenant_fault: None,
+            shepherds: HashMap::new(),
+            callers: HashMap::from([(
+                token,
+                Caller {
+                    end,
+                    knock: Some(Knock::Ready(run)),
+                    since: Instant::now(),
+                },
+            )]),
+            exiting: Vec::new(),
+            dying: Vec::new(),
+            bin,
+            health,
+            probes: crate::daemon::probes::Probes::default(),
+            tenants: Tenants::new(3),
+            next: 100,
+        };
+        daemon.hand_over(token, run);
+        assert!(matches!(
+            client.recv::<FromStep>()?,
+            Some(FromStep::Refused(_))
+        ));
+        assert!(daemon.callers.is_empty());
+        Ok(())
     }
 }
