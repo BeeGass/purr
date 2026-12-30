@@ -39,14 +39,17 @@ jobs:
         run: |
           cargo test --locked --manifest-path packaging/pmi/Cargo.toml
           python3 -m unittest discover -s sdk/python -p "test_*.py" -v
-      - name: Build release purr binary for Windows WSL 2 integration
-        if: matrix.os == 'ubuntu-24.04'
-        run: cargo build --release --locked -p purr --bin purr
+
+  linux-bin:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --locked -p purr --bin purr
       - uses: actions/upload-artifact@v7
-        if: matrix.os == 'ubuntu-24.04'
         with:
           name: linux-x86_64-purr
-          path: target/release/purr
+          path: target/debug/purr
 
   # The commands and `purr login`. Jobs run on Linux, and so does all that starts them.
   macos:
@@ -237,7 +240,7 @@ jobs:
           path: packaging/windows/target/release/purr.exe
 
   windows-wsl:
-    needs: [test, windows]
+    needs: [linux-bin, windows]
     runs-on: windows-latest
     defaults:
       run:
@@ -269,59 +272,77 @@ jobs:
           $workDir = Join-Path $env:RUNNER_TEMP "purr-wsl-work"
           New-Item -ItemType Directory -Force $workDir | Out-Null
           $winConf = Join-Path $workDir "slurm.conf"
-          "ClusterName=winwsl`nSlurmctldHost=localhost`nNodeName=localhost NodeAddr=127.0.0.1 CPUs=2 RealMemory=1024`nPartitionName=main Nodes=ALL Default=YES`n" |
-            Out-File -Encoding ascii $winConf
+          [System.IO.File]::WriteAllText(
+            $winConf,
+            "ClusterName=winwsl`nSlurmctldHost=localhost`nNodeName=localhost NodeAddr=127.0.0.1 CPUs=2 RealMemory=1024`nPartitionName=main Nodes=ALL Default=YES`n"
+          )
 
           & "$winBin\purr.exe" check --config=$winConf
           if ($LASTEXITCODE -ne 0) { throw "purr.exe check failed Windows path translation" }
 
-          $wslConf = (wsl.exe --exec wslpath ($winConf.Replace('\', '/'))).Trim()
-          wsl.exe --exec bash -c "nohup /usr/local/bin/purr daemon --config '$wslConf' --name localhost --state-dir /tmp/purr-wsl-state --run-dir /tmp/purr-wsl-run >/tmp/purr-wsl.log 2>&1 </dev/null &"
-
-          $env:SLURM_CONF = $wslConf
-          $env:PURR_RUN_DIR = "/tmp/purr-wsl-run"
-          $ready = $false
-          for ($i = 0; $i -lt 40; $i++) {
-            $state = (& "$winBin\sinfo.exe" -h -o "%T" 2>$null)
-            if ($LASTEXITCODE -eq 0 -and "$state" -match "idle") {
-              $ready = $true
-              break
+          $daemonOut = Join-Path $workDir "daemon-out.log"
+          $daemonErr = Join-Path $workDir "daemon-err.log"
+          # Hold a foreground wsl.exe process open so WSL 2 does not reap the Linux VM between commands.
+          $daemonProc = Start-Process -FilePath "wsl.exe" `
+            -ArgumentList @("--exec", "/usr/local/bin/purr", "daemon", "--state-dir", "/tmp/purr-wsl-state", "--run-dir", "/tmp/purr-wsl-run") `
+            -RedirectStandardOutput $daemonOut `
+            -RedirectStandardError $daemonErr `
+            -NoNewWindow -PassThru
+          try {
+            $env:PURR_RUN_DIR = "/tmp/purr-wsl-run"
+            $ready = $false
+            for ($i = 0; $i -lt 40; $i++) {
+              if ($daemonProc.HasExited) {
+                Get-Content $daemonOut -ErrorAction SilentlyContinue
+                Get-Content $daemonErr -ErrorAction SilentlyContinue
+                throw "WSL purr daemon exited early with code $($daemonProc.ExitCode)"
+              }
+              $state = (& "$winBin\sinfo.exe" -h -o "%T" 2>$null)
+              if ($LASTEXITCODE -eq 0 -and "$state" -match "idle") {
+                $ready = $true
+                break
+              }
+              Start-Sleep -Milliseconds 500
             }
-            Start-Sleep -Milliseconds 500
-          }
-          if (-not $ready) {
-            wsl.exe --exec cat /tmp/purr-wsl.log
-            throw "WSL purr daemon did not reach idle state"
-          }
+            if (-not $ready) {
+              Get-Content $daemonOut -ErrorAction SilentlyContinue
+              Get-Content $daemonErr -ErrorAction SilentlyContinue
+              throw "WSL purr daemon did not reach idle state"
+            }
 
-          $hostOut = (& "$winBin\srun.exe" sh -c 'echo rank-$SLURM_PROCID')
-          if ($LASTEXITCODE -ne 0 -or "$hostOut".Trim() -ne "rank-0") {
-            wsl.exe --exec cat /tmp/purr-wsl.log
-            throw "srun.exe failed: $hostOut"
-          }
+            $hostOut = (& "$winBin\srun.exe" sh -c 'echo rank-$SLURM_PROCID')
+            if ($LASTEXITCODE -ne 0 -or "$hostOut".Trim() -ne "rank-0") {
+              Get-Content $daemonErr -ErrorAction SilentlyContinue
+              throw "srun.exe failed: $hostOut"
+            }
 
-          $winOut = Join-Path $workDir "batch-out.txt"
-          & "$winBin\sbatch.exe" --wait "--output=$winOut" --wrap "echo hello-from-windows-wsl"
-          if ($LASTEXITCODE -ne 0) {
-            wsl.exe --exec cat /tmp/purr-wsl.log
-            throw "sbatch.exe --wait failed"
-          }
-          if (-not (Test-Path $winOut)) { throw "batch output file was not written back to Windows filesystem" }
-          $content = (Get-Content -Raw $winOut).Trim()
-          if ($content -ne "hello-from-windows-wsl") {
-            throw "unexpected batch output content: '$content'"
-          }
+            $winOut = Join-Path $workDir "batch-out.txt"
+            & "$winBin\sbatch.exe" --wait "--output=$winOut" --wrap "echo hello-from-windows-wsl"
+            if ($LASTEXITCODE -ne 0) {
+              Get-Content $daemonErr -ErrorAction SilentlyContinue
+              throw "sbatch.exe --wait failed"
+            }
+            if (-not (Test-Path $winOut)) { throw "batch output file was not written back to Windows filesystem" }
+            $content = (Get-Content -Raw $winOut).Trim()
+            if ($content -ne "hello-from-windows-wsl") {
+              throw "unexpected batch output content: '$content'"
+            }
 
-          $acct = (& "$winBin\sacct.exe" -a)
-          if ($LASTEXITCODE -ne 0 -or ("$acct" -notmatch "COMPLETED")) {
-            throw "sacct.exe did not report COMPLETED: $acct"
+            $acct = (& "$winBin\sacct.exe" -a)
+            if ($LASTEXITCODE -ne 0 -or ("$acct" -notmatch "COMPLETED")) {
+              throw "sacct.exe did not report COMPLETED: $acct"
+            }
+          } finally {
+            if (-not $daemonProc.HasExited) {
+              Stop-Process -Id $daemonProc.Id -Force -ErrorAction SilentlyContinue
+            }
+            wsl.exe --exec sh -c "pkill -f '/usr/local/bin/purr daemon' || true"
           }
-          wsl.exe --exec sh -c "pkill -f '/usr/local/bin/purr daemon' || true"
 
   # What has to be green before anything is merged.
   green:
     if: always()
-    needs: [test, macos, simulation, licences, proofs, models, root, extras, windows, windows-wsl]
+    needs: [test, linux-bin, macos, simulation, licences, proofs, models, root, extras, windows, windows-wsl]
     runs-on: ubuntu-slim
     steps:
       - run: |
