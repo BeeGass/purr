@@ -61,6 +61,8 @@ The [TLA+ models](tla/README.md) cover message ordering and failures.
 | [Lending](PurrProofs/Lending.lean) | For positive card size and shard count, the inverse of the per-job floor gives the maximum aggregate offer safe under every split. | [Shared charge and offer functions](../crates/core/src/shares.rs). The controller also disables lending when the device has less than one MiB per shard. Tests compare 2,000 random valid parameter sets and exhaust small budgets. |
 | [Checkpoint](PurrProofs/Checkpoint.lean) | A repeatable, uncancelled yield can resume exactly when the durable acknowledgement belongs to this attempt. Each link of an arbitrary restart chain requires fresh evidence. | [Rust decision](../crates/core/src/work.rs), compared over 120 combinations. User release, idle reclamation holds, policy cancellation, failures and retry limits are additional controller rules. |
 | [Preemption](PurrProofs/Preemption.lean) | For any complete feasibility table, a chosen mask belongs to the table and has minimum population count. Absence of a result means every mask fails. | [Rust selector](../crates/core/src/preemption.rs). The comparison checks all Boolean tables for one to three candidates and 256 tables per size for four to seven, including non-monotone predicates. |
+| [Guest hospitality (scalar)](PurrProofs/Hospitality.lean) | Two-pass LIFO `send_away` eviction (`pickPrefix` + `pruneRedundant`) preserves coverage of `short`, selects only non-leaving guests, strictly reduces active supply when evicting a nonzero guest, and `cappedGrant` bounds `endTime ≤ latest + minimum + grace`. | Models the scalar core of [`guests.rs`](../crates/core/src/sched/guests.rs). Audited by `AuditRunner.lean` (not yet driven by `Conform/Main.lean`); full multi-node pass-level hospitality remains tested in `hospitality/histories.rs`. |
+| [Reservations & `Openings`](PurrProofs/Reservations.lean) | Block-maximum summaries hide no open node (`any_open_iff`, `filterBlocks_eq_filter_flatten`, `closed_all_checks_once`), `stayUntil` respects both `limit` and reservation `stop`, and valid periodic occurrences (`every ≥ stop - start`) never overlap. | Models [`openings.rs`](../crates/core/src/sched/openings.rs) and [`reserve.rs`](../crates/core/src/reserve.rs). Audited by `AuditRunner.lean` (not yet driven by `Conform/Main.lean`). |
 
 The comparison runs the compiled Lean implementation via [Conform](Conform/Main.lean)
 and [Rust tests](../crates/core/tests/lean_conformance.rs). The proofs do not certify
@@ -95,6 +97,8 @@ test says that it was skipped.
 | `Order` | | jobs behind decide nothing for jobs ahead |
 | `Shortcuts` | | what the pass skips changes nothing |
 | `Starvation` | | the first waiting job keeps its promise |
+| `PurrProofs/Hospitality.lean` | scalar `sched/guests.rs` | two-pass eviction coverage, idempotent leaving, capped grant bound (not yet in `Conform/Main.lean`) |
+| `PurrProofs/Reservations.lean` | `openings.rs`, `reserve.rs` | block-max summary soundness, `stayUntil`, disjoint periodic intervals (not yet in `Conform/Main.lean`) |
 | `Conform/Main.lean` | | the model as a program, one command a line |
 
 ## What the model covers
@@ -280,12 +284,14 @@ Each was found by modelling or comparing, confirmed by a test and fixed. The tes
 
 ## Open
 
-**Owners that wait for guests.** An owner that is backfilled beside guests starts only when
+- **Owners that wait for guests.** An owner that is backfilled beside guests starts only when
 they are gone, and is over that much later. It could put off the first waiting job again and
 again: modelling it showed ten rounds that took a planned start from 600 s to 1480 s. It is now
-placed only where there is time for its limit and for the grace of the guests. That this is
-enough is tested with random histories (`guests_do_not_put_off_the_first_job` in
-`hospitality/histories.rs`) and not proven.
+placed only where there is time for its limit and for the grace of the guests.
+[`PurrProofs/Hospitality.lean`](PurrProofs/Hospitality.lean) proves the scalar two-pass eviction
+coverage, idempotent leaving transition, and capped-grant deadline bound; the full multi-node
+pass-level guarantee remains tested with random histories (`guests_do_not_put_off_the_first_job`
+in `hospitality/histories.rs`) rather than proved end to end.
 
 On the guarantee in `docs/design/spare-capacity.md` that owners start exactly as they would
 without guests: whether **one** owner has a place is decided from skylines that guests are

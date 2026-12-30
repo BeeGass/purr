@@ -61,6 +61,8 @@ import PurrProofs.Starvation
 import PurrProofs.SweepLease
 import PurrProofs.WarmPool
 import PurrProofs.GpuScrub
+import PurrProofs.Hospitality
+import PurrProofs.Reservations
 
 /-!
 # Audit
