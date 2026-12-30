@@ -557,10 +557,7 @@ pub unsafe extern "C" fn PMI2_Info_GetJobAttr(
 /// If non-null, `name` and `value` must be valid NUL-terminated C strings.
 // SAFETY: Exported C ABI symbol required by the standard PMI-2 library interface.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PMI2_Info_PutNodeAttr(
-    name: *const c_char,
-    value: *const c_char,
-) -> c_int {
+pub unsafe extern "C" fn PMI2_Info_PutNodeAttr(name: *const c_char, value: *const c_char) -> c_int {
     AbortOnPanic::call(
         || {
             // SAFETY: `read_c_bytes` checks null before converting via `CStr::from_ptr`.

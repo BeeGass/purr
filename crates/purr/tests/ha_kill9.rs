@@ -1,6 +1,8 @@
 //! HA primary `kill -9` / sudden-loss failover, zero lost committed jobs, and client redirect
 //! integration test (`T5.1.4.1`).
 
+#![cfg(target_os = "linux")]
+
 use std::time::{Duration, Instant};
 
 use purr_ctld::ha::{EpochCursor, HaRole, HaWalEnvelope, QuorumTracker};

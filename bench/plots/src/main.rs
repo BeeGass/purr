@@ -41,8 +41,7 @@ fn draw_all() -> Result<(), Problem> {
     };
     let results = Results::new(results_dir.into());
     let assets = Path::new(assets_dir);
-    std::fs::create_dir_all(assets)
-        .map_err(|e| Problem(format!("{}: {e}", assets.display())))?;
+    std::fs::create_dir_all(assets).map_err(|e| Problem(format!("{}: {e}", assets.display())))?;
     for (name, draw) in FIGURES {
         for theme in [&LIGHT, &DARK] {
             let svg = match draw(&results, theme) {
@@ -51,8 +50,7 @@ fn draw_all() -> Result<(), Problem> {
                 Err(err) => return Err(err),
             };
             let path = assets.join(format!("{name}-{}.svg", theme.name));
-            std::fs::write(&path, svg)
-                .map_err(|e| Problem(format!("{}: {e}", path.display())))?;
+            std::fs::write(&path, svg).map_err(|e| Problem(format!("{}: {e}", path.display())))?;
         }
     }
     Ok(())

@@ -1,5 +1,7 @@
 //! End-to-end live TCP 3-node HA failover, causal replica read, and epoch fencing test.
 
+#![cfg(target_os = "linux")]
+
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

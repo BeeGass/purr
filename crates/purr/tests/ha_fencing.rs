@@ -1,6 +1,8 @@
 //! Node-daemon durable leader-epoch fencing and WAL cursor rejection of deposed primary
 //! orders (`T5.1.4.3`).
 
+#![cfg(target_os = "linux")]
+
 use std::io;
 
 use purr_ctld::ha::{EpochCursor, HaWalEnvelope};

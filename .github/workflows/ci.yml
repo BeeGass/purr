@@ -131,12 +131,13 @@ jobs:
       - uses: actions/checkout@v7
       - run: git ls-files '*.sh' | xargs shellcheck -x -S warning
       - run: |
-          for each in bench/plots packaging/windows proof/tla/tools policy packaging/lua; do
+          for each in bench/plots packaging/windows proof/tla/tools policy packaging/lua packaging/pmi; do
             cargo fmt --manifest-path "$each/Cargo.toml" --check
             cargo clippy --locked --manifest-path "$each/Cargo.toml" --all-targets -- -D warnings
           done
           cargo test --manifest-path packaging/windows/Cargo.toml
           cargo test --locked --manifest-path policy/Cargo.toml
+          cargo test --locked --manifest-path packaging/pmi/Cargo.toml
       - name: Test the optional Lua adapter on both sides of a submission
         run: |
           sudo apt-get update

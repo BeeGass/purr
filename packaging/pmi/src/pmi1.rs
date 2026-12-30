@@ -54,11 +54,7 @@ pub(crate) fn parse_reply(line: &[u8]) -> Option<WireReply> {
 }
 
 /// Sends a PMI-1 line and verifies the reply command name and `rc=0`.
-fn roundtrip(
-    state: &mut PmiState,
-    cmd: &[u8],
-    expected_reply: &[u8],
-) -> Result<WireArgs, c_int> {
+fn roundtrip(state: &mut PmiState, cmd: &[u8], expected_reply: &[u8]) -> Result<WireArgs, c_int> {
     state.wire_write(cmd)?;
     let line = state.wire_read_line()?;
     let (name, args) = parse_reply(&line).ok_or(PMI_FAIL)?;
@@ -137,7 +133,12 @@ pub(crate) fn barrier_state(state: &mut PmiState) -> c_int {
 }
 
 /// Validates a PMI-1 token (kvsname or key) that cannot contain whitespace or newlines.
-fn validate_token(token: &[u8], max_len: usize, empty_err: c_int, len_err: c_int) -> Result<(), c_int> {
+fn validate_token(
+    token: &[u8],
+    max_len: usize,
+    empty_err: c_int,
+    len_err: c_int,
+) -> Result<(), c_int> {
     if token.is_empty() {
         return Err(empty_err);
     }
@@ -151,14 +152,29 @@ fn validate_token(token: &[u8], max_len: usize, empty_err: c_int, len_err: c_int
 }
 
 /// Puts a `(key, value)` pair into the KVS on `state`.
-pub(crate) fn kvs_put_state(state: &mut PmiState, kvsname: &[u8], key: &[u8], value: &[u8]) -> c_int {
+pub(crate) fn kvs_put_state(
+    state: &mut PmiState,
+    kvsname: &[u8],
+    key: &[u8],
+    value: &[u8],
+) -> c_int {
     if !state.initialized {
         return PMI_ERR_INIT;
     }
-    if let Err(code) = validate_token(kvsname, SERVER_MAX_KVSNAME, PMI_ERR_INVALID_ARG, PMI_ERR_INVALID_ARG) {
+    if let Err(code) = validate_token(
+        kvsname,
+        SERVER_MAX_KVSNAME,
+        PMI_ERR_INVALID_ARG,
+        PMI_ERR_INVALID_ARG,
+    ) {
         return code;
     }
-    if let Err(code) = validate_token(key, SERVER_MAX_KEY, PMI_ERR_INVALID_KEY, PMI_ERR_INVALID_KEY_LENGTH) {
+    if let Err(code) = validate_token(
+        key,
+        SERVER_MAX_KEY,
+        PMI_ERR_INVALID_KEY,
+        PMI_ERR_INVALID_KEY_LENGTH,
+    ) {
         return code;
     }
     if value.len() > SERVER_MAX_VALUE {
@@ -197,8 +213,18 @@ pub(crate) fn kvs_get_state(
     if !state.initialized {
         return Err(PMI_ERR_INIT);
     }
-    validate_token(kvsname, SERVER_MAX_KVSNAME, PMI_ERR_INVALID_ARG, PMI_ERR_INVALID_ARG)?;
-    validate_token(key, SERVER_MAX_KEY, PMI_ERR_INVALID_KEY, PMI_ERR_INVALID_KEY_LENGTH)?;
+    validate_token(
+        kvsname,
+        SERVER_MAX_KVSNAME,
+        PMI_ERR_INVALID_ARG,
+        PMI_ERR_INVALID_ARG,
+    )?;
+    validate_token(
+        key,
+        SERVER_MAX_KEY,
+        PMI_ERR_INVALID_KEY,
+        PMI_ERR_INVALID_KEY_LENGTH,
+    )?;
     if matches!(state.transport, Transport::Singleton) {
         return state
             .singleton_job_attr(key)
@@ -227,7 +253,11 @@ pub(crate) fn abort_wire(state: &mut PmiState, exit_code: c_int, message: &[u8])
     cmd.extend_from_slice(b"cmd=abort exitcode=");
     cmd.extend_from_slice(code_str.as_bytes());
     cmd.extend_from_slice(b" message=");
-    cmd.extend(message.iter().map(|&b| if b == b'\n' || b == b'\r' { b' ' } else { b }));
+    cmd.extend(
+        message
+            .iter()
+            .map(|&b| if b == b'\n' || b == b'\r' { b' ' } else { b }),
+    );
     cmd.push(b'\n');
     match state.wire_write(&cmd) {
         Ok(()) => PMI_SUCCESS,
@@ -502,7 +532,11 @@ pub unsafe extern "C" fn PMI_KVS_Put(
         || {
             // SAFETY: `read_c_bytes` validates non-null before converting via `CStr::from_ptr`.
             let (kvsname, key, value) = unsafe {
-                match (read_c_bytes(kvsname), read_c_bytes(key), read_c_bytes(value)) {
+                match (
+                    read_c_bytes(kvsname),
+                    read_c_bytes(key),
+                    read_c_bytes(value),
+                ) {
                     (Ok(k), Ok(key), Ok(v)) => (k, key, v),
                     _ => return PMI_ERR_INVALID_ARG,
                 }

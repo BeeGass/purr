@@ -2,6 +2,7 @@
 //! `--wckey`, `--bb` / `--bbf`, `scontrol show bbstat`, `sacct` (`WCKey`, `--wckeys`),
 //! `sreport` wckey reports, and recovery across a full `purr daemon` restart.
 
+#![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "common/mod.rs"]

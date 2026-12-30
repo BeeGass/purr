@@ -409,8 +409,6 @@ impl EnterpriseTlsServed {
         let key = self.client_key.display().to_string();
         let mut args = vec![
             "--tlsv1.3",
-            "--ciphers",
-            "TLS_AES_256_GCM_SHA384",
             "--cacert",
             ca.as_str(),
             "--cert",
@@ -491,26 +489,22 @@ fn enterprise_tls13_aes256_rsapss_mtls_yaml_and_slurmdb_mutations() {
 
     // 3. Missing client certificate MUST fail the mTLS handshake.
     let live_url = format!("{base}/livez");
-    let no_cert = run_curl(&[
-        "--fail",
-        "--tlsv1.3",
-        "--ciphers",
-        "TLS_AES_256_GCM_SHA384",
-        "--cacert",
-        &ca_str,
-        &live_url,
-    ]);
+    let no_cert = run_curl(&["--fail", "--tlsv1.3", "--cacert", &ca_str, &live_url]);
     assert!(
         !no_cert.status.success(),
         "request without client cert must fail mTLS"
+    );
+    assert_ne!(
+        no_cert.status.code(),
+        Some(59),
+        "curl cipher flag rejected instead of testing mTLS: {}",
+        String::from_utf8_lossy(&no_cert.stderr)
     );
 
     // 4. Rogue-CA client certificate MUST fail the mTLS handshake.
     let rogue_cert = run_curl(&[
         "--fail",
         "--tlsv1.3",
-        "--ciphers",
-        "TLS_AES_256_GCM_SHA384",
         "--cacert",
         &ca_str,
         "--cert",
@@ -522,6 +516,12 @@ fn enterprise_tls13_aes256_rsapss_mtls_yaml_and_slurmdb_mutations() {
     assert!(
         !rogue_cert.status.success(),
         "request with rogue-CA client cert must fail mTLS"
+    );
+    assert_ne!(
+        rogue_cert.status.code(),
+        Some(59),
+        "curl cipher flag rejected instead of testing mTLS: {}",
+        String::from_utf8_lossy(&rogue_cert.stderr)
     );
 
     // 5. POST /slurmdb/v0.0.44/{accounts,qos,users} mutate live controller accounting state.

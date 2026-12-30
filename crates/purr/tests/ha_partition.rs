@@ -1,6 +1,8 @@
 //! HA asymmetric network partition, witness split-brain refusal, and snapshot catch-up
 //! integration test (`T5.1.4.2`).
 
+#![cfg(target_os = "linux")]
+
 use std::time::{Duration, Instant};
 
 use purr_ctld::ha::{HaRole, QuorumTracker, VoteRequest};
