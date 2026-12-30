@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import socket
 import socketserver
 import sys
 import tempfile
@@ -250,17 +251,23 @@ def _make_handler(state: _MockState) -> type[BaseHTTPRequestHandler]:
     return _MockHandler
 
 
-class _UnixHTTPServer(socketserver.UnixStreamServer):
-    """Unix-socket HTTP server honoring short-lived unit test shutdowns."""
+HAS_UNIX_STREAM_SERVER = hasattr(socketserver, "UnixStreamServer") and hasattr(
+    socket, "AF_UNIX"
+)
 
-    allow_reuse_address = True
+if HAS_UNIX_STREAM_SERVER:
+
+    class _UnixHTTPServer(socketserver.UnixStreamServer):
+        """Unix-socket HTTP server honoring short-lived unit test shutdowns."""
+
+        allow_reuse_address = True
 
 
 class TestPurrClient(unittest.TestCase):
-    """End-to-end tests for ``PurrClient`` against TCP and Unix socket servers."""
+    """End-to-end tests for ``PurrClient`` against TCP and (on Unix) Unix socket servers."""
 
     def setUp(self) -> None:
-        """Start ephemeral TCP and Unix-socket mock ``purr rest`` servers."""
+        """Start ephemeral TCP and (when supported) Unix-socket mock ``purr rest`` servers."""
         self._state = _MockState()
         handler = _make_handler(self._state)
         self._tcp_server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -271,22 +278,28 @@ class TestPurrClient(unittest.TestCase):
 
         self._tempdir = tempfile.TemporaryDirectory()
         self._unix_path = str(Path(self._tempdir.name) / "r.sock")
-        self._unix_server = _UnixHTTPServer(self._unix_path, handler)
-        self._unix_thread = threading.Thread(target=self._unix_server.serve_forever, daemon=True)
-        self._unix_thread.start()
+        self._unix_server: socketserver.BaseServer | None = None
+        self._unix_thread: threading.Thread | None = None
+        if HAS_UNIX_STREAM_SERVER:
+            self._unix_server = _UnixHTTPServer(self._unix_path, handler)
+            self._unix_thread = threading.Thread(
+                target=self._unix_server.serve_forever, daemon=True
+            )
+            self._unix_thread.start()
 
     def tearDown(self) -> None:
         """Shut down ephemeral mock servers and remove temporary socket files."""
         self._tcp_server.shutdown()
         self._tcp_server.server_close()
         self._tcp_thread.join(timeout=5.0)
-        self._unix_server.shutdown()
-        self._unix_server.server_close()
-        self._unix_thread.join(timeout=5.0)
+        if self._unix_server is not None and self._unix_thread is not None:
+            self._unix_server.shutdown()
+            self._unix_server.server_close()
+            self._unix_thread.join(timeout=5.0)
         self._tempdir.cleanup()
 
     def test_ping_tcp_and_unix_socket(self) -> None:
-        """Verify ping decodes responses over both TCP HTTP and Unix domain sockets."""
+        """Verify ping decodes responses over TCP HTTP and (on Unix) Unix domain sockets."""
         expected = [
             ClusterPing(
                 hostname="head0",
@@ -299,10 +312,15 @@ class TestPurrClient(unittest.TestCase):
         ]
         with PurrClient(self._tcp_url, timeout=5.0) as tcp_client:
             self.assertEqual(tcp_client.ping(), expected)
-        with PurrClient(unix_socket=self._unix_path, timeout=5.0) as unix_client:
-            self.assertEqual(unix_client.ping(), expected)
-        with PurrClient(f"unix://{self._unix_path}", timeout=5.0) as url_unix_client:
-            self.assertEqual(url_unix_client.ping(), expected)
+        if HAS_UNIX_STREAM_SERVER:
+            with PurrClient(unix_socket=self._unix_path, timeout=5.0) as unix_client:
+                self.assertEqual(unix_client.ping(), expected)
+            with PurrClient(f"unix://{self._unix_path}", timeout=5.0) as url_unix_client:
+                self.assertEqual(url_unix_client.ping(), expected)
+        elif not hasattr(socket, "AF_UNIX"):
+            with PurrClient(unix_socket=self._unix_path, timeout=5.0) as unix_client:
+                with self.assertRaises(PurrClientError):
+                    unix_client.ping()
 
     def test_list_and_get_jobs_nodes_and_partitions(self) -> None:
         """Verify job, node, and partition listings parse plain and wrapped Slurm integers."""

@@ -26,29 +26,70 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Static API and hygiene guardrails
+        run: |
+          python3 -B scripts/check_api_guardrails.py --root . --strict
+          python3 -B scripts/test_guardrails_non_vacuous.py scripts/check_api_guardrails.py
+          sh -n install.sh
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # What needs root or a systemd session of the user is skipped here, see tests/vm.
       - run: cargo test --workspace
+      - name: Clean-room libpmi shim and Python SDK on Linux (${{ matrix.os }})
+        run: |
+          cargo test --locked --manifest-path packaging/pmi/Cargo.toml
+          python3 -m unittest discover -s sdk/python -p "test_*.py" -v
+      - name: Build release purr binary for Windows WSL 2 integration
+        if: matrix.os == 'ubuntu-24.04'
+        run: cargo build --release --locked -p purr --bin purr
+      - uses: actions/upload-artifact@v7
+        if: matrix.os == 'ubuntu-24.04'
+        with:
+          name: linux-x86_64-purr
+          path: target/release/purr
 
   # The commands and `purr login`. Jobs run on Linux, and so does all that starts them.
   macos:
     runs-on: macos-latest
     env:
       CLIENT: -p purr-core -p purr-conf -p purr-net -p purr-sys -p purr-cli
+      CROSS: -p purr-store -p purr-plugin -p purr-sim
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy $CLIENT -p purr --all-targets -- -D warnings
-      - run: cargo test $CLIENT --no-fail-fast
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo clippy $CLIENT $CROSS -p purr --all-targets -- -D warnings
+      - run: cargo test $CLIENT $CROSS --no-fail-fast
       - run: cargo test -p purr --bins
-      - run: cargo build --locked -p purr --bin purr
-      - name: The program answers, and says what is missing
+      - run: cargo test -p purr --test ecosystem_end_to_end --test spank_bridge --test stage1_unconditional_conformance --no-fail-fast
+      - name: Build Universal2 (arm64 + x86_64) macOS binary and verify CLI surface
         run: |
-          target/debug/purr help
-          target/debug/purr links "$RUNNER_TEMP"
-          "$RUNNER_TEMP/squeue" --version
-          ! "$RUNNER_TEMP/squeue"
+          cargo build --locked -p purr --bin purr --target aarch64-apple-darwin --target x86_64-apple-darwin
+          lipo -create -output "$RUNNER_TEMP/purr" \
+            target/aarch64-apple-darwin/debug/purr \
+            target/x86_64-apple-darwin/debug/purr
+          archs=$(lipo -archs "$RUNNER_TEMP/purr")
+          echo "Universal macOS archs: $archs"
+          case "$archs" in *x86_64*arm64* | *arm64*x86_64*) ;; *) exit 1 ;; esac
+          "$RUNNER_TEMP/purr" help
+          "$RUNNER_TEMP/purr" version
+          "$RUNNER_TEMP/purr" --json version | grep -q '"program":"purr"'
+          mkdir -p "$RUNNER_TEMP/links"
+          "$RUNNER_TEMP/purr" links "$RUNNER_TEMP/links"
+          for cmd in sacct sacctmgr salloc sattach sbatch sbcast scancel scontrol scrontab \
+                     sdebug sdiag sinfo sprio squeue sreport sshare srun sstat strigger; do
+            "$RUNNER_TEMP/links/$cmd" --help >/dev/null
+          done
+          "$RUNNER_TEMP/links/squeue" --version
+          ! "$RUNNER_TEMP/links/squeue"
+          ! "$RUNNER_TEMP/purr" daemon
+          "$RUNNER_TEMP/purr" keygen "$RUNNER_TEMP/cluster.key"
+          printf 'ClusterName=maccheck\nSlurmctldHost=localhost\nNodeName=n1 CPUs=4 RealMemory=4096\nPartitionName=main Nodes=ALL Default=YES\n' > "$RUNNER_TEMP/good.conf"
+          "$RUNNER_TEMP/purr" check --config="$RUNNER_TEMP/good.conf"
+          printf 'ClusterName=bad\nUnknownBogusDirective=1\n' > "$RUNNER_TEMP/bad.conf"
+          ! "$RUNNER_TEMP/purr" check --config="$RUNNER_TEMP/bad.conf"
+          python3 -m unittest discover -s sdk/python -p "test_*.py" -v
+          sh -n install.sh
 
   # Other histories every time, so that the rare ones are met as well.
   simulation:
@@ -153,14 +194,134 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@v7
-      - run: cargo test --manifest-path packaging/windows/Cargo.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Native Windows verification of purr-core scheduler, state machine, and Lean conformance
+        run: |
+          cargo clippy -p purr-core --all-targets -- -D warnings
+          cargo test -p purr-core --no-fail-fast
+      - name: Native Windows launcher (x86_64 + arm64), Win32 FFI lints, and PowerShell installer check
+        run: |
+          rustup target add aarch64-pc-windows-msvc
+          cargo fmt --manifest-path packaging/windows/Cargo.toml --check
+          cargo clippy --locked --manifest-path packaging/windows/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path packaging/windows/Cargo.toml
+          cargo build --release --locked --manifest-path packaging/windows/Cargo.toml
+          cargo build --release --locked --manifest-path packaging/windows/Cargo.toml --target aarch64-pc-windows-msvc
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "packaging/windows/install.ps1").Path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors.Count -ne 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            throw "packaging/windows/install.ps1 failed PowerShell parser validation"
+          }
+          $installText = Get-Content -Raw "packaging/windows/install.ps1"
+          foreach ($cmd in "purr","sacct","sacctmgr","salloc","sattach","sbatch","sbcast","scancel","scontrol","scrontab","sdebug","sdiag","sinfo","slurmrestd","sprio","squeue","sreport","sshare","srun","sstat","strigger") {
+            if ($installText -notmatch "`"$cmd`"") {
+              throw "install.ps1 is missing command alias '$cmd'"
+            }
+          }
+      - name: Native Windows Python SDK tests
+        run: python -m unittest discover -s sdk/python -p "test_*.py" -v
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-x86_64-purr
+          path: packaging/windows/target/release/purr.exe
+
+  windows-wsl:
+    needs: [test, windows]
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: built
+      - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: Ubuntu-24.04
+      - name: End-to-end Windows PowerShell purr.exe and Slurm .exe shims driving live Linux purr daemon in WSL 2
+        run: |
+          $linuxBin = (Resolve-Path "built/linux-x86_64-purr/purr").Path.Replace('\', '/')
+          $wslSource = (wsl.exe --exec wslpath $linuxBin).Trim()
+          wsl.exe --user root --exec install -m 755 $wslSource /usr/local/bin/purr
+          wsl.exe --user root --exec /usr/local/bin/purr links /usr/local/bin
+
+          $winBin = Join-Path $env:RUNNER_TEMP "purr-win-bin"
+          New-Item -ItemType Directory -Force $winBin | Out-Null
+          $purrExe = (Resolve-Path "built/windows-x86_64-purr/purr.exe").Path
+          foreach ($name in "purr","sbatch","srun","squeue","sinfo","scontrol","sacct","scrontab","strigger") {
+            Copy-Item -Force $purrExe (Join-Path $winBin "$name.exe")
+          }
+
+          & "$winBin\purr.exe" version
+          if ($LASTEXITCODE -ne 0) { throw "purr.exe version failed" }
+
+          $workDir = Join-Path $env:RUNNER_TEMP "purr-wsl-work"
+          New-Item -ItemType Directory -Force $workDir | Out-Null
+          $winConf = Join-Path $workDir "slurm.conf"
+          "ClusterName=winwsl`nSlurmctldHost=localhost`nNodeName=localhost NodeAddr=127.0.0.1 CPUs=2 RealMemory=1024`nPartitionName=main Nodes=ALL Default=YES`n" |
+            Out-File -Encoding ascii $winConf
+
+          & "$winBin\purr.exe" check --config=$winConf
+          if ($LASTEXITCODE -ne 0) { throw "purr.exe check failed Windows path translation" }
+
+          $wslConf = (wsl.exe --exec wslpath ($winConf.Replace('\', '/'))).Trim()
+          wsl.exe --exec bash -c "nohup /usr/local/bin/purr daemon --config '$wslConf' --name localhost --state-dir /tmp/purr-wsl-state --run-dir /tmp/purr-wsl-run >/tmp/purr-wsl.log 2>&1 </dev/null &"
+
+          $env:SLURM_CONF = $wslConf
+          $env:PURR_RUN_DIR = "/tmp/purr-wsl-run"
+          $ready = $false
+          for ($i = 0; $i -lt 40; $i++) {
+            $state = (& "$winBin\sinfo.exe" -h -o "%T" 2>$null)
+            if ($LASTEXITCODE -eq 0 -and "$state" -match "idle") {
+              $ready = $true
+              break
+            }
+            Start-Sleep -Milliseconds 500
+          }
+          if (-not $ready) {
+            wsl.exe --exec cat /tmp/purr-wsl.log
+            throw "WSL purr daemon did not reach idle state"
+          }
+
+          $hostOut = (& "$winBin\srun.exe" sh -c 'echo rank-$SLURM_PROCID')
+          if ($LASTEXITCODE -ne 0 -or "$hostOut".Trim() -ne "rank-0") {
+            wsl.exe --exec cat /tmp/purr-wsl.log
+            throw "srun.exe failed: $hostOut"
+          }
+
+          $winOut = Join-Path $workDir "batch-out.txt"
+          & "$winBin\sbatch.exe" --wait "--output=$winOut" --wrap "echo hello-from-windows-wsl"
+          if ($LASTEXITCODE -ne 0) {
+            wsl.exe --exec cat /tmp/purr-wsl.log
+            throw "sbatch.exe --wait failed"
+          }
+          if (-not (Test-Path $winOut)) { throw "batch output file was not written back to Windows filesystem" }
+          $content = (Get-Content -Raw $winOut).Trim()
+          if ($content -ne "hello-from-windows-wsl") {
+            throw "unexpected batch output content: '$content'"
+          }
+
+          $acct = (& "$winBin\sacct.exe" -a)
+          if ($LASTEXITCODE -ne 0 -or ("$acct" -notmatch "COMPLETED")) {
+            throw "sacct.exe did not report COMPLETED: $acct"
+          }
+          wsl.exe --exec sh -c "pkill -f '/usr/local/bin/purr daemon' || true"
 
   # What has to be green before anything is merged.
   green:
     if: always()
-    needs: [test, macos, simulation, licences, proofs, models, root, extras, windows]
+    needs: [test, macos, simulation, licences, proofs, models, root, extras, windows, windows-wsl]
     runs-on: ubuntu-slim
     steps:
       - run: |

@@ -169,7 +169,12 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
 
     def connect(self) -> None:
         """Open and connect the underlying ``AF_UNIX`` stream socket."""
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        af_unix = getattr(socket, "AF_UNIX", None)
+        if af_unix is None:
+            raise PurrClientError(
+                "Unix domain sockets (AF_UNIX) are not supported on this platform"
+            )
+        sock = socket.socket(af_unix, socket.SOCK_STREAM)
         try:
             sock.settimeout(self.timeout)
             sock.connect(self._socket_path)
