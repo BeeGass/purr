@@ -1,8 +1,0 @@
-#!/usr/bin/env bash
-# Register an existing file as a receipt input. This does not change acceptance or may_change.
-set -euo pipefail
-SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-# shellcheck source-path=SCRIPTDIR
-# shellcheck source=lib.sh
-source "$SCRIPT_DIR/lib.sh"
-agents_exec_trace files "$@"
