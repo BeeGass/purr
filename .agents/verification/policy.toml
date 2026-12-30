@@ -337,11 +337,6 @@ kind = "artifact"
 interface = "purr-t5-1-1"
 observer = "reviewer"
 
-[projections.exp-t5-1-4]
-kind = "behavioral"
-interface = "purr-t5-1-4"
-observer = "runner"
-
 [projections.exp-t5-2-1]
 kind = "artifact"
 interface = "purr-t5-2-1"
@@ -361,16 +356,6 @@ observer = "runner"
 kind = "artifact"
 interface = "purr-t5-3-1"
 observer = "reviewer"
-
-[projections.exp-t5-3-2-storm]
-kind = "measurement"
-interface = "purr-t5-3-2-storm"
-observer = "study-protocol"
-
-[projections.exp-t5-3-2-tests]
-kind = "behavioral"
-interface = "purr-t5-3-2-tests"
-observer = "runner"
 
 [projections.exp-t5-4-1]
 kind = "validation"
@@ -1035,13 +1020,6 @@ claims = ["c-t5-1-1"]
 oracles = []
 assurance = ["reviewed"]
 
-[requirements.r-t5-1-4]
-path = ".agents/docs/verification.md"
-anchor = { kind = "file" }
-claims = ["c-t5-1-4"]
-oracles = []
-assurance = ["accounted"]
-
 [requirements.r-t5-2-1]
 path = ".agents/invariants.md"
 anchor = { kind = "file" }
@@ -1069,20 +1047,6 @@ anchor = { kind = "file" }
 claims = ["c-t5-3-1"]
 oracles = []
 assurance = ["reviewed"]
-
-[requirements.r-t5-3-2-storm]
-path = ".agents/docs/verification.md"
-anchor = { kind = "file" }
-claims = ["c-t5-3-2-storm"]
-oracles = []
-assurance = ["measured"]
-
-[requirements.r-t5-3-2-tests]
-path = ".agents/docs/verification.md"
-anchor = { kind = "file" }
-claims = ["c-t5-3-2-tests"]
-oracles = []
-assurance = ["accounted"]
 
 [requirements.r-t5-4-1]
 path = ".agents/docs/verification.md"
@@ -1515,11 +1479,6 @@ kind = "artifact"
 interface = "purr-t9-2-1-1"
 observer = "runner"
 
-[projections.exp-t9-2-1-2]
-kind = "validation"
-interface = "purr-t9-2-1-2"
-observer = "runner"
-
 [projections.exp-t9-2-1-3]
 kind = "measurement"
 interface = "purr-t9-2-1-3"
@@ -1742,13 +1701,6 @@ claims = ["c-t9-2-1-1"]
 oracles = []
 assurance = ["accounted"]
 
-[requirements.r-t9-2-1-2]
-path = ".agents/invariants.md"
-anchor = { kind = "file" }
-claims = ["c-t9-2-1-2"]
-oracles = []
-assurance = ["accounted"]
-
 [requirements.r-t9-2-1-3]
 path = ".agents/invariants.md"
 anchor = { kind = "file" }
@@ -1802,5 +1754,281 @@ assurance = ["accounted"]
 path = ".agents/invariants.md"
 anchor = { kind = "file" }
 claims = ["c-t9-3-4"]
+oracles = []
+assurance = ["measured"]
+
+[projections.exp-t9-2-1-2-1]
+kind = "validation"
+interface = "purr-t9-2-1-2-1"
+observer = "runner"
+
+[projections.exp-t9-2-1-2-2]
+kind = "validation"
+interface = "purr-t9-2-1-2-2"
+observer = "runner"
+
+[projections.exp-t9-2-1-2-3]
+kind = "validation"
+interface = "purr-t9-2-1-2-3"
+observer = "runner"
+
+[projections.exp-t9-2-1-2-4]
+kind = "measurement"
+interface = "purr-t9-2-1-2-4"
+observer = "study-protocol"
+
+[projections.exp-t5-1-2-4]
+kind = "validation"
+interface = "purr-t5-1-2-4"
+observer = "runner"
+
+[projections.exp-t5-1-3-4]
+kind = "validation"
+interface = "purr-t5-1-3-4"
+observer = "runner"
+
+[projections.exp-t5-1-3-5]
+kind = "validation"
+interface = "purr-t5-1-3-5"
+observer = "runner"
+
+[projections.exp-t5-1-4-1]
+kind = "validation"
+interface = "purr-t5-1-4-1"
+observer = "runner"
+
+[projections.exp-t5-1-4-2]
+kind = "validation"
+interface = "purr-t5-1-4-2"
+observer = "runner"
+
+[projections.exp-t5-1-4-3]
+kind = "validation"
+interface = "purr-t5-1-4-3"
+observer = "runner"
+
+[projections.exp-t5-3-2-1]
+kind = "validation"
+interface = "purr-t5-3-2-1"
+observer = "runner"
+
+[projections.exp-t5-3-2-2]
+kind = "validation"
+interface = "purr-t5-3-2-2"
+observer = "runner"
+
+[projections.exp-t5-3-2-3]
+kind = "measurement"
+interface = "purr-t5-3-2-3"
+observer = "study-protocol"
+
+[projections.exp-t11-1-1]
+kind = "validation"
+interface = "purr-t11-1-1"
+observer = "runner"
+
+[projections.exp-t11-1-2]
+kind = "validation"
+interface = "purr-t11-1-2"
+observer = "runner"
+
+[projections.exp-t11-2-1]
+kind = "behavioral"
+interface = "purr-t11-2-1"
+observer = "sim-observer"
+
+[projections.exp-t11-2-2]
+kind = "behavioral"
+interface = "purr-t11-2-2"
+observer = "sim-observer"
+
+[projections.exp-t11-3-1]
+kind = "artifact"
+interface = "purr-t11-3-1"
+observer = "runner"
+
+[projections.exp-t11-3-2]
+kind = "measurement"
+interface = "purr-t11-3-2"
+observer = "study-protocol"
+
+[projections.exp-t11-4-1]
+kind = "artifact"
+interface = "purr-t11-4-1"
+observer = "reviewer"
+
+[projections.exp-t11-4-2]
+kind = "artifact"
+interface = "purr-t11-4-2"
+observer = "runner"
+
+[projections.exp-t11-5-1]
+kind = "measurement"
+interface = "purr-t11-5-1"
+observer = "study-protocol"
+
+[projections.exp-t11-5-2]
+kind = "measurement"
+interface = "purr-t11-5-2"
+observer = "study-protocol"
+
+[requirements.r-t9-2-1-2-1]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t9-2-1-2-1"]
+oracles = []
+assurance = ["compiler_observed"]
+
+[requirements.r-t9-2-1-2-2]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t9-2-1-2-2"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t9-2-1-2-3]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t9-2-1-2-3"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t9-2-1-2-4]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t9-2-1-2-4"]
+oracles = []
+assurance = ["measured"]
+
+[requirements.r-t5-1-2-4]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t5-1-2-4"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t5-1-3-4]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t5-1-3-4"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t5-1-3-5]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t5-1-3-5"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t5-1-4-1]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t5-1-4-1"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t5-1-4-2]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t5-1-4-2"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t5-1-4-3]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t5-1-4-3"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t5-3-2-1]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t5-3-2-1"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t5-3-2-2]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t5-3-2-2"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t5-3-2-3]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t5-3-2-3"]
+oracles = []
+assurance = ["measured"]
+
+[requirements.r-t11-1-1]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t11-1-1"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t11-1-2]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t11-1-2"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t11-2-1]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t11-2-1"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t11-2-2]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t11-2-2"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t11-3-1]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t11-3-1"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t11-3-2]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t11-3-2"]
+oracles = []
+assurance = ["measured"]
+
+[requirements.r-t11-4-1]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t11-4-1"]
+oracles = []
+assurance = ["reviewed"]
+
+[requirements.r-t11-4-2]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t11-4-2"]
+oracles = []
+assurance = ["accounted"]
+
+[requirements.r-t11-5-1]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t11-5-1"]
+oracles = []
+assurance = ["measured"]
+
+[requirements.r-t11-5-2]
+path = ".agents/invariants.md"
+anchor = { kind = "file" }
+claims = ["c-t11-5-2"]
 oracles = []
 assurance = ["measured"]
