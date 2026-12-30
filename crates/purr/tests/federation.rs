@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod common;
 
-use common::{Site, free_port, hostname, until};
+use common::{Site, free_port, hostname, reserve_listener, until};
 use purr_net::json::{Value, parse};
 use rustix::process::Signal;
 use std::net::TcpListener;
@@ -22,7 +22,7 @@ fn site(
 ) -> Site {
     let host = hostname();
     let port = controller.local_addr().unwrap().port();
-    let node_port = TcpListener::bind("127.0.0.1:0").unwrap();
+    let node_port = reserve_listener();
     let conf =
         format!("ClusterName={name}\nSlurmctldHost={host}\nSlurmctldPort={port}\nMinJobAge=1");
     let node = format!(
@@ -47,8 +47,8 @@ fn pair() -> (tempfile::TempDir, Site, Site) {
         Site::binary(&["keygen", path.to_str().unwrap()]);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let a = TcpListener::bind("127.0.0.1:0").unwrap();
-    let b = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a = reserve_listener();
+    let b = reserve_listener();
     let alpha_port = a.local_addr().unwrap().port();
     let beta_port = b.local_addr().unwrap().port();
     let alpha = site("alpha", "fabric_fast", a, "beta", beta_port, keys.path());

@@ -8,13 +8,13 @@ Commands:
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/BeeGass/purr/releases/download/v0.2.0/purr-0.2.0-windows-x86_64.zip
-    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000 # PIN:purr-windows-x86_64.zip
+    InstallerSha256: 3894290a24cde9a54542169fd89036828251bbbaf2ca9298d9a88a08e1e45ac1 # PIN:purr-windows-x86_64.zip
     NestedInstallerFiles:
       - RelativeFilePath: purr-0.2.0-windows-x86_64\purr.exe
         PortableCommandAlias: purr
   - Architecture: arm64
     InstallerUrl: https://github.com/BeeGass/purr/releases/download/v0.2.0/purr-0.2.0-windows-arm64.zip
-    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000 # PIN:purr-windows-arm64.zip
+    InstallerSha256: 66dea0980a1084adf756656905a6915f2efbd1664f81f9b95f2175c4f8e5e2ba # PIN:purr-windows-arm64.zip
     NestedInstallerFiles:
       - RelativeFilePath: purr-0.2.0-windows-arm64\purr.exe
         PortableCommandAlias: purr

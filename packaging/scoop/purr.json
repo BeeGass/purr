@@ -6,37 +6,117 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/BeeGass/purr/releases/download/v0.2.0/purr-0.2.0-windows-x86_64.zip",
-      "hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "hash": "3894290a24cde9a54542169fd89036828251bbbaf2ca9298d9a88a08e1e45ac1",
       "extract_dir": "purr-0.2.0-windows-x86_64"
     },
     "arm64": {
       "url": "https://github.com/BeeGass/purr/releases/download/v0.2.0/purr-0.2.0-windows-arm64.zip",
-      "hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "hash": "66dea0980a1084adf756656905a6915f2efbd1664f81f9b95f2175c4f8e5e2ba",
       "extract_dir": "purr-0.2.0-windows-arm64"
     }
   },
   "bin": [
     "purr.exe",
-    ["purr.exe", "sacct", "sacct"],
-    ["purr.exe", "sacctmgr", "sacctmgr"],
-    ["purr.exe", "salloc", "salloc"],
-    ["purr.exe", "sattach", "sattach"],
-    ["purr.exe", "sbatch", "sbatch"],
-    ["purr.exe", "sbcast", "sbcast"],
-    ["purr.exe", "scancel", "scancel"],
-    ["purr.exe", "scontrol", "scontrol"],
-    ["purr.exe", "scrontab", "scrontab"],
-    ["purr.exe", "sdebug", "sdebug"],
-    ["purr.exe", "sdiag", "sdiag"],
-    ["purr.exe", "sinfo", "sinfo"],
-    ["purr.exe", "slurmrestd", "slurmrestd"],
-    ["purr.exe", "sprio", "sprio"],
-    ["purr.exe", "squeue", "squeue"],
-    ["purr.exe", "sreport", "sreport"],
-    ["purr.exe", "sshare", "sshare"],
-    ["purr.exe", "srun", "srun"],
-    ["purr.exe", "sstat", "sstat"],
-    ["purr.exe", "strigger", "strigger"]
+    [
+      "purr.exe",
+      "sacct",
+      "sacct"
+    ],
+    [
+      "purr.exe",
+      "sacctmgr",
+      "sacctmgr"
+    ],
+    [
+      "purr.exe",
+      "salloc",
+      "salloc"
+    ],
+    [
+      "purr.exe",
+      "sattach",
+      "sattach"
+    ],
+    [
+      "purr.exe",
+      "sbatch",
+      "sbatch"
+    ],
+    [
+      "purr.exe",
+      "sbcast",
+      "sbcast"
+    ],
+    [
+      "purr.exe",
+      "scancel",
+      "scancel"
+    ],
+    [
+      "purr.exe",
+      "scontrol",
+      "scontrol"
+    ],
+    [
+      "purr.exe",
+      "scrontab",
+      "scrontab"
+    ],
+    [
+      "purr.exe",
+      "sdebug",
+      "sdebug"
+    ],
+    [
+      "purr.exe",
+      "sdiag",
+      "sdiag"
+    ],
+    [
+      "purr.exe",
+      "sinfo",
+      "sinfo"
+    ],
+    [
+      "purr.exe",
+      "slurmrestd",
+      "slurmrestd"
+    ],
+    [
+      "purr.exe",
+      "sprio",
+      "sprio"
+    ],
+    [
+      "purr.exe",
+      "squeue",
+      "squeue"
+    ],
+    [
+      "purr.exe",
+      "sreport",
+      "sreport"
+    ],
+    [
+      "purr.exe",
+      "sshare",
+      "sshare"
+    ],
+    [
+      "purr.exe",
+      "srun",
+      "srun"
+    ],
+    [
+      "purr.exe",
+      "sstat",
+      "sstat"
+    ],
+    [
+      "purr.exe",
+      "strigger",
+      "strigger"
+    ]
   ],
   "notes": [
     "Ensure purr is installed inside your WSL 2 Linux distro (`wsl --exec sh -c 'curl -fsSL https://raw.githubusercontent.com/BeeGass/purr/main/install.sh | sh'`).",

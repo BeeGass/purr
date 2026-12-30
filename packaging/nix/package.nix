@@ -9,19 +9,19 @@ let
   sources = {
     x86_64-linux = {
       url = "https://github.com/BeeGass/purr/releases/download/v${version}/purr-${version}-linux-x86_64-musl.tar.gz";
-      sha256 = "0000000000000000000000000000000000000000000000000000000000000000"; # PIN:purr-linux-x86_64-musl.tar.gz
+      sha256 = "6baaad6b1eb3419454d0828e5cd17c15a65e1ebd72cd4d64ebb652b248643d14"; # PIN:purr-linux-x86_64-musl.tar.gz
     };
     aarch64-linux = {
       url = "https://github.com/BeeGass/purr/releases/download/v${version}/purr-${version}-linux-aarch64-musl.tar.gz";
-      sha256 = "0000000000000000000000000000000000000000000000000000000000000000"; # PIN:purr-linux-aarch64-musl.tar.gz
+      sha256 = "8e0a161cdd75c147534f89a2719b9dee66b9759abfaf3c164cb4df24cd06ee9d"; # PIN:purr-linux-aarch64-musl.tar.gz
     };
     aarch64-darwin = {
       url = "https://github.com/BeeGass/purr/releases/download/v${version}/purr-${version}-macos-arm64.tar.gz";
-      sha256 = "0000000000000000000000000000000000000000000000000000000000000000"; # PIN:purr-macos-arm64.tar.gz
+      sha256 = "98f9656852b79eec5a94123b0f286470635deebc32ea30794d1c6fc87db5b059"; # PIN:purr-macos-arm64.tar.gz
     };
     x86_64-darwin = {
       url = "https://github.com/BeeGass/purr/releases/download/v${version}/purr-${version}-macos-x86_64.tar.gz";
-      sha256 = "0000000000000000000000000000000000000000000000000000000000000000"; # PIN:purr-macos-x86_64.tar.gz
+      sha256 = "0d80f3d978c3325391ed9df062829d26d5fdf6224fdccd5c3e96ad7efaf3a40b"; # PIN:purr-macos-x86_64.tar.gz
     };
   };
   selected = sources.${stdenvNoCC.hostPlatform.system}

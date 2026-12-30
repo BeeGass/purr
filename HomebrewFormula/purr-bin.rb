@@ -12,22 +12,22 @@ class PurrBin < Formula
   on_macos do
     on_arm do
       url "https://github.com/BeeGass/purr/releases/download/v0.2.0/purr-0.2.0-macos-arm64.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000" # PIN:purr-macos-arm64.tar.gz
+      sha256 "98f9656852b79eec5a94123b0f286470635deebc32ea30794d1c6fc87db5b059" # PIN:purr-macos-arm64.tar.gz
     end
     on_intel do
       url "https://github.com/BeeGass/purr/releases/download/v0.2.0/purr-0.2.0-macos-x86_64.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000" # PIN:purr-macos-x86_64.tar.gz
+      sha256 "0d80f3d978c3325391ed9df062829d26d5fdf6224fdccd5c3e96ad7efaf3a40b" # PIN:purr-macos-x86_64.tar.gz
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/BeeGass/purr/releases/download/v0.2.0/purr-0.2.0-linux-aarch64.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000" # PIN:purr-linux-aarch64.tar.gz
+      sha256 "d5b9bc50c756f2c811542bf11f3e365f48cdddbb4942ec51a85387efeb821d5b" # PIN:purr-linux-aarch64.tar.gz
     end
     on_intel do
       url "https://github.com/BeeGass/purr/releases/download/v0.2.0/purr-0.2.0-linux-x86_64.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000" # PIN:purr-linux-x86_64.tar.gz
+      sha256 "8e2516e5df8b9dfedf44d780e14ed84e2178650d3b08998c8c27b3958734ce4e" # PIN:purr-linux-x86_64.tar.gz
     end
   end
 

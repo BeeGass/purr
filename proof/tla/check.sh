@@ -9,7 +9,9 @@
 #
 # The logs of the last run are in logs/. Environment: TLA2TOOLS (the jar),
 # TLC_JOBS (configurations at a time), TLC_HEAP (Java heap of each),
-# TLC_LIMIT (seconds each may take), TLA_WORK (scratch directory).
+# TLC_LIMIT (seconds each may take), TLA_WORK (scratch directory),
+# TLA_CACHE_DIR (content-addressed verdict cache; empty disables),
+# TLA_NO_CACHE=1 (run cold without reading cached verdicts).
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -17,11 +19,54 @@ jar=${TLA2TOOLS:-$HOME/.local/share/tlaplus/v1.8.0/tla2tools.jar}
 jobs=${TLC_JOBS:-8}
 heap=${TLC_HEAP:-1500m}
 limit=${TLC_LIMIT:-1500}
+cache_dir=${TLA_CACHE_DIR-${XDG_CACHE_HOME:-$HOME/.cache}/purr-tla}
+no_cache=${TLA_NO_CACHE:-0}
 
 
 work=${TLA_WORK:-${TMPDIR:-/tmp}}/purr-tla.$$
-mkdir -p "$work" "$here/logs"
+mkdir -p "$work" "$work/hits" "$here/logs"
 trap 'rm -rf "$work"' EXIT
+
+jar_sha=
+script_sha=
+if [[ -n $cache_dir && -f $jar ]]; then
+    mkdir -p "$cache_dir/cfg" "$cache_dir/trace" "$work/mod-sha"
+    jar_sha=$(sha256sum "$jar" | awk '{print $1}')
+    script_sha=$(sha256sum "$here/check.sh" | awk '{print $1}')
+    for tla_file in "$here"/*.tla; do
+        [[ -f $tla_file ]] || continue
+        mod_name=$(basename "$tla_file" .tla)
+        seen=" "
+        queue="$mod_name"
+        closure=()
+        while [[ -n $queue ]]; do
+            cur=${queue%% *}
+            if [[ $queue == *" "* ]]; then
+                queue=${queue#* }
+            else
+                queue=""
+            fi
+            case "$seen" in
+                *" $cur "*) continue ;;
+            esac
+            seen="$seen$cur "
+            [[ -f $here/$cur.tla ]] || continue
+            closure+=("$cur.tla")
+            while IFS= read -r tok; do
+                [[ -f $here/$tok.tla ]] && queue="${queue:+$queue }$tok"
+            done < <(grep -E '(^|[[:space:]])(EXTENDS|INSTANCE)[[:space:]]' "$here/$cur.tla" \
+                | tr ',;()\\' '     ' \
+                | tr -s '[:space:]' '\n' \
+                | grep -E '^[A-Za-z0-9_]+$' || true)
+        done
+        (
+            cd "$here" \
+                && printf '%s\n' "${closure[@]}" | LC_ALL=C sort -u | xargs sha256sum
+        ) | sha256sum | awk '{print $1}' >"$work/mod-sha/$mod_name"
+    done
+else
+    cache_dir=
+fi
 
 # The verdict a TLC log stands for.
 verdict() {
@@ -82,13 +127,33 @@ control() {
 }
 
 one() {
-    local name=$1 cfg=$here/$1.cfg log=$here/logs/$1.log expect start actual without=
+    local name=$1 cfg=$here/$1.cfg log=$here/logs/$1.log mod=${1%%_*}
+    local expect start actual without="" key="" cache_file="" out_line
     expect=$(sed -n '1s/^\\\* expect: //p' "$cfg")
+    if [[ -n $cache_dir && -f $work/mod-sha/$mod && -f $cfg ]]; then
+        key=$(printf 'purr-tla-cfg-v1\nname=%s\njar=%s\nscript=%s\nmod=%s\ncfg=%s\n' \
+            "$name" "$jar_sha" "$script_sha" "$(<"$work/mod-sha/$mod")" \
+            "$(sha256sum "$cfg" | awk '{print $1}')" \
+            | sha256sum | awk '{print $1}')
+        cache_file=$cache_dir/cfg/$key.line
+        if [[ $no_cache != 1 && -s $cache_file ]] && grep -q ' ok$' "$cache_file"; then
+            out_line=$(<"$cache_file")
+            printf '# cached verdict (%s)\n%s\n' "$key" "$out_line" >"$log"
+            : >"$work/hits/$name"
+            printf '%s\n' "$out_line"
+            return
+        fi
+    fi
     start=$SECONDS
-    run_tlc "$name" "${name%%_*}" "$cfg" "$work/$name" "$log"
+    run_tlc "$name" "$mod" "$cfg" "$work/$name" "$log"
     actual=$(verdict "$log" "$cfg")
     [[ $name != *_mutant_* ]] || without=$(control "$name" "$cfg")
-    report "$name" "$expect" "$actual" "$log" $((SECONDS - start)) "$without"
+    out_line=$(report "$name" "$expect" "$actual" "$log" $((SECONDS - start)) "$without")
+    printf '%s\n' "$out_line"
+    if [[ -n $cache_file && $out_line == *" ok" ]]; then
+        printf '%s\n' "$out_line" >"$work/$name.cache.tmp"
+        mv -f "$work/$name.cache.tmp" "$cache_file"
+    fi
     rm -rf "${work:?}/$name" "${work:?}/$name.control"*
 }
 
@@ -117,12 +182,17 @@ done
 
 # The traces of the real core, alongside the last configurations.
 if [[ -n $all && -x $here/tools/trace.sh ]]; then
-    "$here/tools/trace.sh" "$work/trace" | tee -a "$lines" &
+    TLA_CACHE_DIR=$cache_dir TLA_NO_CACHE=$no_cache TLA_HIT_DIR=$work/hits \
+        "$here/tools/trace.sh" "$work/trace" | tee -a "$lines" &
 fi
 wait
 
 echo
 total=$(grep -c . "$lines")
 bad=$(grep -c ' MISMATCH$' "$lines")
+if [[ -n $cache_dir ]]; then
+    hits=$(find "$work/hits" -type f | wc -l | tr -d ' ')
+    printf 'tla-cache: %s/%s cached (%s)\n' "$hits" "$total" "$cache_dir" >&2
+fi
 echo "$total checks, $bad not as expected"
 [[ $bad -eq 0 && $total -gt 0 ]]

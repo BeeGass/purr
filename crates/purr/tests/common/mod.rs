@@ -32,22 +32,35 @@ pub(crate) fn hostname() -> String {
     full.split('.').next().unwrap_or_default().to_owned()
 }
 
-/// A port nobody listens on right now, unique across all calls in this test process.
-pub(crate) fn free_port() -> u16 {
+/// Reserves a loopback listener below Linux/macOS ephemeral `connect()` port ranges
+/// (`12000..32000`, below `32768..60999`), unique across all calls in this test binary.
+pub(crate) fn reserve_listener() -> TcpListener {
     static USED: std::sync::Mutex<std::collections::BTreeSet<u16>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
-    let mut held = Vec::new();
     let mut used = USED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    loop {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        if used.insert(port) {
-            return port;
+    let base = 12_000u32;
+    let span = 20_000u32;
+    let seed = std::process::id().wrapping_mul(257);
+    for step in 0..span {
+        let candidate = u16::try_from(base + ((seed.wrapping_add(step)) % span)).unwrap_or(15_000);
+        if used.contains(&candidate) {
+            continue;
         }
-        held.push(listener);
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", candidate)) {
+            used.insert(candidate);
+            return listener;
+        }
     }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    used.insert(listener.local_addr().unwrap().port());
+    listener
+}
+
+/// A port nobody listens on right now, unique across all calls in this test process.
+pub(crate) fn free_port() -> u16 {
+    reserve_listener().local_addr().unwrap().port()
 }
 
 /// Tries until something is there.

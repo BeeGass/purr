@@ -5,7 +5,7 @@ Summary:        Small, fast workload manager compatible with Slurm commands
 License:        MIT
 URL:            https://github.com/BeeGass/purr
 Source0:        https://github.com/BeeGass/purr/archive/refs/tags/v%{version}.tar.gz#/%{name}-%{version}.tar.gz
-# Source0 SHA-256: 0000000000000000000000000000000000000000000000000000000000000000 # PIN:source-tarball
+# Source0 SHA-256: 4940e4361f403b03f6fb7439f031f3319e28e5aa446b18114d193d5a7cd6224c # PIN:source-tarball
 
 BuildRequires:  cargo >= 1.96
 BuildRequires:  rust >= 1.96
