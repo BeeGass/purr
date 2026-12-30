@@ -98,6 +98,23 @@ impl People {
         named.map_or_else(|| self.user(uid), |(_, name)| name.as_str().into())
     }
 
+    /// Calls `f` with the login name for `uid` without cloning `Arc<str>` or allocating a `String`.
+    pub fn with_user_in(&self, view: &JobsView, uid: u32, f: impl FnOnce(&str)) {
+        if !view.users.is_empty()
+            && let Some((_, name)) = view.users.iter().find(|(known, _)| *known == uid)
+        {
+            f(name);
+            return;
+        }
+        let mut users = self.users.borrow_mut();
+        let entry = users.entry(uid).or_insert_with(|| {
+            purr_sys::user::by_uid(uid)
+                .map_or_else(|| uid.to_string(), |u| u.name)
+                .into()
+        });
+        f(entry);
+    }
+
     /// The login name of a user, or the number if there is none.
     #[must_use]
     pub fn user(&self, uid: u32) -> Arc<str> {
@@ -363,11 +380,31 @@ impl<'a> Facts<'a> {
         self.people.user_in(self.view, uid)
     }
 
+    /// The partitions a job asked for, or the one it runs in, borrowed when there is at most one.
+    #[must_use]
+    pub fn partitions_cow(&self, job: &Job) -> Cow<'a, str> {
+        let names = &self.view.names.partitions;
+        match job.parts.as_slice() {
+            [] => Cow::Borrowed(""),
+            [one] => Cow::Borrowed(names.get(one.idx()).map_or("", String::as_str)),
+            many => {
+                let mut out = String::new();
+                for p in many {
+                    if let Some(name) = names.get(p.idx()) {
+                        if !out.is_empty() {
+                            out.push(',');
+                        }
+                        out.push_str(name);
+                    }
+                }
+                Cow::Owned(out)
+            }
+        }
+    }
+
     /// The partitions a job asked for, or the one it runs in.
     pub fn partitions(&self, job: &Job) -> String {
-        let names = &self.view.names.partitions;
-        let each = job.parts.iter().filter_map(|p| names.get(p.idx()));
-        each.map(String::as_str).collect::<Vec<_>>().join(",")
+        self.partitions_cow(job).into_owned()
     }
 
     /// Names of the nodes a job holds or held, in the order of its tasks.

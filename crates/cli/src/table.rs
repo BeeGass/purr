@@ -195,16 +195,28 @@ impl<K: Copy> Layout<K> {
     /// Appends one line. `value` writes what a column shows into the buffer and says whether
     /// it keeps its whole text even if that is wider than a right-justified column.
     // GUARDRAIL-ALLOW(API-PUB-MUST-USE): owner=API-DESIGN reason=returns unit; -> bool is inside the FnMut parameter signature
-    pub fn line(&self, out: &mut String, mut value: impl FnMut(K, &mut String) -> bool) {
-        out.push_str(&self.prefix);
+    pub fn line(&self, out: &mut String, value: impl FnMut(K, &mut String) -> bool) {
         let mut buffer = String::new();
+        self.line_with(out, &mut buffer, value);
+    }
+
+    /// Like [`Self::line`], reusing caller-owned `buffer` across rows to avoid per-line
+    /// heap allocations on deep queues.
+    // GUARDRAIL-ALLOW(API-PUB-MUST-USE): owner=API-DESIGN reason=returns unit; -> bool is inside the FnMut parameter signature
+    pub fn line_with(
+        &self,
+        out: &mut String,
+        buffer: &mut String,
+        mut value: impl FnMut(K, &mut String) -> bool,
+    ) {
+        out.push_str(&self.prefix);
         for column in &self.columns {
             if let Some(key) = column.key {
                 buffer.clear();
-                let keep = value(key, &mut buffer);
+                let keep = value(key, buffer);
                 let cut = !(keep && column.right);
                 // A job name or comment is other people's text, and every user sees every job.
-                let shown = crate::text::safe(&buffer);
+                let shown = crate::text::safe(buffer);
                 pad(out, &shown, column.width, column.right, cut);
             }
             out.push_str(&column.suffix);
@@ -250,27 +262,50 @@ fn fitted_inner(rows: &[&[String]], right: &[usize]) -> String {
     out
 }
 
+fn push_spaces(out: &mut String, mut count: usize) {
+    const SPACES: &str = "                                ";
+    while count >= SPACES.len() {
+        out.push_str(SPACES);
+        count -= SPACES.len();
+    }
+    if count > 0 {
+        out.push_str(&SPACES[..count]);
+    }
+}
+
 /// Appends `text`, which must be fit to be shown (see [`crate::text::safe`]), in a column
 /// `width` characters wide, or as it is if `width` is zero.
 pub fn pad(out: &mut String, text: &str, width: usize, right: bool, cut: bool) {
-    let length = if width == 0 { 0 } else { text.chars().count() };
     if width == 0 {
         out.push_str(text);
-    } else if length >= width {
+        return;
+    }
+    if text.is_ascii() {
+        let length = text.len();
+        if length >= width {
+            out.push_str(if cut { &text[..width] } else { text });
+        } else if right {
+            push_spaces(out, width - length);
+            out.push_str(text);
+        } else {
+            out.push_str(text);
+            push_spaces(out, width - length);
+        }
+        return;
+    }
+    let length = text.chars().count();
+    if length >= width {
         if cut {
             out.extend(text.chars().take(width));
         } else {
             out.push_str(text);
         }
+    } else if right {
+        out.extend(iter::repeat_n(' ', width - length));
+        out.push_str(text);
     } else {
-        let fill = iter::repeat_n(' ', width - length);
-        if right {
-            out.extend(fill);
-            out.push_str(text);
-        } else {
-            out.push_str(text);
-            out.extend(fill);
-        }
+        out.push_str(text);
+        out.extend(iter::repeat_n(' ', width - length));
     }
 }
 

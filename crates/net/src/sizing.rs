@@ -62,14 +62,14 @@ pub fn identity(
         .iter()
         .filter(|l| !l.0.starts_with("purr.") && l.0 != "rerun")
         .collect();
-    let encoded = postcard::to_stdvec(&(program, shape, actual, labels, opened))
+    let encoded = crate::wire::to_vec(&(program, shape, actual, labels, opened))
         .map_err(|e| e.to_string())?;
     let mut hash = Sha256::new();
     if let Some(bundle) = &spec.oci {
         // Advisory hints may compare the same named OCI workload. Its
         // mutable filesystem cannot authorize an automatic reduction.
         hash.update(b"purr size oci v1\0");
-        let descriptor = postcard::to_stdvec(bundle).map_err(|e| e.to_string())?;
+        let descriptor = crate::wire::to_vec(bundle).map_err(|e| e.to_string())?;
         hash.update((descriptor.len() as u64).to_le_bytes());
         hash.update(&descriptor);
     } else {

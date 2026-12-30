@@ -211,7 +211,7 @@ impl Probe {
             return None;
         }
         local.age(now, 0)?;
-        let payload = postcard::to_stdvec(local).ok()?;
+        let payload = crate::wire::to_vec_within(local, MAX_REPLY).ok()?;
         let proof = self.signature(key, &payload);
         (payload.len() + 40 <= MAX_REPLY).then_some(Signed { payload, proof })
     }

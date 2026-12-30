@@ -1,6 +1,7 @@
 //! The columns `squeue` can show, for jobs and for their steps, and the value of each.
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 
 use purr_core::job::{Job, JobState};
 use purr_core::spec::{JobKind, Per};
@@ -181,7 +182,7 @@ pub(super) fn job_value<'a>(name: &str, row: &Row<'a>, look: &Look<'a>) -> (Cow<
             format!("{share:.14}").into()
         }
         "PriorityLong" => facts::priority(job).to_string().into(),
-        "Partition" => facts.partitions(job).into(),
+        "Partition" => facts.partitions_cow(job),
         "QOS" => facts::qos(job).into(),
         "Reason" => reasons(row).into(),
         "ReasonList" => {
@@ -280,4 +281,129 @@ pub(super) fn job_value<'a>(name: &str, row: &Row<'a>, look: &Look<'a>) -> (Cow<
         _ => "".into(),
     };
     (text, false)
+}
+
+/// Writes `name` directly into `buffer`, avoiding per-cell `String` allocations on hot columns.
+pub(super) fn write_job_value(
+    name: &str,
+    row: &Row<'_>,
+    look: &Look<'_>,
+    buffer: &mut String,
+) -> bool {
+    let facts = look.facts;
+    let job = row.job;
+    let spec = &*job.spec;
+    let now = facts.view.now;
+    match name {
+        "JobArrayId" if row.folded.is_none() => {
+            let ok = match job.array {
+                Some(a) => write!(buffer, "{}_{}", a.base.0, a.task),
+                None => write!(buffer, "{}", job.id.0),
+            };
+            debug_assert!(ok.is_ok());
+            false
+        }
+        "JobID" => {
+            let id = if row.folded.is_some() {
+                job.array.map_or(job.id, |a| a.base)
+            } else {
+                job.id
+            };
+            let ok = write!(buffer, "{}", id.0);
+            debug_assert!(ok.is_ok());
+            false
+        }
+        "Partition" => {
+            match facts.partitions_cow(job) {
+                Cow::Borrowed(s) => buffer.push_str(s),
+                Cow::Owned(s) => buffer.push_str(&s),
+            }
+            false
+        }
+        "Name" => {
+            buffer.push_str(&spec.name);
+            false
+        }
+        "UserName" => {
+            facts
+                .people
+                .with_user_in(facts.view, spec.cred.uid, |u| buffer.push_str(u));
+            false
+        }
+        "UserId" => {
+            let ok = write!(buffer, "{}", spec.cred.uid);
+            debug_assert!(ok.is_ok());
+            false
+        }
+        "StateCompact" => {
+            buffer.push_str(facts::state(job).1);
+            false
+        }
+        "State" => {
+            buffer.push_str(facts::state(job).0);
+            false
+        }
+        "TimeUsed" => {
+            text::write_short_duration(buffer, job.elapsed(now).secs());
+            true
+        }
+        "NumNodes" => {
+            let ok = write!(buffer, "{}", facts.nodes(job));
+            debug_assert!(ok.is_ok());
+            false
+        }
+        "NumCPUs" => {
+            let ok = write!(buffer, "{}", facts.cpus(job));
+            debug_assert!(ok.is_ok());
+            false
+        }
+        "MinCPUs" => {
+            let ok = write!(buffer, "{}", facts.asked(job).node_cpus);
+            debug_assert!(ok.is_ok());
+            false
+        }
+        "PriorityLong" => {
+            let ok = write!(buffer, "{}", facts::priority(job));
+            debug_assert!(ok.is_ok());
+            false
+        }
+        "Reason" if row.folded.is_none() => {
+            buffer.push_str(facts::reason(job));
+            false
+        }
+        "ReasonList" => {
+            let waits = matches!(
+                job.state,
+                JobState::Pending
+                    | JobState::Timeout
+                    | JobState::OutOfMemory
+                    | JobState::Deadline
+                    | JobState::Failed
+            );
+            if waits && job.ending.is_none() {
+                buffer.push('(');
+                match &row.folded {
+                    None => buffer.push_str(facts::reason(job)),
+                    Some((_, all)) => {
+                        for (i, why) in all.iter().enumerate() {
+                            if i > 0 {
+                                buffer.push(',');
+                            }
+                            buffer.push_str(why);
+                        }
+                    }
+                }
+                buffer.push(')');
+                false
+            } else {
+                buffer.push_str(&facts.node_list(job));
+                true
+            }
+        }
+        _ => {
+            let (text, keep) = job_value(name, row, look);
+            buffer.push_str(&text);
+            keep
+        }
+    }
 }

@@ -914,7 +914,7 @@ impl Server {
                 .read_batch
                 .as_ref()
                 .and_then(|b| b.lookup_shared(&viewer, filter, now))
-            && frame.len() <= 64 << 10
+            && frame.len() <= 4 << 20
         {
             self.owe_shared_frame(id, frame, answers);
             self.counters

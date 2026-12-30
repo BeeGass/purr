@@ -113,9 +113,8 @@ impl ReadBatch {
             && self.applied == core.state().applied
             && self.jobs.same_snapshot(&core.state().jobs)
             && Arc::ptr_eq(&cx.layout.threads, &layout.threads)
-            && cx.planned.is_empty()
+            && cx.planned == sched.planned()
             && cx.nodes.empty()
-            && sched.planned().is_empty()
             && sched.out_of_service().is_empty()
             && sched.reservations().is_empty()
     }
@@ -472,8 +471,9 @@ fn locked(state: &Mutex<ReaderState>) -> MutexGuard<'_, ReaderState> {
 pub(crate) struct Readers {
     state: Shared,
     wake_gate: Arc<WakeGate>,
+    outbox: Mutex<Option<SyncSender<Answered>>>,
     done: Option<Receiver<Answered>>,
-    threads: Vec<JoinHandle<()>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 /// What one thread does until the controller ends.
@@ -509,29 +509,57 @@ fn read(shared: &Shared, outbox: &SyncSender<Answered>, wake_gate: &WakeGate) {
 }
 
 impl Readers {
-    /// Starts the threads. They wake `waker` when an answer is ready.
+    /// Prepares the reader pool. Worker threads spawn lazily on the first [`Self::ask`] so an
+    /// idle daemon holds zero reader stacks or per-thread arenas.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "preserves fallible startup signature for callers"
+    )]
     pub(crate) fn start(waker: &Waker) -> io::Result<Self> {
         let state: Shared = Arc::default();
         let wake_gate = Arc::new(WakeGate::new(waker.clone()));
         // Backpressure while a commit is stalled. Do not let completed
         // full-size frames accumulate in an unbounded channel.
         let (outbox, done) = sync_channel(THREADS);
-        let mut threads = Vec::with_capacity(THREADS);
-        for _ in 0..THREADS {
-            let (state, outbox, wake_gate) =
-                (Arc::clone(&state), outbox.clone(), Arc::clone(&wake_gate));
-            let thread = std::thread::Builder::new().name("reader".into());
-            threads.push(thread.spawn(move || read(&state, &outbox, &wake_gate))?);
-        }
         Ok(Self {
             state,
             wake_gate,
+            outbox: Mutex::new(Some(outbox)),
             done: Some(done),
-            threads,
+            threads: Mutex::new(Vec::new()),
         })
     }
 
+    fn ensure_workers(&self) {
+        let mut threads = self.threads.lock().unwrap_or_else(PoisonError::into_inner);
+        if !threads.is_empty() {
+            return;
+        }
+        let Some(outbox) = self
+            .outbox
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        for _ in 0..THREADS {
+            let (state, outbox, wake_gate) = (
+                Arc::clone(&self.state),
+                outbox.clone(),
+                Arc::clone(&self.wake_gate),
+            );
+            let builder = std::thread::Builder::new()
+                .name("reader".into())
+                .stack_size(512 << 10);
+            if let Ok(handle) = builder.spawn(move || read(&state, &outbox, &wake_gate)) {
+                threads.push(handle);
+            }
+        }
+    }
+
     pub(crate) fn ask(&self, work: Work) {
+        self.ensure_workers();
         let (state, more) = &*self.state;
         if locked(state).push_work(work) {
             more.notify_one();
@@ -582,12 +610,18 @@ impl Drop for Readers {
             )
         };
         more.notify_all();
+        let _ = self
+            .outbox
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         // Release workers blocked on a full result queue before joining.
         self.done.take();
         drop(outstanding);
         drop(inflight);
         drop(ready);
-        for thread in self.threads.drain(..) {
+        let mut threads = self.threads.lock().unwrap_or_else(PoisonError::into_inner);
+        for thread in threads.drain(..) {
             // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reader thread join during Readers drop
             let _ = thread.join();
         }

@@ -130,9 +130,16 @@ pub(crate) fn jobs<'a>(
     f: &JobFilter,
     viewer: &Viewer,
 ) -> JobsView {
+    const MAX_PREALLOC_JOBS: usize = 100_000;
     let named_by_id = !f.jobs.is_empty();
     let mut exists = vec![false; f.jobs.len()];
-    let mut jobs = Vec::new();
+    let cap = if named_by_id {
+        f.jobs.len()
+    } else {
+        candidates.size_hint().0
+    }
+    .min(MAX_PREALLOC_JOBS);
+    let mut jobs = Vec::with_capacity(cap);
     let mut absent = Absent::new(cx.now, &cx.nodes, &cx.layout.names.nodes);
     for job in candidates {
         // What the caller may not see is not there for it.
@@ -165,20 +172,26 @@ pub(crate) fn jobs<'a>(
         }
     }
     let missing = f.jobs.iter().zip(exists).filter(|(_, e)| !e);
-    let mut planned: Vec<_> = cx
-        .planned
-        .iter()
-        .copied()
-        .filter(|(id, _)| jobs.binary_search_by_key(id, |j| j.id).is_ok())
-        .collect();
+    let mut planned: Vec<_> = if cx.planned.is_empty() {
+        Vec::new()
+    } else {
+        cx.planned
+            .iter()
+            .copied()
+            .filter(|(id, _)| jobs.binary_search_by_key(id, |j| j.id).is_ok())
+            .collect()
+    };
     planned.sort_unstable();
-    let listed: HashSet<JobId> = jobs.iter().filter_map(|j| Some(j.array?.base)).collect();
-    let throttles = cx
-        .throttles
-        .iter()
-        .copied()
-        .filter(|(id, _)| listed.contains(id))
-        .collect();
+    let throttles = if cx.throttles.is_empty() {
+        Vec::new()
+    } else {
+        let listed: HashSet<JobId> = jobs.iter().filter_map(|j| Some(j.array?.base)).collect();
+        cx.throttles
+            .iter()
+            .copied()
+            .filter(|(id, _)| listed.contains(id))
+            .collect()
+    };
     JobsView {
         now: cx.now,
         names: cx.layout.names.clone(),

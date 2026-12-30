@@ -22,7 +22,7 @@ pub fn fingerprint(spec: &JobSpec, script: &[u8], env: &[u8]) -> Result<[u8; 32]
     // represents the complete request. Compare by value to include future
     // nested fields without maintaining a second list of admission options.
     let legacy =
-        purr_core::format::reply_as(4, || postcard::to_stdvec(spec)).map_err(|e| e.to_string())?;
+        purr_core::format::reply_as(4, || crate::wire::to_vec(spec)).map_err(|e| e.to_string())?;
     let exact = purr_core::format::read_as(
         4,
         || matches!(postcard::take_from_bytes::<JobSpec>(&legacy), Ok((old, [])) if &old == spec),
@@ -33,7 +33,7 @@ pub fn fingerprint(spec: &JobSpec, script: &[u8], env: &[u8]) -> Result<[u8; 32]
         legacy
     } else {
         hash.update(b"purr/federation/job/v2\0");
-        postcard::to_stdvec(spec).map_err(|e| e.to_string())?
+        crate::wire::to_vec(spec).map_err(|e| e.to_string())?
     };
     for part in [spec.as_slice(), script, env] {
         hash.update((part.len() as u64).to_be_bytes());

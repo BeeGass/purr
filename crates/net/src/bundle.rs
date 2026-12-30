@@ -86,12 +86,12 @@ pub fn stamp(
     if spec.kind != JobKind::Batch || !spec.audit_inputs() {
         return Ok(());
     }
-    let program = postcard::to_stdvec(&("purr program 1", digest(bytes), &spec.argv))
+    let program = crate::wire::to_vec(&("purr program 1", digest(bytes), &spec.argv))
         .map_err(|e| e.to_string())?;
     spec.labels.push((PROGRAM.into(), digest(&program)));
     if let (Some(path), Some(generation)) = (&spec.scope, opened) {
         let branch =
-            postcard::to_stdvec(&("purr scope 1", cluster, spec.cred.uid, path, generation))
+            crate::wire::to_vec(&("purr scope 1", cluster, spec.cred.uid, path, generation))
                 .map_err(|e| e.to_string())?;
         spec.labels.push((BRANCH.into(), digest(&branch)));
     }

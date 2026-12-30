@@ -88,7 +88,7 @@ pub(crate) enum Message {
     /// absorbing further queued non-urgent commits.
     Commit {
         ticket: u64,
-        batch: Batch,
+        batch: Box<Batch>,
         urgent: bool,
     },
     /// Take a snapshot of everything committed so far.
@@ -260,9 +260,10 @@ impl Writer {
             match message {
                 Message::Commit {
                     ticket: mut last,
-                    mut batch,
+                    batch,
                     mut urgent,
                 } => {
+                    let mut batch = *batch;
                     while !urgent && batch.buf.len() < GROUP {
                         match queue.try_recv() {
                             Ok(Message::Commit {
@@ -270,7 +271,7 @@ impl Writer {
                                 batch: more,
                                 urgent: more_urgent,
                             }) => {
-                                batch.absorb(more);
+                                batch.absorb(*more);
                                 last = ticket;
                                 urgent = more_urgent;
                             }
@@ -368,7 +369,9 @@ impl Writer {
             blobs: Arc::clone(&self.blobs),
             progress: Arc::clone(&self.progress),
         };
-        let thread = thread::Builder::new().name("store-snapshot".into());
+        let thread = thread::Builder::new()
+            .name("store-snapshot".into())
+            .stack_size(512 << 10);
         match thread.spawn(move || task.run()) {
             Ok(thread) => *running = Some(thread),
             Err(e) => {
@@ -453,7 +456,7 @@ mod tests {
             progress.record_submitted(ticket, now);
             tx.send(Message::Commit {
                 ticket,
-                batch,
+                batch: Box::new(batch),
                 urgent,
             })
             .expect("enqueues commit");
@@ -496,7 +499,7 @@ mod tests {
             progress.record_submitted(ticket, now);
             tx.send(Message::Commit {
                 ticket,
-                batch: test_batch(b"payload"),
+                batch: Box::new(test_batch(b"payload")),
                 urgent,
             })
             .expect("enqueues commit");

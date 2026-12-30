@@ -405,8 +405,7 @@ impl Daemon {
             slices: self.slices.clone(),
         };
         // The job chooses most of this, and a big one must not fill the spool.
-        let order = postcard::to_stdvec(&order).ok();
-        let Some(order) = order.filter(|o| o.len() <= LARGEST_ORDER) else {
+        let Some(order) = purr_net::to_vec_within(&order, LARGEST_ORDER).ok() else {
             let why = "the job's script and environment are too large";
             return Err((NodeEnd::BadJob, why.to_owned()));
         };

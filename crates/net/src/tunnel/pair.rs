@@ -311,7 +311,7 @@ impl Pair {
         }
         // The entering side starts by saying whom it speaks for.
         if let Some((voucher, received)) = self.first.take() {
-            let voucher = postcard::to_stdvec(&voucher).map_err(io::Error::other)?;
+            let voucher = crate::wire::to_vec(&voucher).map_err(io::Error::other)?;
             self.seal(&voucher)?;
             self.seal(&received)?;
         }

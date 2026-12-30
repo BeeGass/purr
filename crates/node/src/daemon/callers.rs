@@ -311,7 +311,6 @@ impl Daemon {
 mod tests {
     use std::collections::{BTreeMap, HashMap};
     use std::os::unix::net::UnixStream;
-    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     use purr_core::cluster::NodeParams;
@@ -341,7 +340,6 @@ mod tests {
         let poller = Poller::new()?;
         let token = 42;
         poller.add(&end, token, false)?;
-        let (bin, _bin_rx) = mpsc::channel();
         let health = Health::new(4, "n1", dir.path(), None);
         let run = Run {
             job: JobId(1),
@@ -408,7 +406,7 @@ mod tests {
             )]),
             exiting: Vec::new(),
             dying: Vec::new(),
-            bin,
+            bin: crate::daemon::Remover::default(),
             health,
             probes: crate::daemon::probes::Probes::default(),
             tenants: Tenants::new(3),

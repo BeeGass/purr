@@ -299,6 +299,7 @@ fn spawn_node(
     let stop = stop.clone();
     std::thread::Builder::new()
         .name("noded".into())
+        .stack_size(512 << 10)
         .spawn(move || {
             let result = node::run(options, stop);
             finished.wake();

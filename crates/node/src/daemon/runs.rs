@@ -534,8 +534,7 @@ impl Daemon {
             return;
         };
         // One that a stopping daemon leaves behind is reported and confirmed again.
-        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort async dir cleanup; stopping daemon re-reports on restart
-        let _ = self.bin.send(record.dir);
+        self.bin.remove(record.dir);
     }
 }
 

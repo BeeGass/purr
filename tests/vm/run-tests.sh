@@ -14,7 +14,7 @@ built() { # cargo arguments: where the executable is that this builds
     cargo "$@" --profile "$profile" --message-format=json |
         sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1
 }
-install -m 755 "$(built build -p purr)" "$work/in/purr"
+install -m 755 "$(built build -p purr --bin purr)" "$work/in/purr"
 if [[ -n ${PURR_V3_VERSION:-} ]]; then
     install -m 755 "$PURR_V3_VERSION" "$work/in/purr-v3"
 fi

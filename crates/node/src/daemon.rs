@@ -5,7 +5,7 @@
 mod adopt;
 mod callers;
 mod controller;
-mod epoch;
+pub(crate) mod epoch;
 mod launch;
 mod placement;
 mod probes;
@@ -170,8 +170,8 @@ struct Daemon {
     /// Shepherds that have said goodbye and are about to exit.
     exiting: Vec<Child>,
     dying: Vec<Dying>,
-    /// Run directories to be removed.
-    bin: mpsc::Sender<PathBuf>,
+    /// Run directories to be removed lazily on demand.
+    bin: Remover,
     health: Health,
     probes: probes::Probes,
     /// The runs that hold GPUs.
@@ -216,22 +216,43 @@ fn unlimited(can: Enforcement) -> String {
     missing.join(", ")
 }
 
-/// Removes run directories, in a thread of its own: on a busy disk that takes a tenth of a
-/// second, which the daemon's loop must not wait for.
-fn remover() -> io::Result<mpsc::Sender<PathBuf>> {
-    let (bin, full) = mpsc::channel::<PathBuf>();
-    let thread = std::thread::Builder::new().name("remove".into());
-    thread.spawn(move || {
-        for dir in full {
-            match std::fs::remove_dir_all(&dir) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                    log(format!("cannot remove {}: {e}", dir.display()));
-                }
-                _ => {}
+/// Removes run directories in a background thread spawned lazily on the first finished job,
+/// so an idle node daemon spawns no cleanup thread.
+#[derive(Default)]
+pub(super) struct Remover(Option<mpsc::Sender<PathBuf>>);
+
+impl Remover {
+    pub(super) fn remove(&mut self, dir: PathBuf) {
+        if self.0.is_none() {
+            let (tx, rx) = mpsc::channel::<PathBuf>();
+            let spawned = std::thread::Builder::new()
+                .name("remove".into())
+                .stack_size(256 << 10)
+                .spawn(move || {
+                    for dir in rx {
+                        match std::fs::remove_dir_all(&dir) {
+                            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                                log(format!("cannot remove {}: {e}", dir.display()));
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            if spawned.is_ok() {
+                self.0 = Some(tx);
             }
         }
-    })?;
-    Ok(bin)
+        if let Some(tx) = &self.0
+            && tx.send(dir.clone()).is_ok()
+        {
+            return;
+        }
+        if let Err(e) = std::fs::remove_dir_all(&dir)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            log(format!("cannot remove {}: {e}", dir.display()));
+        }
+    }
 }
 
 /// Sends what is queued, and watches for room if not all of it went.
@@ -336,7 +357,7 @@ impl Daemon {
             callers: HashMap::new(),
             exiting: Vec::new(),
             dying: Vec::new(),
-            bin: remover()?,
+            bin: Remover::default(),
             tenants: Tenants::new(METER),
             complaint: String::new(),
             failing: None,
