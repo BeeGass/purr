@@ -32,10 +32,22 @@ pub(crate) fn hostname() -> String {
     full.split('.').next().unwrap_or_default().to_owned()
 }
 
-/// A port nobody listens on right now.
+/// A port nobody listens on right now, unique across all calls in this test process.
 pub(crate) fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    static USED: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut held = Vec::new();
+    let mut used = USED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        if used.insert(port) {
+            return port;
+        }
+        held.push(listener);
+    }
 }
 
 /// Tries until something is there.

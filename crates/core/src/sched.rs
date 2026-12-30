@@ -31,6 +31,7 @@ mod openings;
 mod pass;
 mod place;
 mod queue;
+pub mod remote_license;
 mod request;
 mod routes;
 mod shape;
@@ -159,6 +160,7 @@ struct Held {
     nodes: Vec<(NodeIdx, BitSet, Vec<u32>)>,
     throttle: Option<JobId>,
     cores_released: bool,
+    holder: Option<u16>,
 }
 
 /// State of the current pass, kept so that the next one can continue it.
@@ -195,6 +197,9 @@ pub struct Holder {
     pub anywhere: bool,
     /// Licences that are kept for its jobs, by name, and how many of each.
     pub licenses: Vec<(String, u32)>,
+    /// Optional per-node reserved physical core counts aligned with `nodes`.
+    /// Empty means whole-node reservation.
+    pub core_cnt: Vec<u32>,
 }
 
 /// The scheduler. All of it can be rebuilt from the cluster state.
@@ -425,14 +430,67 @@ impl Scheduler {
     /// them begins or ends, a new scheduler is needed.
     pub fn set_reservations(&mut self, all: Vec<Holder>) {
         for (i, holder) in all.iter().enumerate() {
-            for node in &*holder.nodes {
+            for (pos, node) in holder.nodes.iter().enumerate() {
                 if let Some(n) = self.nodes.get_mut(node.idx()) {
-                    n.kept.push((i as u16, holder.period));
+                    let units = holder
+                        .core_cnt
+                        .get(pos)
+                        .copied()
+                        .map_or(0, |c| c.saturating_mul(n.core_units()));
+                    n.kept.push((i as u16, holder.period, units));
                 }
             }
             self.pool.keep(i as u16, holder.period, &holder.licenses);
         }
         self.holders = all;
+    }
+
+    /// Resolves a single reservation name or comma-separated fallback list to a holder index,
+    /// preferring a currently active reservation or the earliest upcoming start.
+    #[must_use]
+    pub(crate) fn holder_of(&self, reservation: Option<&str>, at: Time) -> Option<u16> {
+        let names = crate::reserve::parse_list(reservation?)?;
+        let mut best_upcoming: Option<(Time, u16)> = None;
+        for name in names {
+            let Some(pos) = self.holders.iter().position(|h| h.name == name) else {
+                continue;
+            };
+            let Ok(idx) = u16::try_from(pos) else {
+                continue;
+            };
+            let period = self.holders[pos].period;
+            if period.is_on(at) {
+                return Some(idx);
+            }
+            if let Some((from, _)) = period.next(at)
+                && best_upcoming.is_none_or(|(best_from, _)| from < best_from)
+            {
+                best_upcoming = Some((from, idx));
+            }
+        }
+        best_upcoming.map(|(_, idx)| idx)
+    }
+
+    /// True if any reservation uses sub-node `CoreCnt=` allocation.
+    pub(super) fn has_subnode_reservations(&self) -> bool {
+        self.holders.iter().any(|h| !h.core_cnt.is_empty())
+    }
+
+    /// Builds a fresh `NodeAlloc` on `node` matching `template`'s per-node footprint for live
+    /// job expansion without oversubscribing running jobs, plans, or reservations.
+    #[must_use]
+    pub(crate) fn expand_node_alloc(
+        &self,
+        node: NodeIdx,
+        template: &crate::job::NodeAlloc,
+        now: Time,
+        until: Time,
+        holder: Option<u16>,
+        exclusive: bool,
+    ) -> Option<crate::job::NodeAlloc> {
+        self.nodes
+            .get(node.idx())?
+            .expand_alloc(node, template, now, until, holder, exclusive)
     }
 
     /// The reservations that keep nodes now or later.
@@ -687,6 +745,9 @@ impl Scheduler {
         node_name: &dyn Fn(&str) -> Option<NodeIdx>,
         now: Time,
     ) -> Option<(Time, Vec<NodeIdx>, u32)> {
+        if now.is_far() {
+            return None;
+        }
         let over = self.ledger.over(profile);
         let mut shape = self
             .shape_as(part, res, limit, one_client, over, gres, node_name)
@@ -852,6 +913,20 @@ impl Scheduler {
         until: Time,
         throttle: Option<(JobId, u32)>,
     ) {
+        self.hold_in_reservation(job, alloc, None, now, until, throttle);
+    }
+
+    /// Like [`Self::hold`], also attributing held cores to `holder` for sub-node `CoreCnt=`
+    /// reservation accounting.
+    pub(crate) fn hold_in_reservation(
+        &mut self,
+        job: JobId,
+        alloc: &Alloc,
+        holder: Option<u16>,
+        now: Time,
+        until: Time,
+        throttle: Option<(JobId, u32)>,
+    ) {
         let licenses = self.pool.positions(&alloc.licenses);
         if let Some(routes) = &mut self.routes {
             routes.add(job, alloc);
@@ -869,9 +944,15 @@ impl Scheduler {
             };
             let amount = n.amount_of(a);
             n.start(&a.cores, now, until, &amount);
+            if let Some(h) = holder {
+                n.add_holder_job(job, h, a.cores.len() as u32, until);
+            }
             nodes.push((a.node, a.cores.clone(), amount));
         }
         self.track(job, nodes, until, throttle);
+        if let Some(held) = self.held.get_mut(&job) {
+            held.holder = holder;
+        }
     }
 
     /// Lets guests use what a running job holds but does not use.
@@ -899,6 +980,7 @@ impl Scheduler {
                 nodes,
                 throttle: throttle.map(|t| t.0),
                 cores_released: false,
+                holder: None,
             },
         );
     }
@@ -919,13 +1001,17 @@ impl Scheduler {
         };
         if let Some(i) = held.nodes.iter().position(|(n, ..)| *n == node) {
             let (n, cores, amount) = held.nodes.swap_remove(i);
-            self.nodes[n.idx()].free_node_with_released(
+            let node_entry = &mut self.nodes[n.idx()];
+            node_entry.free_node_with_released(
                 &cores,
                 now,
                 held.until,
                 &amount,
                 held.cores_released,
             );
+            if held.holder.is_some() {
+                node_entry.remove_holder_job(job);
+            }
             self.pass.valid = false;
         }
         if held.nodes.is_empty() {
@@ -963,6 +1049,9 @@ impl Scheduler {
         for (n, _, amount) in &held.nodes {
             let node = &mut self.nodes[n.idx()];
             node.adjust_end(now, old, until, amount, held.cores_released);
+            if held.holder.is_some() {
+                node.adjust_holder_job(job, until);
+            }
             self.tops.lower(*n, node.top());
         }
         held.until = until;

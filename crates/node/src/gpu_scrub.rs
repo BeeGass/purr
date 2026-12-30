@@ -183,6 +183,25 @@ fn guard(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Exclusive `flock` lease that explicitly unlocks the kernel open file
+/// description on drop before closing the descriptor, preventing a concurrent
+/// thread's `fork()`-before-`execve()` window from holding the lock alive.
+pub(super) struct LockLease(File);
+
+impl std::ops::Deref for LockLease {
+    type Target = File;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for LockLease {
+    fn drop(&mut self) {
+        if let Err(_err) = self.0.unlock() {}
+    }
+}
+
 fn lock(dir: &Path, name: &str) -> io::Result<File> {
     guard(dir)?;
     let uid = trusted_uid();
@@ -957,7 +976,7 @@ pub(crate) fn selected(
 pub(crate) struct Claim {
     dir: PathBuf,
     intent: ActiveIntent,
-    _lock: File,
+    _lock: LockLease,
 }
 
 impl Claim {
@@ -973,7 +992,7 @@ impl Claim {
             return Ok(None);
         };
         let dir = job.parent().ok_or_else(|| error("missing cleanup spool"))?;
-        let lease = lock(dir, LOCK)?;
+        let lease = LockLease(lock(dir, LOCK)?);
         let enrolled = binding(dir)?;
         let group = group.ok_or_else(|| error("device fencing requires a job cgroup"))?;
         if !selected(
@@ -1159,7 +1178,7 @@ impl Claim {
 }
 
 pub(crate) fn recover(dir: &Path, node: &str, run: Run) -> io::Result<()> {
-    let lease = lock(dir, LOCK)?;
+    let lease = LockLease(lock(dir, LOCK)?);
     let bound = binding(dir)?;
     let expect_anchored = bound
         .as_ref()

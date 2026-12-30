@@ -1,0 +1,4 @@
+system	stripped_bytes	empty_pss_kb	empty_pss_mb	rss_anon_kb	rss_file_kb	queue_10k_pss_kb	queue_10k_pss_mb	wakeups_per_s	cpu_percent
+purr-daemon	6100360	2416	2.36	812	4288	26399	25.78	0.00	0.00
+purr	9212368	4853	4.74	872	6656	N/A	N/A	0.00	0.00
+slurm_25_11_2_tuned	N/A	8060	7.87	4564	21336	78082	76.25	131.66	0.00

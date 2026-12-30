@@ -1,0 +1,5 @@
+what	more	value
+theorems	in Lean 4 (5,153 declarations, standard axioms only)	2880
+TLA+ configs	65 modules, 549 cfgs (HaFailover + DynamicNodes verified)	549
+random histories	purr-sim fault sweep (plus 10k fuzz, 0 failures)	200000
+tests	workspace cargo test (28 ignored, 0 failed)	2055

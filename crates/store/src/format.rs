@@ -36,6 +36,11 @@ pub(crate) const HEADER: usize = 24;
 pub(crate) const HEAD: usize = 16;
 /// Size of a record head in a log frame: tag and length.
 pub(crate) const RECORD: usize = 5;
+/// Initial zero-filled WAL segment size (`1 MiB`), allocated up front when a segment is created
+/// so commits within the first extent overwrite allocated blocks below `i_size`.
+pub(crate) const PREALLOC: u64 = 1 << 20;
+/// Incremental zero-fill alignment (`1 MiB`) when a WAL segment grows past [`PREALLOC`].
+pub(crate) const GROWTH: u64 = 1 << 20;
 
 pub(crate) const EVENT: u8 = 1;
 pub(crate) const HISTORY: u8 = 2;

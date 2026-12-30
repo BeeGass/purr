@@ -1,0 +1,167 @@
+{
+  "provenance": {
+    "image": "purr-vmtest",
+    "image_id": "sha256:7156b4ecb217d05d941b91c5bb76664ee03641937ab07aa26fec7702e0a4f604",
+    "host_kernel": "7.0.0-48-generic"
+  },
+  "total": 22,
+  "passed": 22,
+  "failed": 0,
+  "skipped_mandatory": 0,
+  "suites": [
+    {
+      "suite": "node.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 29.333,
+      "tail": "177 passed, 0 failed"
+    },
+    {
+      "suite": "system.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 24.427,
+      "tail": "47 passed, 0 failed"
+    },
+    {
+      "suite": "ssh.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 15.329,
+      "tail": "20 passed, 0 failed"
+    },
+    {
+      "suite": "service.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 17.726,
+      "tail": "19 passed, 0 failed"
+    },
+    {
+      "suite": "hosts.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 86.661,
+      "tail": "34 passed, 0 failed"
+    },
+    {
+      "suite": "pool.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 3.602,
+      "tail": "10 pool checks passed, 0 failed"
+    },
+    {
+      "suite": "usage.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 6.603,
+      "tail": "real cgroup throttling, memory components, OOM and recovery passed"
+    },
+    {
+      "suite": "rank-shell.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 3.796,
+      "tail": "rank owner, child leaf, exact cgroup, live container, limits, private namespace, overlay, CPU, stacks and teardown passed"
+    },
+    {
+      "suite": "nic-affinity.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 3.002,
+      "tail": "PCIe switches, RDMA discovery, placement, masks, port loss and CPU/GPU binding passed"
+    },
+    {
+      "suite": "hybrid.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 2.498,
+      "tail": "mixed CUDA and ROCm ordinals, binding and job device fences passed"
+    },
+    {
+      "suite": "cxl.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 2.577,
+      "tail": "recovered CXL clearance did not rerun a completed payload"
+    },
+    {
+      "suite": "tenant-fabric.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 12.597,
+      "tail": "disposable protected workers, fresh credentials, failure and UID reuse passed"
+    },
+    {
+      "suite": "delegated.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 2.781,
+      "tail": "delegated names, UID, primary and supplementary groups, ownership, isolation and denials passed"
+    },
+    {
+      "suite": "reboot.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 9.906,
+      "tail": "2026-12-30T13:18:14.734 ctld: stopped"
+    },
+    {
+      "suite": "gpu-cleanup.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 14.046,
+      "tail": "GPU clearance, rootless owners, dirty and stale readbacks, lost supervisor, interrupted erasure and replacement identity passed"
+    },
+    {
+      "suite": "mig-layout.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 3.006,
+      "tail": "empty board provisioned, used and returned to its initial state"
+    },
+    {
+      "suite": "mail.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 9.022,
+      "tail": "85|2|10|END|COMPLETED|crash@site.invalid||0|"
+    },
+    {
+      "suite": "run-policy.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 8.555,
+      "tail": "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 142 filtered out; finished in 1.53s"
+    },
+    {
+      "suite": "run-gpu-mode.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 11.708,
+      "tail": "purr mps-broker: an MPS client is outside its leased namespace"
+    },
+    {
+      "suite": "run-sockets.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 6.103,
+      "tail": "Both GPU masks followed the measured physical packages in direct and nested runs"
+    },
+    {
+      "suite": "run-specialization.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 4.78,
+      "tail": "Specialized cpuset, admission, pending updates, charging and inherited steps passed with 2 thread(s) per core"
+    },
+    {
+      "suite": "run-oci.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 3.006,
+      "tail": "all OCI refusal, cancellation and cleanup checks passed"
+    }
+  ]
+}

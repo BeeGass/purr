@@ -295,7 +295,7 @@ fn json_job(j: &mut Json, line: &Line<'_>) {
     j.str("used_gres", "");
     j.str("user", &facts.user(spec.cred.uid));
     j.obj("wckey", |j| {
-        j.str("wckey", "");
+        j.str("wckey", spec.wckey.as_deref().unwrap_or(""));
         j.arr("flags", |_| {});
     });
     j.str("working_directory", &spec.cwd);

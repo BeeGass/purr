@@ -110,6 +110,7 @@ fn full_machine(sc: Scenario, rng: &mut Rng) -> Scheduler {
             maintenance: true,
             anywhere: false,
             licenses: Vec::new(),
+            core_cnt: Vec::new(),
         }]);
     }
     let each = u32::from(CORES.saturating_sub(sc.spare)) / FILLERS;

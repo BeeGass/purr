@@ -32,6 +32,8 @@ const fn about(key: Key) -> Option<(&'static str, &'static str)> {
         Key::BroadcastGlob => ("", "permit wildcard targets with --bcast"),
         Key::BcastExclude => ("DIRS", "libraries under these are not sent; NONE for all"),
         Key::Begin => ("TIME", "start no sooner: 16:00, tomorrow, now+1hour"),
+        Key::BurstBuffer => ("SPEC", "burst-buffer capacity or persistent directive"),
+        Key::BurstBufferFile => ("FILE", "read burst-buffer directives from a file"),
         Key::Bundle => ("", "keep its script and environment for purr rerun"),
         Key::BundleCode => ("PATH", "pin a code file or directory with --bundle"),
         Key::BundleInput => ("PATH", "pin a data file or directory with --bundle"),
@@ -157,6 +159,7 @@ const fn about(key: Key) -> Option<(&'static str, &'static str)> {
         Key::Version => ("", "print the version"),
         Key::Wait => ("", "wait until it is over and end with its status"),
         Key::WaitTime => ("SECONDS", "how long tasks may outlive the first to end"),
+        Key::Wckey => ("KEY", "workload characterization key for accounting"),
         Key::Wrap => ("COMMAND", "run this in place of a script"),
         Key::IgnorePbs | Key::Verbose | Key::Hook(_) | Key::Note(_) | Key::Refuse(_) => {
             return None;

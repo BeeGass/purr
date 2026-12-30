@@ -54,6 +54,7 @@ pub(crate) struct Settings {
     pub(crate) array: Option<ArraySpec>,
     pub(crate) begin: Option<Time>,
     pub(crate) bell: Option<bool>,
+    pub(crate) burst_buffer: Option<String>,
     /// A single declared amount for the entire allocation.
     pub(crate) budget: Demand,
     pub(crate) hardware_profile: Option<String>,
@@ -140,6 +141,7 @@ pub(crate) struct Settings {
     pub(crate) wait: bool,
     pub(crate) wait_time: Option<u64>,
     pub(crate) warn: Option<WarnSignal>,
+    pub(crate) wckey: Option<String>,
     pub(crate) wrap: Option<String>,
     /// `--key`: the same key names the same job.
     pub(crate) key: Option<String>,
@@ -492,6 +494,30 @@ impl Settings {
             },
             Key::Bell => self.bell = Some(true),
             Key::NoBell => self.bell = Some(false),
+            Key::BurstBuffer => {
+                if v.contains('\0') {
+                    return Err(cmd.usage("Invalid --bb specification"));
+                }
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    return Err(cmd.usage("Invalid --bb specification"));
+                }
+                self.burst_buffer = Some(trimmed.to_owned());
+                self.var("SLURM_BURST_BUFFER", trimmed);
+            }
+            Key::BurstBufferFile => {
+                let raw = std::fs::read_to_string(&v)
+                    .map_err(|err| cmd.fail(&format!("Unable to open --bbf file {v}: {err}")))?;
+                if raw.len() > purr_core::machine::ecosystem::MAX_BB_DIRECTIVE_BYTES {
+                    return Err(cmd.usage("--bbf file exceeds 64 KiB limit"));
+                }
+                if raw.contains('\0') || raw.trim().is_empty() {
+                    return Err(cmd.usage("Invalid --bbf file contents"));
+                }
+                let trimmed = raw.trim();
+                self.burst_buffer = Some(trimmed.to_owned());
+                self.var("SLURM_BURST_BUFFER", trimmed);
+            }
             Key::Chdir => self.chdir = Some(v),
             Key::CpuBind => {
                 let value = v.to_ascii_lowercase();
@@ -826,9 +852,8 @@ impl Settings {
             Key::Propagate => self.propagate = Some(if v.is_empty() { "ALL".into() } else { v }),
             Key::Pty => self.pty = true,
             Key::Reservation => {
-                // Slurm takes the first of several that can; a job here names one.
-                if v.contains(',') {
-                    return Err(cmd.refuse(&format!("reservation={v}")));
+                if !v.is_empty() && purr_core::reserve::parse_list(&v).is_none() {
+                    return Err(cmd.usage("Invalid --reservation specification"));
                 }
                 self.reservation = Some(v).filter(|name| !name.is_empty());
             }
@@ -897,6 +922,17 @@ impl Settings {
                         .filter(|s| u32::try_from(*s).is_ok())
                         .ok_or_else(|| cmd.numeric("wait", &v))?,
                 );
+            }
+            Key::Wckey => {
+                if v.contains('\0') {
+                    return Err(cmd.usage("Invalid --wckey specification"));
+                }
+                let trimmed = v.trim();
+                if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+                    return Err(cmd.usage("Invalid --wckey specification"));
+                }
+                self.wckey = Some(trimmed.to_owned());
+                self.var("SLURM_WCKEY", trimmed);
             }
             Key::Wrap => self.wrap = Some(v),
             Key::PowerWatts | Key::IoMibps | Key::NetworkMbps | Key::MetadataOps | Key::NvmeMib => {

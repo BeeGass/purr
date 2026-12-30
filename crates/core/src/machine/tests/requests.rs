@@ -187,6 +187,64 @@ fn a_down_partition_takes_jobs_but_does_not_start_them() {
 }
 
 #[test]
+fn live_partition_config_updates_apply_and_survive_restart() {
+    let mut cfg = config(3);
+    cfg.partitions.push(PartitionConfig {
+        default: false,
+        ..PartitionConfig::simple("alt", vec!["n0".into()])
+    });
+    let mut w = World::with(cfg);
+    let patch = crate::cluster::PartitionOverride {
+        max_time: Some(Span::from_mins(30)),
+        priority_factor: Some(500),
+        max_nodes: Some(Some(1)),
+        default: Some(true),
+        ..crate::cluster::PartitionOverride::default()
+    };
+    let req = Request::UpdatePartitionConfig {
+        name: "alt".into(),
+        config: Box::new(patch),
+    };
+    assert_eq!(
+        failed(&w.ask(USER, req.clone())),
+        Some(ErrorCode::AccessDenied)
+    );
+    assert_eq!(failed(&w.ask(ROOT, req)), None);
+
+    let alt = w.core.part_config(PartIdx(1)).unwrap();
+    assert_eq!(alt.max_time, Span::from_mins(30));
+    assert_eq!(alt.priority_factor, 500);
+    assert_eq!(alt.max_nodes, Some(1));
+    assert!(alt.default);
+    assert!(!w.core.part_config(PartIdx(0)).unwrap().default);
+
+    // Invalid updates are rejected cleanly.
+    let bad = crate::cluster::PartitionOverride {
+        priority_factor: Some(65_534),
+        ..crate::cluster::PartitionOverride::default()
+    };
+    assert_eq!(
+        failed(&w.ask(
+            ROOT,
+            Request::UpdatePartitionConfig {
+                name: "alt".into(),
+                config: Box::new(bad),
+            }
+        )),
+        Some(ErrorCode::Invalid)
+    );
+
+    // Survives controller restart from State::part_overrides.
+    w.restart();
+    let alt_after = w.core.part_config(PartIdx(1)).unwrap();
+    assert_eq!(alt_after.max_time, Span::from_mins(30));
+    assert_eq!(alt_after.priority_factor, 500);
+    assert_eq!(alt_after.max_nodes, Some(1));
+    assert!(alt_after.default);
+    assert!(!w.core.part_config(PartIdx(0)).unwrap().default);
+}
+
+#[test]
 fn a_partition_that_is_named_twice_counts_once() {
     let mut w = World::new();
     let mut spec = batch(1);

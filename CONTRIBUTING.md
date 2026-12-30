@@ -32,21 +32,55 @@ Say in the pull request where knowledge about a behaviour comes from.
 
 ## How a change gets in
 
-`main` is protected: everything goes through a pull request, those of the maintainers too.
+`dev` is the integration branch for all feature and fix pull requests. `main` is protected and only
+receives filtered promotion pull requests from `dev` once all required checks are green.
 
 1. For anything larger than a repair, open an issue first, so that nobody works for nothing.
-2. Fork the repository, make a branch, and keep it to one thing.
+2. Fork the repository, branch from `dev`, and keep it to one thing.
 3. Run [the checks](#checks) that your change is concerned with.
-4. Open a pull request and say what changes for whoever uses purr, and why.
+4. Open a pull request targeting `dev` and say what changes for whoever uses purr, and why.
 5. All checks have to be green, a maintainer has to agree, and open questions have to be answered.
    A push after a review needs another look.
-6. The pull request becomes one commit on `main`, with its title as the first line. The title follows
+6. The pull request becomes one commit on `dev`, with its title as the first line. The title follows
    [Conventional Commits](https://www.conventionalcommits.org): `fix(node): rest while a slow client
    takes the last output`. The types are `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`,
    `chore`, `ci`, `build` and `revert`, the scope is a crate or a directory, and `!` before the colon
    marks what breaks something for people who use purr.
 
 Nobody can push to `main`, rewrite it or delete it, and only maintainers can make version tags.
+
+### Promoting `dev` to `main` (harness-free rule)
+
+`dev` carries development-only LLM harness files and directories. `main` must **never** contain any
+of these eight paths (at the repository root or in any subdirectory):
+
+- `AGENTS.md`
+- `CLAUDE.md`
+- `.agents/`
+- `.agent/`
+- `.codex/`
+- `.grok/`
+- `.muse/`
+- `.claude/`
+
+To promote a verified `dev` commit into `main`:
+
+1. Create a temporary promotion branch from the target `dev` commit (never commit filtered deletions
+   back to `dev`).
+2. Strip every excluded harness path from the promotion branch (e.g., `git rm -rf --ignore-unmatch
+   AGENTS.md CLAUDE.md .agents .agent .codex .grok .muse .claude`, plus any nested matches).
+3. Verify zero matches before pushing or opening the PR:
+
+   ```bash
+   bash scripts/check_no_harness.sh --self-test
+   bash scripts/check_no_harness.sh --ref HEAD
+   ```
+
+4. Open the promotion PR against `main`, confirm all required checks pass (including the
+   `no-harness-on-main` workflow), and wait for explicit repository-owner approval before merging.
+5. Prior PR tracking note: PR #8 (`fix/far-begin-overdue-loop`, `85b0714`) and PR #1
+   (`setup-qemu-action` 4.4.0, `4f47681`) were merged into `dev` and closed against `main`; stale
+   PR #7 (based on closed #5) was closed.
 
 ## Checks
 

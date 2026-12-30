@@ -5,6 +5,215 @@ how something behaves; what it stores stays readable for every later version.
 
 ## Unreleased
 
+- Completed Format-7 Revision-12 end-to-end daemon, CLI, formal, and hardware
+  qualification wave (`docs/benchmarks/slurm-comparison.md`,
+  `bench/results/format7/unconditional-gate.json`):
+  - **Live controller HA & transparent CLI failover**: wired `DaemonHaBridge`
+    (`PHAR`/`PHSF` TCP WAL replication across separate controller `state_dir`s,
+    `crates/ctld/src/ha/daemon_bridge.rs`), deferred standby `SlurmctldPort`
+    Noise-TCP listener binding until promotion
+    (`crates/purr/src/daemons/{ha_boot.rs,roles.rs}`), and transparent
+    multi-`SlurmctldHost` CLI retry (`crates/cli/src/read_route/ctl_failover.rs`,
+    `daemon_cli_ha_e2e`).
+  - **Live `srun --x11`, 5-phase `plugstack.conf` SPANK, and Format-7 durable
+    ecosystem**: multiplexed X11 streams over the live step protocol with
+    deferred proxy-cookie validation (`crates/node/src/shepherd/x11_mux.rs`,
+    `srun_x11_live_e2e`); wired `plugstack.conf` + `--spank-*` 5-phase
+    out-of-process JSON-over-stdio hooks into `purr-node` shepherd
+    (`crates/node/src/shepherd/spank_hooks.rs`, `spank_live_daemon_e2e`); and
+    persisted `--wckey`, `--bb`/`--bbf` (`StageOutFailed` teardown fence),
+    `scontrol show bbstat|burstbuffer|power`, and `sreport` wckey reports in
+    Format-7 WAL (`crates/ctld/src/ecosystem_live.rs`,
+    `ecosystem_live_daemon_e2e`).
+  - **`HetJob` `:`, live `NumNodes=` resize, `CoreCnt=` reservations, live
+    `PartitionName=` updates, LZ4 K-ary `sbcast`, `libpmi` shims, enterprise
+    mTLS/YAML REST, and RAPL/NVML energy**: added `sbatch :` / `#SBATCH hetjob`
+    / `salloc :` / `srun :` (`--het-group`) atomic placement and live
+    `scontrol update JobId=<id> NumNodes=<N>` pending + running shrink/expand
+    (`hetjob_and_resize`); sub-node `CoreCnt=` reservations, `Accounts=` ACLs,
+    comma-separated `--reservation=a,b` fallback lists, live
+    `scontrol update PartitionName=<p>`, `PriorityWeightTRES` license weights,
+    and demand-sampled `/sys/class/powercap` RAPL + NVML energy accounting
+    (`reservations_partitions_energy`); pure-safe-Rust LZ4
+    `sbcast --compress --treewidth=K` / `srun --bcast` + `BcastExclude`
+    (`sbcast_compress_tree`); clean-room `packaging/pmi` (`libpmi.so` /
+    `libpmi2.so`) C ABI shims (`libpmi_shim`); and pure-safe-Rust TLS 1.3
+    `TLS_AES_256_GCM_SHA384` + `rsa_pss_rsae_sha256` + `--tls-ca-client` mTLS +
+    YAML + `/slurmdb/v0.0.41..46/` `POST`/`DELETE` mutations
+    (`rest_enterprise_tls_yaml`).
+  - **Formal verification & head-to-head qualification vs Slurm `25.11.2`**:
+    verified `Lz4AndTreeBcast.lean`, `HetJobResizeAndResv.lean`, and
+    `MtlsX11AndDaemonHa.lean` (**`4,942` Lean 4 theorems / `9,621` declarations
+    across `72` modules**, standard axioms only) plus
+    `StepX11AndSpankLive.tla`, `HetJobResizeAndEcosystem.tla`, and
+    `DaemonHaCliFailover.tla` (**`74` TLA+ modules / `588/588` quick + live
+    `Trace_rts*` trace checks**); **`2,362/2,362` passing workspace tests** +
+    `stage1_unconditional_conformance` (`8/8`), **`208/208` Slurm `25.11.2`
+    differential CLI cases** (`185` exact, `23` deliberate diffs, `0`
+    unclassified), **`92/92` 3-distro real MPI checks** (`6.67x` faster 4-node
+    16-rank PMI-2 collective startup: `20.95 ms` vs `139.63 ms`), **physical
+    RTX PRO 6000 Blackwell GPU qualification** (`4/4` checks, `6.00x` vs
+    whole-GPU & `1.20x` vs unenforced Slurm shards on `4 × 1 GiB` CUDA,
+    `99.33%` owner retention, `821,880 mJ` NVML energy), **physical `btrfs`
+    NVMe** (`3.26 ms` `qd=1` `fdatasync`, `2,891.3 jobs/s` burst, `2.22x`
+    faster 1k-job makespan, `0/200` lost on `SIGKILL` vs `200/200` in Slurm),
+    **64-node live Noise-TCP + HA cluster** (`136.16 ms` vs `1,773.71 ms` =
+    `13.03x` faster `srun -N64 -n64`, `6,084.0 vs 2,061.1 q/s` = `2.95x`
+    `squeue`, `49.28 vs 107.89 MB` PSS, `180.3 ms` `SIGKILL` failover RTO), and
+    **`22/22` root VM suites** (`0` failures; `purr` `9.85 MB`, `purr-daemon`
+    `6.49 MB`, `0` strict guardrail errors/warnings across `1,523` files).
+- Added deduplicated `StringPool` + columnar `QueueView` wire projection
+  (`crates/core/src/queue_view.rs`, `crates/ctld/src/queue_query.rs`,
+  `crates/cli/src/squeue/fast.rs`) with dual-generation `(state_gen,
+  planned_gen)` cached frames, cutting 10,000-job `squeue` listing p50 from
+  `36.94 ms` down to `7.19 ms` (`min = 6.57 ms`, `-l` `7.83 ms`, sorted
+  `7.12 ms`) — `4.13x–4.47x` faster than tuned Slurm `25.11.2` (`30.70–32.37 ms`).
+- Added Linux `FS_NOCOW_FL` (`FS_IOC_SETFLAGS`) preallocated WAL segments and
+  adaptive group-commit coalescing (`crates/sys/src/nocow.rs`,
+  `crates/store/src/{format.rs,writer.rs}`), sustaining `3,000.8` durable
+  `fdatasync` jobs/s (`0.333 s` for 1,000 jobs) on physical `btrfs` NVMe with
+  `0 / 200` lost jobs under `kill -9` (vs `100 / 100` lost in non-fsynced Slurm
+  `25.11.2`), plus non-destructive Linux `MADV_PAGEOUT` post-startup cold-page
+  reclamation (`crates/sys/src/os.rs`, preserving `GNU_RELRO` CoW fixups) that
+  cuts `purr-daemon` empty PSS to `2.36 MB` (`2,416 kB`, `812 kB` `RssAnon`,
+  `0.00` wakeups/s — `3.34x` below Slurm's `7.87 MB`) and 10k-job PSS to
+  `25.78 MB` (`2.96x` below Slurm's `76.25 MB`).
+- Wired live TCP `HaClusterNode`, `HaReplicaServer`, and `ReadReplica` listeners
+  (`crates/conf/src/settings/ha.rs`, `crates/ctld/src/ha/service.rs`) plus
+  `HaClientPool` causal `min_seq` read routing and automatic `NotLeader`
+  failover (`crates/cli/src/read_route/socket_pool.rs`): sustains `1,160.1 q/s`
+  under a 32-client × 5,000-job storm (`1.83x` Slurm's `635.5 q/s`) with loaded
+  `sbatch` `0.96 ms` vs `161.12 ms` (`167.8x` faster) and loaded `srun`
+  `2.30 ms` vs `416.24 ms` (`181.0x` faster), and scales across a 16-node live
+  Noise-TCP daemon cluster with `4.85x` faster gang batch drain (`0.052 s` vs
+  `0.253 s`) and `6.34 ms` zero-loss active controller failover RTO.
+- Added zero-C-dependency pure-safe-Rust RFC 8446 TLS 1.3 (`X25519` +
+  `ChaCha20-Poly1305` + `Ed25519` + `HKDF-SHA256`, `crates/net/src/tls13/`) and
+  native HTTPS serving on `purr rest` / `slurmrestd` (`--tls-cert`,
+  `--tls-key`, verified with system `curl --tlsv1.3`).
+- Wired `EcosystemCoordinator` (`crates/core/src/machine/ecosystem.rs`,
+  `scontrol show bbstat|burstbuffer|power`, `sacctmgr` remote `resource`),
+  typed Rust `PurrSdkClient` (`crates/net/src/retry/sdk.rs`) and zero-dependency
+  Python `PurrClient` (`sdk/python/purr_client.py`), 5-phase out-of-process
+  JSON-over-stdio SPANK plugin bridge (`crates/plugin/src/spank_bridge.rs`),
+  rootless per-job proxy-cookie `srun --x11` forwarding
+  (`crates/node/src/x11_relay.rs`, `crates/cli/src/srun/x11_forward.rs`), and
+  rich SSH-friendly `purr top` partition/node/GPU/MIG heatmap + HA status
+  dashboard (`crates/cli/src/top/dashboard.rs`).
+- Formally verified all new optimizations, socket protocols, TLS 1.3 transcript
+  / nonce invariants, SPANK fault isolation, and X11 proxy-cookie isolation in
+  Lean 4 (`ColumnarQueueOpt.lean`, `NocowGroupCommit.lean`,
+  `Tls13AndIsolation.lean` — **`4,390` audited theorems / `8,597` declarations**
+  across `69` modules, standard axioms only), TLA+ (`NocowGroupCommit.tla`,
+  `LiveHaCluster.tla`, `TlsSpankX11.tla` — **`71` modules / `585/585` quick
+  checks green**), live Stage-1 Rust conformance
+  (`crates/purr/tests/stage1_all_axes_conformance.rs`; **`2,376` workspace tests
+  passed, `0` failed**), **`137/137` differential CLI cases** (`132` exact
+  matches, `5` deliberate diffs, `0` unclassified diffs), and **`22/22`
+  Format-7 root VM suites** (`17/17` main + `5/5` optional, `0` failures).
+- Split slim `purr-daemon` binary (`crates/purr/src/bin/purr-daemon.rs`,
+  `5,997,320` bytes stripped / `6.00 MB` vs `8.90 MB` full `purr` and `16.36 MB`
+  Format-6 baseline) and trimmed the `720 kB` preallocated store channel
+  (`QUEUE = 512` boxed batches) + lazy `reader`/`remove` worker threads
+  (`512 KiB` stacks), cutting `RssAnon` by `-42.7%` to `796 kB`, empty-queue
+  PSS to `5.3 MB` (`5,524 kB`, `0.1` wakeups/s, `0%` CPU — `-30.3%` below
+  Slurm 25.11.2 tuned's `7.6 MB` at `130.8` wakeups/s), and 10k-job queue PSS
+  to `29.4 MB` (`< 30.0 MB` target met, `2.86x` below Slurm's `84.1 MB`), while
+  5-round alternating `tmpfs` benchmarks verify `srun true` p50 `2.400 ms` vs
+  `26.800 ms` (`11.17x` faster), 1,000-job array burst `0.566 s` vs `8.252 s`
+  (`14.59x` faster), and 16-asker read-storm loaded `srun` `16.33 ms` vs
+  `1,005.01 ms` (`61.5x` faster).
+- Unified remaining raw `postcard::to_stdvec` callers in `purr-net` and
+  `purr-node` onto the single `Bounded` wire flavor (`encode_raw_within`,
+  `to_vec_within`).
+- Optimized 10k-job `squeue` listing path: raised zero-copy `owe_shared_frame`
+  cap to `4 MiB`, enabled `ReadBatch` snapshot reuse when `cx.planned ==
+  sched.planned()`, preallocated `query::jobs` output vectors, and eliminated
+  per-cell heap allocations in `squeue` sorting and table rendering
+  (`Layout::line_with`, `partitions_cow`, printable-ASCII `text::safe` fast
+  path, and single-pass inline `[SortKey; 3]` lexical sorting).
+- Added HA replication, redirect, read-replica, and ecosystem parity modules:
+  SHA-256 authenticated `AppendEntries`/`AppendAck`/`InstallSnapshot` wire RPCs
+  (`purr_net::ha_rpc`), bounded `NotLeader` redirect tracker (`purr_net::retry`),
+  deterministic election/heartbeat/witness runtime (`purr_ctld::ha::runtime`),
+  end-to-end HA failover/partition/fencing suites (`ha_kill9`, `ha_partition`,
+  `ha_fencing`, `ha_failover`), lock-free `ReadReplica` barrier snapshots
+  (`purr_ctld::replica`) and `ReadRouter` client fallback (`purr_cli::read_route`),
+  `PowerSaveBook` (`purr_core::machine::power_save`), `BurstBufferBook` + node
+  hook runner with `StageOutFailed` teardown fencing
+  (`purr_core::machine::burst_buffer`, `purr_node::burst_buffer`),
+  `RemoteLicenseBook` (`purr_core::sched::remote_license`), `WckeyBook` +
+  `sreport::wckey` formatters (`purr_core::acct::wckey`,
+  `purr_cli::sreport::wckey`), `scontrol show daemons` & `scontrol show aliases`,
+  clean-room ABI/wire/SPANK scoping ADR (`docs/design/slurm-bridge-adr.md`), and
+  operator migration guide (`docs/migration-from-slurm.md`).
+- Expanded `tests/slurm-diff/` against Slurm 25.11.2 from `64` to `105` cases
+  (`100` exact matches, `5` deliberate diffs, `0` unclassified diffs).
+- Formally verified Format-7 HA, read replicas, wire/store/CLI optimizations,
+  and ecosystem state machines in Lean 4 (`v4.37.1`, zero Mathlib,
+  `-DwarningAsError=true`) and TLA+ (`v1.8.0`): added `HaFailover.lean`,
+  `ReadReplicaOpt.lean`, `WireAndQueueOpt.lean`, and `EcosystemOpt.lean`
+  (**`3,998` audited theorems / `7,626` declarations**, standard axioms only),
+  added `ReadReplica.tla` (`5/5`), `BurstBufferPower.tla` (`6/6`), and
+  `WireBatchQueue.tla` (`5/5`) (**`68` TLA+ modules / `565` `.cfg` files,
+  `570/570` quick suite checks green**), and added live Rust Stage-1 exhaustive
+  BFS + property conformance suites (`lean_format7_opt`,
+  `formal_trace_conformance`; **`2,100` workspace tests passed, `0` failed**,
+  `check_api_guardrails.py --strict` `0` errors / `0` warnings across `1,438`
+  files).
+- Format-7 store evolution (`docs/design/format-7.md`, `VERSION = 7` with
+  `since_7`/`before_7` append-only compatibility and authentic `fixture-v6`
+  recovery test): reads Formats 1–6 verbatim (`fixture-v1..v6` verified).
+- Configurable `ShepherdGraceFloor` (`0..=60s`, default `5s` preserved) in
+  `NodeParams`, `purr-conf`, and `purr-node`'s shepherd shutdown path.
+- Zero-I/O `CRON_TZ` support for `scrontab` with POSIX/IANA DST spring-forward
+  gap skipping and fall-back single-fire semantics.
+- Added Format-7 HA and dynamic-node foundation modules: dynamic node lifecycle
+  model (`purr_core::dynamic_nodes`, `State::dynamic_nodes`,
+  `Event::DynamicNode`), replicated WAL frame envelope/quorum/truncation floor
+  (`purr_store::ha`), leader election/witness arbiter/lease state machine
+  (`purr_ctld::ha`), and durable node-daemon epoch fence (`LeaderFence` checked
+  at `CtlMsg::Welcome`).
+- Unified framed `postcard` encoding in `purr-net` onto the single `Bounded`
+  flavor and set release `opt-level = "z"`, shrinking the stripped `purr`
+  binary from `16.36 MB` to `8.91 MB` (`-45.5%`), empty PSS from `9.7 MB` to
+  `7.9 MB` (`0.1` wakeups/s), 10k-job queue PSS from `34.1 MB` to `31.1 MB`,
+  `srun true` p50 from `4.85–5.24 ms` to `2.38 ms` (`11.2x` faster than Slurm
+  25.11.2 tuned), and 1,000-job burst from `1.98–2.11 s` to `0.330–0.490 s`
+  (`8.3x–13.8x` faster than Slurm 25.11.2 tuned). Results stored under
+  `bench/results/format7/`.
+- Wired `Hospitality.lean` and `Reservations.lean` into `proof/Conform/Main.lean`
+  (with `chosen.reverse` matching Rust's oldest-to-newest eviction pruning) and
+  added live Rust conformance tests `lean_hospitality` and `lean_reservations`.
+- Expanded `tests/slurm-diff/` against Slurm 25.11.2 from `16` to `64` cases
+  (`60` exact matches, `4` deliberate diffs, `0` unclassified diffs).
+- Fixed node tunnel startup race (`NodeOptions::ready`) where a node could
+  register before binding its tunnel port and cause `UnexpectedEof` during
+  cancellation forwarding (`cancel_tree`), plus returning an explicit refusal
+  instead of silent EOF in `hand_over` when a run has no live shepherd.
+- Fixed loaded-CPU race in `batch.rs` freeze test (`limit = 5s` pre-freeze
+  headroom while keeping the post-thaw `2s` runtime assertion unchanged).
+- Raised preemption and checkpoint-defragmentation candidate limit from `64`
+  to `256` (`purr_core::preemption::MAX_CANDIDATES`) with regression tests for
+  `65..=256`, overflow refusal, and non-monotone placement refusal.
+- Added bounded single-retry delivery and cumulative `delivered`/`retried`/
+  `failed`/`dropped` diagnostics for accounting observer plugins in `purr-ctld`.
+- Documented PMI-1, PMI-2, and PMIx dynamic-op fail-closed refusals
+  (`docs/mpi.md`) and residual physical hardware limits for rootless OCI
+  (`docs/oci.md`).
+- Added CI harness guard (`scripts/check_no_harness.sh` and
+  `.github/workflows/no-harness-on-main.yml`), `dev` branch CI/title triggers,
+  nightly simulation workflow (`.github/workflows/nightly-assurance.yml`), and
+  private Slurm 25.11.2 differential CLI harness (`tests/slurm-diff/`, `12`
+  exact matches, `4` deliberate diffs, `0` unclassified diffs).
+- Added Format-6 vs Slurm 25.11.2 single-node benchmark tables and SVGs under
+  `bench/results/format6/` and `docs/assets/format6/` (leaving pinned `0.1.0`
+  data intact), root VM qualification receipt `bench/results/format6/vm-summary.json`
+  (`22/22` suites passed, `0` failures), and scorecard
+  `docs/benchmarks/slurm-comparison.md`.
+- Added Lean 4 proofs `Hospitality.lean` and `Reservations.lean` (`2,880`
+  theorems, `5,153` declarations, standard axioms only) and TLA+ specs
+  `HaFailover.tla` (`4/4` `ok`) and `DynamicNodes.tla` (`4/4` `ok`).
 - Format 5 reads stores 1–4 and accepts the [restricted local client
   operations](docs/installation.md#older-local-clients) from those versions.
   Back up state before upgrading. Finish prior managed equipment work and

@@ -21,9 +21,15 @@ impl Core {
         if group.first.0.checked_add(group.count).is_none() {
             return Reply::Refused(ErrorCode::TooManyJobs.into());
         }
+        let group_kind = specs[0].kind;
+        if !matches!(group_kind, JobKind::Batch | JobKind::Alloc) {
+            return invalid(
+                "each component needs a batch or allocation job in one partition and the same scope, without an array or key",
+            );
+        }
         let scope = specs[0].scope.as_ref().or(who.scope.as_ref());
         for (position, spec) in specs.iter().enumerate() {
-            if spec.kind != JobKind::Batch
+            if spec.kind != group_kind
                 || spec.tied
                 || spec.array.is_some()
                 || spec.group.is_some()
@@ -34,7 +40,7 @@ impl Core {
                 || spec.scope.as_ref().or(who.scope.as_ref()) != scope
             {
                 return invalid(
-                    "each component needs a batch job in one partition and the same scope, without an array or key",
+                    "each component needs a batch or allocation job in one partition and the same scope, without an array or key",
                 );
             }
             // A dependency on another member can only be met after the very

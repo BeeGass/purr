@@ -122,6 +122,9 @@ impl Core {
             Request::UpdatePartition { name, state } => {
                 done(self.update_partition(who, &name, state))
             }
+            Request::UpdatePartitionConfig { name, config } => {
+                done(self.update_partition_config(who, &name, &config))
+            }
             Request::Reserve(spec) => match self.reserve(who, &spec) {
                 Ok(name) => Reply::Reserved(name),
                 Err(e) => Reply::Refused(e),
@@ -583,6 +586,7 @@ impl Core {
         }
         // What a running job is to hold, if its licences change.
         let mut relicensed = None;
+        let mut resize_plan = None;
         // Check everything before changing anything.
         for change in &changes {
             if job.spec.group.is_some()
@@ -622,7 +626,8 @@ impl Core {
                 | JobChange::Switches(_)
                 | JobChange::Outcome(_)
                 | JobChange::Deadline(_)
-                | JobChange::Specialization(_) => true,
+                | JobChange::Specialization(_)
+                | JobChange::NumNodes { .. } => true,
             };
             if let JobChange::Outcome(entries) = change {
                 if entries
@@ -670,6 +675,15 @@ impl Core {
             );
             if needs_pending && !pending {
                 return Err(ErrorCode::JobState.into());
+            }
+            if let JobChange::NumNodes { min, max } = change {
+                if resize_plan.is_some() {
+                    return Err(ApiError::new(
+                        ErrorCode::Invalid,
+                        "specify NumNodes only once per update request",
+                    ));
+                }
+                resize_plan = Some(self.plan_resize(who, job, *min, *max)?);
             }
             if let JobChange::Dependency(Some(d)) = change {
                 self.check_dependency(job.id, d)?;
@@ -721,7 +735,8 @@ impl Core {
                     | JobChange::Licenses(_)
                     | JobChange::Switches(_)
                     | JobChange::Outcome(_)
-                    | JobChange::Specialization(_) => {}
+                    | JobChange::Specialization(_)
+                    | JobChange::NumNodes { .. } => {}
                 }
             }
             self.check_deadline(
@@ -746,6 +761,9 @@ impl Core {
             self.count_job(job, -1);
         }
         for change in &changes {
+            if matches!(change, JobChange::NumNodes { .. }) {
+                continue;
+            }
             self.emit(Event::Changed {
                 job: job.id,
                 change: change.clone(),
@@ -771,6 +789,13 @@ impl Core {
                 job: job.id,
                 licenses,
             });
+        }
+        if let Some(plan) = resize_plan {
+            let was_running = plan.alloc.is_some();
+            self.commit_resize(who, plan);
+            if was_running {
+                return Ok(());
+            }
         }
         // Jobs that waited for the old name may not have to any more.
         if changes.iter().any(|c| matches!(c, JobChange::Name(_))) {
@@ -840,7 +865,8 @@ impl Core {
                 | JobChange::Account { .. }
                 | JobChange::Qos(_)
                 | JobChange::Switches(_)
-                | JobChange::Outcome(_) => {}
+                | JobChange::Outcome(_)
+                | JobChange::NumNodes { .. } => {}
             }
         }
         // As if its owner did it, but with no more rights than the caller has.
@@ -959,6 +985,97 @@ impl Core {
             p.state = state;
         }
         self.rebuild();
+        Ok(())
+    }
+
+    fn update_partition_config(
+        &mut self,
+        who: &Caller,
+        name: &str,
+        patch: &crate::cluster::PartitionOverride,
+    ) -> Result<(), ApiError> {
+        if !self.is_operator(who) {
+            return Err(ErrorCode::AccessDenied.into());
+        }
+        let part = self
+            .st
+            .part(name)
+            .filter(|p| self.part_config(*p).is_some())
+            .ok_or(ErrorCode::InvalidPartition)?;
+        if patch.is_empty() {
+            return Err(ApiError::new(
+                ErrorCode::Invalid,
+                "no partition changes specified",
+            ));
+        }
+        let Some(current) = self.part_config(part) else {
+            return Err(ErrorCode::InvalidPartition.into());
+        };
+        if let Some(factor) = patch.priority_factor
+            && factor > 65_533
+        {
+            return Err(ApiError::new(
+                ErrorCode::Invalid,
+                "PriorityJobFactor must be between 0 and 65533",
+            ));
+        }
+        let eff_min = patch.min_nodes.unwrap_or(current.min_nodes);
+        let eff_max = patch.max_nodes.unwrap_or(current.max_nodes);
+        if let Some(max_nodes) = eff_max
+            && (max_nodes == 0 || eff_min > max_nodes)
+        {
+            return Err(ApiError::new(
+                ErrorCode::NodeCount,
+                "MinNodes cannot exceed MaxNodes and MaxNodes must be positive",
+            ));
+        }
+        if let Some(nodes) = &patch.nodes
+            && !(nodes.len() == 1 && nodes[0].eq_ignore_ascii_case("ALL"))
+        {
+            for node_name in nodes {
+                let known = self
+                    .node_ids
+                    .get(node_name)
+                    .is_some_and(|idx| self.node_config(*idx).is_some());
+                if !known {
+                    return Err(ApiError::new(ErrorCode::InvalidNodeName, node_name.clone()));
+                }
+            }
+        }
+        if patch.default == Some(true) {
+            let others: Vec<PartIdx> = self
+                .parts
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, p)| {
+                    let p = p.as_ref()?;
+                    (idx != part.idx() && p.default).then_some(PartIdx(idx as u16))
+                })
+                .collect();
+            for other in others {
+                let clear = crate::cluster::PartitionOverride {
+                    default: Some(false),
+                    ..crate::cluster::PartitionOverride::default()
+                };
+                self.emit(Event::PartitionConfigUpdated {
+                    part: other,
+                    override_patch: Box::new(clear),
+                });
+                if let Some(p) = &mut self.parts[other.idx()] {
+                    p.default = false;
+                }
+            }
+        }
+        let all_nodes: Vec<String> = self.cfg.nodes.iter().map(|n| n.name.clone()).collect();
+        self.emit(Event::PartitionConfigUpdated {
+            part,
+            override_patch: Box::new(patch.clone()),
+        });
+        if let Some(p) = &mut self.parts[part.idx()] {
+            patch.apply_to(p, &all_nodes);
+        }
+        self.rebuild();
+        self.reprioritize();
         Ok(())
     }
 }

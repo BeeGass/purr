@@ -404,7 +404,11 @@ impl Pool {
     }
 
     /// A holder past its end holds on until it is gone: it is taken to for a moment more.
+    /// At or past [`Time::FAR`] `now + INSTANT` cannot advance past `now`.
     pub(super) fn stretch_overdue(&mut self, now: Time) {
+        if now.is_far() {
+            return;
+        }
         while let Some(job) = self.overdue(now) {
             self.set_end(job, now, now + INSTANT);
         }
@@ -514,10 +518,7 @@ impl Scheduler {
                 .collect();
             require_all(&mut needs, &shared);
         }
-        let holder = reservation.and_then(|name| {
-            let at = self.holders.iter().position(|h| h.name == name)?;
-            u16::try_from(at).ok()
-        });
+        let holder = self.holder_of(reservation, now);
         let mut pool = self.pool.clone();
         pool.stretch_overdue(now);
         pool.free(job, now);

@@ -10,11 +10,12 @@ use std::time::Duration;
 use purr_core::ids::JobId;
 use purr_core::step::FileSpec;
 use purr_core::view::JobFilter;
+use purr_net::bcast_tree::{self, BcastTreePlan, Treewidth};
 
 use crate::args::Args;
 use crate::ctl::Target;
 use crate::facts::{Facts, People};
-use crate::send::{self, Sender};
+use crate::send::{self, Sender, TransferStats};
 use crate::{Stop, complain, launch, running};
 
 const OPTIONS: &str = "compress?C exclude= force:f help:h jobid=j preserve:p send-libs? \
@@ -22,26 +23,24 @@ size=s timeout=t treewidth=F usage:u verbose:v version:V nodelist=w no-allocatio
 
 const HELP: &str = "\
 Usage: sbcast [options] SOURCE DEST
-  -f, --force             replace what is there
-  -p, --preserve          keep the times of SOURCE, and all of its mode
-  -j, --jobid=JOB         the job; by default the one around this command
-  -w, --nodelist=NODES    only these nodes of the job
-      --glob              allow * and ? in the target list with --force
-      --send-libs[=yes|no]  the shared libraries of SOURCE too, into DEST_libs
-      --exclude=DIRS      libraries under these are not sent; NONE for all
-  -s, --size=SIZE         how much each message carries, as in 1m
-  -t, --timeout=SECONDS   how long a node may take to answer
-  -C, --compress          accepted; files are sent as they are
-  -F, --treewidth=N       accepted
-  -v, --verbose           what is sent where
-      --help, --usage     this text
-  -V, --version           the version
+  -f, --force                  replace what is there
+  -p, --preserve               keep the times of SOURCE, and all of its mode
+  -j, --jobid=JOB              the job; by default the one around this command
+  -w, --nodelist=NODES         only these nodes of the job
+      --glob                   allow * and ? in the target list with --force
+      --send-libs[=yes|no]     the shared libraries of SOURCE too, into DEST_libs
+      --exclude=DIRS           libraries under these are not sent; NONE for all
+  -s, --size=SIZE              how much each message carries, as in 1m
+  -t, --timeout=SECONDS        how long a node may take to answer
+  -C, --compress[=lz4|none]    compress blocks with LZ4 when smaller
+  -F, --treewidth=N|off        fan-out tree width (default 16; off = flat)
+  -v, --verbose                what is sent where
+      --help, --usage          this text
+  -V, --version                the version
 ";
 
 /// How long a node may take unless said otherwise.
 const PATIENCE: Duration = Duration::from_mins(1);
-/// Most nodes that are sent to at the same time.
-const AT_ONCE: usize = 16;
 
 #[derive(Debug)]
 struct Options {
@@ -55,6 +54,8 @@ struct Options {
     exclude: String,
     block: usize,
     patience: Duration,
+    compress: bool,
+    treewidth: Treewidth,
     verbose: bool,
 }
 
@@ -78,10 +79,56 @@ fn from_environment(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
             out.push(format!("--{option}={value}"));
         }
     }
+    if var("SBCAST_EXCLUDE").is_none()
+        && let Some(value) = var("SLURM_BCAST_EXCLUDE").or_else(|| var("BCAST_EXCLUDE"))
+    {
+        out.push(format!("--exclude={value}"));
+    }
+    if var("SBCAST_FANOUT").is_none()
+        && let Some(value) = var("SLURM_TREEWIDTH")
+    {
+        out.push(format!("--treewidth={value}"));
+    }
+    if let Some(value) = var("SBCAST_COMPRESS").or_else(|| var("SLURM_COMPRESS")) {
+        if value.is_empty() {
+            out.push("--compress".to_owned());
+        } else {
+            out.push(format!("--compress={value}"));
+        }
+    }
     if let Some(value) = var("SBCAST_SEND_LIBS") {
         out.push(format!("--send-libs={value}"));
     }
     out
+}
+
+/// Parses `--compress[=lz4|none]`.
+fn parse_compress(value: Option<&str>) -> Option<bool> {
+    let raw = value?;
+    if raw.is_empty()
+        || raw.eq_ignore_ascii_case("lz4")
+        || raw == "1"
+        || raw.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else if raw.eq_ignore_ascii_case("none")
+        || raw.eq_ignore_ascii_case("off")
+        || raw == "0"
+        || raw.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Parses `--treewidth=N|off`.
+fn parse_treewidth(text: &str) -> Option<Treewidth> {
+    if text.eq_ignore_ascii_case("off") {
+        return Some(Treewidth::Off);
+    }
+    let width = text.parse::<usize>().ok().filter(|&w| w >= 1)?;
+    Some(Treewidth::Width(width))
 }
 
 /// A size such as `512`, `64k` or `1m`.
@@ -125,6 +172,17 @@ fn parse(args: Vec<String>, var: impl Fn(&str) -> Option<String>) -> Result<Opti
         Some(None | Some("" | "yes" | "YES")) => true,
         Some(Some(other)) => return Err(fail(&format!("Invalid --send-libs value: {other}"))),
     };
+    let compress = match args.has("compress").then(|| args.get("compress")) {
+        None => false,
+        Some(None) => true,
+        Some(Some(other)) => parse_compress(Some(other))
+            .ok_or_else(|| fail(&format!("Invalid --compress value: {other}")))?,
+    };
+    let treewidth = match args.get("treewidth") {
+        None => Treewidth::Width(bcast_tree::DEFAULT_TREEWIDTH),
+        Some(text) => parse_treewidth(text)
+            .ok_or_else(|| fail(&format!("Invalid --treewidth value: {text}")))?,
+    };
     let block = match args.get("size") {
         Some(text) => size(text).ok_or_else(|| fail(&format!("Invalid --size value: {text}")))?,
         None => send::BLOCK,
@@ -156,6 +214,8 @@ fn parse(args: Vec<String>, var: impl Fn(&str) -> Option<String>) -> Result<Opti
         exclude: args.get("exclude").unwrap_or(send::EXCLUDE).to_owned(),
         block,
         patience,
+        compress,
+        treewidth,
         verbose: args.has("verbose"),
     })
 }
@@ -257,39 +317,99 @@ fn nodes(options: &Options, home: &Target) -> Result<Vec<String>, String> {
     Ok(wanted.clone())
 }
 
-/// Sends the files to each node, several nodes at a time. Returns what went wrong.
+/// Sends the files in K-ary tree waves bounded by `--treewidth`. Returns what went wrong.
 fn spread(options: &Options, home: &Target, nodes: &[String], files: &[Outgoing]) -> Vec<String> {
     let sender = Sender {
         home,
         block: options.block,
         patience: options.patience,
+        compress: options.compress,
     };
-    let to = |node: &str| -> Option<String> {
+    let to = |wave: usize, parent: Option<&str>, node: &str| -> (Option<String>, TransferStats) {
+        let mut node_stats = TransferStats::default();
         for file in files {
             if options.verbose {
-                eprintln!(
-                    "sbcast: {} to {node}:{}",
-                    file.source.display(),
-                    file.spec.path
-                );
+                match parent {
+                    Some(from) => eprintln!(
+                        "sbcast: wave={wave} parent={from} {} to {node}:{}",
+                        file.source.display(),
+                        file.spec.path
+                    ),
+                    None => eprintln!(
+                        "sbcast: wave={wave} {} to {node}:{}",
+                        file.source.display(),
+                        file.spec.path
+                    ),
+                }
             }
-            if let Err(why) = sender.send(node, &file.spec, &file.source) {
-                return Some(format!("REQUEST_FILE_BCAST({node}): {why}"));
+            match sender.send_with_stats(node, &file.spec, &file.source) {
+                Ok(one) => node_stats.merge(one),
+                Err(why) => {
+                    return (
+                        Some(format!("REQUEST_FILE_BCAST({node}): {why}")),
+                        node_stats,
+                    );
+                }
             }
         }
-        None
+        (None, node_stats)
     };
+
+    let plan = BcastTreePlan::build_with_mode(nodes, options.treewidth);
     let mut wrong = Vec::new();
-    for group in nodes.chunks(AT_ONCE) {
-        std::thread::scope(|scope| {
-            let sending: Vec<_> = group.iter().map(|node| scope.spawn(|| to(node))).collect();
-            for one in sending {
-                wrong.extend(
-                    one.join()
-                        .unwrap_or_else(|_| Some("a sender failed".into())),
-                );
-            }
-        });
+    let mut total = TransferStats::default();
+    let to = &to;
+
+    if let Some(root) = plan.root.as_deref() {
+        let (err, stats) = to(0, None, root);
+        wrong.extend(err);
+        total.merge(stats);
+    }
+
+    let max_workers = match options.treewidth {
+        Treewidth::Off => nodes.len().max(1),
+        Treewidth::Width(width) => width.max(1),
+    };
+    for (idx, wave) in plan.waves.iter().enumerate() {
+        let wave_num = idx + 1;
+        let edges: Vec<(&str, &str)> = wave
+            .iter()
+            .flat_map(|(parent, children)| {
+                children
+                    .iter()
+                    .map(move |child| (parent.as_str(), child.as_str()))
+            })
+            .collect();
+        for group in edges.chunks(max_workers) {
+            std::thread::scope(|scope| {
+                let sending: Vec<_> = group
+                    .iter()
+                    .map(|&(parent, node)| scope.spawn(move || to(wave_num, Some(parent), node)))
+                    .collect();
+                for one in sending {
+                    match one.join() {
+                        Ok((err, stats)) => {
+                            wrong.extend(err);
+                            total.merge(stats);
+                        }
+                        Err(_) => wrong.push("a sender failed".into()),
+                    }
+                }
+            });
+        }
+    }
+
+    if options.verbose {
+        eprintln!(
+            "sbcast: raw_bytes={} wire_bytes={} lz4_blocks={} raw_blocks={} ratio={:.2}x treewidth={} waves={}",
+            total.raw_bytes,
+            total.wire_bytes,
+            total.lz4_blocks,
+            total.raw_blocks,
+            total.ratio(),
+            plan.treewidth,
+            plan.depth()
+        );
     }
     wrong
 }
@@ -300,19 +420,19 @@ pub fn run(args: Vec<String>) -> i32 {
         Ok(options) => options,
         Err(stop) => return stop.report(),
     };
-    let files = match files(&options) {
-        Ok(files) => files,
-        Err(why) => {
-            complain!("sbcast", "{why}");
-            return 255;
-        }
-    };
     let home = Target::own();
     let nodes = match nodes(&options, &home) {
         Ok(nodes) => nodes,
         Err(why) => {
             complain!("sbcast", "{why}");
             return 1;
+        }
+    };
+    let files = match files(&options) {
+        Ok(files) => files,
+        Err(why) => {
+            complain!("sbcast", "{why}");
+            return 255;
         }
     };
     let wrong = spread(&options, &home, &nodes, &files);

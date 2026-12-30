@@ -106,7 +106,7 @@ impl Measured {
         ((sum + time / 2).checked_div(time)).map_or(0, |mhz| mhz as u32)
     }
 
-    fn add_energy(&mut self, delta: Energy) {
+    pub(super) fn add_energy(&mut self, delta: Energy) {
         self.energy = Some(self.energy.unwrap_or_default().plus(delta));
     }
 

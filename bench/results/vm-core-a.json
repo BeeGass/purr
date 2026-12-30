@@ -1,0 +1,54 @@
+{
+  "provenance": {
+    "image": "purr-vmtest",
+    "image_id": "sha256:7156b4ecb217d05d941b91c5bb76664ee03641937ab07aa26fec7702e0a4f604",
+    "host_kernel": "7.0.0-48-generic"
+  },
+  "total": 6,
+  "passed": 6,
+  "failed": 0,
+  "suites": [
+    {
+      "suite": "node.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 29.333,
+      "tail": "177 passed, 0 failed"
+    },
+    {
+      "suite": "system.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 24.427,
+      "tail": "47 passed, 0 failed"
+    },
+    {
+      "suite": "ssh.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 15.329,
+      "tail": "20 passed, 0 failed"
+    },
+    {
+      "suite": "service.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 17.726,
+      "tail": "19 passed, 0 failed"
+    },
+    {
+      "suite": "hosts.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 86.661,
+      "tail": "34 passed, 0 failed"
+    },
+    {
+      "suite": "pool.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 3.602,
+      "tail": "10 pool checks passed, 0 failed"
+    }
+  ]
+}

@@ -49,6 +49,7 @@ pub(crate) fn allowed(version: u32, message: &ClientMsg) -> bool {
             ClientMsg::Query(Query::Accounting) => version >= 2,
             ClientMsg::Query(
                 Query::Stats
+                | Query::Queue(_)
                 | Query::Explain(_)
                 | Query::News(_)
                 | Query::Scopes(_)
@@ -58,7 +59,8 @@ pub(crate) fn allowed(version: u32, message: &ClientMsg) -> bool {
                 | Query::Bundle(_)
                 | Query::ExportConfig
                 | Query::Crontab(_)
-                | Query::Triggers(_),
+                | Query::Triggers(_)
+                | Query::Ecosystem,
             )
             | ClientMsg::Request(
                 Request::Submit(_)
@@ -68,6 +70,7 @@ pub(crate) fn allowed(version: u32, message: &ClientMsg) -> bool {
                 | Request::Update { .. }
                 | Request::UpdateNode { .. }
                 | Request::UpdatePartition { .. }
+                | Request::UpdatePartitionConfig { .. }
                 | Request::Watch(_)
                 | Request::Reattach(_)
                 | Request::Relinquish { .. }

@@ -61,6 +61,8 @@ The [TLA+ models](tla/README.md) cover message ordering and failures.
 | [Lending](PurrProofs/Lending.lean) | For positive card size and shard count, the inverse of the per-job floor gives the maximum aggregate offer safe under every split. | [Shared charge and offer functions](../crates/core/src/shares.rs). The controller also disables lending when the device has less than one MiB per shard. Tests compare 2,000 random valid parameter sets and exhaust small budgets. |
 | [Checkpoint](PurrProofs/Checkpoint.lean) | A repeatable, uncancelled yield can resume exactly when the durable acknowledgement belongs to this attempt. Each link of an arbitrary restart chain requires fresh evidence. | [Rust decision](../crates/core/src/work.rs), compared over 120 combinations. User release, idle reclamation holds, policy cancellation, failures and retry limits are additional controller rules. |
 | [Preemption](PurrProofs/Preemption.lean) | For any complete feasibility table, a chosen mask belongs to the table and has minimum population count. Absence of a result means every mask fails. | [Rust selector](../crates/core/src/preemption.rs). The comparison checks all Boolean tables for one to three candidates and 256 tables per size for four to seven, including non-monotone predicates. |
+| [Guest hospitality (scalar)](PurrProofs/Hospitality.lean) | Two-pass LIFO `send_away` eviction (`pickPrefix` + `pruneRedundant`) preserves coverage of `short`, selects only non-leaving guests, strictly reduces active supply when evicting a nonzero guest, and `cappedGrant` bounds `endTime ≤ latest + minimum + grace`. | Models the scalar core of [`guests.rs`](../crates/core/src/sched/guests.rs). Audited by `AuditRunner.lean` (not yet driven by `Conform/Main.lean`); full multi-node pass-level hospitality remains tested in `hospitality/histories.rs`. |
+| [Reservations & `Openings`](PurrProofs/Reservations.lean) | Block-maximum summaries hide no open node (`any_open_iff`, `filterBlocks_eq_filter_flatten`, `closed_all_checks_once`), `stayUntil` respects both `limit` and reservation `stop`, and valid periodic occurrences (`every ≥ stop - start`) never overlap. | Models [`openings.rs`](../crates/core/src/sched/openings.rs) and [`reserve.rs`](../crates/core/src/reserve.rs). Audited by `AuditRunner.lean` (not yet driven by `Conform/Main.lean`). |
 
 The comparison runs the compiled Lean implementation via [Conform](Conform/Main.lean)
 and [Rust tests](../crates/core/tests/lean_conformance.rs). The proofs do not certify
@@ -95,6 +97,8 @@ test says that it was skipped.
 | `Order` | | jobs behind decide nothing for jobs ahead |
 | `Shortcuts` | | what the pass skips changes nothing |
 | `Starvation` | | the first waiting job keeps its promise |
+| `PurrProofs/Hospitality.lean` | scalar `sched/guests.rs` | two-pass eviction coverage, idempotent leaving, capped grant bound (not yet in `Conform/Main.lean`) |
+| `PurrProofs/Reservations.lean` | `openings.rs`, `reserve.rs` | block-max summary soundness, `stayUntil`, disjoint periodic intervals (not yet in `Conform/Main.lean`) |
 | `Conform/Main.lean` | | the model as a program, one command a line |
 
 ## What the model covers
@@ -280,12 +284,14 @@ Each was found by modelling or comparing, confirmed by a test and fixed. The tes
 
 ## Open
 
-**Owners that wait for guests.** An owner that is backfilled beside guests starts only when
+- **Owners that wait for guests.** An owner that is backfilled beside guests starts only when
 they are gone, and is over that much later. It could put off the first waiting job again and
 again: modelling it showed ten rounds that took a planned start from 600 s to 1480 s. It is now
-placed only where there is time for its limit and for the grace of the guests. That this is
-enough is tested with random histories (`guests_do_not_put_off_the_first_job` in
-`hospitality/histories.rs`) and not proven.
+placed only where there is time for its limit and for the grace of the guests.
+[`PurrProofs/Hospitality.lean`](PurrProofs/Hospitality.lean) proves the scalar two-pass eviction
+coverage, idempotent leaving transition, and capped-grant deadline bound; the full multi-node
+pass-level guarantee remains tested with random histories (`guests_do_not_put_off_the_first_job`
+in `hospitality/histories.rs`) rather than proved end to end.
 
 On the guarantee in `docs/design/spare-capacity.md` that owners start exactly as they would
 without guests: whether **one** owner has a place is decided from skylines that guests are
@@ -294,3 +300,69 @@ whole pass it holds only while every owner gets the nodes it would have got, as 
 document says: two nodes of one weight and different size (8 and 6 cores) are enough for a guest
 on the smaller to send an owner of 3 CPUs to the larger, where one of 7 behind it no longer
 fits.
+
+## Format-7 HA, replica, wire/store optimization, and ecosystem modules
+
+The following zero-Mathlib modules extend the audited Lean 4 corpus (`AuditRunner.lean`) to the
+Format-7 HA, read-replica, wire/store/CLI optimizations, and ecosystem state machines, paired
+with live Rust Stage-1 BFS/property conformance tests in
+`crates/core/tests/lean_format7_opt.rs` and `crates/ctld/tests/formal_trace_conformance.rs`:
+
+- [`PurrProofs/HaFailover.lean`](PurrProofs/HaFailover.lean) — unbounded $\forall N$ majority
+  quorum intersection and single-leader-per-epoch safety, 2-node + `WitnessArbiter` single-winner
+  tie-breaking, strict lexicographic `EpochCursor`, durable node `LeaderFence` reload safety,
+  standby WAL `truncation_floor` bounds, and `RedirectTracker` loop freedom and hop-bounded
+  termination.
+- [`PurrProofs/ReadReplicaOpt.lean`](PurrProofs/ReadReplicaOpt.lean) — monotonic out-of-order
+  `ReadReplica::publish`, causal `ReadBarrier` fencing, `ReadRouter` health selection and
+  primary fallback (`ReadYourWrites`), `ReadBatch` planned-start cache reuse soundness
+  (`cx.planned == sched.planned()`), and `4 MiB` zero-copy `owe_shared_frame` queue bounds.
+- [`PurrProofs/WireAndQueueOpt.lean`](PurrProofs/WireAndQueueOpt.lean) — single-flavor
+  `Bounded` postcard serializer byte equivalence and atomic overflow rollback
+  (`encode_raw_within` / `encode_within`), `Store` `Batch::absorb` offset-shifting associativity
+  and slice preservation (`QUEUE = 512`), and `squeue` printable-ASCII fast-path,
+  `partitions_cow`, and single-pass lexical sort strict-weak-order equivalence.
+- [`PurrProofs/EcosystemOpt.lean`](PurrProofs/EcosystemOpt.lean) — `BurstBufferBook` pool
+  capacity conservation and `StageOutFailed` unforced-teardown fencing, `PowerSaveTracker`
+  idle hysteresis and boot-timeout fail-closed transitions, `RemoteLicenseCache` non-oversubscription
+  under outage floors, and `WckeyBook` job/CPU-second rollup conservation.
+- [`PurrProofs/ColumnarQueueOpt.lean`](PurrProofs/ColumnarQueueOpt.lean) — deduplicating
+  `StringPool` interning (`intern_lookup_exact`, `intern_preserves_existing`,
+  `intern_dedup_idempotent`, `intern_second_exact`), columnar `QueueRow` projection
+  filter/sort equivalence (`queue_projection_preserves_filter_and_order`), strict wire-size
+  reduction (`columnar_wire_bytes_strictly_smaller`), and dual-generation `(stateGen, plannedGen)`
+  `QueueFrame` cache soundness (`read_batch_queue_cache_sound`).
+- [`PurrProofs/NocowGroupCommit.lean`](PurrProofs/NocowGroupCommit.lean) — pre-zeroed
+  `FS_NOCOW_FL` WAL segment recovery (`prezeroed_tail_never_valid_frame`,
+  `nocow_inplace_crash_prefix_monotone`), contiguous batch coalescing
+  (`coalesce_absorbs_contiguous_tickets`), and adaptive group-commit durability
+  (`groupCommit_runOps_invariant`, `acked_ticket_survives_crash`).
+- [`PurrProofs/Tls13AndIsolation.lean`](PurrProofs/Tls13AndIsolation.lean) — RFC 8446
+  TLS 1.3 downgrade rejection (`downgrade_below_tls13_rejected`), `Finished` MAC transcript
+  binding (`established_implies_transcript_bound_finished`), 96-bit AEAD record nonce injectivity
+  (`seq_nonce_injective`), out-of-process SPANK crash/timeout daemon isolation
+  (`spank_crash_or_timeout_preserves_daemon_invariant`), and per-job X11 proxy-cookie/UID
+  isolation (`x11_proxy_cookie_uid_and_token_isolation`).
+- [`PurrProofs/Lz4AndTreeBcast.lean`](PurrProofs/Lz4AndTreeBcast.lean) — bounded LZ4
+  token-stream codec (`decode_encode_literal_roundtrip`, `decode_maxOut_strict_bound`,
+  `decode_zero_offset_rejected`, `decode_oob_offset_rejected`, `decodeFrame_encodeFrame_exact`,
+  `encodeFrame_never_expands`) and K-ary `--treewidth` broadcast tree topology
+  (`parent_strict_descent`, `children_parent_bijection`, `children_fanout_bound`,
+  `reachesRoot_all_below`).
+- [`PurrProofs/HetJobResizeAndResv.lean`](PurrProofs/HetJobResizeAndResv.lean) — atomic
+  multi-component `HetJob` placement (`hetjob_component_disjointness`,
+  `hetjob_capacity_conservation_total`, `hetjob_failure_zero_partial_hold`), live running-job
+  `NumNodes` shrink (`resize_shrink_capacity_conservation`,
+  `resize_shrink_no_oversubscription`, `resize_shrink_enables_waiting_job`,
+  `resize_grow_unauthorized_rejected`), `CoreCnt=` partial-node core reservation ACL/fallback
+  (`acl_deny_overrides_allow`, `select_first_eligible_sound`, `admit_on_resv_preserves_wf`),
+  and monotonic RAPL/NVML wrap-around energy deltas (`counterDelta_telescoping_single_wrap`,
+  `multiDeviceEnergy_telescoping`).
+- [`PurrProofs/MtlsX11AndDaemonHa.lean`](PurrProofs/MtlsX11AndDaemonHa.lean) — TLS 1.3
+  `mTLS` dual-transcript binding (`mtls_accept_implies_full_binding`,
+  `mtls_client_identity_non_equivocation`, `mtls_cipher_downgrade_detected`), multiplexed
+  step-protocol X11 channel isolation (`x11_cross_channel_isolation`,
+  `x11_setup_iff_uid_and_cookie`, `x11_xauthority_zero_real_bytes`, `x11_teardown_closes_all`),
+  and live `purr-daemon` HA failover with `FS_NOCOW_FL` WAL segment rotation
+  (`failover_causal_ryw_monotonic`, `promotion_preserves_committed_jobs`,
+  `wal_rotation_preserves_all_committed_frames`).

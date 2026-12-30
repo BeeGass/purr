@@ -103,6 +103,12 @@ fn answer(j: &mut Json, a: &Answer) -> &'static str {
                 "history"
             }
         }
+        Answer::Queue(v) => {
+            j.str("cluster", &v.names.cluster);
+            j.raw("count", v.rows.len());
+            j.raw("missing", v.missing.len());
+            "queue"
+        }
         Answer::Cluster(v) => {
             j.str("cluster", &v.name);
             j.raw("nodes", v.nodes.len());
@@ -194,6 +200,10 @@ fn answer(j: &mut Json, a: &Answer) -> &'static str {
         Answer::Bundle(bundle) => {
             j.raw("has_script", bundle.script.is_some());
             "bundle"
+        }
+        Answer::Ecosystem(eco) => {
+            j.raw("wckeys", eco.wckeys.len());
+            "ecosystem"
         }
     }
 }

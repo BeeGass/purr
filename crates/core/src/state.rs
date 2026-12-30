@@ -169,6 +169,43 @@ pub struct State {
         skip_serializing_if = "crate::format::before_6"
     )]
     pub node_spans: BTreeMap<NodeIdx, crate::node_history::OpenNodeSpan>,
+    /// HA leader election epoch (`0` in single-node mode, added in Format 7).
+    #[serde(
+        default,
+        deserialize_with = "crate::format::since_7",
+        skip_serializing_if = "crate::format::before_7"
+    )]
+    pub ha_epoch: u64,
+    /// HA term sequence index within `ha_epoch` (added in Format 7).
+    #[serde(
+        default,
+        deserialize_with = "crate::format::since_7",
+        skip_serializing_if = "crate::format::before_7"
+    )]
+    pub ha_term_index: u64,
+    /// Dynamically registered nodes outside static configuration (added in Format 7).
+    #[serde(
+        default,
+        deserialize_with = "crate::format::since_7",
+        skip_serializing_if = "crate::format::before_7"
+    )]
+    pub dynamic_nodes: Vec<crate::dynamic_nodes::DynamicNodeRecord>,
+    /// Durable ecosystem coordinator state for WCKeys, burst buffers, power save, and remote
+    /// licenses (added in Format 7).
+    #[serde(
+        default,
+        deserialize_with = "crate::format::since_7",
+        skip_serializing_if = "crate::format::before_7"
+    )]
+    pub ecosystem: crate::machine::ecosystem::EcosystemState,
+    /// Live partition configuration overrides from `scontrol update PartitionName=...`
+    /// (added in Format 7).
+    #[serde(
+        default,
+        deserialize_with = "crate::format::since_7",
+        skip_serializing_if = "crate::format::before_7"
+    )]
+    pub part_overrides: BTreeMap<String, crate::cluster::PartitionOverride>,
 }
 
 pub use crate::table::JobTable;
@@ -310,7 +347,12 @@ impl State {
                 | Event::MemoryReleased(..)
                 | Event::Crontab(_)
                 | Event::Trigger(_)
-                | Event::SuspendUpdated { .. } => None,
+                | Event::SuspendUpdated { .. }
+                | Event::EpochFence { .. }
+                | Event::DynamicNode(_)
+                | Event::Ecosystem(_)
+                | Event::JobResized { .. }
+                | Event::PartitionConfigUpdated { .. } => None,
             };
             if let Some(run) = withdrawing
                 && let Some(slot) = self.jobs.get(run.job).and_then(|j| j.array)
@@ -771,6 +813,89 @@ impl State {
                     return wrong(why.to_string());
                 }
             }
+            Event::EpochFence { epoch, at: _ } => {
+                if *epoch < self.ha_epoch {
+                    return wrong(format!(
+                        "stale HA epoch {epoch} < current {}",
+                        self.ha_epoch
+                    ));
+                }
+                if *epoch > self.ha_epoch {
+                    self.ha_epoch = *epoch;
+                    self.ha_term_index = 0;
+                } else {
+                    self.ha_term_index = self.ha_term_index.saturating_add(1);
+                }
+            }
+            Event::DynamicNode(ev) => {
+                if let Err(why) =
+                    crate::dynamic_nodes::apply(&mut self.dynamic_nodes, &self.node_names, ev)
+                {
+                    return wrong(why.to_string());
+                }
+            }
+            Event::Ecosystem(ev) => {
+                if let Err(why) = self.ecosystem.apply(ev) {
+                    return wrong(why.to_string());
+                }
+            }
+            Event::JobResized {
+                job,
+                min_nodes,
+                max_nodes,
+                alloc,
+                active,
+                added: _,
+                removed: _,
+            } => {
+                let mut machines: Vec<Arc<Machine>> = Vec::new();
+                if let Some(alloc) = alloc {
+                    for node in alloc
+                        .nodes
+                        .iter()
+                        .filter_map(|a| self.nodes.get(a.node.idx()))
+                    {
+                        if !machines.contains(&node.machine) {
+                            machines.push(Arc::clone(&node.machine));
+                        }
+                    }
+                }
+                let entry = self.job(*job)?;
+                if let (Some(alloc), Some(active)) = (alloc, active) {
+                    if !entry.holds_resources() {
+                        return wrong(format!(
+                            "job {} resized allocation while {:?}",
+                            entry.id, entry.state
+                        ));
+                    }
+                    if active.is_empty() || active.len() > alloc.nodes.len() {
+                        return wrong(format!("job {} resized to invalid active set", entry.id));
+                    }
+                    entry.alloc = Some(Arc::clone(alloc));
+                    entry.active = active.clone();
+                    entry.machines = machines;
+                }
+                let res = &mut Arc::make_mut(&mut entry.spec).res;
+                res.min_nodes = *min_nodes;
+                res.max_nodes = *max_nodes;
+            }
+            Event::PartitionConfigUpdated {
+                part,
+                override_patch,
+            } => {
+                let Some(name) = self.part_names.get(part.idx()).cloned() else {
+                    return wrong(format!("partition {part} does not exist"));
+                };
+                if let Some(state) = override_patch.state
+                    && let Some(p) = self.part_states.get_mut(part.idx())
+                {
+                    *p = Some(state);
+                }
+                self.part_overrides
+                    .entry(name)
+                    .or_default()
+                    .merge_from(override_patch);
+            }
             Event::Purged(jobs) => {
                 for id in jobs {
                     self.cancelled_at.remove(id);
@@ -842,7 +967,14 @@ impl State {
                 None => return wrong(format!("node {node} does not exist")),
             },
             Event::PartitionSet { part, state } => match self.part_states.get_mut(part.idx()) {
-                Some(p) => *p = Some(*state),
+                Some(p) => {
+                    *p = Some(*state);
+                    if let Some(name) = self.part_names.get(part.idx())
+                        && let Some(ov) = self.part_overrides.get_mut(name)
+                    {
+                        ov.state = Some(*state);
+                    }
+                }
                 None => return wrong(format!("partition {part} does not exist")),
             },
             Event::Accounts(change) => {
@@ -1264,6 +1396,11 @@ impl State {
                 spec.res.exclusive = true;
                 spec.res.set_extras(|e| e.specialization = Some(*request));
             }
+            JobChange::NumNodes { min, max } => {
+                let res = &mut Arc::make_mut(spec).res;
+                res.min_nodes = *min;
+                res.max_nodes = *max;
+            }
             JobChange::Dependency(d) => Arc::make_mut(spec).dependency.clone_from(d),
             JobChange::Partitions(p) => Arc::make_mut(spec).partitions.clone_from(p),
             JobChange::Requeue(r) => Arc::make_mut(spec).requeue = Some(*r),
@@ -1363,4 +1500,146 @@ pub fn merge_step(steps: &mut Vec<crate::job::Step>, step: &crate::job::Step) {
 
 fn position(names: &[String], name: &str) -> Option<usize> {
     names.iter().position(|n| n == name)
+}
+
+#[cfg(test)]
+mod ecosystem_tests {
+    use super::*;
+    use crate::machine::burst_buffer::BbPhase;
+    use crate::machine::ecosystem::{EcosystemEvent, parse_bb_directives};
+    use crate::machine::power_save::PowerState;
+
+    #[test]
+    fn format7_durable_ecosystem_state_and_fixtures() -> Result<(), Box<dyn std::error::Error>> {
+        let events = vec![
+            Event::Ecosystem(Box::new(EcosystemEvent::ConfigureBbPool {
+                plugin_type: Some("burst_buffer/datawarp".to_owned()),
+                name: "default".to_owned(),
+                total_gib: 100,
+            })),
+            Event::Ecosystem(Box::new(EcosystemEvent::BbCreatePersistent {
+                name: "scratch-p".to_owned(),
+                pool: "default".to_owned(),
+                gib: 20,
+                owner_uid: 1000,
+            })),
+            Event::Ecosystem(Box::new(EcosystemEvent::BbReserve {
+                job: JobId(7),
+                pool: "default".to_owned(),
+                gib: 16,
+            })),
+            Event::Ecosystem(Box::new(EcosystemEvent::BbBeginStageIn { job: JobId(7) })),
+            Event::Ecosystem(Box::new(EcosystemEvent::BbFinishStageIn {
+                job: JobId(7),
+                ok: true,
+            })),
+            Event::Ecosystem(Box::new(EcosystemEvent::BbBeginStageOut { job: JobId(7) })),
+            Event::Ecosystem(Box::new(EcosystemEvent::BbFinishStageOut {
+                job: JobId(7),
+                ok: true,
+            })),
+            Event::Ecosystem(Box::new(EcosystemEvent::WckeyConfigure {
+                track_wckey: false,
+                def_wckey: Some("default-key".to_owned()),
+            })),
+            Event::Ecosystem(Box::new(EcosystemEvent::WckeyAdmit {
+                job: JobId(7),
+                user: "alice".to_owned(),
+                key: Some("Proj-Alpha".to_owned()),
+            })),
+            Event::Ecosystem(Box::new(EcosystemEvent::WckeyAccrue {
+                job: JobId(7),
+                cpu_secs: 42,
+            })),
+            Event::Ecosystem(Box::new(EcosystemEvent::PowerConfigure {
+                suspend_time: Some(Span::from_secs(60)),
+                resume_timeout: Span::from_secs(30),
+                suspend_rate: 4,
+                resume_rate: 4,
+                suspend_program: Some("/bin/true".to_owned()),
+                resume_program: Some("/bin/true".to_owned()),
+            })),
+            Event::Ecosystem(Box::new(EcosystemEvent::PowerRegisterNode {
+                node: NodeIdx(0),
+                name: "n0".to_owned(),
+                at: Time::from_secs(0),
+            })),
+            Event::Ecosystem(Box::new(EcosystemEvent::PowerBeginSuspend {
+                node: NodeIdx(0),
+                at: Time::from_secs(60),
+            })),
+            Event::Ecosystem(Box::new(EcosystemEvent::PowerFinishSuspend {
+                node: NodeIdx(0),
+                ok: true,
+            })),
+            Event::Ecosystem(Box::new(EcosystemEvent::RemoteLicenseSync {
+                name: "fluent".to_owned(),
+                server: "licdb".to_owned(),
+                quota: 8,
+                at: Time::from_secs(60),
+            })),
+        ];
+
+        let mut st = State::default();
+        for ev in &events {
+            st.apply(ev)?;
+        }
+
+        // Format-7 round-trip preserves every ecosystem sub-book.
+        let bytes_v7 = postcard::to_stdvec(&st)?;
+        let restored: State = postcard::from_bytes(&bytes_v7)?;
+        assert_eq!(restored.ecosystem, st.ecosystem);
+
+        // Deterministic WAL replay matches live state.
+        let mut replayed = State::default();
+        for ev in &events {
+            replayed.apply(ev)?;
+        }
+        assert_eq!(replayed.ecosystem, st.ecosystem);
+
+        let view = restored.ecosystem.view(Time::from_secs(60));
+        assert_eq!(view.burst_buffers.pools.len(), 1);
+        assert_eq!(view.burst_buffers.pools[0].used_gib, 20);
+        assert_eq!(view.burst_buffers.pools[0].free_gib, 80);
+        assert_eq!(view.persistent_buffers.len(), 1);
+        assert_eq!(view.recent_bb.len(), 1);
+        assert_eq!(view.recent_bb[0].phase, BbPhase::Released);
+        assert_eq!(view.wckeys.len(), 1);
+        assert_eq!(view.wckeys[0].name, "proj-alpha");
+        assert_eq!(view.wckeys[0].jobs, 1);
+        assert_eq!(view.wckeys[0].cpu_secs, 42);
+        assert_eq!(view.power_save.nodes[0].state, PowerState::Suspended);
+        assert_eq!(view.remote_licenses.len(), 1);
+        assert_eq!(view.remote_licenses[0].1.quota, 8);
+
+        // Format-6 compatibility: omitting Format-7 tail fields decodes to Default.
+        let bytes_v6 = crate::format::reply_as(6, || postcard::to_stdvec(&st))?;
+        let restored_v6: State = crate::format::read_as(6, || postcard::from_bytes(&bytes_v6))?;
+        assert_eq!(
+            restored_v6.ecosystem,
+            crate::machine::ecosystem::EcosystemState::default()
+        );
+
+        // JobSpec Format-7 round-trip and Format-6 omission compatibility.
+        let spec = JobSpec {
+            name: "eco-job".to_owned(),
+            wckey: Some("proj-alpha".to_owned()),
+            burst_buffer: Some("capacity=4G".to_owned()),
+            ..JobSpec::default()
+        };
+        let spec_v7 = postcard::to_stdvec(&spec)?;
+        let spec_restored: JobSpec = postcard::from_bytes(&spec_v7)?;
+        assert_eq!(spec_restored.wckey.as_deref(), Some("proj-alpha"));
+        assert_eq!(spec_restored.burst_buffer.as_deref(), Some("capacity=4G"));
+
+        let spec_v6 = crate::format::reply_as(6, || postcard::to_stdvec(&spec))?;
+        let spec_from_v6: JobSpec = crate::format::read_as(6, || postcard::from_bytes(&spec_v6))?;
+        assert_eq!(spec_from_v6.wckey, None);
+        assert_eq!(spec_from_v6.burst_buffer, None);
+
+        // Directive parser sanity.
+        let parsed = parse_bb_directives("#DW jobdw capacity=4G type=scratch\n")?;
+        assert_eq!(parsed.len(), 1);
+        Ok(())
+    }
 }

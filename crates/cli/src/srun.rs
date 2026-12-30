@@ -2,9 +2,12 @@
 
 mod bcast;
 mod extras;
+mod hetjob;
+pub mod options;
 mod rank;
 mod session;
 mod streams;
+pub mod x11_forward;
 
 use std::path::Path;
 
@@ -230,14 +233,28 @@ fn environment_options(typed: &[Given], var: impl Fn(&str) -> Option<String>) ->
 
 /// What the tasks start from: the environment of `srun` as far as `--export` passes it on, and
 /// what says how they were asked for. The node adds the variables of the job and the step.
-fn task_environment(cmd: Cmd, set: &Settings, new_job: bool) -> Result<Environment, Halt> {
+fn task_environment(
+    cmd: Cmd,
+    set: &Settings,
+    new_job: bool,
+    strip_x11: bool,
+) -> Result<Environment, Halt> {
     let caller = std::env::vars_os().collect();
     let mut env = launch::exported(caller, set.export.as_deref());
     // Ratios can have been superseded on the command line. The shepherd reads
     // the resolved value from the environment of the step.
     env.retain(|(name, _)| {
+        let key = name.to_str();
+        if strip_x11
+            && matches!(
+                key,
+                Some("DISPLAY" | "XAUTHORITY" | "PURR_X11_UNIX_SOCKET" | "PURR_LOCAL_X11_SOCKET")
+            )
+        {
+            return false;
+        }
         !matches!(
-            name.to_str(),
+            key,
             Some(
                 "SLURM_CORE_SPEC"
                     | "SLURM_THREAD_SPEC"
@@ -280,8 +297,19 @@ fn start(args: &[String]) -> Result<i32, Halt> {
 
 fn start_with(args: &[String], pick: Option<rank::Pick>) -> Result<i32, Halt> {
     plugins::load(Cmd::Srun);
-    let (typed, command) = read_args(Cmd::Srun, Order::OptionsFirst, args.iter().cloned())?;
-    launch_with(Cmd::Srun, &typed, command, args, pick)
+    if pick.is_none()
+        && let Some(code) = hetjob::maybe_run(args)?
+    {
+        return Ok(code);
+    }
+    start_single(args, pick)
+}
+
+fn start_single(args: &[String], pick: Option<rank::Pick>) -> Result<i32, Halt> {
+    let (x11_mode, filtered) =
+        options::extract_x11(args).map_err(|err| Cmd::Srun.usage(&err.to_string()))?;
+    let (typed, command) = read_args(Cmd::Srun, Order::OptionsFirst, filtered)?;
+    launch_with_x11(Cmd::Srun, &typed, command, args, pick, x11_mode)
 }
 
 /// Runs a command as these options say, for `srun` or for `purr run`. `args` is the whole
@@ -292,15 +320,16 @@ pub(crate) fn launch(
     command: Vec<String>,
     args: &[String],
 ) -> Result<i32, Halt> {
-    launch_with(cmd, typed, command, args, None)
+    launch_with_x11(cmd, typed, command, args, None, None)
 }
 
-fn launch_with(
+fn launch_with_x11(
     cmd: Cmd,
     typed: &[Given],
     mut command: Vec<String>,
     args: &[String],
     pick: Option<rank::Pick>,
+    x11_mode: Option<options::X11Mode>,
 ) -> Result<i32, Halt> {
     plugins::load(cmd);
     let var = |name: &str| std::env::var(name).ok();
@@ -391,10 +420,16 @@ fn launch_with(
             || set.bcast.is_some()
             || set.task_prolog.is_some()
             || set.task_epilog.is_some()
+            || x11_mode.is_some()
             || set.mpi != Some(purr_core::mpi::Mpi::None))
     {
-        return Err(cmd.usage("OCI needs --mpi=none and cannot use rank shells, PTYs, multi-prog, broadcast or task hooks"));
+        return Err(cmd.usage("OCI needs --mpi=none and cannot use rank shells, PTYs, multi-prog, broadcast, X11 forwarding or task hooks"));
     }
+    let x11 = x11_mode
+        .map(|mode| {
+            x11_forward::prepare_from_env(mode).map_err(|err| cmd.fail(&format!("--x11: {err}")))
+        })
+        .transpose()?;
     // The command of `--multi-prog` is a file that says what each task runs.
     let multi_prog = if set.multi_prog {
         Some(extras::read_programs(cmd, &mut set, &command[0])?)
@@ -419,6 +454,7 @@ fn launch_with(
         pty,
         multi_prog,
         bcast,
+        x11,
     };
     match set.job_id {
         None => new_job(cmd, &set, signals, tasks, args),
@@ -435,6 +471,8 @@ struct Tasks {
     multi_prog: Option<String>,
     /// What `--bcast` sends to the nodes.
     bcast: Option<Bcast>,
+    /// Prepared client-side X11 forwarding state (only proxy cookie leaves this host).
+    x11: Option<x11_forward::X11ForwardSession>,
 }
 
 /// Outside an allocation: a job that lives as long as `srun` does.
@@ -447,6 +485,7 @@ fn new_job(
 ) -> Result<i32, Halt> {
     let extras = extras::extras(cmd, set, tasks.multi_prog, Where::NewJob)?;
     let bcast = tasks.bcast;
+    let x11 = tasks.x11;
     let pty = tasks.pty;
     let mut spec = set.job_spec(cmd, JobKind::Run, tasks.name, tasks.command, args)?;
     spec.tasks.pty = pty;
@@ -457,7 +496,7 @@ fn new_job(
         .filter(|_| spec.oci.is_none())
         .map(String::as_str);
     launch::foresee(cmd, set, &spec.cwd, Some(&spec.name), program)?;
-    let mut env = task_environment(cmd, set, true)?;
+    let mut env = task_environment(cmd, set, true, x11.is_some())?;
     launch::put_scope(&mut env, spec.scope.as_deref());
     let env = launch::blob(&env);
     let test = set.test_only;
@@ -478,7 +517,7 @@ fn new_job(
     match reply {
         Reply::Submitted { job, .. } if !test => {
             plugins::submitted(cmd, job, None);
-            let beside = Beside { extras, bcast };
+            let beside = Beside { extras, bcast, x11 };
             Session::job(cmd, set, signals, home, ctl, job, beside)
         }
         reply @ Reply::Estimate { .. } if test => {
@@ -535,6 +574,7 @@ fn step(
         pty,
         multi_prog,
         bcast,
+        x11,
     } = tasks;
     // Known only for the job around this command.
     let around = std::env::var("SLURM_JOB_ID").is_ok_and(|id| id == job.to_string());
@@ -555,7 +595,7 @@ fn step(
         name,
         argv: command,
         cwd,
-        env: launch::blob(&task_environment(cmd, set, false)?),
+        env: launch::blob(&task_environment(cmd, set, false, x11.is_some())?),
         umask: launch::umask(),
         ntasks: set.ntasks,
         nodes: set.nodes.map(|n| n.0),
@@ -622,6 +662,6 @@ fn step(
         extras.nodes.only = vec![name];
         extras.rank_slot = Some(slot);
     }
-    let beside = Beside { extras, bcast };
+    let beside = Beside { extras, bcast, x11 };
     Session::step(cmd, set, signals, home, request, beside)
 }

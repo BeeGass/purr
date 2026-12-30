@@ -1,14 +1,17 @@
 //! Selecting victims from the ordered list of eligible jobs.
 //! The predicate must be deterministic and test placement without side effects.
 
+/// Maximum candidate count considered by the greedy irreducibility pass.
+pub const MAX_CANDIDATES: usize = 256;
+
 /// Small sets are searched in increasing cardinality. For a larger set, remove
 /// dispensable victims in reverse preference order and re-check every survivor.
-/// The last check matters for non-monotone placement heuristics. More than 64
-/// candidates or an inconclusive trial leaves all jobs in place.
+/// The last check matters for non-monotone placement heuristics. More than
+/// [`MAX_CANDIDATES`] candidates or an inconclusive trial leaves all jobs in place.
 #[must_use]
 pub fn select(n: usize, mut fits: impl FnMut(&[usize]) -> bool) -> Vec<usize> {
     let mut picked = Vec::new();
-    if n == 0 || n > 64 || fits(&[]) {
+    if n == 0 || n > MAX_CANDIDATES || fits(&[]) {
         return picked;
     }
     if n <= 7 {
@@ -47,7 +50,7 @@ pub fn select(n: usize, mut fits: impl FnMut(&[usize]) -> bool) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::select;
+    use super::{MAX_CANDIDATES, select};
 
     #[test]
     fn a_large_set_is_irreducible_or_refused() {
@@ -56,7 +59,17 @@ mod tests {
             let picked = select(n, |set| set.len() >= need);
             assert_eq!(picked, (0..need).collect::<Vec<_>>());
         }
-        assert_eq!(select(65, |_| true), []);
+        for n in [65_usize, 128, MAX_CANDIDATES] {
+            let need = n / 3;
+            let picked = select(n, |set| set.len() >= need);
+            assert_eq!(picked, (0..need).collect::<Vec<_>>());
+        }
+        assert_eq!(select(MAX_CANDIDATES + 1, |_| true), []);
+        // Non-monotone placement above 64 candidates is still refused.
+        let picked = select(80, |s| {
+            s.len() == 80 || !s.contains(&0) && (s.len() == 79 || !s.contains(&2) && s.len() == 78)
+        });
+        assert_eq!(picked, []);
         // Removing 2 becomes possible only after removing 0. The final pass
         // detects this non-monotone placement result and refuses the plan.
         let picked = select(8, |s| {

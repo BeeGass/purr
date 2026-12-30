@@ -413,6 +413,50 @@ impl Shepherd {
             && terminal.is_none();
         step.audience.direct = direct;
         let mut env = self.step_env(&step.plan, &step.held, here);
+        if let Some(x11_spec) = step.plan.extras.x11 {
+            let node_pos = step.plan.layout.iter().position(|n| n.rank == here.rank);
+            let active = step.client.is_some()
+                && node_pos
+                    .is_some_and(|pos| x11_spec.target.matches_node(pos, step.plan.layout.len()));
+            if active {
+                let cred = &self.info.spec.cred;
+                let owner_uid = if self.root {
+                    cred.uid
+                } else {
+                    rustix::process::geteuid().as_raw()
+                };
+                let owner_gid = if self.root {
+                    cred.gid
+                } else {
+                    rustix::process::getegid().as_raw()
+                };
+                let step_num = match step.plan.id {
+                    StepId::Num(n) => n,
+                    StepId::Batch => 0,
+                };
+                let hostname = self
+                    .info
+                    .peers
+                    .get(self.rank)
+                    .map_or("localhost", |p| p.name.as_str());
+                let mux = crate::shepherd::x11_mux::StepX11Mux::start(
+                    serial,
+                    self.info.run.job.0,
+                    step_num,
+                    owner_uid,
+                    owner_gid,
+                    self.root,
+                    hostname,
+                    x11_spec,
+                    &mut self.watcher,
+                )
+                .map_err(node_trouble)?;
+                mux.apply_env(&mut env);
+                step.x11 = Some(Box::new(mux));
+            } else {
+                crate::shepherd::x11_mux::clear_env(&mut env);
+            }
+        }
         if !self.order.params.plugins.is_empty() {
             step.plugin_env =
                 self.site_hooks(purr_core::plugin::Hook::StepStart, Some(step), None)?;

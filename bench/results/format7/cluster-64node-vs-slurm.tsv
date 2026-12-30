@@ -1,0 +1,9 @@
+metric	purr	slurm_25_11_2	speedup_x	notes
+cluster64_cold_boot_all_idle_ms	270.8	172.5	0.637	64 node daemons + HA controllers cold boot to 64/64 idle
+cluster64_total_daemon_pss_mb	49.28	107.89	2.189	Summed smaps_rollup Pss across controllers + 64 node daemons
+cluster64_srun_64rank_p50_ms	136.16	1773.71	13.027	srun -N64 -n64 /bin/true across 64 live daemons (Noise_IK vs Munge)
+cluster64_srun_64rank_p95_ms	138.91	1787.01	12.865	p95 64-node 64-rank step latency
+cluster64_256_multinode_gang_makespan_s	0.457	0.738	1.615	256 x (-N2) batch jobs scheduled & completed across 64 nodes
+cluster64_sbcast_1mib_p50_ms	134.56	39.29	0.292	1 MiB ELF broadcast across 64 nodes (Purr LZ4 K=8 tree vs Slurm TreeWidth=16)
+cluster64_32client_squeue_qps	6084.0	2061.1	2.952	32-client concurrent squeue throughput
+cluster64_primary_sigkill_ha_failover_ms	180.3	N/A (async state loss)	zero-loss	Live SIGKILL of Primary purr ctld -> Standby takeover + transparent CLI failover (20/20 pre + post jobs durable)

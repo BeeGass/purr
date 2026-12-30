@@ -714,7 +714,10 @@ impl Client {
             | FromStep::RankSlots(_)
             | FromStep::DebugPin(..)
             | FromStep::Watching(_)
-            | FromStep::Skipped(_) => {}
+            | FromStep::Skipped(_)
+            | FromStep::X11Open { .. }
+            | FromStep::X11Data { .. }
+            | FromStep::X11Close { .. } => {}
         }
         Some(message)
     }

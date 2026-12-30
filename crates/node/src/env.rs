@@ -121,12 +121,26 @@ impl Env {
         &self,
         find: [&str; N],
     ) -> (Vec<CString>, [Option<usize>; N]) {
+        let shim_dir =
+            crate::pmi_shim::is_pmi_step(self.get("PMI_FD").is_some(), self.get("SLURM_MPI_TYPE"))
+                .then(|| crate::pmi_shim::discover_for_task(self.get(crate::pmi_shim::ENV_DIR_VAR)))
+                .flatten();
+        let mut saw_ld = false;
         let mut at = [None; N];
-        let mut out = Vec::with_capacity(self.0.len());
+        let mut out =
+            Vec::with_capacity((self.0.len() + usize::from(shim_dir.is_some())).min(1 << 16));
         for (name, value) in &self.0 {
             let mut entry = name.clone();
             entry.push(b'=');
-            entry.extend_from_slice(value);
+            if name == b"LD_LIBRARY_PATH"
+                && let Some(dir) = &shim_dir
+            {
+                saw_ld = true;
+                entry
+                    .extend_from_slice(&crate::pmi_shim::prepend_ld_library_path(Some(value), dir));
+            } else {
+                entry.extend_from_slice(value);
+            }
             // A NUL cannot come from a block, only from a name or value made up elsewhere.
             let Ok(entry) = CString::new(entry) else {
                 continue;
@@ -137,6 +151,18 @@ impl Env {
                 }
             }
             out.push(entry);
+        }
+        if !saw_ld && let Some(dir) = &shim_dir {
+            let mut entry = b"LD_LIBRARY_PATH=".to_vec();
+            entry.extend_from_slice(&crate::pmi_shim::prepend_ld_library_path(None, dir));
+            if let Ok(entry) = CString::new(entry) {
+                for (slot, wanted) in at.iter_mut().zip(find) {
+                    if wanted == "LD_LIBRARY_PATH" {
+                        *slot = Some(out.len());
+                    }
+                }
+                out.push(entry);
+            }
         }
         (out, at)
     }

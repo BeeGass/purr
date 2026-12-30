@@ -14,6 +14,8 @@ use crate::text;
 
 mod assoc_mgr;
 mod control;
+pub mod ecosystem;
+mod part_update;
 mod processes;
 mod query;
 #[cfg(target_os = "linux")]
@@ -45,6 +47,8 @@ Commands, which may be abbreviated:
   show config
   show reservation [name]
   show assoc_mgr [accounts=..] [users=..] [qos=..] [flags=users,assoc,qos]
+  show bbstat|burstbuffer [name]
+  show power [nodes]
   show hostnames|hostlist|hostlistsorted <list>
   create reservation key=value ...
   delete ReservationName=..
@@ -109,6 +113,8 @@ const ENTITIES: &[(&str, usize)] = &[
     ("partitions", 1),
     ("steps", 2),
     ("configuration", 1),
+    ("daemons", 2),
+    ("aliases", 2),
     ("hostnames", 5),
     ("hostlist", 5),
     ("hostlistsorted", 9),
@@ -117,6 +123,9 @@ const ENTITIES: &[(&str, usize)] = &[
     ("licenses", 2),
     ("assoc_mgr", 5),
     ("topology", 4),
+    ("bbstat", 2),
+    ("burstbuffer", 2),
+    ("power", 3),
 ];
 
 fn keyword(table: &[(&'static str, usize)], word: &str) -> Option<&'static str> {

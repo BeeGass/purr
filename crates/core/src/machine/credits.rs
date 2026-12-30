@@ -133,6 +133,7 @@ impl Core {
                         .checked_div(price.rate)
                         .is_none_or(|n| (time.0.max(0) as u64).div_ceil(1000) > n)
             }
+            JobChange::NumNodes { .. } => true,
             JobChange::Priority(_)
             | JobChange::Nice(_)
             | JobChange::Name(_)

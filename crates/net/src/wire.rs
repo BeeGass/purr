@@ -42,17 +42,71 @@ impl From<WireError> for io::Error {
 
 /// Appends a message to `out` as one frame.
 pub fn encode<T: Serialize + ?Sized>(msg: &T, out: &mut Vec<u8>) {
+    // Reuse the single `Bounded` serializer flavor so large enums like `Answer`
+    // are not monomorphized separately for `ExtendFlavor` and `Bounded`.
+    let done = encode_within(msg, out, usize::MAX);
+    debug_assert!(done, "message cannot be encoded");
+}
+
+/// Appends raw postcard bytes (without a length header) to `out` using the shared
+/// [`Bounded`] flavor so callers do not pull in a second `postcard` serializer flavor.
+///
+/// # Errors
+///
+/// Returns [`WireError::Malformed`] if `msg` fails serialization.
+pub fn encode_raw<T: Serialize + ?Sized>(msg: &T, out: &mut Vec<u8>) -> Result<(), WireError> {
+    encode_raw_within(msg, out, usize::MAX)
+}
+
+/// Appends raw postcard bytes to `out`, truncating back on failure or if `most` is exceeded.
+///
+/// # Errors
+///
+/// Returns [`WireError::TooLong`] if the serialized bytes exceed `most`, or
+/// [`WireError::Malformed`] if serialization fails.
+pub fn encode_raw_within<T: Serialize + ?Sized>(
+    msg: &T,
+    out: &mut Vec<u8>,
+    most: usize,
+) -> Result<(), WireError> {
     let start = out.len();
-    out.extend_from_slice(&[0; HEADER]);
-    // Writing to memory cannot fail, and none of our types refuse to be serialised.
-    let done = postcard::to_extend(msg, std::mem::take(out));
-    debug_assert!(done.is_ok(), "message cannot be encoded");
-    *out = done.unwrap_or_default();
-    let payload_len = out.len().saturating_sub(start + HEADER);
-    debug_assert!(payload_len <= MAX_FRAME, "encoded frame exceeds MAX_FRAME");
-    // Fail closed if length ever exceeds u32: receiver rejects u32::MAX as WireError::TooLong.
-    let len = u32::try_from(payload_len).unwrap_or(u32::MAX);
-    out[start..start + HEADER].copy_from_slice(&len.to_le_bytes());
+    let end = start.saturating_add(most);
+    let bounded = Bounded {
+        out: &mut *out,
+        end,
+    };
+    match postcard::serialize_with_flavor(msg, bounded) {
+        Ok(()) => Ok(()),
+        Err(postcard::Error::SerializeBufferFull) => {
+            out.truncate(start);
+            Err(WireError::TooLong(most))
+        }
+        Err(_) => {
+            out.truncate(start);
+            Err(WireError::Malformed)
+        }
+    }
+}
+
+/// Encodes `msg` into a new `Vec<u8>` via [`encode_raw`].
+///
+/// # Errors
+///
+/// Returns [`WireError::Malformed`] if `msg` fails serialization.
+pub fn to_vec<T: Serialize + ?Sized>(msg: &T) -> Result<Vec<u8>, WireError> {
+    to_vec_within(msg, usize::MAX)
+}
+
+/// Encodes `msg` into a new `Vec<u8>` via [`encode_raw_within`].
+///
+/// # Errors
+///
+/// Returns [`WireError::TooLong`] if the serialized bytes exceed `most`, or
+/// [`WireError::Malformed`] if serialization fails.
+pub fn to_vec_within<T: Serialize + ?Sized>(msg: &T, most: usize) -> Result<Vec<u8>, WireError> {
+    let mut out = Vec::new();
+    encode_raw_within(msg, &mut out, most)?;
+    Ok(out)
 }
 
 /// [`encode`], unless the message is longer than `most` bytes: then nothing is appended and
@@ -61,12 +115,7 @@ pub fn encode<T: Serialize + ?Sized>(msg: &T, out: &mut Vec<u8>) {
 pub fn encode_within<T: Serialize + ?Sized>(msg: &T, out: &mut Vec<u8>, most: usize) -> bool {
     let start = out.len();
     out.extend_from_slice(&[0; HEADER]);
-    let end = out.len().saturating_add(most);
-    let bounded = Bounded {
-        out: &mut *out,
-        end,
-    };
-    if postcard::serialize_with_flavor(msg, bounded).is_err() {
+    if encode_raw_within(msg, out, most).is_err() {
         out.truncate(start);
         return false;
     }

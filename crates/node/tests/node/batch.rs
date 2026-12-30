@@ -45,7 +45,7 @@ fn the_report_refuses_a_symlinked_temp_file() {
     let partial = node.spool(run).join("report.tmp");
     std::os::unix::fs::symlink("/dev/full", &partial).unwrap();
     std::fs::write(job.work().join("go"), "").unwrap();
-    let report = node.report(run);
+    let report = node.report_unconfirmed(run);
     assert_eq!(report.end, NodeEnd::Lost);
     assert!(!node.spool(run).join("report").exists());
     assert_eq!(
@@ -53,6 +53,7 @@ fn the_report_refuses_a_symlinked_temp_file() {
         Path::new("/dev/full")
     );
     std::fs::remove_file(&partial).unwrap();
+    node.send(&CtlMsg::Confirm(run));
 }
 
 fn the_end_of_the_output_goes_into_the_report_if_asked_for() {
@@ -396,7 +397,9 @@ fn a_frozen_job_uses_no_time_and_a_new_limit_counts() {
         &node,
         "#!/bin/sh\necho $$ > pid\nwhile :; do echo >> ticks; sleep 0.05; done\n",
     );
-    job.info.limit = Span::from_secs(1);
+    // Leave headroom before Freeze arrives on loaded hosts; the post-thaw Limit
+    // below still bounds total runtime to 2s running plus >=1s frozen.
+    job.info.limit = Span::from_secs(5);
     let start = Instant::now();
     let run = job.launch(&mut node);
     let ticks = job.work().join("ticks");

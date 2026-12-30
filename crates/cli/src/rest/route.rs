@@ -5,13 +5,13 @@ use purr_net::json::{self, Value};
 
 use super::auth::Way;
 use super::reply::Failure;
-use super::{accounting, history, jobs, objects, submit, values};
+use super::{accounting, history, jobs, objects, submit, values, yaml};
 use crate::json::{Json, Remark};
 
 /// The versions of the data parser whose paths are answered. What they return is that of
 /// [`VERSION`].
-pub(super) const VERSIONS: [&str; 6] = [
-    "v0.0.41", "v0.0.42", "v0.0.43", "v0.0.44", "v0.0.45", "v0.0.46",
+pub(super) const VERSIONS: [&str; 7] = [
+    "v0.0.40", "v0.0.41", "v0.0.42", "v0.0.43", "v0.0.44", "v0.0.45", "v0.0.46",
 ];
 
 pub(super) const VERSION: &str = "v0.0.44";
@@ -24,6 +24,7 @@ pub(super) struct Call {
     pub(super) args: Vec<String>,
     pub(super) params: Vec<(String, String)>,
     pub(super) body: Vec<u8>,
+    pub(super) content_type: Option<String>,
     pub(super) warnings: Vec<Remark>,
     /// The cluster that answered, where it has been asked.
     pub(super) cluster: String,
@@ -45,17 +46,22 @@ impl Call {
         });
     }
 
-    /// The body, which has to be a JSON object.
+    /// The body, which has to be a JSON (or YAML when `Content-Type` is YAML) object.
     pub(super) fn object(&self) -> Result<Vec<(String, Value)>, Failure> {
-        let value = json::parse(&self.body)
-            .map_err(|e| Failure::bad(format!("the body is not JSON: {e}")))?;
+        let value = if yaml::is_yaml_content_type(self.content_type.as_deref()) {
+            yaml::parse_yaml(&self.body)
+                .map_err(|e| Failure::bad(format!("the body is not YAML: {e}")))?
+        } else {
+            json::parse(&self.body)
+                .map_err(|e| Failure::bad(format!("the body is not JSON: {e}")))?
+        };
         match value {
             Value::Object(members) => Ok(values::once(members)),
             Value::Null
             | Value::Bool(_)
             | Value::Number(_)
             | Value::String(_)
-            | Value::Array(_) => Err(Failure::bad("the body is not a JSON object")),
+            | Value::Array(_) => Err(Failure::bad("the body is not a JSON/YAML object")),
         }
     }
 }
@@ -118,6 +124,35 @@ const fn catalog(
         db: true,
         query,
         ..get(path, run, summary)
+    }
+}
+
+const fn db_post(path: &'static str, run: Handler, summary: &'static str) -> Route {
+    Route {
+        method: "POST",
+        db: true,
+        path,
+        run,
+        query: &[],
+        body: None,
+        summary,
+    }
+}
+
+const fn db_delete(
+    path: &'static str,
+    run: Handler,
+    summary: &'static str,
+    query: &'static [&'static str],
+) -> Route {
+    Route {
+        method: "DELETE",
+        db: true,
+        path,
+        run,
+        query,
+        body: None,
+        summary,
     }
 }
 
@@ -203,16 +238,34 @@ pub(super) const ROUTES: &[Route] = &[
         "accounts",
         accounting::ACCOUNT,
     ),
+    db_post("accounts", accounting::add_accounts, "create accounts"),
     catalog(
         "account/{account_name}",
         accounting::accounts,
         "one account",
         accounting::ACCOUNT,
     ),
+    db_delete(
+        "account/{account_name}",
+        accounting::delete_account,
+        "delete an account",
+        &[],
+    ),
     catalog(
         "associations",
         accounting::associations,
         "associations",
+        accounting::ASSOC,
+    ),
+    db_post(
+        "associations",
+        accounting::add_associations,
+        "create or update associations",
+    ),
+    db_delete(
+        "associations",
+        accounting::delete_associations,
+        "delete associations",
         accounting::ASSOC,
     ),
     catalog(
@@ -221,17 +274,34 @@ pub(super) const ROUTES: &[Route] = &[
         "one association",
         accounting::ASSOC,
     ),
+    db_delete(
+        "association",
+        accounting::delete_associations,
+        "delete an association",
+        accounting::ASSOC,
+    ),
     catalog(
         "qos",
         accounting::qos,
         "qualities of service",
         accounting::QOS,
     ),
+    db_post(
+        "qos",
+        accounting::add_qos,
+        "create or update qualities of service",
+    ),
     catalog(
         "qos/{qos}",
         accounting::qos,
         "one quality of service",
         accounting::QOS,
+    ),
+    db_delete(
+        "qos/{qos}",
+        accounting::delete_qos,
+        "delete a quality of service",
+        &[],
     ),
     catalog(
         "tres",
@@ -252,11 +322,35 @@ pub(super) const ROUTES: &[Route] = &[
         accounting::CLUSTER,
     ),
     catalog("users", accounting::users, "users", accounting::USER),
+    db_post("users", accounting::add_users, "create users"),
     catalog(
         "user/{user_name}",
         accounting::users,
         "one user",
         accounting::USER,
+    ),
+    db_delete(
+        "user/{user_name}",
+        accounting::delete_user,
+        "delete a user",
+        &[],
+    ),
+    catalog(
+        "wckeys",
+        accounting::wckeys,
+        "workload characterization keys",
+        accounting::WCKEY,
+    ),
+    db_post(
+        "wckeys",
+        accounting::post_wckeys,
+        "create workload characterization keys",
+    ),
+    db_delete(
+        "wckeys",
+        accounting::delete_wckeys,
+        "delete workload characterization keys",
+        accounting::WCKEY,
     ),
     catalog(
         "config",
@@ -380,6 +474,10 @@ mod tests {
 
     #[test]
     fn versions_methods_and_fixed_paths() {
+        assert_eq!(
+            summary("GET", "slurm/v0.0.40/ping").0,
+            "whether the controller answers"
+        );
         let args = summary("GET", "slurm/v0.0.41/job/12_3").1;
         assert_eq!(args, ["12_3"]);
         assert_eq!(
@@ -392,7 +490,7 @@ mod tests {
         };
         assert_eq!(methods, ["POST"]);
         for nothing in [
-            "slurm/v0.0.40/ping",
+            "slurm/v0.0.39/ping",
             "slurm/v0.0.44/pings",
             "slurm/v0.0.44",
             "slurm/v0.0.44/job/1/2",

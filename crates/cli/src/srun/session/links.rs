@@ -9,7 +9,7 @@ use std::sync::Arc;
 use purr_core::ids::Run;
 use purr_core::job::NodeEnd;
 use purr_core::msg::{ErrorCode, Peer, RunInfo};
-use purr_core::step::{FromStep, Knock, StepPart, StepRequest};
+use purr_core::step::{FromStep, Knock, StepPart, StepRequest, ToStep};
 use purr_net::{Endpoint, paths};
 use rustix::event::PollFlags;
 use rustix::termios;
@@ -71,6 +71,7 @@ impl Session<'_> {
     /// protocol even when the submitting host also runs the task.
     pub(super) fn relay(&self) -> bool {
         self.extras.debug_pin.is_some()
+            || self.extras.x11.is_some()
             || self.set.indexed_logs
             || attachable()
             || self.info.as_ref().is_some_and(|i| i.spec.tenant.is_some())
@@ -94,6 +95,9 @@ impl Session<'_> {
 
     /// The knock that attaches to a run, with what else was asked for.
     fn attach_knock(&self, run: Run) -> Knock {
+        if let Some(x11) = self.extras.x11 {
+            return Knock::X11Attach(run, Box::new(self.extras.clone()), x11);
+        }
         if self.plain_knock() {
             Knock::Attach(run)
         } else {
@@ -111,6 +115,8 @@ impl Session<'_> {
                 return Knock::DebugRank(request, Box::new(self.extras.clone()), slot, pin);
             }
             Knock::RankShell(request, Box::new(self.extras.clone()), slot)
+        } else if let Some(x11) = self.extras.x11 {
+            Knock::X11Step(request, Box::new(self.extras.clone()), x11)
         } else if binds_hca(&request.spec.env) {
             Knock::HcaStep(request, Box::new(self.extras.clone()))
         } else if self.plain_knock() {
@@ -139,6 +145,8 @@ impl Session<'_> {
                 );
             }
             Knock::JoinRankShell(Box::new(part), Box::new(self.extras.clone()), slot)
+        } else if let Some(x11) = self.extras.x11 {
+            Knock::X11Join(Box::new(part), Box::new(self.extras.clone()), x11)
         } else if binds_hca(&part.spec.env) {
             Knock::HcaJoin(Box::new(part), Box::new(self.extras.clone()))
         } else if self.plain_knock() {
@@ -255,7 +263,7 @@ impl Session<'_> {
         let nodes = self.held.len() + 1;
         for (peer, knock) in std::mem::take(&mut self.held) {
             let link = match knock {
-                Knock::Attach(run) | Knock::AttachWith(run, _) => {
+                Knock::Attach(run) | Knock::AttachWith(run, _) | Knock::X11Attach(run, _, _) => {
                     self.attach_to(&peer, run, nodes)?
                 }
                 knock => self.reach(&peer, &knock),
@@ -396,6 +404,9 @@ impl Session<'_> {
                 }
                 self.links[i].end = None;
                 self.links[i].told = true;
+                if let Some(x11) = &mut self.x11 {
+                    x11.close_link(i);
+                }
                 // Over before it had started: there is nothing for the others to add to.
                 if i == self.lead {
                     self.held.clear();
@@ -404,6 +415,13 @@ impl Session<'_> {
             FromStep::Refused(why) => return self.refused(i, why),
             FromStep::Mpi(said) => self.pmi_heard(i, said),
             FromStep::Took(taken) => self.links[i].taken = Some(taken),
+            FromStep::X11Open { channel } => self.x11_open(i, channel),
+            FromStep::X11Data { channel, data } => self.x11_data(i, channel, &data),
+            FromStep::X11Close { channel } => {
+                if let Some(x11) = &mut self.x11 {
+                    x11.from_step_close(i, channel);
+                }
+            }
             // Replies for the inspection and adoption commands.
             FromStep::Usage(_)
             | FromStep::Ready(..)
@@ -450,6 +468,9 @@ impl Session<'_> {
         if self.links.get_mut(i).is_none_or(|l| l.end.take().is_none()) {
             return Ok(());
         }
+        if let Some(x11) = &mut self.x11 {
+            x11.close_link(i);
+        }
         // No task runs where the step is only kept.
         if self.links[i].holder {
             return Ok(());
@@ -480,6 +501,50 @@ impl Session<'_> {
                 }
                 Ok(())
             }
+        }
+    }
+
+    fn send_to_link(&mut self, link: usize, message: &ToStep) {
+        if let Some(end) = self.links.get_mut(link).and_then(|l| l.end.as_mut()) {
+            end.queue(message);
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=poll loop drains socket backlog and surfaces broken link on read
+            let _ = end.flush();
+        }
+    }
+
+    fn x11_open(&mut self, link: usize, channel: u32) {
+        let Some(x11) = &mut self.x11 else {
+            return self.send_to_link(link, &ToStep::X11Close { channel });
+        };
+        if let Err(err) = x11.open(link, channel) {
+            self.cmd
+                .complain(&format!("X11 forwarding failed to open display: {err}"));
+            self.send_to_link(link, &ToStep::X11Close { channel });
+        }
+    }
+
+    fn x11_data(&mut self, link: usize, channel: u32, data: &[u8]) {
+        let close = match &mut self.x11 {
+            Some(x11) => x11.from_step_data(link, channel, data),
+            None => Some(ToStep::X11Close { channel }),
+        };
+        if let Some(msg) = close {
+            self.send_to_link(link, &msg);
+        }
+    }
+
+    pub(super) fn x11_ready(&mut self, link: usize, channel: u32, events: PollFlags) {
+        let messages = match &mut self.x11 {
+            Some(x11) => x11.handle_ready(
+                link,
+                channel,
+                events.contains(PollFlags::IN),
+                events.contains(PollFlags::OUT),
+            ),
+            None => return,
+        };
+        for message in &messages {
+            self.send_to_link(link, message);
         }
     }
 }

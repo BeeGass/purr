@@ -8,10 +8,10 @@ use crate::args::{self, Args};
 const CMD: &str = "slurmrestd";
 
 const OPTIONS: &str = "auth=a parsers=d file=f group=g help:h plugins=s threads=t user=u \
-verbose:v version:V max-connections= generate-openapi-spec:";
+verbose:v version:V max-connections= generate-openapi-spec: tls-cert= tls-key= tls-client-ca=";
 
 const HELP: &str = "\
-Usage: slurmrestd [OPTIONS] [[HOST]:PORT | unix:PATH]...
+Usage: slurmrestd [OPTIONS] [[HOST]:PORT | http://[HOST]:PORT | https://[HOST]:PORT | unix:PATH]...
 
 The REST interface of Slurm, as `purr rest` too. Without an address it serves what comes in on
 standard input, as inetd and systemd's socket activation hand it over.
@@ -19,12 +19,16 @@ standard input, as inetd and systemd's socket activation hand it over.
   -a LIST                  who is believed: rest_auth/local (the kernel, for a Unix socket)
                            and rest_auth/jwt (tokens); both by default
       --max-connections=N  served at a time (default 512)
+      --tls-cert=FILE      PEM certificate chain for https:// listeners (or SLURMRESTD_TLS_CERT)
+      --tls-key=FILE       PKCS#8/PKCS#1 PEM private key for https:// listeners (or SLURMRESTD_TLS_KEY)
+      --tls-client-ca=FILE PEM CA bundle requiring mutual TLS client certs (or SLURMRESTD_TLS_CLIENT_CA)
       --generate-openapi-spec
                            print the description of the paths and leave
   -h, --help               this text
   -V, --version            the version
 
-Traffic is not encrypted: put a proxy that speaks TLS in front of a network address.
+https:// listeners speak TLS 1.3 natively using --tls-cert and --tls-key. Plain http:// or
+[HOST]:PORT listeners are unencrypted: put a TLS proxy in front or use https://.
 -d, -f, -s, -t and -v are accepted and have no effect.
 ";
 
@@ -43,6 +47,8 @@ pub(super) enum Listen {
     Unix(PathBuf),
     /// `[host]:port`.
     Tcp(String),
+    /// `https://[host]:port` served over native TLS 1.3.
+    Https(String),
 }
 
 #[derive(Debug)]
@@ -53,6 +59,12 @@ pub(super) struct Options {
     pub(super) most: usize,
     /// Only the description is asked for.
     pub(super) spec: bool,
+    /// PEM certificate chain for native TLS 1.3 listeners.
+    pub(super) tls_cert: Option<PathBuf>,
+    /// PKCS#8 PEM private key for native TLS 1.3 listeners.
+    pub(super) tls_key: Option<PathBuf>,
+    /// Optional PEM CA bundle requiring mutual TLS client certificates.
+    pub(super) tls_client_ca: Option<PathBuf>,
 }
 
 fn fail(what: impl std::fmt::Display) -> Stop {
@@ -69,15 +81,20 @@ fn address(word: &str) -> Result<Listen, Stop> {
         }
         return Ok(Listen::Unix(path.into()));
     }
-    if word.starts_with("https://") {
-        let why = "there is no TLS here: put a proxy that speaks it in front";
-        return Err(fail(format_args!("{word}: {why}")));
+    if let Some(bare) = word.strip_prefix("https://") {
+        let port = bare.rsplit_once(':').map(|(_, port)| port);
+        if port.is_none_or(|p| p.parse::<u16>().is_err()) {
+            return Err(fail(format_args!(
+                "{word} is neither [HOST]:PORT, http(s)://[HOST]:PORT nor unix:PATH"
+            )));
+        }
+        return Ok(Listen::Https(bare.to_owned()));
     }
     let bare = word.strip_prefix("http://").unwrap_or(word);
     let port = bare.rsplit_once(':').map(|(_, port)| port);
     if port.is_none_or(|p| p.parse::<u16>().is_err()) {
         return Err(fail(format_args!(
-            "{word} is neither [HOST]:PORT nor unix:PATH"
+            "{word} is neither [HOST]:PORT, http(s)://[HOST]:PORT nor unix:PATH"
         )));
     }
     Ok(Listen::Tcp(bare.to_owned()))
@@ -119,16 +136,16 @@ pub(super) fn parse(
         let why = "-u and -g are not supported: start the server as the user it is to be";
         return Err(fail(why));
     }
-    let listen = if args.operands.is_empty() {
+    let listen: Vec<Listen> = if args.operands.is_empty() {
         let list = env("SLURMRESTD_LISTEN");
         args::items(list.as_deref())
             .map(address)
-            .collect::<Result<_, _>>()?
+            .collect::<Result<Vec<_>, _>>()?
     } else {
         args.operands
             .iter()
             .map(|word| address(word))
-            .collect::<Result<_, _>>()?
+            .collect::<Result<Vec<_>, _>>()?
     };
     let given = args.get("auth").map(str::to_owned);
     let chosen = given.or_else(|| env("SLURMRESTD_AUTH_TYPES"));
@@ -145,11 +162,44 @@ pub(super) fn parse(
         }
         None => 512,
     };
+    let tls_cert = args
+        .get("tls-cert")
+        .map(str::to_owned)
+        .or_else(|| env("SLURMRESTD_TLS_CERT"))
+        .map(PathBuf::from);
+    let tls_key = args
+        .get("tls-key")
+        .map(str::to_owned)
+        .or_else(|| env("SLURMRESTD_TLS_KEY"))
+        .map(PathBuf::from);
+    let tls_client_ca = args
+        .get("tls-client-ca")
+        .map(str::to_owned)
+        .or_else(|| env("SLURMRESTD_TLS_CLIENT_CA"))
+        .map(PathBuf::from);
+    if tls_cert.is_some() != tls_key.is_some() {
+        return Err(fail(
+            "both --tls-cert and --tls-key (or SLURMRESTD_TLS_CERT and SLURMRESTD_TLS_KEY) must be set together",
+        ));
+    }
+    if tls_client_ca.is_some() && tls_cert.is_none() {
+        return Err(fail(
+            "--tls-client-ca (or SLURMRESTD_TLS_CLIENT_CA) requires --tls-cert and --tls-key",
+        ));
+    }
+    if listen.iter().any(|l| matches!(l, Listen::Https(_))) && tls_cert.is_none() {
+        return Err(fail(
+            "https:// requires --tls-cert and --tls-key (or SLURMRESTD_TLS_CERT and SLURMRESTD_TLS_KEY)",
+        ));
+    }
     Ok(Options {
         listen,
         auth,
         most,
         spec: args.has("generate-openapi-spec"),
+        tls_cert,
+        tls_key,
+        tls_client_ca,
     })
 }
 
@@ -207,5 +257,38 @@ mod tests {
         assert_eq!(options.most, 9);
         assert!(read("-u nobody :1", &[]).is_err());
         assert!(read("-a rest_auth/munge :1", &[]).is_err());
+    }
+
+    #[test]
+    fn https_reads_tls_cert_and_key_from_flags_or_env() {
+        let options = read(
+            "--tls-cert=/etc/purr/cert.pem --tls-key=/etc/purr/key.pem https://127.0.0.1:8443",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(options.listen, [Listen::Https("127.0.0.1:8443".to_owned())]);
+        assert_eq!(options.tls_cert, Some(PathBuf::from("/etc/purr/cert.pem")));
+        assert_eq!(options.tls_key, Some(PathBuf::from("/etc/purr/key.pem")));
+
+        let env = [
+            ("SLURMRESTD_TLS_CERT", "/var/cert.pem"),
+            ("SLURMRESTD_TLS_KEY", "/var/key.pem"),
+        ];
+        let options = read("https://[::1]:8443", &env).unwrap();
+        assert_eq!(options.listen, [Listen::Https("[::1]:8443".to_owned())]);
+        assert_eq!(options.tls_cert, Some(PathBuf::from("/var/cert.pem")));
+        assert_eq!(options.tls_key, Some(PathBuf::from("/var/key.pem")));
+
+        assert!(read("https://127.0.0.1:8443", &[]).is_err());
+        assert!(read("--tls-cert=/c.pem https://127.0.0.1:8443", &[]).is_err());
+        assert!(read("--tls-key=/k.pem :8080", &[]).is_err());
+        assert!(read("--tls-client-ca=/ca.pem :8080", &[]).is_err());
+        assert!(read("--tls-cert=/c.pem --tls-key=/k.pem https://bad", &[]).is_err());
+        let mtls = read(
+            "--tls-cert=/c.pem --tls-key=/k.pem --tls-client-ca=/ca.pem https://127.0.0.1:8443",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(mtls.tls_client_ca, Some(PathBuf::from("/ca.pem")));
     }
 }

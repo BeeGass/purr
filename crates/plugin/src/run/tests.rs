@@ -69,8 +69,17 @@ fn what_takes_too_long_is_killed_with_what_it_started() {
         .parse()
         .unwrap();
     let gone = || {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
-        stat.map_or(true, |s| s.contains(") Z "))
+        #[cfg(target_os = "linux")]
+        {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+            stat.map_or(true, |s| s.contains(") Z "))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let raw = i32::try_from(pid).unwrap();
+            let target = rustix::process::Pid::from_raw(raw).unwrap();
+            rustix::process::test_kill_process(target).is_err()
+        }
     };
     let until = Instant::now() + Duration::from_secs(10);
     while !gone() {

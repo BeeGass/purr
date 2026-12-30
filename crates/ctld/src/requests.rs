@@ -78,7 +78,9 @@ fn kind_of(request: &Request) -> &'static str {
         Request::Update { .. } => "update job",
         Request::UpdateNode { .. } => "update node",
         Request::Reboot(..) => "reboot",
-        Request::UpdatePartition { .. } => "update partition",
+        Request::UpdatePartition { .. } | Request::UpdatePartitionConfig { .. } => {
+            "update partition"
+        }
         Request::Watch(_) => "watch",
         Request::Reattach(_) => "reattach",
         Request::Relinquish { .. } => "relinquish",
@@ -458,7 +460,8 @@ impl Server {
                             answers,
                         );
                     }
-                    match self.check_submission(&caller, c.spec, Some(c.script), c.env) {
+                    let script = (c.spec.kind == JobKind::Batch).then_some(c.script);
+                    match self.check_submission(&caller, c.spec, script, c.env) {
                         Ok((job, size)) => {
                             bytes += size;
                             jobs.push_back((job, size));
@@ -620,6 +623,8 @@ impl Server {
     }
 
     pub(crate) fn request(&mut self, id: u64, caller: Caller, request: Request) {
+        let is_submit = matches!(&request, Request::Submit(_) | Request::Group(_));
+        let before_next = self.core.state().next_job;
         let kind = kind_of(&request);
         let input = Input::Request {
             conn: ConnId(id),
@@ -627,6 +632,12 @@ impl Server {
             request,
         };
         self.handle(input, kind);
+        if is_submit {
+            let after_next = self.core.state().next_job;
+            if after_next > before_next {
+                self.commit_ecosystem_for_new_jobs(before_next..after_next);
+            }
+        }
     }
 
     /// Checks a change before the state machine sees it.
@@ -773,6 +784,7 @@ impl Server {
         }
         // Plugins see the scope that the job is going to be in.
         spec.scope = spec.scope.or_else(|| caller.scope.clone());
+        self.validate_ecosystem_submit(caller, &spec)?;
         let bytes = size + script.as_ref().map_or(0, Vec::len) + env.len();
         Ok((Submission { spec, script, env }, bytes))
     }
@@ -811,6 +823,7 @@ impl Server {
             opened,
         )
         .map_err(|why| ApiError::new(ErrorCode::Invalid, why))?;
+        self.validate_ecosystem_submit(caller, &spec)?;
         let mut encoded = Vec::new();
         if !purr_net::encode_within(&spec, &mut encoded, MAX_SPEC) {
             return Err(ApiError::new(
@@ -882,6 +895,7 @@ impl Server {
                 Query::News(f) => sight::only(&mut f.uids, viewer.uid),
                 Query::History(f) => sight::only(&mut f.uids, viewer.uid),
                 Query::Jobs(_)
+                | Query::Queue(_)
                 | Query::Cluster
                 | Query::Config
                 | Query::Stats
@@ -896,7 +910,8 @@ impl Server {
                 | Query::Bundle(_)
                 | Query::ExportConfig
                 | Query::Crontab(_)
-                | Query::Triggers(_) => {}
+                | Query::Triggers(_)
+                | Query::Ecosystem => {}
             }
         }
         // Reuse only an already encoded, byte-identical local projection.
@@ -914,14 +929,62 @@ impl Server {
                 .read_batch
                 .as_ref()
                 .and_then(|b| b.lookup_shared(&viewer, filter, now))
-            && frame.len() <= 64 << 10
+            && frame.len() <= 4 << 20
         {
             self.owe_shared_frame(id, frame, answers);
             self.counters
                 .request("query jobs cached", started.elapsed());
             return;
         }
+        if let Query::Queue(filter) = &query
+            && !viewer.guest
+            && viewer.is_unconfined()
+            && !viewer.tenant_only
+            && filter.is_unfiltered()
+            && length <= 4096
+            && answers.len() < 16
+            && let Some(frame) = self.read_batch.as_ref().and_then(|b| {
+                (b.context.planned == self.core.scheduler().planned())
+                    .then(|| b.lookup_queue_shared(&viewer, filter, now))
+                    .flatten()
+            })
+            && frame.len() <= crate::reader::MAX_CACHED_FRAME
+        {
+            self.owe_shared_frame(id, frame, answers);
+            self.counters
+                .request("query queue cached", started.elapsed());
+            return;
+        }
         let (answer, kind) = match query {
+            // To look up the names of users, which a guest is told, may take long.
+            Query::Queue(filter)
+                if !filter.jobs.is_empty()
+                    && filter.jobs.len() <= INLINE
+                    && !viewer.guest
+                    && filter
+                        .jobs
+                        .iter()
+                        .all(|sel| query::small_selection(self.core.state(), sel, INLINE)) =>
+            {
+                let picked = query::pick(self.core.state(), &filter.jobs);
+                if picked.len() > INLINE_JOBS {
+                    let question = Question::queue(self.core.state(), filter);
+                    return self.ask_reader(id, question, viewer, now, length);
+                }
+                let mut arrays: Vec<JobId> =
+                    picked.iter().filter_map(|j| Some(j.array?.base)).collect();
+                arrays.dedup();
+                let context = self.context(now, arrays.into_iter());
+                let view = crate::queue_query::queue(&context, picked.iter(), &filter, &viewer);
+                (
+                    ServerMsg::Answer(Answer::Queue(Box::new(view))),
+                    "query queue",
+                )
+            }
+            Query::Queue(filter) => {
+                let question = Question::queue(self.core.state(), filter);
+                return self.ask_reader(id, question, viewer, now, length);
+            }
             // To look up the names of users, which a guest is told, may take long.
             Query::Jobs(filter)
                 if !filter.jobs.is_empty()
@@ -1062,6 +1125,12 @@ impl Server {
             Query::Triggers(filter) => (
                 ServerMsg::Answer(Answer::Triggers(self.core.filter_triggers(caller, &filter))),
                 "query triggers",
+            ),
+            Query::Ecosystem => (
+                ServerMsg::Answer(Answer::Ecosystem(Box::new(query::ecosystem(
+                    &self.core, now,
+                )))),
+                "query ecosystem",
             ),
             Query::Ping => {
                 let pong = Answer::Pong {

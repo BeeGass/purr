@@ -1,0 +1,4 @@
+{"scenario":"srun_true","system":"purr","profile":"daemon","metric":"conditions","time":"2026-12-30T01:55:02-05:00","cpus_allowed":"4-6,20-22","cpu_count":6,"host_loadavg":"28.35 28.70 20.15","host_mem_available_mb":16114,"host_swap_used_mb":24100,"adapter":"purr","version":"0.1.0","scheduler_parameters":"","extra_conf":"","nodes":1,"node_cpus":4,"node_mem_mb":8192}
+{"scenario":"srun_true","system":"purr","profile":"daemon","metric":"exec_true_baseline","n":100,"unit":"ms","min":0.21,"p50":0.22,"p90":0.24,"p99":0.31,"max":0.34,"mean":0.23}
+{"scenario":"srun_true","system":"purr","profile":"daemon","metric":"squeue_empty_latency","n":100,"unit":"ms","min":0.55,"p50":0.59,"p90":0.82,"p99":0.99,"max":1.29,"mean":0.65}
+{"scenario":"srun_true","system":"purr","profile":"daemon","metric":"srun_true_latency","n":100,"unit":"ms","min":2.05,"p50":2.22,"p90":2.37,"p99":2.99,"max":3.73,"mean":2.25,"failures":0}

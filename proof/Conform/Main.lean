@@ -46,6 +46,8 @@ import PurrProofs.Stragglers
 import PurrProofs.SweepLease
 import PurrProofs.WarmPool
 import PurrProofs.GpuScrub
+import PurrProofs.Hospitality
+import PurrProofs.Reservations
 
 /-!
 # The model as a program
@@ -708,6 +710,60 @@ def command (ses : Session) : Parse (Session × String) := do
       | some (t, low) => s!"{t} {showVec low}"
       | none => "-"
     pure (ses, answer)
+  -- Hospitality scalar checks (Purr.Hospitality).
+  | "hospitality-pick" =>
+    let short ← nat
+    let gs ← many (do
+      let id ← nat
+      let num ← nat
+      let leaving ← flag
+      let amount ← nat
+      pure ({ id, number := num, leaving, amount } : Purr.Hospitality.GuestEntry))
+    let chosen := Purr.Hospitality.pickPrefix short gs
+    let extra := Purr.Hospitality.sumAmount chosen - short
+    let pruned := Purr.Hospitality.pruneRedundant extra chosen.reverse
+    pure (ses, s!"{Purr.Hospitality.sumAmount chosen} {Purr.Hospitality.sumAmount pruned} {list (fun g => toString g.id) pruned}")
+  | "hospitality-cap" =>
+    let wall ← signedMs
+    let latest ← signedMs
+    let minimum ← signedMs
+    let grace ← signedMs
+    let now ← signedMs
+    let (grant, endTime) := Purr.Hospitality.cappedGrant wall latest minimum grace now
+    pure (ses, s!"{grant} {endTime}")
+  -- Reservation & Openings table checks (Purr.Reservations).
+  | "reservations-open" =>
+    let target ← signedMs
+    let entries ← many (opt signedMs)
+    let openNow := Purr.Reservations.isOpenAt (Purr.Reservations.maxList entries) target
+    let filtered := entries.filter (fun e => Purr.Reservations.isOpenAt e target)
+    pure (ses, s!"{if openNow then 1 else 0} {filtered.length}")
+  | "reservations-stay" =>
+    let atTime ← signedMs
+    let limit ← signedMs
+    let hasOwn ← flag
+    if hasOwn then
+      let start ← signedMs
+      let stop ← signedMs
+      if h : start < stop then
+        let r : Purr.Reservations.Interval := ⟨start, stop, h⟩
+        pure (ses, toString (Purr.Reservations.stayUntil atTime limit (some r)))
+      else
+        throw "invalid interval"
+    else
+      pure (ses, toString (Purr.Reservations.stayUntil atTime limit none))
+  | "reservations-periodic" =>
+    let start ← signedMs
+    let stop ← signedMs
+    let every ← signedMs
+    let k ← signedMs
+    if h : start < stop then
+      let base : Purr.Reservations.Interval := ⟨start, stop, h⟩
+      let a := Purr.Reservations.occ base every k
+      let b := Purr.Reservations.occ base every (k + 1)
+      pure (ses, if Purr.Reservations.overlaps a b then "1" else "0")
+    else
+      throw "invalid interval"
   | t => throw s!"unknown command: {t}"
 where
   showSky (k : Sky) : String := s!"{k.segments} {showVec k.current}"

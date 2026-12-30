@@ -109,7 +109,7 @@ impl ToShepherd {
         Envelope {
             fds: fds as u8,
             // Nothing in these types refuses to be encoded.
-            body: postcard::to_stdvec(self).unwrap_or_default(),
+            body: purr_net::to_vec(self).unwrap_or_default(),
         }
     }
 }
@@ -184,7 +184,8 @@ pub(crate) fn encode_report(report: &Report) -> Vec<u8> {
     out.extend_from_slice(&report.run.job.0.to_le_bytes());
     out.extend_from_slice(&report.run.attempt.to_le_bytes());
     out.extend([end_code(report.end), report.exit.code, report.exit.signal]);
-    out.extend(postcard::to_stdvec(report).unwrap_or_default());
+    let encoded = purr_net::encode_raw(report, &mut out).is_ok();
+    debug_assert!(encoded, "Report serialization is infallible");
     out
 }
 

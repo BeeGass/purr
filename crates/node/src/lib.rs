@@ -7,9 +7,12 @@
 //! and `pmi` commands to [`mpi::main`].
 
 pub mod adopt;
+pub mod burst_buffer;
 mod cards;
 mod cgroup;
 mod daemon;
+pub use daemon::epoch::LeaderFence;
+mod energy;
 mod env;
 mod equipment;
 pub use equipment::{cxl, mig};
@@ -24,6 +27,7 @@ pub mod mpi;
 pub mod mps_broker;
 pub mod oci;
 mod pattern;
+pub mod pmi_shim;
 mod procfs;
 mod proto;
 pub mod shepherd;
@@ -31,6 +35,7 @@ mod spool;
 mod tenant;
 pub mod tenant_fabric;
 mod tenants;
+pub mod x11_relay;
 
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -52,6 +57,9 @@ pub struct NodeOptions {
     pub spool_dir: PathBuf,
     /// A first connection to a controller that is about to start in the same process.
     pub link: Option<UnixStream>,
+    /// Optional gate waited on after `node.sock` is bound and before connecting to the
+    /// controller, so the caller can finish opening the tunnel exit port first.
+    pub ready: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 /// Runs the node daemon until `stop` is woken. Jobs keep running afterwards, and the next

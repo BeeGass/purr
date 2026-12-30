@@ -1008,6 +1008,20 @@ pub struct JobSpec {
         skip_serializing_if = "crate::format::before_5"
     )]
     pub race_join: Option<Box<crate::scope::Join>>,
+    /// `--wckey`: workload characterization key (added in Format 7).
+    #[serde(
+        default,
+        deserialize_with = "crate::format::since_7",
+        skip_serializing_if = "crate::format::before_7"
+    )]
+    pub wckey: Option<String>,
+    /// `--bb` / `--bbf`: burst-buffer directive specification (added in Format 7).
+    #[serde(
+        default,
+        deserialize_with = "crate::format::since_7",
+        skip_serializing_if = "crate::format::before_7"
+    )]
+    pub burst_buffer: Option<String>,
 }
 
 impl JobSpec {

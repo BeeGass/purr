@@ -54,6 +54,7 @@ pub(crate) struct Options {
     partitions: Vec<String>,
     accounts: Vec<String>,
     qos: Vec<String>,
+    wckeys: Vec<String>,
     nodes: Vec<String>,
     gids: Vec<u32>,
     group_masks: Vec<String>,
@@ -340,7 +341,8 @@ pub(super) fn parse(
         reason: opt("reason"),
         constraint: opt("constraints"),
         qos: owned(args.get("qos"))?,
-        nothing: args.has("wckeys") || args.has("flags") || absent_state,
+        wckeys: owned(args.get("wckeys"))?,
+        nothing: args.has("flags") || absent_state,
         duplicates: args.has("duplicates"),
         array: agent || args.has("array"),
         truncate: args.has("truncate"),
@@ -424,6 +426,7 @@ pub(super) fn selected(job: &Job, facts: &Facts<'_>, options: &Options) -> bool 
             &options.accounts,
             spec.account.as_deref().unwrap_or_default(),
         )
+        && same(&options.wckeys, spec.wckey.as_deref().unwrap_or_default())
         && (options.partitions.is_empty()
             || partitions
                 .split(',')

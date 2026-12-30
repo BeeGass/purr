@@ -198,7 +198,10 @@ impl Pick {
                 | FromStep::MeasuredSteps(_)
                 | FromStep::Ready(..)
                 | FromStep::Notified(_)
-                | FromStep::DebugPin(..) => {
+                | FromStep::DebugPin(..)
+                | FromStep::X11Open { .. }
+                | FromStep::X11Data { .. }
+                | FromStep::X11Close { .. } => {
                     return Err(format!("unexpected rank lookup response from {name}"));
                 }
             };

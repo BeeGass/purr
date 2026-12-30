@@ -11,6 +11,7 @@ use purr_core::cluster::ClusterConfig;
 use purr_core::ids::JobId;
 use purr_core::job::Job;
 use purr_core::msg::{ApiError, ErrorCode, JobSel, PROTOCOL, Reply, Request};
+use purr_core::queue_view::{QueueFilter, QueueView};
 #[cfg(target_os = "linux")]
 use purr_core::spec::Cred;
 use purr_core::spec::JobSpec;
@@ -18,6 +19,7 @@ use purr_core::view::{Answer, ClusterView, HistoryFilter, JobFilter, JobsView, Q
 use purr_net::{ClientMsg, Conn, ControlOperation, Hello, Role, ServerMsg, paths};
 
 use crate::agent;
+use crate::read_route::ctl_failover;
 
 /// How long commands wait for a controller that is being restarted.
 const RESTART: Duration = Duration::from_secs(5);
@@ -77,6 +79,10 @@ pub struct Controller {
     /// Where a successor is found, unless the connection was made for somebody else: then
     /// whoever made it has to make it again, or the successor is spoken to as ourselves.
     home: Option<Target>,
+    /// Socket path currently connected (may be a failover standby rather than `home.socket`).
+    active_socket: PathBuf,
+    /// Ordered candidate sockets eligible for failover and validated `NotLeader` redirects.
+    failover_sockets: Vec<PathBuf>,
     /// Answers to `Token` and `Enter` that are still to come.
     entering: u8,
     /// The first pending answer is a token check rather than a scope entry.
@@ -189,7 +195,8 @@ impl Controller {
     pub fn jobs(&mut self, filter: JobFilter) -> Result<JobsView, CtlError> {
         match self.ask(Query::Jobs(filter))? {
             Answer::Jobs(view) => Ok(view),
-            Answer::Cluster(_)
+            Answer::Queue(_)
+            | Answer::Cluster(_)
             | Answer::Config(_)
             | Answer::Stats(_)
             | Answer::History(_)
@@ -205,7 +212,37 @@ impl Controller {
             | Answer::Bundle(_)
             | Answer::ConfigFile(..)
             | Answer::Crontab(_)
-            | Answer::Triggers(_) => Err(CtlError::Unexpected),
+            | Answer::Triggers(_)
+            | Answer::Ecosystem(_) => Err(CtlError::Unexpected),
+        }
+    }
+
+    /// Compact columnar queue projection for `filter`.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::Queue`.
+    pub fn queue(&mut self, filter: QueueFilter) -> Result<QueueView, CtlError> {
+        match self.ask(Query::Queue(filter))? {
+            Answer::Queue(view) => Ok(*view),
+            Answer::Jobs(_)
+            | Answer::Cluster(_)
+            | Answer::Config(_)
+            | Answer::Stats(_)
+            | Answer::History(_)
+            | Answer::Script(_)
+            | Answer::Pong { .. }
+            | Answer::Explained(_)
+            | Answer::News(_)
+            | Answer::Scopes(..)
+            | Answer::Accounts(_)
+            | Answer::Priorities(_)
+            | Answer::Report(_)
+            | Answer::Accounting(_)
+            | Answer::Bundle(_)
+            | Answer::ConfigFile(..)
+            | Answer::Crontab(_)
+            | Answer::Triggers(_)
+            | Answer::Ecosystem(_) => Err(CtlError::Unexpected),
         }
     }
 
@@ -217,6 +254,7 @@ impl Controller {
         match self.ask(Query::History(filter))? {
             Answer::History(view) => Ok(view),
             Answer::Jobs(_)
+            | Answer::Queue(_)
             | Answer::Cluster(_)
             | Answer::Config(_)
             | Answer::Stats(_)
@@ -232,7 +270,8 @@ impl Controller {
             | Answer::Bundle(_)
             | Answer::ConfigFile(..)
             | Answer::Crontab(_)
-            | Answer::Triggers(_) => Err(CtlError::Unexpected),
+            | Answer::Triggers(_)
+            | Answer::Ecosystem(_) => Err(CtlError::Unexpected),
         }
     }
 
@@ -266,6 +305,7 @@ impl Controller {
         match self.ask(Query::Cluster)? {
             Answer::Cluster(view) => Ok(view),
             Answer::Jobs(_)
+            | Answer::Queue(_)
             | Answer::Config(_)
             | Answer::Stats(_)
             | Answer::History(_)
@@ -281,7 +321,8 @@ impl Controller {
             | Answer::Bundle(_)
             | Answer::ConfigFile(..)
             | Answer::Crontab(_)
-            | Answer::Triggers(_) => Err(CtlError::Unexpected),
+            | Answer::Triggers(_)
+            | Answer::Ecosystem(_) => Err(CtlError::Unexpected),
         }
     }
 
@@ -293,6 +334,7 @@ impl Controller {
         match self.ask(Query::Config)? {
             Answer::Config(config) => Ok(config),
             Answer::Jobs(_)
+            | Answer::Queue(_)
             | Answer::Cluster(_)
             | Answer::Stats(_)
             | Answer::History(_)
@@ -308,7 +350,8 @@ impl Controller {
             | Answer::Bundle(_)
             | Answer::ConfigFile(..)
             | Answer::Crontab(_)
-            | Answer::Triggers(_) => Err(CtlError::Unexpected),
+            | Answer::Triggers(_)
+            | Answer::Ecosystem(_) => Err(CtlError::Unexpected),
         }
     }
 
@@ -338,6 +381,7 @@ impl Controller {
         match self.ask(Query::Script(job))? {
             Answer::Script(script) => Ok(script),
             Answer::Jobs(_)
+            | Answer::Queue(_)
             | Answer::Cluster(_)
             | Answer::Config(_)
             | Answer::Stats(_)
@@ -353,7 +397,8 @@ impl Controller {
             | Answer::Bundle(_)
             | Answer::ConfigFile(..)
             | Answer::Crontab(_)
-            | Answer::Triggers(_) => Err(CtlError::Unexpected),
+            | Answer::Triggers(_)
+            | Answer::Ecosystem(_) => Err(CtlError::Unexpected),
         }
     }
 
@@ -475,7 +520,9 @@ impl Controller {
     ///
     /// A controller that is being replaced may close a connection without having read it to the
     /// end, which the kernel tells for one on this host. Then nothing of what was asked has
-    /// happened and its successor is asked. A question can be repeated in any case.
+    /// happened and its successor is asked. A question can be repeated in any case. When
+    /// multiple HA controllers are configured, `NotLeader` refusals redirect across validated
+    /// candidates.
     fn exchange(&mut self, msg: &ClientMsg) -> Result<ServerMsg, CtlError> {
         let guarded = matches!(msg, ClientMsg::DetailedControl(_))
             || agent::structured::client() && !matches!(msg, ClientMsg::Query(_));
@@ -483,12 +530,15 @@ impl Controller {
             self.entered()?;
             return self.attempt(msg);
         };
+        let candidates = self.failover_sockets.clone();
+        let scope = agent::scope().filter(|_| home.is_own());
+        let failed_sock = self.active_socket.clone();
         if !matches!(msg, ClientMsg::Query(_)) {
             // Nothing is to change before it is clear that this connection is where it
             // should be. Until then nothing was asked, and a successor can be.
             let entry = self.entered();
             if matches!(entry, Err(CtlError::Unreachable(_))) {
-                *self = home.connect()?;
+                *self = home.reconnect_for_failover(&candidates, scope.as_deref(), &failed_sock)?;
             } else if guarded {
                 // A rejected version or malformed greeting consumed the
                 // pending answer. Checking again cannot recover that error.
@@ -496,30 +546,67 @@ impl Controller {
             }
             self.entered()?;
         }
-        let first = self.attempt(msg);
+        let mut tracker = ctl_failover::new_redirect_tracker(&self.active_socket);
+        let mut tried = std::collections::BTreeSet::new();
+        tried.insert(self.active_socket.clone());
+
+        let mut response = self.attempt(msg);
+        if !matches!(msg, ClientMsg::DetailedControl(_)) && candidates.len() > 1 {
+            while let Some((epoch, leader_hint)) = match &response {
+                Ok(ServerMsg::Reply(Reply::Refused(why))) | Err(CtlError::Refused(why)) => {
+                    ctl_failover::not_leader_hint(why)
+                }
+                _ => None,
+            } {
+                let Some((next_sock, delay)) = ctl_failover::select_next_redirect_socket(
+                    &mut tracker,
+                    &candidates,
+                    &tried,
+                    epoch,
+                    leader_hint.as_deref(),
+                ) else {
+                    break;
+                };
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                tried.insert(next_sock.clone());
+                match home.enter_at(&next_sock, scope.as_deref(), candidates.clone()) {
+                    Ok(next_ctl) => {
+                        *self = next_ctl;
+                        response = self.attempt(msg);
+                    }
+                    Err(err @ CtlError::Unreachable(_)) => {
+                        response = Err(err);
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+        }
         // After sending a structured mutation there is no safe way to tell
         // whether the controller committed it before the connection closed.
         // Reconnecting during authentication above is still safe.
         if guarded {
-            return first;
+            return response;
         }
-        let Err(CtlError::Unreachable(e)) = &first else {
-            return first;
+        let Err(CtlError::Unreachable(e)) = &response else {
+            return response;
         };
+        let is_query = matches!(msg, ClientMsg::Query(_));
         let closed = matches!(
             e.kind(),
             io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
-        );
+        ) || (is_query && e.kind() == io::ErrorKind::UnexpectedEof);
         // The caller has set a time for the answer, and that is over.
         let late = matches!(
             e.kind(),
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
         );
         let unread = closed && home.is_own();
-        if late || !unread && !matches!(msg, ClientMsg::Query(_)) {
-            return first;
+        if late || !unread && !is_query {
+            return response;
         }
-        *self = home.connect()?;
+        *self = home.reconnect_for_failover(&candidates, scope.as_deref(), &self.active_socket)?;
         self.attempt(msg)
     }
 
@@ -671,22 +758,98 @@ impl Target {
 
     /// Connects to the controller of this cluster. If it is just being started, waits for it.
     ///
+    /// When multiple HA controllers are configured, transparently fails over across ordered
+    /// standby sockets before returning an unreachable error.
+    ///
     /// # Errors
-    /// Returns `CtlError` if connecting still fails after waiting for restart or startup.
+    /// Returns `CtlError` if connecting still fails after waiting for restart, startup, or
+    /// failover.
     pub fn connect(&self) -> Result<Controller, CtlError> {
-        let asked = Instant::now();
-        loop {
-            match self.try_connect() {
-                Err(why) if asked.elapsed() < patience(&why) => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                connected => {
-                    if let Err(error) = &connected {
-                        agent::structured::connection_error(error);
+        let candidates = ctl_failover::failover_sockets_for(&self.socket, self.is_own());
+        if candidates.len() <= 1 {
+            let asked = Instant::now();
+            loop {
+                match self.try_connect() {
+                    Err(why) if asked.elapsed() < patience(&why) => {
+                        std::thread::sleep(Duration::from_millis(20));
                     }
-                    return connected;
+                    connected => {
+                        if let Err(error) = &connected {
+                            agent::structured::connection_error(error);
+                        }
+                        return connected;
+                    }
                 }
             }
+        }
+        let scope = agent::scope().filter(|_| self.is_own());
+        match self.connect_candidates(&candidates, scope.as_deref(), None, RESTART) {
+            Ok(ctl) => Ok(ctl),
+            Err(error) => {
+                agent::structured::connection_error(&error);
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_socket_for_test(socket: PathBuf) -> Self {
+        Self {
+            name: String::new(),
+            socket,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_with_candidates(
+        &self,
+        candidates: &[PathBuf],
+        scope: Option<&str>,
+        budget: Duration,
+    ) -> Result<Controller, CtlError> {
+        self.connect_candidates(candidates, scope, None, budget)
+    }
+
+    fn reconnect_for_failover(
+        &self,
+        candidates: &[PathBuf],
+        scope: Option<&str>,
+        failed: &Path,
+    ) -> Result<Controller, CtlError> {
+        if candidates.len() <= 1 {
+            return self.connect();
+        }
+        self.connect_candidates(candidates, scope, Some(failed), RESTART)
+    }
+
+    fn connect_candidates(
+        &self,
+        candidates: &[PathBuf],
+        scope: Option<&str>,
+        skip_first: Option<&Path>,
+        budget: Duration,
+    ) -> Result<Controller, CtlError> {
+        let asked = Instant::now();
+        let mut round = 0_usize;
+        loop {
+            let mut last_err = None;
+            let ordered = candidates
+                .iter()
+                .filter(|sock| round > 0 || skip_first != Some(sock.as_path()));
+            for sock in ordered {
+                match self.enter_at(sock, scope, candidates.to_vec()) {
+                    Ok(ctl) => return Ok(ctl),
+                    Err(why @ CtlError::Unreachable(_)) => last_err = Some(why),
+                    Err(other) => return Err(other),
+                }
+            }
+            let err = last_err
+                .unwrap_or_else(|| CtlError::Unreachable(io::Error::from(io::ErrorKind::NotFound)));
+            if asked.elapsed() >= budget || !matches!(err, CtlError::Unreachable(_)) {
+                return Err(err);
+            }
+            round = round.saturating_add(1);
+            std::thread::sleep(ctl_failover::DEFAULT_RETRY_BACKOFF);
         }
     }
 
@@ -697,13 +860,35 @@ impl Target {
     pub fn try_connect(&self) -> Result<Controller, CtlError> {
         // Nothing is entered in other clusters.
         let scope = agent::scope().filter(|_| self.is_own());
-        self.enter(scope.as_deref())
+        let candidates = ctl_failover::failover_sockets_for(&self.socket, self.is_own());
+        if candidates.len() <= 1 {
+            return self.enter(scope.as_deref());
+        }
+        let mut last_err = None;
+        for sock in &candidates {
+            match self.enter_at(sock, scope.as_deref(), candidates.clone()) {
+                Ok(ctl) => return Ok(ctl),
+                Err(why @ CtlError::Unreachable(_)) => last_err = Some(why),
+                Err(other) => return Err(other),
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| CtlError::Unreachable(io::Error::from(io::ErrorKind::NotFound))))
     }
 
     /// Connects, and on the way shows the token of `SLURM_JWT` and goes into a scope. Whatever is
     /// asked first goes out together with that, so it takes no round trip more than without.
     pub(crate) fn enter(&self, scope: Option<&str>) -> Result<Controller, CtlError> {
-        let mut conn = self.greet(Role::Client)?;
+        self.enter_at(&self.socket, scope, vec![self.socket.clone()])
+    }
+
+    pub(crate) fn enter_at(
+        &self,
+        socket: &Path,
+        scope: Option<&str>,
+        failover_sockets: Vec<PathBuf>,
+    ) -> Result<Controller, CtlError> {
+        let mut conn = Self::greet_at(socket, Role::Client)?;
         // As in Slurm, a token that is set is used and has to be good. It was signed with the
         // key of this cluster, so others are shown none.
         let token = self.is_own().then(|| std::env::var_os("SLURM_JWT"));
@@ -721,13 +906,38 @@ impl Target {
             });
         }
         let answers = u8::from(token.is_some()) + u8::from(scope.is_some());
-        Ok(self.controller(conn, answers, token.is_some()))
+        Ok(self.controller_at(
+            conn,
+            answers,
+            token.is_some(),
+            socket.to_path_buf(),
+            failover_sockets,
+        ))
     }
 
     fn controller(&self, conn: Conn, entering: u8, token_pending: bool) -> Controller {
+        self.controller_at(
+            conn,
+            entering,
+            token_pending,
+            self.socket.clone(),
+            vec![self.socket.clone()],
+        )
+    }
+
+    fn controller_at(
+        &self,
+        conn: Conn,
+        entering: u8,
+        token_pending: bool,
+        active_socket: PathBuf,
+        failover_sockets: Vec<PathBuf>,
+    ) -> Controller {
         Controller {
             conn,
             home: Some(self.clone()),
+            active_socket,
+            failover_sockets,
             entering,
             token_pending,
             refused: None,
@@ -813,6 +1023,18 @@ impl Target {
                 Err(e) if absent(&e) => {}
                 Err(e) => return Err(e),
             }
+            let candidates = ctl_failover::failover_sockets_for(&self.socket, true);
+            if candidates.len() > 1 {
+                let mut last_err = None;
+                for sock in &candidates {
+                    match Self::greet_at(sock, Role::Step) {
+                        Ok(mut conn) => return conn.send(name).map(|()| conn),
+                        Err(e) if absent(&e) => last_err = Some(e),
+                        Err(e) => return Err(e),
+                    }
+                }
+                return Err(last_err.unwrap_or_else(|| io::Error::from(io::ErrorKind::NotFound)));
+            }
         }
         let mut conn = self.greet(Role::Step)?;
         conn.send(name)?;
@@ -832,7 +1054,11 @@ impl Target {
     }
 
     fn greet(&self, role: Role) -> io::Result<Conn> {
-        let mut conn = Conn::connect(&self.socket)?;
+        Self::greet_at(&self.socket, role)
+    }
+
+    fn greet_at(socket: &Path, role: Role) -> io::Result<Conn> {
+        let mut conn = Conn::connect(socket)?;
         conn.queue(&Hello {
             protocol: PROTOCOL,
             role,

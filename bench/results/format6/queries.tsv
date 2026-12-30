@@ -1,0 +1,3 @@
+scenario	metric	system	round	queries_per_s	askers	jobs_listed
+storm	storm_queries	purr	1	1243	16	5000
+storm	storm_queries	tuned	1	489	16	5000

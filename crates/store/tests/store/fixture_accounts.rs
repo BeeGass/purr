@@ -552,3 +552,126 @@ fn a_v5_snapshot_wal_and_history_survive_upgrade_and_restart() {
     assert_eq!(again.applied, state.applied + 1);
     assert_eq!(stored_records(&store).unwrap().len(), 1);
 }
+
+fn events_v6() -> (Vec<Event>, Vec<Event>) {
+    let (mut before, mut after) = events();
+    let schedule = purr_core::scron::Schedule::parse("@daily").expect("valid schedule");
+    before.push(Event::Crontab(purr_core::scron::ScronChange::Installed {
+        uid: 1000,
+        crontab: Box::new(purr_core::scron::Crontab {
+            uid: 1000,
+            raw: b"@daily echo v6\n".to_vec(),
+            entries: vec![purr_core::scron::CrontabEntry {
+                schedule,
+                command: "echo v6".to_owned(),
+                spec: Arc::new(JobSpec::default()),
+                last_slot: Some(Time(10_000)),
+                last_job: Some(JobId(1)),
+                tz: None,
+            }],
+            updated_at: Time(10_000),
+        }),
+    }));
+    after.push(Event::Trigger(purr_core::trigger::TriggerEvent::Set(
+        Box::new(purr_core::trigger::Trigger {
+            id: purr_core::trigger::TriggerId(1),
+            uid: 1000,
+            gid: 1000,
+            spec: purr_core::trigger::TriggerSpec {
+                target: purr_core::trigger::TriggerTarget::Job {
+                    job: JobId(1),
+                    event: purr_core::trigger::JobTrigger::Fini,
+                },
+                offset: Span::from_secs(0),
+                program: "/usr/local/bin/notify".to_owned(),
+                perm: true,
+            },
+            created: Time(150_000),
+            pending: None,
+            fired_count: 0,
+        }),
+    )));
+    (before, after)
+}
+
+#[test]
+#[ignore = "writes the format-6 fixture before bumping VERSION to 7"]
+fn write_the_fixture_v6() {
+    assert_eq!(
+        purr_core::format::VERSION,
+        6,
+        "fixture-v6 must be written by format version 6"
+    );
+    let dir = fixture().with_file_name("fixture-v6");
+    assert!(
+        !dir.exists(),
+        "{} exists and must not change",
+        dir.display()
+    );
+    let open = purr_store::Options {
+        sync: false,
+        snapshot_after: 1,
+    };
+    let (mut store, mut state) = Store::open(&dir, open, || ()).expect("opens");
+    let (before, after) = events_v6();
+    let write = |store: &mut Store, state: &mut State, events: &[Event]| {
+        for event in events {
+            state.apply(event).expect("applies");
+            store.append(event);
+        }
+        let ticket = store.commit();
+        wait(store, ticket);
+    };
+    write(&mut store, &mut state, &before);
+    store.maybe_snapshot(&state);
+    write(&mut store, &mut state, &after);
+    let record = state.jobs.get(JobId(2)).expect("job 2").clone();
+    store.append_history(&record);
+    let ticket = store.commit();
+    wait(&store, ticket);
+    drop(store);
+    let log = newest(&dir, "wal-", ".log");
+    cut(&log, used(&log));
+    fs::remove_file(dir.join("lock")).expect("removes");
+}
+
+#[test]
+fn a_v6_snapshot_wal_and_history_survive_upgrade_and_restart() {
+    let dir = tempdir().unwrap();
+    copy(&fixture().with_file_name("fixture-v6"), dir.path());
+    let (mut store, state) = open(dir.path(), options(u64::MAX));
+    let job1 = state.jobs.get(JobId(1)).unwrap();
+    assert_eq!(job1.spec.account.as_deref(), Some("physics"));
+    assert_eq!(
+        state
+            .crontabs
+            .get(&1000)
+            .and_then(|c| c.entries.first())
+            .map(|e| e.command.as_str()),
+        Some("echo v6")
+    );
+    assert_eq!(
+        state
+            .triggers
+            .triggers
+            .get(&purr_core::trigger::TriggerId(1))
+            .map(|t| t.spec.perm),
+        Some(true)
+    );
+    assert_eq!(stored_records(&store).unwrap().len(), 1);
+    store.append(&submitted(3));
+    let ticket = store.commit();
+    wait(&store, ticket);
+    drop(store);
+    let (store, again) = open(dir.path(), options(u64::MAX));
+    assert_eq!(again.jobs.get(JobId(3)).unwrap().spec.name, "model");
+    assert_eq!(again.applied, state.applied + 1);
+    assert_eq!(again.crontabs.get(&1000).map(|c| c.uid), Some(1000));
+    assert!(
+        again
+            .triggers
+            .triggers
+            .contains_key(&purr_core::trigger::TriggerId(1))
+    );
+    assert_eq!(stored_records(&store).unwrap().len(), 1);
+}

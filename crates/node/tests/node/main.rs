@@ -101,6 +101,7 @@ fn noded(args: &[String]) {
         run_dir: PathBuf::from(&args[2]),
         spool_dir: PathBuf::from(&args[3]),
         link: None,
+        ready: None,
     };
     if let Err(e) = purr_node::run(options, stop) {
         eprintln!("noded: {e}");

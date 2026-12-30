@@ -20,6 +20,7 @@ pub(crate) fn method(msg: &ClientMsg) -> &'static str {
         ClientMsg::Request(r) => request(r),
         ClientMsg::Query(q) => match q {
             Query::Jobs(_) => "jobs",
+            Query::Queue(_) => "queue",
             Query::Cluster => "cluster",
             Query::Config => "config",
             Query::ExportConfig => "export_config",
@@ -37,6 +38,7 @@ pub(crate) fn method(msg: &ClientMsg) -> &'static str {
             Query::Bundle(_) => "bundle",
             Query::Crontab(_) => "crontab",
             Query::Triggers(_) => "triggers",
+            Query::Ecosystem => "ecosystem",
         },
         ClientMsg::Reconfigure | ClientMsg::DetailedControl(ControlOperation::Reconfigure) => {
             "reconfigure"
@@ -81,7 +83,9 @@ fn request(request: &Request) -> &'static str {
         Request::UpdateNode { .. } => "update_node",
         Request::Reboot(_, Some(_)) => "reboot",
         Request::Reboot(_, None) => "cancel_reboot",
-        Request::UpdatePartition { .. } => "update_partition",
+        Request::UpdatePartition { .. } | Request::UpdatePartitionConfig { .. } => {
+            "update_partition"
+        }
         Request::Watch(_) => "watch",
         Request::Reattach(_) => "reattach",
         Request::Relinquish { .. } => "relinquish",

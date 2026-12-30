@@ -11,7 +11,42 @@ use purr_core::spec::MemReq;
 use serde::Deserialize;
 
 use crate::ConfError;
+use crate::settings::{
+    ControllerEndpoint, DEFAULT_CONTROLLER_PORT, DEFAULT_HA_HEARTBEAT_MS, DEFAULT_HA_LEASE_MS,
+    HaSettings, parse_controller_endpoint,
+};
 use crate::syntax::{Line, MAX_FILE, Place};
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum HaControllerEntry {
+    Spec(String),
+    Table(HaControllerTable),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HaControllerTable {
+    host: String,
+    #[serde(default)]
+    addr: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HaSection {
+    controllers: Vec<toml::Spanned<HaControllerEntry>>,
+    #[serde(default)]
+    lease_ms: Option<toml::Spanned<u64>>,
+    #[serde(default)]
+    heartbeat_ms: Option<toml::Spanned<u64>>,
+    #[serde(default)]
+    read_replicas: Vec<toml::Spanned<String>>,
+    #[serde(default)]
+    witness: Option<toml::Spanned<String>>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +55,8 @@ struct Document {
     cluster: Row,
     nodes: Vec<Row>,
     partitions: Vec<Row>,
+    #[serde(default)]
+    ha: Option<toml::Spanned<HaSection>>,
     #[serde(default)]
     node_sets: Vec<Row>,
     #[serde(default)]
@@ -285,7 +322,11 @@ fn canonical(key: &str) -> &str {
 }
 
 #[derive(Default)]
-pub(crate) struct Tables(BTreeMap<&'static str, Vec<Line>>, pub(crate) String);
+pub(crate) struct Tables(
+    BTreeMap<&'static str, Vec<Line>>,
+    pub(crate) String,
+    Option<HaSettings>,
+);
 
 impl Tables {
     pub(crate) fn take(&mut self, name: &str) -> Vec<Line> {
@@ -293,6 +334,9 @@ impl Tables {
     }
 
     pub(crate) fn validate(&self, start: &Place, c: &ClusterConfig) -> Result<(), ConfError> {
+        if let Some(ha) = &self.2 {
+            ha.validate().map_err(|e| start.error(e.to_string()))?;
+        }
         // The compatibility reader conditionally visits these companion files.
         for (name, lines) in &self.0 {
             if let Some(line) = lines.first() {
@@ -486,6 +530,60 @@ impl Locations {
     }
 }
 
+fn parse_ha_section(
+    loc: &Locations,
+    section: toml::Spanned<HaSection>,
+) -> Result<HaSettings, ConfError> {
+    let section_place = loc.at(section.span().start);
+    let raw = section.into_inner();
+    let mut controllers = Vec::with_capacity(
+        raw.controllers
+            .len()
+            .min(crate::settings::MAX_HA_CONTROLLERS),
+    );
+    for entry in raw.controllers {
+        let place = loc.at(entry.span().start);
+        let endpoint = match entry.into_inner() {
+            HaControllerEntry::Spec(spec) => {
+                parse_controller_endpoint(&spec, DEFAULT_CONTROLLER_PORT)
+                    .map_err(|e| place.error(e.to_string()))?
+            }
+            HaControllerEntry::Table(tbl) => ControllerEndpoint {
+                host: tbl.host,
+                addr: tbl.addr,
+                port: tbl.port.unwrap_or(DEFAULT_CONTROLLER_PORT),
+            },
+        };
+        controllers.push(endpoint);
+    }
+    let lease_ms = raw
+        .lease_ms
+        .map_or(DEFAULT_HA_LEASE_MS, toml::Spanned::into_inner);
+    let heartbeat_ms = raw
+        .heartbeat_ms
+        .map_or(DEFAULT_HA_HEARTBEAT_MS, toml::Spanned::into_inner);
+    let mut read_replicas = Vec::with_capacity(
+        raw.read_replicas
+            .len()
+            .min(crate::settings::MAX_HA_READ_REPLICAS),
+    );
+    for replica in raw.read_replicas {
+        read_replicas.push(replica.into_inner());
+    }
+    let witness = raw.witness.map(toml::Spanned::into_inner);
+    let settings = HaSettings {
+        controllers,
+        lease_ms,
+        heartbeat_ms,
+        read_replicas,
+        witness,
+    };
+    settings
+        .validate()
+        .map_err(|e| section_place.error(e.to_string()))?;
+    Ok(settings)
+}
+
 /// Read just this file. Neither TOML nor a failed parse falls back to legacy configuration.
 pub(crate) fn read(path: &Path) -> Result<Option<Tables>, ConfError> {
     if !path
@@ -516,7 +614,8 @@ pub(crate) fn read(path: &Path) -> Result<Option<Tables>, ConfError> {
             .source
             .error("unsupported configuration schema, expected schema = 1"));
     }
-    let mut t = Tables(BTreeMap::new(), text);
+    let ha = doc.ha.map(|s| parse_ha_section(&loc, s)).transpose()?;
+    let mut t = Tables(BTreeMap::new(), text, ha);
     for (file, name, key, rows) in [
         ("slurm.conf", "cluster", "", vec![doc.cluster]),
         ("slurm.conf", "nodes", "nodename", doc.nodes),
@@ -548,4 +647,88 @@ pub(crate) fn read(path: &Path) -> Result<Option<Tables>, ConfError> {
         loc.fill(&mut t, file, name, key, rows)?;
     }
     Ok(Some(t))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load_toml(text: &str) -> Result<Option<Tables>, ConfError> {
+        let dir = tempfile::tempdir().map_err(|e| ConfError {
+            file: Path::new("test.toml").to_owned(),
+            line: 0,
+            text: e.to_string(),
+        })?;
+        let path = dir.path().join("site.toml");
+        std::fs::write(&path, text).map_err(|e| ConfError {
+            file: path.clone(),
+            line: 0,
+            text: e.to_string(),
+        })?;
+        read(&path)
+    }
+
+    const BASE: &str = r#"
+schema = 1
+[cluster]
+ClusterName = "ha"
+SlurmctldHost = "ctl1"
+[[nodes]]
+NodeName = "n1"
+CPUs = 4
+RealMemory = 8192
+[[partitions]]
+PartitionName = "main"
+Nodes = "n1"
+"#;
+
+    #[test]
+    fn parses_ha_table_with_string_and_inline_controllers() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let doc = format!(
+            "{BASE}\n\
+             [ha]\n\
+             controllers = [\"ctl1(10.0.0.1)\", {{ host = \"ctl2\", addr = \"10.0.0.2\", port = 6820 }}, \"ctl3:6821\"]\n\
+             lease_ms = 4000\n\
+             heartbeat_ms = 500\n\
+             read_replicas = [\"rep1:6830\", \"rep2:6830\"]\n\
+             witness = \"wit1:6840\"\n"
+        );
+        let tables = load_toml(&doc)?.ok_or("expected Some(Tables)")?;
+        let ha = tables.2.as_ref().ok_or("expected [ha] settings")?;
+        assert_eq!(ha.controllers.len(), 3);
+        assert_eq!(ha.controllers[0].connect_addr(), "10.0.0.1:6817");
+        assert_eq!(ha.controllers[1].connect_addr(), "10.0.0.2:6820");
+        assert_eq!(ha.controllers[2].connect_addr(), "ctl3:6821");
+        assert_eq!(ha.lease_ms, 4000);
+        assert_eq!(ha.heartbeat_ms, 500);
+        assert_eq!(ha.read_replicas, vec!["rep1:6830", "rep2:6830"]);
+        assert_eq!(ha.witness.as_deref(), Some("wit1:6840"));
+        Ok(())
+    }
+
+    #[test]
+    fn applies_ha_defaults_and_rejects_invalid_tables() -> Result<(), Box<dyn std::error::Error>> {
+        let minimal_ha = format!("{BASE}\n[ha]\ncontrollers = [\"ctl1\"]\n");
+        let tables = load_toml(&minimal_ha)?.ok_or("expected Some(Tables)")?;
+        let ha = tables.2.as_ref().ok_or("expected [ha] settings")?;
+        assert_eq!(ha.lease_ms, DEFAULT_HA_LEASE_MS);
+        assert_eq!(ha.heartbeat_ms, DEFAULT_HA_HEARTBEAT_MS);
+        assert_eq!(ha.controllers[0].port, DEFAULT_CONTROLLER_PORT);
+
+        for bad in [
+            "[ha]\ncontrollers = []\n",
+            "[ha]\ncontrollers = [\"ctl1\"]\nheartbeat_ms = 5000\nlease_ms = 5000\n",
+            "[ha]\ncontrollers = [\"ctl1\", \"ctl1\"]\n",
+            "[ha]\ncontrollers = [\"ctl1:0\"]\n",
+            "[ha]\ncontrollers = [\"ctl1\"]\nread_replicas = [\"r1:6820\", \"r1:6820\"]\n",
+            "[ha]\ncontrollers = [\"ctl1\"]\nunknown_field = true\n",
+            "[ha]\ncontrollers = [{ host = \"ctl1\", extra = 1 }]\n",
+            "[ha]\ncontrollers = [\"ctl1\"]\nwitness = \"\"\n",
+        ] {
+            let doc = format!("{BASE}\n{bad}");
+            assert!(load_toml(&doc).is_err(), "expected failure for: {bad}");
+        }
+        Ok(())
+    }
 }

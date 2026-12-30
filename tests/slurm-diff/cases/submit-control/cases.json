@@ -1,0 +1,49 @@
+[
+  {
+    "id": "srun-true",
+    "argv": ["srun", "true"],
+    "expected": "exact_match"
+  },
+  {
+    "id": "srun-false-exit-code",
+    "argv": ["srun", "false"],
+    "check_exit_only": true,
+    "expected": "exact_match"
+  },
+  {
+    "id": "sbatch-wrap-true",
+    "argv": ["sbatch", "--wrap=/bin/true"],
+    "normalize_job_ids": true,
+    "expected": "exact_match"
+  },
+  {
+    "id": "sbatch-parsable-wrap",
+    "argv": ["sbatch", "--parsable", "--wrap=/bin/true"],
+    "normalize_job_ids": true,
+    "expected": "exact_match"
+  },
+  {
+    "id": "sbatch-too-many-cpus",
+    "argv": ["sbatch", "-c", "99999", "--wrap=/bin/true"],
+    "expected": "deliberate_diff",
+    "rationale_ref": "docs/compatibility.md#scheduling"
+  },
+  {
+    "id": "scancel-nonexistent",
+    "argv": ["scancel", "9999999"],
+    "check_exit_only": true,
+    "expected": "exact_match"
+  },
+  {
+    "id": "scontrol-ping",
+    "argv": ["scontrol", "ping"],
+    "check_exit_only": true,
+    "expected": "exact_match"
+  },
+  {
+    "id": "salloc-true",
+    "argv": ["salloc", "true"],
+    "check_exit_only": true,
+    "expected": "exact_match"
+  }
+]

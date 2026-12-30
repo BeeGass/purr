@@ -299,7 +299,12 @@ impl Archive {
                 | Event::Service(_)
                 | Event::Sweep { .. }
                 | Event::Routed { .. }
-                | Event::SuspendUpdated { .. } => {
+                | Event::SuspendUpdated { .. }
+                | Event::EpochFence { .. }
+                | Event::DynamicNode(_)
+                | Event::Ecosystem(_)
+                | Event::JobResized { .. }
+                | Event::PartitionConfigUpdated { .. } => {
                     let unsupported = match event {
                         Event::Requeued { .. } => "requeue",
                         Event::Suspended { .. }
@@ -309,7 +314,12 @@ impl Archive {
                         Event::Undone { .. } => "undo",
                         Event::Service(_) => "service",
                         Event::Sweep { .. } => "sweep",
-                        _ => "federation",
+                        Event::EpochFence { .. } => "HA epoch fence",
+                        Event::DynamicNode(_) => "dynamic node",
+                        Event::Ecosystem(_) => "ecosystem",
+                        Event::JobResized { .. } => "job resize",
+                        Event::PartitionConfigUpdated { .. } => "partition update",
+                        _ => "federation", // exhaustive-ok: remaining Event variants matched by outer arm
                     };
                     return Err(format!(
                         "unsupported {unsupported} transition at {} ms",

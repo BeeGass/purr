@@ -1,0 +1,5 @@
+trace	unrelated_tasks	readers	queries	query_ms	cache_hits	cache_misses	store_batches	store_bytes	store_sync_us	idle_n	idle_p50_us	idle_p95_us	idle_p99_us	idle_max_us	concurrent_n	concurrent_p50_us	concurrent_p95_us	concurrent_p99_us	concurrent_max_us	idle_sched_p50_us	idle_sched_max_us	concurrent_sched_p50_us	concurrent_sched_max_us
+false	5000	8	50000	859	49213	787	129	42083	154535	64	1999	2088	4215	5995	64	1226	1364	1393	1406	-	-	-	-
+false	0	8	50000	865	49124	876	129	42083	170398	64	2000	3995	4091	8185	64	1403	2021	2108	2304	-	-	-	-
+true	5000	8	50000	856	49256	744	129	46398	155207	64	2104	4394	6786	7491	64	1214	1333	1392	3125	1	10	3	5
+true	0	8	50000	855	49133	867	129	46398	166416	64	2183	4383	6400	8786	64	1318	1994	2457	3687	1	5	3	5

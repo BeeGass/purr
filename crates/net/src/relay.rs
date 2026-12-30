@@ -18,8 +18,7 @@ pub fn digest(bytes: &[u8]) -> [u8; 32] {
 /// Fallback to an ordinary direct launch if this cannot be relayed.
 #[must_use]
 pub fn material(launch: &Launch) -> Option<Vec<u8>> {
-    let data = postcard::to_stdvec(&(&launch.info, &launch.env)).ok()?;
-    (data.len() <= MAX).then_some(data)
+    crate::wire::to_vec_within(&(&launch.info, &launch.env), MAX).ok()
 }
 
 /// Verify before decoding. Require the receiver's local name in both the

@@ -401,6 +401,7 @@ fn half_enrolled_anchor_without_register_blocks_daemon_startup() {
         run_dir: dir.path().join("run"),
         spool_dir: spool,
         link: None,
+        ready: None,
     };
     assert!(purr_node::run(options, stop).is_err());
 }

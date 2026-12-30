@@ -92,6 +92,7 @@ impl Shepherd {
                 );
             }
         }
+        self.rapl_start = crate::energy::RaplSnapshot::capture();
         if self.order.params.prolog.is_empty() {
             self.start_job();
         } else {
@@ -289,6 +290,9 @@ impl Shepherd {
                 Ok(changes) => self.plugin_env = changes,
                 Err(why) => return self.fail(NodeEnd::BadJob, why.to_string()),
             }
+        }
+        if let Err(why) = self.spank_start_job() {
+            return self.fail(NodeEnd::BadJob, why.to_string());
         }
         self.ready = true;
         self.sample_at = self.next_sample();

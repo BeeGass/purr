@@ -63,6 +63,7 @@ fn reservations(second: i64) -> Vec<Holder> {
             maintenance: name == "repair",
             anywhere: false,
             licenses: Vec::new(),
+            core_cnt: Vec::new(),
         }
     };
     vec![

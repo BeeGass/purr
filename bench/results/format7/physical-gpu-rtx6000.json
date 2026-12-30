@@ -1,0 +1,58 @@
+{
+  "gpu": {
+    "name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+    "memory_mib": 97887,
+    "driver_version": "595.112.07",
+    "pci_bus_id": "00000000:01:00.0",
+    "uuid": "GPU-335344ae-a91c-2485-ad34-945dd0d5bcbb",
+    "device": "/dev/nvidia0"
+  },
+  "nvcc": "Build cuda_13.3.r13.3/compiler.38244171_0",
+  "all_passed": true,
+  "checks": {
+    "shard_vram_enforcement": {
+      "passed": true,
+      "job_state": "OUT_OF_MEMORY",
+      "output_excerpt": "1798640270 overshare told to stop"
+    },
+    "idle_gpu_reclamation": {
+      "passed": true,
+      "job_state": "TIMEOUT",
+      "reason": "InactiveLimit",
+      "warned": true
+    },
+    "cooperative_lending_and_hospitality": {
+      "passed": true,
+      "no_guest_while_owner_busy": true,
+      "owner_solo_kernels_per_s": 3000.12,
+      "owner_with_frozen_guests_kernels_per_s": 2980.14,
+      "owner_speed_retention_ratio": 0.9933,
+      "guest_resting_kernels_per_s": 1270.25,
+      "guest_during_owner_kernels_per_s": 0.0,
+      "guest_freeze_ratio": 0.0,
+      "newcomer_eviction_ready_ms": 211.87,
+      "guests_graceful_sigterm": true,
+      "sacct_preempted_attempts": 2
+    },
+    "nvml_energy_accounting": {
+      "passed": true,
+      "meter_energy_mj_start": 54995504321,
+      "meter_energy_mj_end": 54996326201,
+      "meter_energy_delta_mj": 821880,
+      "external_stranger_pids": [
+        7180,
+        7547,
+        10094,
+        671342,
+        2470383
+      ],
+      "usage_accounting_tla_fence_active": true,
+      "shared_shard_energy_raw_j": 0,
+      "exclusive_gpu_energy_mj": 0,
+      "consumed_energy_raw_j": 0,
+      "consumed_energy_human": "",
+      "gpu_mem_max_mib": 2598,
+      "gpu_util_max_pct": 98
+    }
+  }
+}

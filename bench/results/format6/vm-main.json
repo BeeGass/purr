@@ -1,0 +1,29 @@
+{
+  "image": "purr-vmtest:latest",
+  "initial_image_id": "09ad5e6caefd",
+  "rebuilt_image_id": "7156b4ecb217",
+  "host_kernel": "7.0.0-48-generic",
+  "git_sha": "0008cef1a750e97e5d824f9ee966a39a5a4ed360",
+  "total": 17,
+  "passed": 17,
+  "failed": 0,
+  "suites": [
+    {"suite": "node.sh", "status": "ok", "image_id": "09ad5e6caefd", "detail": "177 passed, 0 failed (fixture-openssl)"},
+    {"suite": "system.sh", "status": "ok", "image_id": "09ad5e6caefd", "detail": "47 passed, 0 failed"},
+    {"suite": "ssh.sh", "status": "ok", "image_id": "7156b4ecb217", "detail": "20 passed, 0 failed"},
+    {"suite": "service.sh", "status": "ok", "image_id": "09ad5e6caefd", "detail": "19 passed, 0 failed"},
+    {"suite": "hosts.sh", "status": "ok", "image_id": "7156b4ecb217", "detail": "34 passed, 0 failed"},
+    {"suite": "pool.sh", "status": "ok", "image_id": "09ad5e6caefd", "detail": "ok"},
+    {"suite": "usage.sh", "status": "ok", "image_id": "09ad5e6caefd", "detail": "real cgroup throttling, memory components, OOM and recovery passed"},
+    {"suite": "rank-shell.sh", "status": "ok", "image_id": "09ad5e6caefd", "detail": "exact cgroup, live container, limits, private namespace, overlay, CPU, stacks and teardown passed"},
+    {"suite": "nic-affinity.sh", "status": "ok", "image_id": "09ad5e6caefd", "detail": "ok"},
+    {"suite": "hybrid.sh", "status": "ok", "image_id": "09ad5e6caefd", "detail": "mixed CUDA and ROCm ordinals, binding and job device fences passed"},
+    {"suite": "cxl.sh", "status": "ok", "image_id": "09ad5e6caefd", "detail": "recovered CXL clearance did not rerun a completed payload"},
+    {"suite": "tenant-fabric.sh", "status": "ok", "image_id": "09ad5e6caefd", "detail": "fixture-openssl + 7.0.0-56-generic inet_diag/tcp_diag"},
+    {"suite": "delegated.sh", "status": "ok", "image_id": "09ad5e6caefd", "detail": "delegated names, UID, primary and supplementary groups, ownership, isolation and denials passed"},
+    {"suite": "reboot.sh", "status": "ok", "image_id": "09ad5e6caefd", "detail": "ok"},
+    {"suite": "gpu-cleanup.sh", "status": "ok", "image_id": "09ad5e6caefd", "detail": "ok"},
+    {"suite": "mig-layout.sh", "status": "ok", "image_id": "09ad5e6caefd", "detail": "empty board provisioned, used and returned to its initial state"},
+    {"suite": "mail.sh", "status": "ok", "image_id": "09ad5e6caefd", "detail": "ok"}
+  ]
+}

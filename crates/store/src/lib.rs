@@ -15,6 +15,7 @@
 mod blobs;
 mod bundles;
 mod format;
+pub mod ha;
 mod history;
 mod journal;
 pub use journal::{Journal, RETAINED};
@@ -54,7 +55,9 @@ use snapshot::Cut;
 use writer::{Batch, Message, PREFIX, Progress, Writer};
 
 /// Commits that may wait for the writer before [`Store::commit`] blocks.
-const QUEUE: usize = 4096;
+/// Kept compact (`512` boxed slots ≈ `16 KiB`) so an idle daemon does not reserve a
+/// `720 KiB` anonymous channel buffer.
+const QUEUE: usize = 512;
 
 // EXHAUSTIVE-CLOSED-DOMAIN: workspace-internal config struct constructed via struct literals
 /// How the store behaves.
@@ -226,6 +229,7 @@ impl Store {
         let (queue, messages) = mpsc::sync_channel(QUEUE);
         let writer = thread::Builder::new()
             .name("store-writer".into())
+            .stack_size(512 << 10)
             .spawn(move || writer.run(&messages))
             .map_err(StoreError::io(dir))?;
         let store = Self {
@@ -371,7 +375,7 @@ impl Store {
             self.progress.record_submitted(self.ticket, Instant::now());
             self.send(Message::Commit {
                 ticket: self.ticket,
-                batch,
+                batch: Box::new(batch),
                 urgent,
             });
         }

@@ -390,10 +390,14 @@ impl Scheduler {
         );
 
         let (holder, within) = if let Some(name) = &res.reservation {
-            let Some(position) = self.holders.iter().position(|h| h.name == *name) else {
+            let at = self.nodes.first().map_or(Time(0), |n| n.base.origin());
+            let Some(position) = self.holder_of(Some(name), at) else {
                 return Err(Impossible::Reservation(name.clone()));
             };
-            (Some(position as u16), Some(self.holders[position].period))
+            (
+                Some(position),
+                Some(self.holders[usize::from(position)].period),
+            )
         } else {
             (None, None)
         };

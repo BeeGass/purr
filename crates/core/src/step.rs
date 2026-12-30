@@ -24,7 +24,7 @@ use crate::msg::RunInfo;
 use crate::spec::{GresReq, MemReq, Stdio, TaskOptions};
 use crate::time::Span;
 
-pub use extras::{Extras, NodeChoice, Program};
+pub use extras::{Extras, NodeChoice, Program, X11StepSpec, X11Target};
 pub use file::FileSpec;
 pub use usage::{NodeUsage, StepUsage, TaskUsage};
 
@@ -137,6 +137,12 @@ pub enum Knock {
     OciStep(Box<StepRequest>, Box<Extras>, crate::oci::Bundle),
     /// Every joining node checks the same bundle independently.
     OciJoin(Box<StepPart>, Box<Extras>, crate::oci::Bundle),
+    /// Interactive allocation attachment with multiplexed step-protocol X11 forwarding.
+    X11Attach(Run, Box<Extras>, X11StepSpec),
+    /// Step launch inside an allocation with multiplexed step-protocol X11 forwarding.
+    X11Step(Box<StepRequest>, Box<Extras>, X11StepSpec),
+    /// Multi-node step join with multiplexed step-protocol X11 forwarding.
+    X11Join(Box<StepPart>, Box<Extras>, X11StepSpec),
 }
 
 /// Accept a nonempty message on one line, without terminal controls.
@@ -295,6 +301,25 @@ pub enum ToStep {
     StdinEndFor(u32),
     /// Start the tasks of a step that waits with them, see [`Extras::held`].
     Start,
+    /// Upstream X11 server reply bytes routed back to `channel` on the shepherd.
+    X11Data {
+        /// Multiplexed X11 connection identifier allocated by the shepherd.
+        channel: u32,
+        /// Raw X11 reply/event stream bytes.
+        data: Vec<u8>,
+    },
+    /// Upstream X11 server closed or rejected `channel`.
+    X11Close {
+        /// Multiplexed X11 connection identifier.
+        channel: u32,
+    },
+    /// LZ4-compressed file broadcast block for `sbcast --compress` / `srun --bcast --compress`.
+    StdinLz4 {
+        /// Exact uncompressed byte length expected after LZ4 block decompression.
+        raw_len: u32,
+        /// LZ4-compressed payload bytes.
+        data: Vec<u8>,
+    },
 }
 
 /// From the shepherd to a client.
@@ -371,6 +396,23 @@ pub enum FromStep {
     Notified(Run),
     /// Identity of the observed runtime. This is a freshness check only.
     DebugPin(RankSlot, [u8; 32]),
+    /// A task opened a new authenticated X11 stream `channel` on the shepherd's proxy socket.
+    X11Open {
+        /// Multiplexed X11 connection identifier allocated by the shepherd.
+        channel: u32,
+    },
+    /// Client-to-X-server bytes received on `channel` after proxy-cookie verification.
+    X11Data {
+        /// Multiplexed X11 connection identifier.
+        channel: u32,
+        /// Raw X11 stream bytes (first packet carries the verified proxy cookie).
+        data: Vec<u8>,
+    },
+    /// Task closed its local X11 socket for `channel`.
+    X11Close {
+        /// Multiplexed X11 connection identifier.
+        channel: u32,
+    },
 }
 
 /// A step as whoever reads along finds it.

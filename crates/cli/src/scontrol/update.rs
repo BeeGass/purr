@@ -2,13 +2,12 @@
 //! partition. Reservations have a file of their own.
 
 use purr_conf::grammar;
-use purr_core::cluster::PartitionState;
 use purr_core::hostlist;
 use purr_core::msg::{JobChange, NodeTarget, Reply, Request};
 use purr_core::time::{Span, Time};
 use purr_core::view::JobFilter;
 
-use super::{Scontrol, reservations};
+use super::{Scontrol, part_update, reservations};
 use crate::agent;
 use crate::ctl::{self, Controller, CtlError};
 use crate::text;
@@ -90,6 +89,36 @@ pub(crate) fn change(pair: &Pair<'_>, limit: Span, now: Time) -> Result<JobChang
             JobChange::Switches((count > 0).then_some((count, wait)))
         }
         "arraytaskthrottle" => JobChange::Throttle(number("array task throttle")?),
+        "numnodes" | "nodes" => {
+            if value.eq_ignore_ascii_case("ALL") {
+                JobChange::NumNodes {
+                    min: u32::MAX,
+                    max: Some(u32::MAX),
+                }
+            } else if let Some((min_s, max_s)) = value.split_once('-') {
+                let min = min_s
+                    .parse::<u32>()
+                    .map_err(|_| format!("Invalid node count: {value}"))?;
+                let max = max_s
+                    .parse::<u32>()
+                    .map_err(|_| format!("Invalid node count: {value}"))?;
+                if max < min || max == 0 {
+                    return Err(format!("Invalid node count range: {value}"));
+                }
+                JobChange::NumNodes {
+                    min,
+                    max: Some(max),
+                }
+            } else {
+                let count = value
+                    .parse::<u32>()
+                    .map_err(|_| format!("Invalid node count: {value}"))?;
+                JobChange::NumNodes {
+                    min: count,
+                    max: Some(count),
+                }
+            }
+        }
         _ => return Err(unsupported(pair.word)),
     })
 }
@@ -372,39 +401,29 @@ impl Scontrol {
     }
 
     fn update_partition(&mut self, pairs: &[Pair<'_>]) {
-        let (mut name, mut state) = (None, None);
-        for pair in pairs {
-            match pair.key.as_str() {
-                "partitionname" => name = Some(pair.value.to_owned()),
-                "state" => {
-                    state = Some(match pair.value.to_ascii_lowercase().as_str() {
-                        "up" => PartitionState::Up,
-                        "down" => PartitionState::Down,
-                        "drain" => PartitionState::Drain,
-                        "inactive" => PartitionState::Inactive,
-                        _ => return self.fail("slurm_update error: Invalid partition state"),
-                    });
-                }
-                _ => return self.fail(unsupported(pair.word)),
-            }
+        let (mut name, state_only, config) = match part_update::parse_partition_update(pairs) {
+            Ok(parsed) => parsed,
+            Err(why) => return self.fail(why),
+        };
+        if let Err(why) = crate::glob::consent(&name, self.options.glob) {
+            return self.fail(why);
         }
-        match (name, state) {
-            (Some(mut name), Some(state)) => {
-                if let Err(why) = crate::glob::consent(&name, self.options.glob) {
-                    return self.fail(why);
-                }
-                if self.options.glob {
-                    let Some(view) = self.ask("slurm_load_partitions", Controller::cluster) else {
-                        return;
-                    };
-                    name = match crate::glob::single_partition(&name, &view) {
-                        Ok(name) => name,
-                        Err(why) => return self.fail(why),
-                    };
-                }
-                self.apply(Request::UpdatePartition { name, state });
-            }
-            _ => self.fail("No changes specified"),
+        if self.options.glob {
+            let Some(view) = self.ask("slurm_load_partitions", Controller::cluster) else {
+                return;
+            };
+            name = match crate::glob::single_partition(&name, &view) {
+                Ok(name) => name,
+                Err(why) => return self.fail(why),
+            };
+        }
+        if let Some(state) = state_only {
+            self.apply(Request::UpdatePartition { name, state });
+        } else {
+            self.apply(Request::UpdatePartitionConfig {
+                name,
+                config: Box::new(config),
+            });
         }
     }
 

@@ -159,12 +159,24 @@ impl Shepherd {
                 (Knock::Join(part), *extras)
             }
             Knock::AttachWith(run, extras) => (Knock::Attach(run), *extras),
+            Knock::X11Attach(run, mut extras, x11) => {
+                extras.x11 = Some(x11);
+                (Knock::Attach(run), *extras)
+            }
             Knock::OciStep(request, mut extras, bundle) => {
                 extras.oci = Some(bundle);
                 (Knock::Step(request), *extras)
             }
             Knock::OciJoin(part, mut extras, bundle) => {
                 extras.oci = Some(bundle);
+                (Knock::Join(part), *extras)
+            }
+            Knock::X11Step(request, mut extras, x11) => {
+                extras.x11 = Some(x11);
+                (Knock::Step(request), *extras)
+            }
+            Knock::X11Join(part, mut extras, x11) => {
+                extras.x11 = Some(x11);
                 (Knock::Join(part), *extras)
             }
             Knock::StepWith(request, extras) | Knock::HcaStep(request, extras) => {
@@ -405,6 +417,10 @@ impl Shepherd {
                 }
             }
             ToStep::Mpi(down) => self.pmi_down(serial, down),
+            ToStep::X11Data { channel, data } => self.x11_down_data(serial, channel, &data),
+            ToStep::X11Close { channel } => self.x11_down_close(serial, channel),
+            // Compressed broadcast blocks are handled on file-transfer connections.
+            ToStep::StdinLz4 { .. } => {}
         }
     }
 
@@ -415,6 +431,7 @@ impl Shepherd {
         if let Some(client) = step.client.take() {
             self.watcher.remove(client.token, &client.end);
         }
+        step.close_x11(&mut self.watcher);
         // With no one to send to, output is read and dropped.
         step.resume(&mut self.watcher);
         if step.waiting {

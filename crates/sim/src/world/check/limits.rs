@@ -353,7 +353,12 @@ pub(in crate::world) fn decision(core: &Core, state: &State, event: &Event) -> R
         | Event::MemoryReleased(_, _)
         | Event::Crontab(_)
         | Event::Trigger(_)
-        | Event::SuspendUpdated { .. } => Ok(()),
+        | Event::SuspendUpdated { .. }
+        | Event::EpochFence { .. }
+        | Event::DynamicNode(_)
+        | Event::Ecosystem(_)
+        | Event::JobResized { .. }
+        | Event::PartitionConfigUpdated { .. } => Ok(()),
     }
 }
 

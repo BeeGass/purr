@@ -49,7 +49,28 @@ fn asked(res: &Resources, name: &str) -> u64 {
             Some(MemReq::PerGpu(_) | MemReq::WholeNode) | None => 0,
         },
         _ => {
-            // exhaustive-ok: primitive &str match for gres/ prefixes
+            // exhaustive-ok: primitive &str match for license/ and gres/ prefixes
+            if let Some(lic) = name
+                .strip_prefix("license/")
+                .or_else(|| name.strip_prefix("lic/"))
+            {
+                let Some(text) = res.licenses() else {
+                    return 0;
+                };
+                let Some(parsed) = crate::license::parse(text) else {
+                    return 0;
+                };
+                let matches = parsed
+                    .items
+                    .iter()
+                    .filter(|(n, _)| n.eq_ignore_ascii_case(lic))
+                    .map(|(_, c)| u64::from(*c));
+                return if parsed.any {
+                    matches.max().unwrap_or(0)
+                } else {
+                    matches.fold(0_u64, u64::saturating_add)
+                };
+            }
             let kinds = res.gres.iter().filter(|g| {
                 let kind = name.strip_prefix("gres/");
                 let model = g.model.as_deref().map(|m| format!("{}:{m}", g.kind));
@@ -122,7 +143,7 @@ impl Core {
             let mine = mine.max().unwrap_or(0);
             out.partition = relative(w.partition, mine, most.unwrap_or(1), raw);
         }
-        if self.acct.on {
+        if self.acct.on || !policy.tres_weights.is_empty() {
             self.accounted_factors(spec, parts, &mut out);
         }
         out
@@ -199,18 +220,20 @@ impl Core {
         let w = &self.cfg.params.weights;
         let policy = &self.cfg.params.accounting;
         let db = &self.st.accounts;
-        if w.fairshare > 0 {
-            let factor = self.acct.factors.get(&spec.assoc).copied().unwrap_or(0.0);
-            out.fair_share = (f64::from(w.fairshare) * factor) as i64;
-        }
-        if w.qos > 0 {
-            let qos = spec.qos.as_deref().and_then(|n| db.qos_id(n));
-            let mine = qos.and_then(|q| db.qos(q)).map_or(0, |q| q.priority);
-            out.qos = relative(w.qos, mine, self.acct.most_qos, policy.flags.raw_qos);
-        }
-        if w.assoc > 0 {
-            let mine = db.priority(spec.assoc).unwrap_or(0);
-            out.assoc = relative(w.assoc, mine, self.acct.most_assoc, policy.flags.raw_assoc);
+        if self.acct.on {
+            if w.fairshare > 0 {
+                let factor = self.acct.factors.get(&spec.assoc).copied().unwrap_or(0.0);
+                out.fair_share = (f64::from(w.fairshare) * factor) as i64;
+            }
+            if w.qos > 0 {
+                let qos = spec.qos.as_deref().and_then(|n| db.qos_id(n));
+                let mine = qos.and_then(|q| db.qos(q)).map_or(0, |q| q.priority);
+                out.qos = relative(w.qos, mine, self.acct.most_qos, policy.flags.raw_qos);
+            }
+            if w.assoc > 0 {
+                let mine = db.priority(spec.assoc).unwrap_or(0);
+                out.assoc = relative(w.assoc, mine, self.acct.most_assoc, policy.flags.raw_assoc);
+            }
         }
         let total = parts.first().and_then(|i| self.acct.totals.get(i.idx()));
         for (name, weight) in &policy.tres_weights {
@@ -232,6 +255,7 @@ impl Core {
         if self.cfg.params.accounting.tres_weights.is_empty() {
             return Vec::new();
         }
+        let dynamic = self.st.accounts.effective_licenses();
         let each = |p: &Option<PartitionConfig>| {
             let mut out: HashMap<String, u64> = HashMap::new();
             let nodes = p.iter().flat_map(|p| &p.nodes);
@@ -253,6 +277,16 @@ impl Core {
                 }
                 for c in &node.counts {
                     add(format!("gres/{}", c.kind), u64::from(c.count));
+                }
+            }
+            for (name, count) in &self.cfg.params.licenses {
+                *out.entry(format!("license/{}", name.to_ascii_lowercase()))
+                    .or_insert(0) += u64::from(*count);
+            }
+            for (name, count) in &dynamic {
+                if !self.cfg.params.licenses.iter().any(|(n, _)| n == name) {
+                    *out.entry(format!("license/{}", name.to_ascii_lowercase()))
+                        .or_insert(0) += u64::from(*count);
                 }
             }
             out
@@ -368,5 +402,70 @@ impl Core {
     pub(super) fn tres_of(&self, alloc: &crate::job::Alloc) -> crate::acct::Tres {
         let node = |i: usize| self.nodes.get(i)?.as_deref();
         tres_of(alloc, &node, &self.st.gres_names)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::PartitionState;
+    use crate::machine::tests::{ROOT, World, config, failed};
+    use crate::msg::Request;
+    use crate::spec::{JobSpec, Resources};
+
+    #[test]
+    fn tres_priority_weights_score_licenses_even_without_accounting_db() {
+        let mut cfg = config(1);
+        cfg.params.licenses = vec![("eda".into(), 4)];
+        cfg.params.accounting.tres_weights =
+            vec![("cpu".into(), 1000), ("license/eda".into(), 4000)];
+        let mut w = World::with(cfg);
+        // Keep jobs unheld and pending so `Core::priorities` includes them.
+        assert_eq!(
+            failed(&w.ask(
+                ROOT,
+                Request::UpdatePartition {
+                    name: "main".into(),
+                    state: PartitionState::Down,
+                }
+            )),
+            None
+        );
+
+        let with_lic = |lic: &str| JobSpec {
+            limit: Some(Span::from_mins(10)),
+            res: {
+                let mut res = Resources {
+                    ntasks: Some(1),
+                    cpus_per_task: Some(1),
+                    ..Resources::default()
+                };
+                res.set_extras(|e| e.licenses = Some(lic.into()));
+                res
+            },
+            ..JobSpec::default()
+        };
+        let high = w.submit(with_lic("eda:3"));
+        let low = w.submit(with_lic("eda:1"));
+        assert!(
+            w.job(high).priority > w.job(low).priority,
+            "expected eda:3 ({}) > eda:1 ({})",
+            w.job(high).priority,
+            w.job(low).priority
+        );
+        let view = w.core.priorities(|_| true);
+        let p_high = view.jobs.iter().find(|r| r.job == high);
+        let p_low = view.jobs.iter().find(|r| r.job == low);
+        let lic_val = |row: Option<&PriorityRow>| {
+            row.and_then(|r| {
+                r.factors
+                    .tres
+                    .iter()
+                    .find(|(k, _)| k == "license/eda")
+                    .map(|(_, v)| *v)
+            })
+        };
+        assert_eq!(lic_val(p_high), Some(3000));
+        assert_eq!(lic_val(p_low), Some(1000));
     }
 }

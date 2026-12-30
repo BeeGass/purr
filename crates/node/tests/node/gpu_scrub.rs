@@ -48,6 +48,7 @@ fn try_start_daemon(dir: &Path, spool: &Path) -> std::io::Result<()> {
         run_dir: dir.join("run"),
         spool_dir: spool.to_owned(),
         link: None,
+        ready: None,
     };
     purr_node::run(options, stop)
 }

@@ -10,15 +10,47 @@ use std::path::Path;
 use std::process::Command;
 
 /// The commands that can use this launcher.
-const COMMANDS: [&str; 17] = [
-    "sacct", "sacctmgr", "salloc", "sattach", "sbatch", "sbcast", "scancel", "scontrol", "sdiag",
-    "sdebug", "sinfo", "sprio", "squeue", "sreport", "sshare", "srun", "sstat",
+const COMMANDS: [&str; 20] = [
+    "sacct",
+    "sacctmgr",
+    "salloc",
+    "sattach",
+    "sbatch",
+    "sbcast",
+    "scancel",
+    "scontrol",
+    "scrontab",
+    "sdebug",
+    "sdiag",
+    "sinfo",
+    "slurmrestd",
+    "sprio",
+    "squeue",
+    "sreport",
+    "sshare",
+    "srun",
+    "sstat",
+    "strigger",
 ];
 
 /// Variables that begin like this mean something to the commands.
-const VARIABLES: [&str; 11] = [
-    "PURR_", "SACCT_", "SALLOC_", "SBATCH_", "SBCAST_", "SCANCEL_", "SINFO_", "SLURM_", "SPRIO_",
-    "SQUEUE_", "SRUN_",
+const VARIABLES: [&str; 16] = [
+    "PURR_",
+    "SACCT_",
+    "SALLOC_",
+    "SBATCH_",
+    "SBCAST_",
+    "SCANCEL_",
+    "SCRONTAB_",
+    "SINFO_",
+    "SLURM_",
+    "SPRIO_",
+    "SQUEUE_",
+    "SREPORT_",
+    "SRUN_",
+    "SSHARE_",
+    "SSTAT_",
+    "STRIGGER_",
 ];
 
 fn main() {
@@ -56,18 +88,19 @@ fn command(own_name: &str) -> Option<&'static str> {
 /// An argument as Linux needs it: with paths that begin with a drive, and those of files that are
 /// there, written its way. That holds for the value in `--output=C:\out.txt` too.
 fn translated(argument: &str, is_there: impl Fn(&str) -> bool) -> String {
-    let (option, value) = match argument.split_once('=') {
+    let (option, raw_value) = match argument.split_once('=') {
         Some((option, value)) if option.starts_with("--") => (Some(option), value),
         _ => (None, argument),
     };
-    let mut start = value.chars();
+    let stripped = raw_value.strip_prefix(r"\\?\").unwrap_or(raw_value);
+    let mut start = stripped.chars();
     let value = match (start.next(), start.next(), start.next()) {
         (Some(drive), Some(':'), Some('\\' | '/')) if drive.is_ascii_alphabetic() => {
             let drive = drive.to_ascii_lowercase();
             format!("/mnt/{drive}/{}", start.as_str().replace('\\', "/"))
         }
-        _ if value.contains('\\') && is_there(value) => value.replace('\\', "/"),
-        _ => value.to_owned(),
+        _ if raw_value.contains('\\') && is_there(raw_value) => raw_value.replace('\\', "/"),
+        _ => raw_value.to_owned(),
     };
     match option {
         Some(option) => format!("{option}={value}"),
@@ -122,6 +155,9 @@ mod tests {
     fn it_is_what_it_is_called() {
         assert_eq!(command(r"C:\Programs\purr\sbatch.exe"), Some("sbatch"));
         assert_eq!(command("SQUEUE.EXE"), Some("squeue"));
+        assert_eq!(command("scrontab.exe"), Some("scrontab"));
+        assert_eq!(command("strigger.exe"), Some("strigger"));
+        assert_eq!(command("slurmrestd.exe"), Some("slurmrestd"));
         assert_eq!(command("srun"), Some("srun"));
         for name in COMMANDS {
             assert_eq!(command(&format!("{name}.exe")), Some(name));
@@ -134,8 +170,13 @@ mod tests {
         let there = |path: &str| path == r"jobs\train.sh";
         for (windows, linux) in [
             (r"C:\work\job.sh", "/mnt/c/work/job.sh"),
+            (r"\\?\C:\work\job.sh", "/mnt/c/work/job.sh"),
             ("d:/data/x", "/mnt/d/data/x"),
             (r"--output=C:\work\%j.out", "--output=/mnt/c/work/%j.out"),
+            (
+                r"--output=\\?\D:\runs\job.out",
+                "--output=/mnt/d/runs/job.out",
+            ),
             (r"jobs\train.sh", "jobs/train.sh"),
             // Not a path, or none that is known: nobody should lose a backslash.
             (r"echo a\tb", r"echo a\tb"),
@@ -155,8 +196,11 @@ mod tests {
         assert_eq!(both, "GOPATH/p:SBATCH_PARTITION/u:PURR_AGENT/u");
         assert_eq!(shared(None, names.into_iter().take(1)), "");
         assert_eq!(
-            shared(None, ["SPRIO_FORMAT".into()].into_iter()),
-            "SPRIO_FORMAT/u"
+            shared(
+                None,
+                ["SPRIO_FORMAT".into(), "STRIGGER_OPTS".into()].into_iter()
+            ),
+            "SPRIO_FORMAT/u:STRIGGER_OPTS/u"
         );
     }
 }

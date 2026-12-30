@@ -8,14 +8,14 @@ use purr_core::job::{Job, JobState, StepId};
 use purr_core::license;
 use purr_core::time::Time;
 
-use super::columns::{Look, job_value};
+use super::columns::{Look, job_value, write_job_value};
 use super::options::{Options, SortBy};
 use crate::facts::{self, Row};
 use crate::table::{Heading, Layout};
 use crate::{nodes, text};
 
 /// Writes the header line of a layout; node lists keep their header words.
-fn header_line(layout: &Layout<Heading>, out: &mut String) {
+pub(super) fn header_line(layout: &Layout<Heading>, out: &mut String) {
     layout.line(out, |column, buffer| {
         buffer.push_str(column.header);
         matches!(
@@ -25,7 +25,7 @@ fn header_line(layout: &Layout<Heading>, out: &mut String) {
     });
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum SortKey<'a> {
     Number(i64),
     Text(Cow<'a, str>),
@@ -54,39 +54,89 @@ fn sort_key<'a>(by: &SortBy, row: &Row<'a>, look: &Look<'a>) -> SortKey<'a> {
         'U' => job.spec.cred.uid.into(),
         'G' => job.spec.cred.gid.into(),
         'd' | 'H' | 'I' | 'J' | 'z' => 0,
+        'P' => return SortKey::Text(facts.partitions_cow(job)),
+        't' => return SortKey::Text(Cow::Borrowed(facts::state(job).1)),
+        'T' => return SortKey::Text(Cow::Borrowed(facts::state(job).0)),
+        'j' => return SortKey::Text(Cow::Borrowed(&job.spec.name)),
         _ => {
             return SortKey::Text(job_value(by.1, row, look).0);
         }
     })
 }
 
-fn sort_rows<'a>(rows: &mut Vec<Row<'a>>, look: &Look<'a>) {
-    let now = look.facts.view.now;
-    // Ties are left in the order of the expected start: latest first, unknown last.
-    let start = |r: &Row<'_>| {
-        let t = look.facts.start(r.job);
-        t.map(|t| {
-            if r.job.state == JobState::Pending {
-                t.max(now)
-            } else {
-                t
-            }
-        })
-    };
-    rows.sort_by(|a, b| match (start(a), start(b)) {
-        (Some(x), Some(y)) => y.cmp(&x).then(a.job.id.cmp(&b.job.id)),
-        (None, None) => b.job.id.cmp(&a.job.id),
+type Tiebreak = (Option<Time>, u32);
+type FixedKeyedRow<'a> = ([SortKey<'a>; 3], Tiebreak, Row<'a>);
+type DynKeyedRow<'a> = (Vec<SortKey<'a>>, Tiebreak, Row<'a>);
+
+fn cmp_tiebreak(a: Tiebreak, b: Tiebreak) -> Ordering {
+    match (a.0, b.0) {
+        (Some(x), Some(y)) => y.cmp(&x).then(a.1.cmp(&b.1)),
+        (None, None) => b.1.cmp(&a.1),
         (x, y) => y.is_some().cmp(&x.is_some()),
-    });
+    }
+}
+
+fn sort_rows<'a>(rows: &mut Vec<Row<'a>>, look: &Look<'a>) {
+    if rows.len() <= 1 {
+        return;
+    }
+    let now = look.facts.view.now;
+    let has_planned = !look.facts.view.planned.is_empty();
+    // Ties are left in the order of the expected start: latest first, unknown last.
+    let tiebreak = |r: &Row<'_>| {
+        let t = if r.job.start.is_some() || r.job.state != JobState::Pending {
+            r.job.start
+        } else if !has_planned {
+            r.job.spec.begin.filter(|t| *t > now)
+        } else {
+            look.facts.start(r.job).map(|t| t.max(now))
+        };
+        (t, r.job.id.0)
+    };
     let sort = &look.options.sort;
-    let mut keyed: Vec<(Vec<SortKey<'a>>, Row<'a>)> = std::mem::take(rows)
+    if sort.len() <= 3 {
+        let dummy = || SortKey::Number(0);
+        let mut keyed: Vec<FixedKeyedRow<'a>> = std::mem::take(rows)
+            .into_iter()
+            .map(|row| {
+                let tb = tiebreak(&row);
+                let k0 = sort
+                    .first()
+                    .map_or_else(dummy, |by| sort_key(by, &row, look));
+                let k1 = sort
+                    .get(1)
+                    .map_or_else(dummy, |by| sort_key(by, &row, look));
+                let k2 = sort
+                    .get(2)
+                    .map_or_else(dummy, |by| sort_key(by, &row, look));
+                ([k0, k1, k2], tb, row)
+            })
+            .collect();
+        keyed.sort_unstable_by(|a, b| {
+            for (i, (_, _, descending)) in sort.iter().enumerate() {
+                let ord = if *descending {
+                    b.0[i].cmp(&a.0[i])
+                } else {
+                    a.0[i].cmp(&b.0[i])
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            cmp_tiebreak(a.1, b.1)
+        });
+        rows.extend(keyed.into_iter().map(|(_, _, row)| row));
+        return;
+    }
+    let mut keyed: Vec<DynKeyedRow<'a>> = std::mem::take(rows)
         .into_iter()
         .map(|row| {
+            let tb = tiebreak(&row);
             let keys = sort.iter().map(|by| sort_key(by, &row, look)).collect();
-            (keys, row)
+            (keys, tb, row)
         })
         .collect();
-    keyed.sort_by(|a, b| {
+    keyed.sort_unstable_by(|a, b| {
         let pairs = a.0.iter().zip(&b.0).zip(sort);
         let mut orders = pairs.map(
             |((x, y), (_, _, descending))| {
@@ -95,9 +145,9 @@ fn sort_rows<'a>(rows: &mut Vec<Row<'a>>, look: &Look<'a>) {
         );
         orders
             .find(|o| *o != Ordering::Equal)
-            .unwrap_or(Ordering::Equal)
+            .unwrap_or_else(|| cmp_tiebreak(a.1, b.1))
     });
-    rows.extend(keyed.into_iter().map(|(_, row)| row));
+    rows.extend(keyed.into_iter().map(|(_, _, row)| row));
 }
 
 /// Whether hidden partitions and those closed to the user are left out. Naming partitions
@@ -227,7 +277,7 @@ fn step_lines(rows: &[Row<'_>], look: &Look<'_>, out: &mut String) {
 pub(super) fn render(look: &Look<'_>) -> String {
     let options = look.options;
     let rows = select(look);
-    let mut out = String::new();
+    let mut out = String::with_capacity(rows.len().saturating_mul(84) + 128);
     if options.banner {
         out.push_str(&text::date_banner(look.facts.view.now));
         out.push('\n');
@@ -239,12 +289,13 @@ pub(super) fn render(look: &Look<'_>) -> String {
         step_lines(&rows, look, &mut out);
         return out;
     }
+    let mut scratch = String::with_capacity(128);
     for row in &rows {
-        options.layout.line(&mut out, |column, buffer| {
-            let (text, keep) = job_value(column.name, row, look);
-            buffer.push_str(&text);
-            keep
-        });
+        options
+            .layout
+            .line_with(&mut out, &mut scratch, |column, buffer| {
+                write_job_value(column.name, row, look, buffer)
+            });
     }
     out
 }

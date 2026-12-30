@@ -3,6 +3,8 @@
 //! cluster, which run Linux.
 
 #[cfg(target_os = "linux")]
+mod ha_boot;
+#[cfg(target_os = "linux")]
 mod roles;
 mod tunnels;
 

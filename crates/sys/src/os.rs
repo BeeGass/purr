@@ -139,6 +139,68 @@ pub fn sd_notify(state: &str) {
     let _ = send();
 }
 
+/// Reclaims cold, clean read-only file-backed ELF pages of `/proc/self/exe` once daemon
+/// startup initialization is complete using Linux 5.4+ non-destructive `MADV_PAGEOUT`.
+///
+/// Unlike `MADV_DONTNEED`, `MADV_PAGEOUT` never discards relocated `GNU_RELRO` (`r--p`) `CoW`
+/// pages; clean `.text`/`.rodata` pages are reclaimed and repopulate on demand from the
+/// executable file, while dirty `RELRO` pages preserve their runtime ASLR fixups.
+#[cfg(target_os = "linux")]
+pub fn release_cold_startup_pages() {
+    const MADV_PAGEOUT: libc::c_int = 21;
+
+    let Ok(exe) = std::fs::read_link("/proc/self/exe") else {
+        return;
+    };
+    let Some(exe_str) = exe.to_str() else {
+        return;
+    };
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return;
+    };
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(range), Some(perms), Some(_offset), Some(_dev), Some(inode)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        if inode == "0" || !matches!(perms, "r--p" | "r-xp") {
+            continue;
+        }
+        let Some(pathname) = fields.next() else {
+            continue;
+        };
+        if pathname != exe_str || fields.next().is_some() {
+            continue;
+        }
+        let Some((start_hex, end_hex)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (
+            usize::from_str_radix(start_hex, 16),
+            usize::from_str_radix(end_hex, 16),
+        ) else {
+            continue;
+        };
+        if start >= end || (start & 0xfff) != 0 || (end & 0xfff) != 0 {
+            continue;
+        }
+        // SAFETY: `MADV_PAGEOUT` is a non-destructive Linux kernel paging hint that never alters
+        // virtual address validity or modifies bytes of any mapping (including relocated
+        // `GNU_RELRO` CoW pages); kernels older than 5.4 simply return `EINVAL`.
+        let _ = unsafe { libc::madvise(start as *mut libc::c_void, end - start, MADV_PAGEOUT) };
+    }
+}
+
+/// No-op on macOS where `/proc/self/maps` does not exist.
+#[cfg(target_os = "macos")]
+pub fn release_cold_startup_pages() {}
+
 /// macOS has no systemd, so nobody asks to be told.
 #[cfg(target_os = "macos")]
 pub fn sd_notify(_: &str) {}
@@ -192,5 +254,16 @@ mod tests {
         child.kill().unwrap();
         assert!(over(Duration::from_secs(10)));
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn release_cold_startup_pages_preserves_rodata_bytes() {
+        static RODATA_CANARY: [u8; 32] = *b"purr-rodata-canary-preserved-ok!";
+        let dyn_obj: Box<dyn std::fmt::Display> = Box::new("relro-vtable-canary");
+        assert_eq!(dyn_obj.to_string(), "relro-vtable-canary");
+        assert_eq!(&RODATA_CANARY, b"purr-rodata-canary-preserved-ok!");
+        release_cold_startup_pages();
+        assert_eq!(&RODATA_CANARY, b"purr-rodata-canary-preserved-ok!");
+        assert_eq!(dyn_obj.to_string(), "relro-vtable-canary");
     }
 }

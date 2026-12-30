@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use purr_core::ids::JobId;
 use purr_core::step::{FileSpec, Program};
+use purr_net::bcast_tree::Treewidth;
 
 use crate::ctl::Target;
 use crate::launch::{Cmd, Halt, Settings};
@@ -23,6 +24,36 @@ pub(super) struct Bcast {
     destination: String,
     /// The destination is a directory, and each step and node has a file of its own there.
     per_node: bool,
+    /// Enable LZ4 block compression when chunks shrink.
+    compress: bool,
+}
+
+fn parse_compress_env(raw: &str) -> Option<bool> {
+    if raw.is_empty()
+        || raw.eq_ignore_ascii_case("lz4")
+        || raw == "1"
+        || raw.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else if raw.eq_ignore_ascii_case("none")
+        || raw.eq_ignore_ascii_case("off")
+        || raw == "0"
+        || raw.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn validate_treewidth_env(raw: &str) -> Option<Treewidth> {
+    if raw.eq_ignore_ascii_case("off") {
+        return Some(Treewidth::Off);
+    }
+    raw.parse::<usize>()
+        .ok()
+        .filter(|&w| w >= 1)
+        .map(Treewidth::Width)
 }
 
 /// The file that `command` names, as this host finds it.
@@ -79,17 +110,41 @@ impl Bcast {
             path if path.ends_with('/') => (absolute(path).trim_end_matches('/').to_owned(), true),
             path => (absolute(path), false),
         };
+        let env_exclude = std::env::var("SBCAST_EXCLUDE")
+            .ok()
+            .or_else(|| std::env::var("SLURM_BCAST_EXCLUDE").ok())
+            .or_else(|| std::env::var("BCAST_EXCLUDE").ok());
         let libraries = if set.send_libs == Some(true) {
-            let exclude = set.bcast_exclude.as_deref().unwrap_or(send::EXCLUDE);
+            let exclude = set
+                .bcast_exclude
+                .as_deref()
+                .or(env_exclude.as_deref())
+                .unwrap_or(send::EXCLUDE);
             send::libraries(&source, exclude).map_err(|why| cmd.fail(&why))?
         } else {
             Vec::new()
         };
+        let compress = match std::env::var("SLURM_COMPRESS")
+            .ok()
+            .or_else(|| std::env::var("SBCAST_COMPRESS").ok())
+        {
+            Some(raw) => parse_compress_env(&raw)
+                .ok_or_else(|| cmd.fail(&format!("Invalid compress value: {raw}")))?,
+            None => false,
+        };
+        if let Some(raw) = std::env::var("SLURM_TREEWIDTH")
+            .ok()
+            .or_else(|| std::env::var("SBCAST_FANOUT").ok())
+            && validate_treewidth_env(&raw).is_none()
+        {
+            return Err(cmd.fail(&format!("Invalid treewidth value: {raw}")));
+        }
         Ok(Some(Self {
             source,
             libraries,
             destination,
             per_node,
+            compress,
         }))
     }
 
@@ -126,6 +181,7 @@ impl Bcast {
             home,
             block: send::BLOCK,
             patience: PATIENCE,
+            compress: self.compress,
         };
         let one = |source: &Path, path: String, make_dir: bool| {
             let meta = std::fs::metadata(source).map_err(|e| send::words(&e))?;

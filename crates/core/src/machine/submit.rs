@@ -417,19 +417,21 @@ impl Core {
                 Ok(())
             });
             let allowed = allowed.and_then(|()| match &spec.res.reservation {
-                Some(name) if self.acct.on => {
-                    if self.has_reservation(Some(name)) {
-                        Ok(())
-                    } else {
-                        Err(ApiError::new(ErrorCode::Reservation, name))
-                    }
-                }
-                Some(name) => self.may_use_reservation(
+                Some(name) if self.acct.on => self.check_reservation_list(
                     who,
                     name,
                     &part.name,
                     spec.account.as_deref(),
                     spec.qos.as_deref(),
+                    false,
+                ),
+                Some(name) => self.check_reservation_list(
+                    who,
+                    name,
+                    &part.name,
+                    spec.account.as_deref(),
+                    spec.qos.as_deref(),
+                    true,
                 ),
                 None if part.require_reservation => {
                     let why = format!("partition {} needs a --reservation", part.name);
@@ -480,7 +482,9 @@ impl Core {
                         ),
                         None => (spec.account.as_deref(), spec.qos.as_deref()),
                     };
-                    if let Err(e) = self.may_use_reservation(who, name, part_name, account, qos) {
+                    if let Err(e) =
+                        self.check_reservation_list(who, name, part_name, account, qos, true)
+                    {
                         why_not = Some(e);
                         continue;
                     }
@@ -881,6 +885,9 @@ impl Core {
         let profiles = self.profiles(&spec, &parts);
         let (st, ids) = (&self.st, &self.node_ids);
         let from = self.now.max(spec.begin.unwrap_or(self.now));
+        if from.is_far() {
+            return Err(ErrorCode::NodeConfig.into());
+        }
         // Quoting at a future begin time must not extend the real scheduler's
         // accounting of jobs whose limits would then be past.
         let mut future = (from > self.now || credits.is_some()).then(|| self.sched.clone());

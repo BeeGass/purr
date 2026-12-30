@@ -461,6 +461,235 @@ impl PartitionState {
     }
 }
 
+/// Live mutable partition configuration overrides applied by `scontrol update PartitionName=...`
+/// and persisted in `State::part_overrides` (Format 7). Keeps `PartitionConfig` layout intact.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionOverride {
+    /// `State=UP|DOWN|DRAIN|INACTIVE`.
+    pub state: Option<PartitionState>,
+    /// `MaxTime=<dur|INFINITE>`.
+    pub max_time: Option<Span>,
+    /// `DefaultTime=<dur|NONE>` (`Some(None)` clears it).
+    pub default_time: Option<Option<Span>>,
+    /// `MaxNodes=<u32|UNLIMITED>` (`Some(None)` clears it).
+    pub max_nodes: Option<Option<u32>>,
+    /// `MinNodes=<u32>`.
+    pub min_nodes: Option<u32>,
+    /// `Default=YES|NO`.
+    pub default: Option<bool>,
+    /// `Hidden=YES|NO`.
+    pub hidden: Option<bool>,
+    /// `PriorityTier=<u16>`.
+    pub priority_tier: Option<u16>,
+    /// `PriorityJobFactor=<u16>`.
+    pub priority_factor: Option<u16>,
+    /// `DefMemPerCPU` / `DefMemPerNode` (`Some(None)` clears it).
+    pub def_mem: Option<Option<MemReq>>,
+    /// `MaxMemPerCPU` / `MaxMemPerNode` (`Some(None)` clears it).
+    pub max_mem: Option<Option<MemReq>>,
+    /// `GraceTime=<u32>` seconds.
+    pub grace_time: Option<Span>,
+    /// `AllowAccounts=<csv|ALL>` (`Some([])` means `ALL`).
+    pub allow_accounts: Option<Vec<String>>,
+    /// `DenyAccounts=<csv>`.
+    pub deny_accounts: Option<Vec<String>>,
+    /// `AllowQos=<csv|ALL>` (`Some([])` means `ALL`).
+    pub allow_qos: Option<Vec<String>>,
+    /// `DenyQos=<csv>`.
+    pub deny_qos: Option<Vec<String>>,
+    /// `QOS=<name>` (`Some(None)` clears it).
+    pub qos: Option<Option<String>>,
+    /// `Nodes=<hostlist|ALL>` (`["ALL"]` expands to all configured nodes).
+    pub nodes: Option<Vec<String>>,
+    /// `OverSubscribe=YES|NO|EXCLUSIVE|FORCE[:N]`.
+    pub exclusive: Option<bool>,
+    /// `PreemptMode=OFF|CANCEL|REQUEUE|SUSPEND`.
+    pub preempt: Option<Disposition>,
+    /// `GANG` modifier in `PreemptMode`.
+    pub preempt_gang: Option<bool>,
+}
+
+impl PartitionOverride {
+    /// True if no mutable field is set.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.state.is_none()
+            && self.max_time.is_none()
+            && self.default_time.is_none()
+            && self.max_nodes.is_none()
+            && self.min_nodes.is_none()
+            && self.default.is_none()
+            && self.hidden.is_none()
+            && self.priority_tier.is_none()
+            && self.priority_factor.is_none()
+            && self.def_mem.is_none()
+            && self.max_mem.is_none()
+            && self.grace_time.is_none()
+            && self.allow_accounts.is_none()
+            && self.deny_accounts.is_none()
+            && self.allow_qos.is_none()
+            && self.deny_qos.is_none()
+            && self.qos.is_none()
+            && self.nodes.is_none()
+            && self.exclusive.is_none()
+            && self.preempt.is_none()
+            && self.preempt_gang.is_none()
+    }
+
+    /// Merges every populated field from `patch` into `self`.
+    pub fn merge_from(&mut self, patch: &Self) {
+        if let Some(v) = patch.state {
+            self.state = Some(v);
+        }
+        if let Some(v) = patch.max_time {
+            self.max_time = Some(v);
+        }
+        if let Some(v) = patch.default_time {
+            self.default_time = Some(v);
+        }
+        if let Some(v) = patch.max_nodes {
+            self.max_nodes = Some(v);
+        }
+        if let Some(v) = patch.min_nodes {
+            self.min_nodes = Some(v);
+        }
+        if let Some(v) = patch.default {
+            self.default = Some(v);
+        }
+        if let Some(v) = patch.hidden {
+            self.hidden = Some(v);
+        }
+        if let Some(v) = patch.priority_tier {
+            self.priority_tier = Some(v);
+        }
+        if let Some(v) = patch.priority_factor {
+            self.priority_factor = Some(v);
+        }
+        if let Some(v) = patch.def_mem {
+            self.def_mem = Some(v);
+        }
+        if let Some(v) = patch.max_mem {
+            self.max_mem = Some(v);
+        }
+        if let Some(v) = patch.grace_time {
+            self.grace_time = Some(v);
+        }
+        if let Some(v) = &patch.allow_accounts {
+            self.allow_accounts = Some(v.clone());
+        }
+        if let Some(v) = &patch.deny_accounts {
+            self.deny_accounts = Some(v.clone());
+        }
+        if let Some(v) = &patch.allow_qos {
+            self.allow_qos = Some(v.clone());
+        }
+        if let Some(v) = &patch.deny_qos {
+            self.deny_qos = Some(v.clone());
+        }
+        if let Some(v) = &patch.qos {
+            self.qos = Some(v.clone());
+        }
+        if let Some(v) = &patch.nodes {
+            self.nodes = Some(v.clone());
+        }
+        if let Some(v) = patch.exclusive {
+            self.exclusive = Some(v);
+        }
+        if let Some(v) = patch.preempt {
+            self.preempt = Some(v);
+        }
+        if let Some(v) = patch.preempt_gang {
+            self.preempt_gang = Some(v);
+        }
+    }
+
+    /// Applies every populated override field to `cfg`, resolving `["ALL"]` node lists against
+    /// `all_nodes`.
+    pub fn apply_to(&self, cfg: &mut PartitionConfig, all_nodes: &[String]) {
+        let lower_nonempty = |raw: &str| -> Option<String> {
+            match raw.trim().as_bytes() {
+                [] => None,
+                _ => Some(raw.trim().to_ascii_lowercase()),
+            }
+        };
+        let lower_vec = |items: &[String]| -> Vec<String> {
+            items.iter().filter_map(|s| lower_nonempty(s)).collect()
+        };
+        if let Some(v) = self.state {
+            cfg.state = v;
+        }
+        if let Some(v) = self.max_time {
+            cfg.max_time = v;
+        }
+        if let Some(v) = self.default_time {
+            cfg.default_time = v;
+        }
+        if let Some(v) = self.max_nodes {
+            cfg.max_nodes = v;
+        }
+        if let Some(v) = self.min_nodes {
+            cfg.min_nodes = v;
+        }
+        if let Some(v) = self.default {
+            cfg.default = v;
+        }
+        if let Some(v) = self.hidden {
+            cfg.hidden = v;
+        }
+        if let Some(v) = self.priority_tier {
+            cfg.priority_tier = v;
+        }
+        if let Some(v) = self.priority_factor {
+            cfg.priority_factor = v;
+        }
+        if let Some(v) = self.def_mem {
+            cfg.def_mem = v;
+        }
+        if let Some(v) = self.max_mem {
+            cfg.max_mem = v;
+        }
+        if let Some(v) = self.grace_time {
+            if cfg.sharing.spare {
+                cfg.sharing.grace = v;
+            } else {
+                cfg.preempt_grace = v;
+            }
+        }
+        if let Some(v) = &self.allow_accounts {
+            cfg.allow_accounts = lower_vec(v);
+        }
+        if let Some(v) = &self.deny_accounts {
+            cfg.allow_accounts.shrink_to_fit();
+            cfg.deny_accounts = lower_vec(v);
+        }
+        if let Some(v) = &self.allow_qos {
+            cfg.allow_qos = lower_vec(v);
+        }
+        if let Some(v) = &self.deny_qos {
+            cfg.deny_qos = lower_vec(v);
+        }
+        if let Some(v) = &self.qos {
+            cfg.qos = v.as_deref().and_then(lower_nonempty);
+        }
+        if let Some(v) = &self.nodes {
+            if v.len() == 1 && v[0].eq_ignore_ascii_case("ALL") {
+                cfg.nodes = all_nodes.to_vec();
+            } else {
+                cfg.nodes.clone_from(v);
+            }
+        }
+        if let Some(v) = self.exclusive {
+            cfg.exclusive = v;
+        }
+        if let Some(v) = self.preempt {
+            cfg.preempt = v;
+        }
+        if let Some(v) = self.preempt_gang {
+            cfg.preempt_gang = v;
+        }
+    }
+}
+
 /// The unit in which processors are handed out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SelectBy {
@@ -953,6 +1182,13 @@ pub struct NodeParams {
         skip_serializing_if = "crate::format::before_6"
     )]
     pub part_over_time: std::collections::BTreeMap<String, Span>,
+    /// Optional minimum delay between SIGTERM and SIGKILL in the shepherd.
+    /// `None` preserves the historical 5-second floor.
+    #[serde(
+        deserialize_with = "crate::format::since_7",
+        skip_serializing_if = "crate::format::before_7"
+    )]
+    pub shepherd_grace_floor: Option<Span>,
 }
 
 impl Default for NodeParams {
@@ -998,6 +1234,7 @@ impl Default for NodeParams {
             gpu_scrub: std::collections::BTreeMap::new(),
             oci_runtime: None,
             part_over_time: std::collections::BTreeMap::new(),
+            shepherd_grace_floor: None,
         }
     }
 }

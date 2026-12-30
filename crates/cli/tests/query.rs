@@ -247,6 +247,9 @@ impl Fake {
 
     fn answer(&self, query: Query) -> Answer {
         match query {
+            Query::Queue(filter) => Answer::Queue(Box::new(purr_cli::squeue::project_jobs_view(
+                &self.view(&filter.to_job_filter()),
+            ))),
             Query::Jobs(filter) => Answer::Jobs(self.view(&filter)),
             Query::History(filter) => {
                 let jobs = JobFilter {
@@ -320,6 +323,7 @@ impl Fake {
             }]),
             Query::Crontab(_) => Answer::Crontab(None),
             Query::Triggers(_) => Answer::Triggers(Vec::new()),
+            Query::Ecosystem => Answer::Ecosystem(Box::default()),
         }
     }
 

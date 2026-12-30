@@ -475,6 +475,7 @@ pub(super) fn reads_reservation(name: &str, value: &Value) -> bool {
         args: Vec::new(),
         params: Vec::new(),
         body: Vec::new(),
+        content_type: None,
         warnings: Vec::new(),
         cluster: String::new(),
     };

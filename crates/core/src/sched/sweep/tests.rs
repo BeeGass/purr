@@ -93,6 +93,7 @@ fn cluster(machines: &[Machine], periods: &[Period], plain: bool) -> Scheduler {
             maintenance: false,
             anywhere: false,
             licenses: Vec::new(),
+            core_cnt: Vec::new(),
         }
     });
     s.set_reservations(holders.collect());

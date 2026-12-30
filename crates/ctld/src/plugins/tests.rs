@@ -373,3 +373,62 @@ fn what_waited_for_a_plugin_that_is_gone_goes_on() {
     let answers = bench.answers(2);
     assert!(answers.iter().all(|a| a.plugin == "second"));
 }
+
+#[test]
+fn accounting_delivery_retries_once_and_counts_drops_and_failures() {
+    let mut bench = Bench::new(&[("sink", ECHO)], |plugin| {
+        plugin.hooks = vec![Hook::Account];
+    });
+    let packet = Packet([0; 32]);
+    // Retry once on transient failure, then count success.
+    let first = Waiting::new(
+        u64::MAX,
+        Caller::from(Cred::default()),
+        Subject::Account(Box::new(packet)),
+        policy::MAX_LINE,
+    );
+    let msg = bench.plugins.record_accounting("sink", first, false);
+    assert!(msg.as_deref().is_some_and(|m| m.contains("retried=1")));
+    assert_eq!(bench.plugins.residents[0].queue.len(), 1);
+    let retried = bench.plugins.residents[0].queue.pop_front().unwrap();
+    bench.plugins.residents[0].queued = 0;
+    assert!(retried.retried);
+    assert!(
+        bench
+            .plugins
+            .record_accounting("sink", retried, true)
+            .is_none()
+    );
+    // A second failure after retry is counted once and never re-queued.
+    let mut failing = Waiting::new(
+        u64::MAX,
+        Caller::from(Cred::default()),
+        Subject::Account(Box::new(packet)),
+        policy::MAX_LINE,
+    );
+    failing.retried = true;
+    let msg = bench.plugins.record_accounting("sink", failing, false);
+    assert!(msg.as_deref().is_some_and(|m| m.contains("failed=1")));
+    assert!(bench.plugins.residents[0].queue.is_empty());
+    // Overflow increments dropped counter and emits cumulative drop diagnostic.
+    for _ in 0..=QUEUE {
+        bench.plugins.observe(packet);
+    }
+    let stats = bench.plugins.accounting_stats("sink").unwrap();
+    assert_eq!(
+        stats,
+        AccountingStats {
+            delivered: 1,
+            retried: 1,
+            failed: 1,
+            dropped: 1,
+        }
+    );
+    assert!(
+        bench
+            .plugins
+            .complaints
+            .iter()
+            .any(|c| c.contains("dropped=1"))
+    );
+}

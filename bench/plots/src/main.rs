@@ -29,13 +29,28 @@ const FIGURES: [(&str, Figure); 7] = [
 ];
 
 fn draw_all() -> Result<(), Problem> {
-    let results = Results::new("bench/results".into());
-    let assets = Path::new("docs/assets");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (results_dir, assets_dir, skip_missing) = match args.as_slice() {
+        [] => ("bench/results", "docs/assets", false),
+        [results, assets] => (results.as_str(), assets.as_str(), true),
+        _ => {
+            return Err(Problem(
+                "usage: purr-plots [RESULTS_DIR ASSETS_DIR]".to_owned(),
+            ));
+        }
+    };
+    let results = Results::new(results_dir.into());
+    let assets = Path::new(assets_dir);
+    std::fs::create_dir_all(assets).map_err(|e| Problem(format!("{}: {e}", assets.display())))?;
     for (name, draw) in FIGURES {
         for theme in [&LIGHT, &DARK] {
+            let svg = match draw(&results, theme) {
+                Ok(svg) => svg,
+                Err(_) if skip_missing => continue,
+                Err(err) => return Err(err),
+            };
             let path = assets.join(format!("{name}-{}.svg", theme.name));
-            std::fs::write(&path, draw(&results, theme)?)
-                .map_err(|e| Problem(format!("{}: {e}", path.display())))?;
+            std::fs::write(&path, svg).map_err(|e| Problem(format!("{}: {e}", path.display())))?;
         }
     }
     Ok(())

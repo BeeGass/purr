@@ -1,6 +1,7 @@
 //! `squeue`: the jobs that are waiting, running or ending.
 
 mod columns;
+mod fast;
 mod options;
 mod print;
 
@@ -8,9 +9,11 @@ use std::sync::Arc;
 use std::thread;
 
 use purr_core::cluster::ClusterConfig;
+use purr_core::queue_view::{QueueFilter, QueueView};
 use purr_core::view::{ClusterView, JobFilter, JobsView};
 
 use self::columns::Look;
+pub use self::fast::project_jobs_view;
 use self::options::{Options, parse};
 use self::print::{render, select, shuts_out};
 use crate::agent;
@@ -62,6 +65,36 @@ fn ask(controller: &mut Controller, options: &Options) -> Result<Answered, CtlEr
 
 /// What one cluster answered.
 type Answered = (JobsView, Option<Box<ClusterConfig>>, Option<ClusterView>);
+
+enum QueueAnswer {
+    Fast(QueueView, Option<Box<ClusterConfig>>),
+    Full(Answered),
+}
+
+fn ask_queue(controller: &mut Controller, options: &Options) -> Result<QueueAnswer, CtlError> {
+    if fast::can_use_queue_fast_path(options) {
+        let filter = QueueFilter {
+            jobs: options.jobs.clone(),
+            scope: options.scope.clone(),
+            ..QueueFilter::default()
+        };
+        let view = controller.queue(filter)?;
+        let config = shuts_out(options)
+            .then(|| controller.config())
+            .transpose()?;
+        return Ok(QueueAnswer::Fast(view, config));
+    }
+    Ok(QueueAnswer::Full(ask(controller, options)?))
+}
+
+fn bitstr_limit() -> usize {
+    let set_limit = std::env::var("SLURM_BITSTR_LEN").ok();
+    match set_limit.and_then(|v| v.parse().ok()) {
+        Some(0) => 0,
+        Some(n) => usize::min(n, 4096) - 1,
+        None => 63,
+    }
+}
 
 impl Options {
     fn wants_step(&self, job: &Job, step: StepId) -> bool {
@@ -193,12 +226,7 @@ fn look<'a>(
     style: &'a TimeStyle,
     people: &'a People,
 ) -> Look<'a> {
-    let set_limit = std::env::var("SLURM_BITSTR_LEN").ok();
-    let set_limit = match set_limit.and_then(|v| v.parse().ok()) {
-        Some(0) => 0,
-        Some(n) => usize::min(n, 4096) - 1,
-        None => 63,
-    };
+    let set_limit = bitstr_limit();
     let facts = Facts {
         view,
         config: config.as_deref(),
@@ -221,17 +249,22 @@ fn list_once(targets: &[Target], options: &Options, style: &TimeStyle, command: 
             eprintln!("slurm_load_jobs error: {why}");
         }
     };
-    let (mut answers, mut status) = multi::ask_all(targets, |c| ask(c, options), complain);
+    let (mut answers, mut status) = multi::ask_all(targets, |c| ask_queue(c, options), complain);
     if options.steps {
         for (home, answer) in &mut answers {
-            live_steps(home, &mut answer.0, options);
+            if let QueueAnswer::Full(full) = answer {
+                live_steps(home, &mut full.0, options);
+            }
         }
     }
     let people = People::default();
     let out = if options.json {
         let looks: Vec<Look<'_>> = answers
             .iter()
-            .map(|(_, a)| look((&a.0, &a.1), options, style, &people))
+            .filter_map(|(_, a)| match a {
+                QueueAnswer::Full(full) => Some(look((&full.0, &full.1), options, style, &people)),
+                QueueAnswer::Fast(..) => None,
+            })
             .collect();
         let parts: Vec<_> = looks.iter().map(|l| (select(l), l.facts)).collect();
         if parts.is_empty() {
@@ -242,9 +275,16 @@ fn list_once(targets: &[Target], options: &Options, style: &TimeStyle, command: 
             jobjson::document(&parts, command)
         }
     } else {
+        let set_limit = bitstr_limit();
         let mut parts = Vec::new();
         for (target, answer) in &answers {
-            match listing(answer, options, style, &people) {
+            let rendered = match answer {
+                QueueAnswer::Fast(view, config) => {
+                    fast::render_queue(view, config.as_deref(), options, style, &people, set_limit)
+                }
+                QueueAnswer::Full(full) => listing(full, options, style, &people),
+            };
+            match rendered {
                 Ok(text) => parts.push((*target, text)),
                 Err(failed) => status = failed,
             }

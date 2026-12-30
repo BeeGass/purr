@@ -296,6 +296,24 @@ impl Builder {
             "maxarraysize" => params.max_array = f.number()?,
             "minjobage" => params.min_job_age = f.seconds()?,
             "killwait" => params.kill_wait = f.seconds()?,
+            "shepherdgracefloor" => {
+                let text = f.text.trim();
+                let floor = if let Some(ms) = text.strip_suffix("ms") {
+                    ms.trim()
+                        .parse::<u64>()
+                        .ok()
+                        .map(|v| Span(v as i64))
+                        .ok_or_else(|| f.wrong())?
+                } else {
+                    f.seconds()?
+                };
+                if floor.0 < 0 || floor.0 > 60_000 {
+                    return Err(f
+                        .place
+                        .error("ShepherdGraceFloor must be between 0 and 60s"));
+                }
+                params.node.shepherd_grace_floor = Some(floor);
+            }
             "overtimelimit" => params.over_time = f.over_time()?,
             "defcpupergpu" => {
                 let n: u32 = f.number()?;

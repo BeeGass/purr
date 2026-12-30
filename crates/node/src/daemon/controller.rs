@@ -230,6 +230,11 @@ impl Daemon {
         }
         match message {
             CtlMsg::Welcome { params, .. } => {
+                if let Err(error) = self.leader_fence.accept(&self.options.spool_dir, 0) {
+                    log(format!("controller epoch rejected: {error}"));
+                    self.send(&NodeMsg::Unfit(error.to_string()));
+                    return;
+                }
                 if (!params.hardware.is_empty() || !params.memory_pools.is_empty())
                     && let Err(error) =
                         crate::equipment::clearance::enroll(&self.options.spool_dir, self.epoch)

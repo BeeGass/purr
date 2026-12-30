@@ -813,11 +813,14 @@ impl Core {
         self.after_job(&job);
         self.observe_job_event(id, state);
         if let Some(name) = &job.spec.res.reservation
-            && self
-                .st
-                .reservations
-                .get(name)
-                .is_some_and(|r| r.purge_comp.is_some())
+            && crate::reserve::parse_list(name).is_some_and(|list| {
+                list.iter().any(|item| {
+                    self.st
+                        .reservations
+                        .get(*item)
+                        .is_some_and(|r| r.purge_comp.is_some())
+                })
+            })
         {
             // Coalesce completions and evaluate Purge_Comp before the next
             // scheduling pass. Rebuilding here recurses through array siblings

@@ -1,0 +1,47 @@
+{
+  "provenance": {
+    "image": "purr-vmtest",
+    "image_id": "sha256:7156b4ecb217d05d941b91c5bb76664ee03641937ab07aa26fec7702e0a4f604",
+    "host_kernel": "7.0.0-48-generic"
+  },
+  "total": 5,
+  "passed": 5,
+  "failed": 0,
+  "suites": [
+    {
+      "suite": "usage.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 6.603,
+      "tail": "real cgroup throttling, memory components, OOM and recovery passed"
+    },
+    {
+      "suite": "rank-shell.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 3.796,
+      "tail": "rank owner, child leaf, exact cgroup, live container, limits, private namespace, overlay, CPU, stacks and teardown passed"
+    },
+    {
+      "suite": "delegated.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 2.781,
+      "tail": "delegated names, UID, primary and supplementary groups, ownership, isolation and denials passed"
+    },
+    {
+      "suite": "reboot.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 9.906,
+      "tail": "2026-12-30T13:18:14.734 ctld: stopped"
+    },
+    {
+      "suite": "mail.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 9.022,
+      "tail": "85|2|10|END|COMPLETED|crash@site.invalid||0|"
+    }
+  ]
+}

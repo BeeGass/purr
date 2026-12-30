@@ -298,6 +298,107 @@ impl Schedule {
         None
     }
 
+    /// Earliest minute slot strictly after `time` evaluated in `tz`.
+    ///
+    /// - Spring-forward nonexistent local wall times are skipped without fabricating launches.
+    /// - Fall-back repeated local wall times match only the earlier occurrence so each logical
+    ///   wall time fires at most once.
+    #[must_use]
+    pub fn next_slot_after_in_tz(&self, time: Time, tz: &TzRule) -> Option<Time> {
+        if tz.is_utc() {
+            return self.next_slot_after(time);
+        }
+        if self.minutes == 0
+            || self.hours == 0
+            || self.days == 0
+            || self.months == 0
+            || self.weekdays == 0
+        {
+            return None;
+        }
+        // Start scanning slightly before the earliest possible local representation so a
+        // fall-back hour or negative offset never skips a valid future occurrence.
+        let base_secs = time.secs().div_euclid(60) * 60;
+        let local_start = base_secs.saturating_add(tz.offset_at_utc(base_secs));
+        let mut scan_min = local_start.div_euclid(60);
+        let start_year = civil_from_days(scan_min.div_euclid(1440)).0;
+        let max_year = start_year.checked_add(MAX_SCAN_YEARS)?;
+
+        loop {
+            let day_idx_in = scan_min.div_euclid(1440);
+            let min_of_day = scan_min.rem_euclid(1440) as u32;
+            let (mut year, mut month, day) = civil_from_days(day_idx_in);
+            let mut hour = min_of_day / 60;
+            let mut minute = min_of_day % 60;
+
+            if year > max_year {
+                return None;
+            }
+            let Some(next_month) = next_set_in(u64::from(self.months), month, 12) else {
+                year = year.checked_add(1)?;
+                scan_min = days_from_civil(year, 1, 1).checked_mul(1440)?;
+                continue;
+            };
+            if next_month != month {
+                month = next_month;
+                scan_min = days_from_civil(year, month, 1).checked_mul(1440)?;
+                continue;
+            }
+            let dim = days_in_month(year, month);
+            let mut found_day = None;
+            for d in day..=dim {
+                let di = days_from_civil(year, month, d);
+                if self.day_matches(d, weekday_from_days(di)) {
+                    found_day = Some((d, di));
+                    break;
+                }
+            }
+            let Some((chosen_day, day_idx)) = found_day else {
+                if month == 12 {
+                    year = year.checked_add(1)?;
+                    month = 1;
+                } else {
+                    month += 1;
+                }
+                scan_min = days_from_civil(year, month, 1).checked_mul(1440)?;
+                continue;
+            };
+            if chosen_day != day {
+                hour = 0;
+                minute = 0;
+            }
+            let Some(next_hour) = next_set_in(u64::from(self.hours), hour, 23) else {
+                scan_min = (day_idx + 1).checked_mul(1440)?;
+                continue;
+            };
+            if next_hour != hour {
+                hour = next_hour;
+                minute = 0;
+            }
+            let Some(next_minute) = next_set_in(self.minutes, minute, 59) else {
+                let next_h = hour + 1;
+                scan_min = day_idx
+                    .checked_mul(1440)?
+                    .checked_add(i64::from(next_h) * 60)?;
+                continue;
+            };
+            let local_secs = day_idx
+                .checked_mul(86_400)?
+                .checked_add(i64::from(next_hour) * 3600)?
+                .checked_add(i64::from(next_minute) * 60)?;
+            if let Some(utc) = tz.resolve_local_first(local_secs)
+                && utc > base_secs
+            {
+                let candidate = Time(utc.checked_mul(1000)?);
+                return (!candidate.is_far()).then_some(candidate);
+            }
+            scan_min = day_idx
+                .checked_mul(1440)?
+                .checked_add(i64::from(next_hour) * 60)?
+                .checked_add(i64::from(next_minute) + 1)?;
+        }
+    }
+
     const fn day_matches(&self, day: u32, weekday: u8) -> bool {
         let dom_match = (self.days & (1_u32 << day)) != 0;
         let dow_match = (self.weekdays & (1_u8 << weekday)) != 0;
@@ -506,10 +607,312 @@ const fn weekday_from_days(z: i64) -> u8 {
     (z + 4).rem_euclid(7) as u8
 }
 
+/// Reason a `CRON_TZ` timezone specification could not be parsed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TzError(pub String);
+
+impl fmt::Display for TzError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid CRON_TZ value: {}", self.0)
+    }
+}
+
+impl std::error::Error for TzError {}
+
+/// Transition rule (`Mm.w.d[/HH[:MM]]`) for POSIX DST evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DstRule {
+    /// Month (`1..=12`).
+    pub month: u32,
+    /// Week of month (`1..=5`, where `5` means last matching weekday).
+    pub week: u32,
+    /// Weekday (`0` = Sunday .. `6` = Saturday).
+    pub weekday: u8,
+    /// Local wall-clock transition seconds past midnight.
+    pub secs_of_day: i64,
+}
+
+impl DstRule {
+    fn parse(spec: &str) -> Result<Self, TzError> {
+        let (date_part, time_part) = spec.split_once('/').map_or((spec, "2"), |(d, t)| (d, t));
+        let rest = date_part
+            .strip_prefix('M')
+            .ok_or_else(|| TzError(format!("unsupported DST rule '{spec}' (expected Mm.w.d)")))?;
+        let mut parts = rest.split('.');
+        let month: u32 = parts
+            .next()
+            .and_then(|s| s.parse().ok())
+            .filter(|m| (1..=12).contains(m))
+            .ok_or_else(|| TzError(format!("invalid month in '{spec}'")))?;
+        let week: u32 = parts
+            .next()
+            .and_then(|s| s.parse().ok())
+            .filter(|w| (1..=5).contains(w))
+            .ok_or_else(|| TzError(format!("invalid week in '{spec}'")))?;
+        let weekday: u8 = parts
+            .next()
+            .and_then(|s| s.parse().ok())
+            .filter(|d| *d <= 6)
+            .ok_or_else(|| TzError(format!("invalid weekday in '{spec}'")))?;
+        if parts.next().is_some() {
+            return Err(TzError(format!("extra component in '{spec}'")));
+        }
+        let mut tp = time_part.split(':');
+        let h: i64 = tp
+            .next()
+            .and_then(|s| s.parse().ok())
+            .filter(|v| (0..=23).contains(v))
+            .ok_or_else(|| TzError(format!("invalid transition hour in '{spec}'")))?;
+        let m: i64 = match tp.next() {
+            Some(s) => s
+                .parse()
+                .ok()
+                .filter(|v| (0..=59).contains(v))
+                .ok_or_else(|| TzError(format!("invalid transition minute in '{spec}'")))?,
+            None => 0,
+        };
+        if tp.next().is_some() {
+            return Err(TzError(format!("invalid transition time in '{spec}'")));
+        }
+        Ok(Self {
+            month,
+            week,
+            weekday,
+            secs_of_day: h * 3600 + m * 60,
+        })
+    }
+
+    fn local_transition_secs(self, year: i64) -> i64 {
+        let dim = days_in_month(year, self.month);
+        let day = if self.week <= 4 {
+            let mut first = 1_u32;
+            for d in 1..=7 {
+                if weekday_from_days(days_from_civil(year, self.month, d)) == self.weekday {
+                    first = d;
+                    break;
+                }
+            }
+            first + (self.week - 1) * 7
+        } else {
+            let mut last = dim;
+            for d in (dim.saturating_sub(6)..=dim).rev() {
+                if weekday_from_days(days_from_civil(year, self.month, d)) == self.weekday {
+                    last = d;
+                    break;
+                }
+            }
+            last
+        };
+        days_from_civil(year, self.month, day) * 86_400 + self.secs_of_day
+    }
+}
+
+/// Zero-I/O timezone rule for `CRON_TZ` schedule evaluation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TzRule {
+    /// Seconds to add to UTC to obtain standard local time (e.g., `-18_000` for EST).
+    pub std_offset_secs: i64,
+    /// Optional DST offset and transition rules (`(dst_offset_secs, start, end)`).
+    pub dst: Option<(i64, DstRule, DstRule)>,
+}
+
+impl TzRule {
+    /// Pure UTC rule.
+    pub const UTC: Self = Self {
+        std_offset_secs: 0,
+        dst: None,
+    };
+
+    /// True if this rule is fixed UTC with no offset or DST.
+    #[must_use]
+    pub const fn is_utc(&self) -> bool {
+        self.std_offset_secs == 0 && self.dst.is_none()
+    }
+
+    /// Parse an optional `CRON_TZ` name (`None` means UTC).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TzError`] if `name` is non-empty and cannot be parsed as a valid zone or POSIX TZ rule.
+    pub fn parse_opt(name: Option<&str>) -> Result<Self, TzError> {
+        match name.map(str::trim) {
+            None | Some("") => Ok(Self::UTC),
+            Some(s) => Self::parse(s),
+        }
+    }
+
+    /// Parse a `CRON_TZ` zone name, common IANA alias, fixed `UTC±HH[:MM]`, or POSIX TZ string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TzError`] if `raw` is not a recognized timezone alias, UTC offset, or POSIX TZ string.
+    pub fn parse(raw: &str) -> Result<Self, TzError> {
+        let s = raw.trim();
+        let posix = match s {
+            "UTC" | "Etc/UTC" | "GMT" | "Etc/GMT" | "Z" => return Ok(Self::UTC),
+            "America/New_York" | "US/Eastern" => "EST5EDT,M3.2.0,M11.1.0",
+            "America/Chicago" | "US/Central" => "CST6CDT,M3.2.0,M11.1.0",
+            "America/Denver" | "US/Mountain" => "MST7MDT,M3.2.0,M11.1.0",
+            "America/Los_Angeles" | "US/Pacific" => "PST8PDT,M3.2.0,M11.1.0",
+            "Europe/London" => "GMT0BST,M3.5.0/1,M10.5.0",
+            "Europe/Paris" | "Europe/Berlin" => "CET-1CEST,M3.5.0,M10.5.0/3",
+            "Asia/Tokyo" => "JST-9",
+            other => {
+                if let Some(rest) = other
+                    .strip_prefix("UTC")
+                    .or_else(|| other.strip_prefix("GMT"))
+                    && !rest.is_empty()
+                {
+                    let off = parse_iso_offset_secs(rest)?;
+                    return Ok(Self {
+                        std_offset_secs: off,
+                        dst: None,
+                    });
+                }
+                other
+            }
+        };
+        parse_posix_tz(posix)
+    }
+
+    fn is_dst_utc(&self, utc_secs: i64) -> bool {
+        let Some((dst_off, start, end)) = self.dst else {
+            return false;
+        };
+        let year = civil_from_days(utc_secs.div_euclid(86_400)).0;
+        let start_utc = start.local_transition_secs(year) - self.std_offset_secs;
+        let end_utc = end.local_transition_secs(year) - dst_off;
+        if start_utc < end_utc {
+            utc_secs >= start_utc && utc_secs < end_utc
+        } else {
+            utc_secs >= start_utc || utc_secs < end_utc
+        }
+    }
+
+    fn offset_at_utc(&self, utc_secs: i64) -> i64 {
+        match self.dst {
+            Some((dst_off, ..)) if self.is_dst_utc(utc_secs) => dst_off,
+            _ => self.std_offset_secs,
+        }
+    }
+
+    /// Resolve a local wall-clock instant to its **earliest** valid UTC second.
+    /// Returns `None` for nonexistent spring-forward gap times.
+    fn resolve_local_first(&self, local_secs: i64) -> Option<i64> {
+        let u_std = local_secs.checked_sub(self.std_offset_secs)?;
+        let Some((dst_off, ..)) = self.dst else {
+            return Some(u_std);
+        };
+        let u_dst = local_secs.checked_sub(dst_off)?;
+        let std_ok = !self.is_dst_utc(u_std);
+        let dst_ok = self.is_dst_utc(u_dst);
+        match (dst_ok, std_ok) {
+            (true, true) => Some(u_dst.min(u_std)),
+            (true, false) => Some(u_dst),
+            (false, true) => Some(u_std),
+            (false, false) => None,
+        }
+    }
+}
+
+fn parse_iso_offset_secs(s: &str) -> Result<i64, TzError> {
+    let (sign, rest) = if let Some(r) = s.strip_prefix('+') {
+        (1_i64, r)
+    } else if let Some(r) = s.strip_prefix('-') {
+        (-1_i64, r)
+    } else {
+        return Err(TzError(format!("expected +/- offset in '{s}'")));
+    };
+    let (h_s, m_s) = rest.split_once(':').unwrap_or((rest, "0"));
+    let h: i64 = h_s
+        .parse()
+        .ok()
+        .filter(|v| (0..=14).contains(v))
+        .ok_or_else(|| TzError(format!("invalid offset hour in '{s}'")))?;
+    let m: i64 = m_s
+        .parse()
+        .ok()
+        .filter(|v| (0..=59).contains(v))
+        .ok_or_else(|| TzError(format!("invalid offset minute in '{s}'")))?;
+    Ok(sign * (h * 3600 + m * 60))
+}
+
+fn parse_posix_offset_secs(s: &str) -> Result<i64, TzError> {
+    // POSIX signs are inverted relative to ISO-8601 (`EST5` => UTC-5).
+    let (sign, rest) = if let Some(r) = s.strip_prefix('-') {
+        (1_i64, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (-1_i64, r)
+    } else {
+        (-1_i64, s)
+    };
+    let (h_s, m_s) = rest.split_once(':').unwrap_or((rest, "0"));
+    let h: i64 = h_s
+        .parse()
+        .ok()
+        .filter(|v| (0..=14).contains(v))
+        .ok_or_else(|| TzError(format!("invalid POSIX offset in '{s}'")))?;
+    let m: i64 = m_s
+        .parse()
+        .ok()
+        .filter(|v| (0..=59).contains(v))
+        .ok_or_else(|| TzError(format!("invalid POSIX offset minute in '{s}'")))?;
+    Ok(sign * (h * 3600 + m * 60))
+}
+
+fn parse_posix_tz(s: &str) -> Result<TzRule, TzError> {
+    let mut parts = s.split(',');
+    let head = parts.next().unwrap_or("");
+    let idx = head
+        .find(|c: char| c.is_ascii_digit() || c == '+' || c == '-')
+        .ok_or_else(|| TzError(format!("missing offset in '{s}'")))?;
+    if idx < 3 {
+        return Err(TzError(format!("invalid timezone abbreviation in '{s}'")));
+    }
+    let after_std = &head[idx..];
+    let dst_idx = after_std.find(|c: char| c.is_ascii_alphabetic());
+    let (std_off_s, dst_part) = match dst_idx {
+        Some(i) => (&after_std[..i], Some(&after_std[i..])),
+        None => (after_std, None),
+    };
+    let std_offset_secs = parse_posix_offset_secs(std_off_s)?;
+    let Some(dst_part) = dst_part else {
+        if parts.next().is_some() {
+            return Err(TzError(format!("unexpected DST rules in '{s}'")));
+        }
+        return Ok(TzRule {
+            std_offset_secs,
+            dst: None,
+        });
+    };
+    let dst_off_idx = dst_part.find(|c: char| c.is_ascii_digit() || c == '+' || c == '-');
+    let dst_offset_secs = match dst_off_idx {
+        Some(i) => parse_posix_offset_secs(&dst_part[i..])?,
+        None => std_offset_secs + 3600,
+    };
+    let start_s = parts
+        .next()
+        .ok_or_else(|| TzError(format!("missing DST start rule in '{s}'")))?;
+    let end_s = parts
+        .next()
+        .ok_or_else(|| TzError(format!("missing DST end rule in '{s}'")))?;
+    if parts.next().is_some() {
+        return Err(TzError(format!("unexpected extra DST rule in '{s}'")));
+    }
+    Ok(TzRule {
+        std_offset_secs,
+        dst: Some((
+            dst_offset_secs,
+            DstRule::parse(start_s)?,
+            DstRule::parse(end_s)?,
+        )),
+    })
+}
+
 /// One validated recurring job entry inside a user's stored [`Crontab`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrontabEntry {
-    /// Parsed 5-field UTC schedule.
+    /// Parsed 5-field schedule.
     pub schedule: Schedule,
     /// Original command line text from the crontab.
     pub command: String,
@@ -519,6 +922,13 @@ pub struct CrontabEntry {
     pub last_slot: Option<Time>,
     /// Job id created by the most recent firing.
     pub last_job: Option<JobId>,
+    /// Optional `CRON_TZ` zone name (`None` means UTC, added in Format 7).
+    #[serde(
+        default,
+        deserialize_with = "crate::format::since_7",
+        skip_serializing_if = "crate::format::before_7"
+    )]
+    pub tz: Option<String>,
 }
 
 /// A user's installed crontab stored in controller state.
@@ -537,12 +947,19 @@ pub struct Crontab {
 /// One parsed entry carried inside a [`CrontabUpload`] request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrontabEntryUpload {
-    /// Parsed 5-field UTC schedule.
+    /// Parsed 5-field schedule.
     pub schedule: Schedule,
     /// Original command line text from the crontab.
     pub command: String,
     /// Job template to submit when the schedule fires.
     pub spec: JobSpec,
+    /// Optional `CRON_TZ` zone name (`None` means UTC, added in Format 7).
+    #[serde(
+        default,
+        deserialize_with = "crate::format::since_7",
+        skip_serializing_if = "crate::format::before_7"
+    )]
+    pub tz: Option<String>,
 }
 
 /// Client request payload to install or replace a user's crontab.
@@ -686,6 +1103,7 @@ mod tests {
                     spec: Arc::new(JobSpec::default()),
                     last_slot: None,
                     last_job: None,
+                    tz: None,
                 }],
                 updated_at: Time::from_secs(100),
             }),
@@ -696,6 +1114,44 @@ mod tests {
             let decoded = postcard::from_bytes::<ScronChange>(&bytes);
             assert_eq!(decoded.ok(), Some(change));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cron_tz_handles_dst_spring_forward_and_fall_back() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let ny = TzRule::parse("America/New_York")?;
+        // Spring-forward: 2026-03-08 02:30 does not exist in New York (EST -> EDT at 07:00Z).
+        let gap_sched = Schedule::parse("30 2 * * *")?;
+        let before_gap = utc(2026, 3, 8, 6, 0); // 01:00 EST
+        assert_eq!(
+            gap_sched.next_slot_after_in_tz(before_gap, &ny),
+            Some(utc(2026, 3, 9, 6, 30)) // 2026-03-09 02:30 EDT (skips nonexistent Mar 8!)
+        );
+        // 03:00 EDT exists right after the jump at 07:00Z.
+        let three_am = Schedule::parse("0 3 * * *")?;
+        assert_eq!(
+            three_am.next_slot_after_in_tz(before_gap, &ny),
+            Some(utc(2026, 3, 8, 7, 0))
+        );
+
+        // Fall-back: 2026-11-01 01:30 occurs twice (05:30Z EDT and 06:30Z EST).
+        // It must fire ONCE at 05:30Z, and the next occurrence after 05:30Z is Nov 2 06:30Z.
+        let fb_sched = Schedule::parse("30 1 * * *")?;
+        let before_fb = utc(2026, 11, 1, 4, 0); // 00:00 EDT
+        let first = fb_sched.next_slot_after_in_tz(before_fb, &ny);
+        assert_eq!(first, Some(utc(2026, 11, 1, 5, 30)));
+        assert_eq!(
+            fb_sched.next_slot_after_in_tz(utc(2026, 11, 1, 5, 30), &ny),
+            Some(utc(2026, 11, 2, 6, 30))
+        );
+        assert_eq!(
+            fb_sched.next_slot_after_in_tz(utc(2026, 11, 1, 5, 45), &ny),
+            Some(utc(2026, 11, 2, 6, 30))
+        );
+
+        // Invalid timezone fails closed.
+        assert!(TzRule::parse("Mars/Olympus").is_err());
         Ok(())
     }
 }

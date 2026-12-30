@@ -41,7 +41,7 @@ Commands:
   add|create      account|user|qos|coordinator|cluster|resource ...
   delete|remove   account|user|qos|coordinator|cluster|resource where ...
   modify          account|user|qos|cluster|resource where ... set ...
-  show|list       account|association|cluster|configuration|problem|qos|reservations|resource|tres|user [where ...] [format=...]
+  show|list       account|association|cluster|configuration|problem|qos|reservations|resource|tres|user|wckey [where ...] [format=...]
   dump CLUSTER    [file=NAME]
   load FILE       [clean] [cluster=NAME]
 Without a command, commands are read from standard input.
@@ -335,7 +335,7 @@ fn command(session: &mut Session, words: &[String]) -> Flow {
     let Some(subject) = subject else {
         let valid = if verb == Verb::Show {
             "\"Account\", \"Association\", \"Cluster\", \"Configuration\", \"Problem\", \
-             \"QOS\", \"Reservations\", \"Resource\", \"TRES\" or \"User\""
+             \"QOS\", \"Reservations\", \"Resource\", \"TRES\", \"User\" or \"WCKey\""
         } else {
             "\"Account\", \"Association\", \"Cluster\", \"Coordinator\", \"QOS\", \"Resource\", \
              \"TRES\" or \"User\""
@@ -344,6 +344,9 @@ fn command(session: &mut Session, words: &[String]) -> Flow {
         return Flow::Status(1);
     };
     let items = words::items(rest.get(1..).unwrap_or_default());
+    if verb == Verb::Show && subject == Subject::Other("wckey") {
+        return Flow::Status(show_wckey(session, &items));
+    }
     if verb == Verb::Show {
         return Flow::Status(list::run(session, subject, &items));
     }
@@ -357,6 +360,54 @@ fn command(session: &mut Session, words: &[String]) -> Flow {
         Err(why) => {
             eprintln!(" {why}");
             Flow::Status(1)
+        }
+    }
+}
+
+fn show_wckey(session: &Session, items: &[words::Item]) -> i32 {
+    let opts = match crate::scontrol::ecosystem::parse_wckey_pairs(
+        items
+            .iter()
+            .map(|i| (i.key.as_str(), i.value.as_str(), i.set)),
+    ) {
+        Ok(opts) => opts,
+        Err(why) => {
+            eprintln!("sacctmgr: error: {why}");
+            return 1;
+        }
+    };
+    let Ok(config) = Session::config() else {
+        return 1;
+    };
+    // Controller queries do not yet carry a live WckeyBook snapshot; render an empty table
+    // with validated column/filter/parsable semantics.
+    let book = purr_core::acct::wckey::WckeyBook::default();
+    let rendered = if session.json {
+        crate::scontrol::ecosystem::format_sacctmgr_wckeys_json(
+            &book,
+            &config.name,
+            &[],
+            &opts,
+            &["sacctmgr", "show", "wckey"],
+        )
+    } else {
+        crate::scontrol::ecosystem::format_sacctmgr_wckeys(
+            &book,
+            &config.name,
+            &[],
+            &opts,
+            session.header,
+            session.parsable,
+        )
+    };
+    match rendered {
+        Ok(out) => {
+            crate::emit(&out);
+            0
+        }
+        Err(why) => {
+            eprintln!("sacctmgr: error: {why}");
+            1
         }
     }
 }

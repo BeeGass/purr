@@ -282,7 +282,7 @@ fn render(look: &Look<'_>, args: &Args, wanted: &Wanted) -> Result<String, Stop>
 
 fn wanted(args: &Args) -> Result<Wanted, Stop> {
     let bad = |what: &str, value: &str| Stop::error("sprio", format!("Invalid {what}: {value}"));
-    let jobs = items(args.get("jobs")).chain(args.operands.iter().map(String::as_str));
+    let jobs = items(args.get("jobs")).chain(args.operands.iter().flat_map(|s| items(Some(s))));
     let jobs = jobs
         .map(|j| j.parse().map_err(|_| bad("job id", j)))
         .collect::<Result<_, _>>()?;

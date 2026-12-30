@@ -218,7 +218,10 @@ impl<'a> Session<'a> {
             | FromStep::MeasuredSteps(_)
             | FromStep::RankSlots(_)
             | FromStep::DebugPin(..)
-            | FromStep::Watching(_) => {}
+            | FromStep::Watching(_)
+            | FromStep::X11Open { .. }
+            | FromStep::X11Data { .. }
+            | FromStep::X11Close { .. } => {}
         }
         false
     }

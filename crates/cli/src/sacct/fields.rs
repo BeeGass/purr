@@ -249,6 +249,7 @@ impl Line<'_> {
             "TimelimitRaw" => (job.limit.secs() / 60).to_string(),
             "UID" => spec.cred.uid.to_string(),
             "User" => facts.user(spec.cred.uid).to_string(),
+            "WCKey" => spec.wckey.clone().unwrap_or_default(),
             "WCKeyID" => "0".to_owned(),
             "WorkDir" => spec.cwd.clone(),
             _ => String::new(),

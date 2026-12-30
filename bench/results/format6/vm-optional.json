@@ -1,0 +1,17 @@
+{
+  "image": "purr-vmtest:latest",
+  "initial_image_id": "09ad5e6caefd",
+  "rebuilt_image_id": "7156b4ecb217",
+  "host_kernel": "7.0.0-48-generic",
+  "git_sha": "0008cef1a750e97e5d824f9ee966a39a5a4ed360",
+  "total": 5,
+  "passed": 5,
+  "failed": 0,
+  "suites": [
+    {"suite": "run-oci.sh", "status": "ok", "image_id": "09ad5e6caefd", "detail": "ok"},
+    {"suite": "run-gpu-mode.sh", "status": "ok", "image_id": "09ad5e6caefd", "detail": "9 passed, 0 failed"},
+    {"suite": "run-sockets.sh", "status": "ok", "image_id": "7156b4ecb217", "detail": "sockets:: 1 passed + socket-gpu.sh"},
+    {"suite": "run-specialization.sh", "status": "ok", "image_id": "09ad5e6caefd", "detail": "1 and 2 thread(s) per core passed"},
+    {"suite": "run-policy.sh", "status": "ok", "image_id": "7156b4ecb217", "detail": "required_tenants_filter 1 passed + policy:: 4 passed"}
+  ]
+}

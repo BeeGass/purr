@@ -375,6 +375,8 @@ impl Server {
             after_sync();
         };
         let store_options = purr_store::Options::default();
+        std::fs::create_dir_all(&options.state_dir)?;
+        let _nocow = purr_sys::nocow::set_nocow_dir(&options.state_dir).unwrap_or(false);
         let (store, state) = Store::open_with_events(
             &options.state_dir,
             store_options,
@@ -501,6 +503,7 @@ impl Server {
         }
         server.plan_reset();
         server.configure_plugins(settings.slurm_user);
+        server.bootstrap_ecosystem();
         // What the state machine noted while it took in the configuration.
         server.commit(Vec::new(), Vec::new());
         server.release();
@@ -529,6 +532,7 @@ impl Server {
             "purr {version} controller of cluster {cluster} is ready"
         ));
         sd_notify("READY=1");
+        purr_sys::os::release_cold_startup_pages();
         let mut ready = Vec::new();
         while !self.done() {
             self.poller.wait(self.timeout(), &mut ready)?;
@@ -636,6 +640,7 @@ impl Server {
         }
         self.advance_mail();
         self.settle();
+        self.tick_ecosystem();
         if !self.batches.is_empty() {
             self.release_batches(self.store.durable());
         }
@@ -680,6 +685,7 @@ impl Server {
             self.fresh.front().map(|(since, _)| *since + QUIET),
             self.hooks.deadline(),
             self.mail_deadline().map(until),
+            self.ecosystem_deadline().map(until),
             self.cancels.deadline(),
             self.plugins.deadline(),
             if self.stopping.is_none() {
@@ -712,14 +718,25 @@ impl Server {
     }
 
     /// Stores the events of a batch and queues what has to wait for them.
-    fn commit(&mut self, asked: Asked, mut answers: Answers) {
-        let out = self.core.take();
+    pub(crate) fn commit(&mut self, asked: Asked, mut answers: Answers) {
+        let mut out = self.core.take();
         if let Some(e) = out.fatal {
             self.log.line(format_args!(
                 "internal error, stopping before it is stored: {e}"
             ));
             std::process::abort();
         }
+        self.observe_ecosystem(&out.events);
+        let eco_out = self.core.take();
+        if let Some(e) = eco_out.fatal {
+            self.log.line(format_args!(
+                "internal error, stopping before it is stored: {e}"
+            ));
+            std::process::abort();
+        }
+        out.events.extend(eco_out.events);
+        out.news.extend(eco_out.news);
+        out.effects.extend(eco_out.effects);
         let mut ended = Vec::new();
         let mut has_won_scope = false;
         for event in &out.events {
@@ -1168,6 +1185,7 @@ impl Server {
         self.layout = Layout::of(&self.core);
         self.sites = sites::Exchange::new(&self.core, now());
         self.plan_reset();
+        self.bootstrap_ecosystem();
         self.name_nodes();
         self.log.line("configuration read again");
         Ok(())

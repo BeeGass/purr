@@ -18,6 +18,9 @@ use super::options::{Given, Key, builtin, table};
 use super::{Cmd, Environment, Halt, Source, put, say, turn_down, warn};
 use crate::opts::{Opt, Takes};
 
+#[path = "spank_opts.rs"]
+pub(crate) mod spank_opts;
+
 #[cfg(test)]
 mod tests;
 
@@ -30,6 +33,8 @@ pub(crate) type Sourced = (Source, Key, Option<String>);
 /// What the list of the run directory says.
 struct Loaded {
     plugins: Vec<Plugin>,
+    /// Declarative SPANK options discovered from `plugstack.conf`.
+    spank: Vec<spank_opts::DiscoveredSpankOption>,
     /// The options of all of them, each with its name as the option table wants it.
     options: Vec<(&'static str, PluginOption)>,
     /// Who may have written what is run.
@@ -51,7 +56,17 @@ pub(crate) fn load(cmd: Cmd) {
             cmd.warn(&format!("the plugins of this cluster are not used: {why}"));
             Vec::new()
         });
-        Loaded::new(plugins, owners, groups)
+        let spank = match spank_opts::load_default(&run_dir, &owners, &groups) {
+            Ok(Some(loaded)) => loaded.options,
+            Ok(None) => Vec::new(),
+            Err(why) => {
+                cmd.warn(&format!(
+                    "the SPANK options of this cluster are not used: {why}"
+                ));
+                Vec::new()
+            }
+        };
+        Loaded::new_with_spank(plugins, spank, owners, groups)
     });
 }
 
@@ -76,9 +91,20 @@ fn read(file: &Path, owners: &[u32], groups: &[u32]) -> Result<Vec<Plugin>, Stri
 }
 
 impl Loaded {
+    #[cfg(test)]
     fn new(plugins: Vec<Plugin>, owners: Vec<u32>, groups: Vec<u32>) -> Self {
+        Self::new_with_spank(plugins, Vec::new(), owners, groups)
+    }
+
+    pub(super) fn new_with_spank(
+        plugins: Vec<Plugin>,
+        spank: Vec<spank_opts::DiscoveredSpankOption>,
+        owners: Vec<u32>,
+        groups: Vec<u32>,
+    ) -> Self {
         let mut options: Vec<(&'static str, PluginOption)> = Vec::new();
-        for option in plugins.iter().flat_map(|p| &p.options) {
+        let extra = spank_opts::to_plugin_options(&spank);
+        for option in plugins.iter().flat_map(|p| &p.options).chain(extra.iter()) {
             let taken = options.iter().any(|(name, _)| *name == option.name);
             if !taken && !builtin(&option.name) {
                 // Once in the life of a command.
@@ -88,10 +114,24 @@ impl Loaded {
         }
         Self {
             plugins,
+            spank,
             options,
             owners,
             groups,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn option_names(&self) -> Vec<&'static str> {
+        self.options.iter().map(|(name, _)| *name).collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn spank_env_updates(
+        &self,
+        given: &BTreeMap<u16, String>,
+    ) -> Vec<(String, Option<String>)> {
+        spank_opts::resolve_env_updates(&self.spank, &self.options, given)
     }
 
     fn asking(&self, hook: Hook) -> impl Iterator<Item = &Plugin> {
@@ -145,9 +185,13 @@ pub(crate) fn help() -> Vec<(&'static str, Option<&'static str>, &'static str)> 
 
 /// The variables of the plugins' options stand for them, as `SBATCH_` ones do for others.
 pub(super) fn from_env(var: impl Fn(&str) -> Option<String>, out: &mut Vec<Given>) {
-    let options = LOADED.get().map_or(&[][..], |l| &l.options);
-    for (i, (_, option)) in options.iter().enumerate() {
-        let Some(text) = var(&option_variable(&option.name)) else {
+    let Some(loaded) = LOADED.get() else {
+        return;
+    };
+    for (i, (_, option)) in loaded.options.iter().enumerate() {
+        let text = var(&option_variable(&option.name))
+            .or_else(|| spank_opts::fallback_env(&loaded.spank, &option.name, &var));
+        let Some(text) = text else {
             continue;
         };
         let key = Key::Plugin(u16::try_from(i).unwrap_or(u16::MAX));
@@ -162,12 +206,24 @@ pub(super) fn from_env(var: impl Fn(&str) -> Option<String>, out: &mut Vec<Given
 /// Puts what the options of plugins were given into a job's environment, in place of whatever
 /// the variables of those options said before.
 pub(crate) fn describe(given: &BTreeMap<u16, String>, env: &mut Environment) {
-    let options = LOADED.get().map_or(&[][..], |l| &l.options);
-    for (i, (_, option)) in options.iter().enumerate() {
+    let Some(loaded) = LOADED.get() else {
+        return;
+    };
+    for (i, (_, option)) in loaded.options.iter().enumerate() {
         let variable = option_variable(&option.name);
         match u16::try_from(i).ok().and_then(|i| given.get(&i)) {
             Some(value) => put(env, variable, value.clone()),
             None => env.retain(|(name, _)| *name != *variable),
+        }
+    }
+    if !loaded.spank.is_empty() {
+        for (variable, value) in
+            spank_opts::resolve_env_updates(&loaded.spank, &loaded.options, given)
+        {
+            match value {
+                Some(value) => put(env, variable, value),
+                None => env.retain(|(name, _)| *name != *variable),
+            }
         }
     }
 }

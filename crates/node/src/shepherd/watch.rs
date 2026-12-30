@@ -219,7 +219,13 @@ impl Shepherd {
                 Ok(Some(ToStep::StdinEndFor(task))) => step.input(watcher, Some(task), None),
                 // Leaving does not end the step, and the terminal stays that of its `srun`.
                 Ok(Some(
-                    ToStep::Signal(_) | ToStep::Resize(..) | ToStep::Start | ToStep::Mpi(_),
+                    ToStep::Signal(_)
+                    | ToStep::Resize(..)
+                    | ToStep::Start
+                    | ToStep::Mpi(_)
+                    | ToStep::X11Data { .. }
+                    | ToStep::X11Close { .. }
+                    | ToStep::StdinLz4 { .. },
                 )) => {}
                 Ok(None) => return,
                 Err(e) => {

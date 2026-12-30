@@ -11,5 +11,6 @@ fn weights_are_for_what_their_suffix_says() {
     assert_eq!(resource("Mem"), Some("mem".into()));
     assert_eq!(resource("GRES/gpu"), Some("gres/gpu".into()));
     assert_eq!(resource("gres/GPU:A100"), Some("gres/gpu:A100".into()));
+    assert_eq!(resource("license/EDA"), Some("license/eda".into()));
     assert_eq!(resource("disk"), None);
 }

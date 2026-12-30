@@ -322,6 +322,16 @@ fn what_is_not_offered_is_refused_rather_than_left_to_wait() {
         body(&connect),
         "cmd=job-connect-response;rc=1;errmsg=not_supported;"
     );
+    let disconnect = step.two(0, 0, "cmd=job-disconnect;jobid=x;");
+    assert_eq!(
+        body(&disconnect),
+        "cmd=job-disconnect-response;rc=1;errmsg=not_supported;"
+    );
+    let session = step.two(0, 0, "cmd=session-get;thrid=7;");
+    assert_eq!(
+        body(&session),
+        "cmd=session-get-response;thrid=7;rc=1;errmsg=not_supported;"
+    );
     let version = step.one(0, 0, "cmd=init pmi_version=3 pmi_subversion=0");
     assert_eq!(
         version,

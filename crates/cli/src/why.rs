@@ -219,6 +219,7 @@ fn answer(controller: &mut Controller, options: &Options) -> Result<(String, i32
         match controller.ask(Query::Accounts)? {
             Answer::Accounts(view) => Some(view),
             Answer::Jobs(_)
+            | Answer::Queue(_)
             | Answer::Cluster(_)
             | Answer::Config(_)
             | Answer::Stats(_)
@@ -234,7 +235,8 @@ fn answer(controller: &mut Controller, options: &Options) -> Result<(String, i32
             | Answer::Bundle(_)
             | Answer::ConfigFile(_, _, _)
             | Answer::Crontab(_)
-            | Answer::Triggers(_) => return Err(CtlError::Unexpected),
+            | Answer::Triggers(_)
+            | Answer::Ecosystem(_) => return Err(CtlError::Unexpected),
         }
     } else {
         None

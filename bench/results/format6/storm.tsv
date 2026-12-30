@@ -1,0 +1,9 @@
+scenario	metric	system	round	p50	p90	max	n
+storm	calm_sbatch	purr	1	0.8	0.85	2.91	60
+storm	calm_srun	purr	1	5.75	6.11	7.96	60
+storm	storm_sbatch	purr	1	1.55	4.72	8.79	60
+storm	storm_srun	purr	1	11.05	17.21	25.07	60
+storm	calm_sbatch	tuned	1	1.68	1.88	2.24	60
+storm	calm_srun	tuned	1	1006.46	1009.75	2022.31	60
+storm	storm_sbatch	tuned	1	28.73	52.67	123.51	60
+storm	storm_srun	tuned	1	1005.79	1066.55	1928.9	60

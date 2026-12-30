@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::cluster::{ClusterConfig, NodeConfig, PartitionConfig};
 use crate::ids::{JobId, NodeIdx};
 use crate::job::{Job, JobState};
+pub use crate::machine::ecosystem::EcosystemView;
 use crate::msg::{GpuReport, Hardware, JobSel, NodeStatus};
 use crate::news::{NewsFilter, NewsView};
 use crate::reserve::Reservation;
@@ -57,6 +58,10 @@ pub enum Query {
     Crontab(Option<u32>),
     /// List registered event triggers matching the filter.
     Triggers(crate::trigger::TriggerFilter),
+    /// Compact columnar queue listing for `squeue`.
+    Queue(crate::queue_view::QueueFilter),
+    /// Live durable ecosystem state (WCKeys, burst buffers, power save, remote licenses).
+    Ecosystem,
 }
 
 /// In a question: whoever asks, who may have another number where they are than in the cluster
@@ -161,6 +166,10 @@ pub enum Answer {
     Crontab(Option<Vec<u8>>),
     /// Matching registered event triggers.
     Triggers(Vec<crate::trigger::TriggerView>),
+    /// To `Queue`.
+    Queue(Box<crate::queue_view::QueueView>),
+    /// To `Ecosystem`.
+    Ecosystem(Box<EcosystemView>),
 }
 
 /// What a batch job was made of besides what its record holds.

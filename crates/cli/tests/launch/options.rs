@@ -132,6 +132,12 @@ fn a_reservation_is_asked_for_by_name() {
         ),
         (
             "sbatch",
+            &["--reservation=course,backup", "--wrap=true"][..],
+            "SBATCH_RESERVATION",
+            "course,backup",
+        ),
+        (
+            "sbatch",
             &["--wrap=true"][..],
             "SBATCH_RESERVATION",
             "theirs",

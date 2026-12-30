@@ -7,6 +7,7 @@
 mod accounting;
 mod accrual;
 mod artifact;
+pub mod burst_buffer;
 mod compact;
 mod configure;
 mod content;
@@ -14,6 +15,7 @@ mod credits;
 mod deadline;
 mod delays;
 mod depend;
+pub mod ecosystem;
 mod federation;
 mod group;
 mod historical;
@@ -21,11 +23,13 @@ mod mail;
 mod nodes;
 mod pairing;
 mod power;
+pub mod power_save;
 mod preempt;
 mod priority;
 mod reboot;
 mod requests;
 mod reserve;
+mod resize;
 mod runs;
 mod scopes;
 mod scron;
@@ -828,7 +832,7 @@ impl Core {
             | Event::Finished { run, .. }
             | Event::Requeued { run, .. }
             | Event::Undone { run, .. } => self.track_scope(run.job),
-            Event::Changed { job, .. } => self.track_scope(*job),
+            Event::Changed { job, .. } | Event::JobResized { job, .. } => self.track_scope(*job),
             Event::NodeSet { node, status, .. } => {
                 if status.admin == crate::cluster::NodeAdmin::Soak {
                     self.soaking.insert(*node);
@@ -860,6 +864,7 @@ impl Core {
                 | Event::Finished { .. }
                 | Event::Requeued { .. }
                 | Event::Changed { .. }
+                | Event::JobResized { .. }
                 | Event::Suspended { .. }
                 | Event::Resumed { .. }
                 | Event::Accounts(_)

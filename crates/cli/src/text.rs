@@ -27,6 +27,9 @@ pub fn now() -> Time {
 /// one character for one, so a column that counts characters for width still lines up.
 #[must_use]
 pub fn safe(text: &str) -> Cow<'_, str> {
+    if text.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        return Cow::Borrowed(text);
+    }
     replaced(text, char::is_control)
 }
 
@@ -51,18 +54,30 @@ fn replaced(text: &str, unfit: fn(char) -> bool) -> Cow<'_, str> {
 
 // --- durations --------------------------------------------------------------------------
 
+/// Writes `short_duration(secs)` directly into `out` without allocating a `String`.
+pub fn write_short_duration(out: &mut String, secs: i64) {
+    let s = secs.max(0);
+    if s == 0 {
+        out.push_str("0:00");
+        return;
+    }
+    let (d, h, m, s) = (s / 86_400, s / 3600 % 24, s / 60 % 60, s % 60);
+    let ok = if d > 0 {
+        write!(out, "{d}-{h:02}:{m:02}:{s:02}")
+    } else if h > 0 {
+        write!(out, "{h}:{m:02}:{s:02}")
+    } else {
+        write!(out, "{m}:{s:02}")
+    };
+    debug_assert!(ok.is_ok());
+}
+
 /// `M:SS`, `H:MM:SS` or `D-HH:MM:SS`, as the columns of squeue and sinfo show time.
 #[must_use]
 pub fn short_duration(secs: i64) -> String {
-    let s = secs.max(0);
-    let (d, h, m, s) = (s / 86_400, s / 3600 % 24, s / 60 % 60, s % 60);
-    if d > 0 {
-        format!("{d}-{h:02}:{m:02}:{s:02}")
-    } else if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
+    let mut out = String::with_capacity(12);
+    write_short_duration(&mut out, secs);
+    out
 }
 
 /// `HH:MM:SS` or `D-HH:MM:SS`, as scontrol and sacct show time.

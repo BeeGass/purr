@@ -110,6 +110,21 @@ pub(crate) fn checked_submit(
     checked_batch(cmd, ctl, spec, script, env, (test, preflight), None)
 }
 
+fn env_value(env: &[u8], key: &str) -> Option<String> {
+    for item in env.split(|b| *b == 0) {
+        let Ok(text) = std::str::from_utf8(item) else {
+            continue;
+        };
+        if let Some(val) = text.strip_prefix(key).and_then(|s| s.strip_prefix('=')) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn checked_batch(
     cmd: Cmd,
     ctl: &mut Controller,
@@ -135,6 +150,12 @@ pub(crate) fn checked_batch(
     loop {
         attempt += 1;
         let mut submitted = spec.clone();
+        if submitted.wckey.is_none() {
+            submitted.wckey = env_value(env, "SLURM_WCKEY");
+        }
+        if submitted.burst_buffer.is_none() {
+            submitted.burst_buffer = env_value(env, "SLURM_BURST_BUFFER");
+        }
         if let Some(rule) = race {
             let path = spec
                 .scope

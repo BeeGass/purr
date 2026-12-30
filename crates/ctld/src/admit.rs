@@ -174,7 +174,16 @@ fn outcomes(entries: &[(String, String)]) -> Check {
 }
 
 fn reservation_name(name: Option<&str>) -> Check {
-    name.map_or(Ok(()), |name| text(name, RESERVATION, "reservation name"))
+    let Some(name) = name else {
+        return Ok(());
+    };
+    let Some(items) = purr_core::reserve::parse_list(name) else {
+        return Err("invalid reservation list".to_owned());
+    };
+    at_most(items.len(), FEW, "reservations")?;
+    items
+        .into_iter()
+        .try_for_each(|item| text(item, RESERVATION, "reservation name"))
 }
 
 /// The path of a scope, whose form the state machine checks: bounded first, as it may quote
@@ -329,7 +338,8 @@ pub(crate) fn request(request: &mut Request, st: &State) -> Result<usize, String
                 | JobChange::Licenses(_)
                 | JobChange::Switches(_)
                 | JobChange::Deadline(_)
-                | JobChange::Specialization(_) => Ok(()),
+                | JobChange::Specialization(_)
+                | JobChange::NumNodes { .. } => Ok(()),
             })?;
             Ok(cost)
         }
@@ -348,6 +358,29 @@ pub(crate) fn request(request: &mut Request, st: &State) -> Result<usize, String
             Ok(0)
         }
         Request::UpdatePartition { name, .. } => text(name, NAME, "partition name").map(|()| 0),
+        Request::UpdatePartitionConfig { name, config } => {
+            text(name, NAME, "partition name")?;
+            if let Some(nodes) = &config.nodes {
+                let mut check_nodes = nodes.clone();
+                hosts(&mut check_nodes)?;
+            }
+            for list in [
+                &config.allow_accounts,
+                &config.deny_accounts,
+                &config.allow_qos,
+                &config.deny_qos,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                at_most(list.len(), MEMBERS, "partition access entries")?;
+                list.iter().try_for_each(|n| text(n, NAME, "access name"))?;
+            }
+            if let Some(Some(qos)) = &config.qos {
+                text(qos, NAME, "QOS name")?;
+            }
+            Ok(0)
+        }
         Request::Reserve(spec) => {
             reservation_name(spec.name.as_deref())?;
             if let Some(partition) = &spec.partition {
@@ -423,6 +456,11 @@ pub(crate) fn query(query: &Query, st: &State) -> Check {
             optional_scope(f.scope.as_deref())?;
             filter(&f.jobs, &f.uids, [&f.partitions, &f.names], st)
         }
+        Query::Queue(f) => {
+            at_most(f.states.len(), FEW, "states")?;
+            optional_scope(f.scope.as_deref())?;
+            filter(&f.jobs, &f.uids, [&f.partitions, &f.names], st)
+        }
         Query::History(f) => {
             optional_scope(f.scope.as_deref())?;
             filter(&f.jobs, &f.uids, [&f.partitions, &f.names], st)
@@ -446,7 +484,8 @@ pub(crate) fn query(query: &Query, st: &State) -> Check {
         | Query::Accounting
         | Query::Explain(_)
         | Query::Crontab(_)
-        | Query::Triggers(_) => Ok(()),
+        | Query::Triggers(_)
+        | Query::Ecosystem => Ok(()),
         Query::Scopes(f) => optional_scope(f.within.as_deref()),
         Query::Report(f) => at_most(f.sizes.len(), MEMBERS, "job sizes"),
     }

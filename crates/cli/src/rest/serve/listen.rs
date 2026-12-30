@@ -5,9 +5,11 @@ use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use purr_core::spec::Cred;
 use purr_net::Endpoint;
+use purr_net::tls13::Tls13ServerConfig;
 use rustix::net::AddressFamily;
 
 use super::stream::Stream;
@@ -19,13 +21,14 @@ use crate::rest::options::Listen;
 pub(super) enum Listener {
     Unix(purr_net::Listener, PathBuf),
     Tcp(TcpListener),
+    Https(TcpListener, Arc<Tls13ServerConfig>),
 }
 
 impl AsFd for Listener {
     fn as_fd(&self) -> BorrowedFd<'_> {
         match self {
             Self::Unix(s, _) => s.as_fd(),
-            Self::Tcp(s) => s.as_fd(),
+            Self::Tcp(s) | Self::Https(s, _) => s.as_fd(),
         }
     }
 }
@@ -38,7 +41,25 @@ fn local(end: Endpoint) -> io::Result<(Stream, Peer)> {
     Ok((Stream::Unix(stream), Peer::Local(cred)))
 }
 
-pub(super) fn bind(listen: &Listen) -> io::Result<Listener> {
+fn bind_tcp(address: &str, warn_unencrypted: bool) -> io::Result<TcpListener> {
+    let listener = match address.strip_prefix(':') {
+        Some(port) => TcpListener::bind(format!("[::]:{port}"))
+            .or_else(|_| TcpListener::bind(format!("0.0.0.0:{port}")))?,
+        None => TcpListener::bind(address)?,
+    };
+    let ip = listener.local_addr()?.ip();
+    if warn_unencrypted && !ip.is_loopback() {
+        crate::complain!(
+            "slurmrestd",
+            "warning: {address} is open to the network and nothing here is encrypted: \
+             use https:// with --tls-cert/--tls-key or put a proxy that speaks TLS in front"
+        );
+    }
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+pub(super) fn bind(listen: &Listen, tls: Option<&Arc<Tls13ServerConfig>>) -> io::Result<Listener> {
     match listen {
         Listen::Unix(path) => {
             // A socket left behind is replaced; whatever else the path names stays.
@@ -50,22 +71,15 @@ pub(super) fn bind(listen: &Listen) -> io::Result<Listener> {
             let listener = purr_net::Listener::bind(path, 0o666)?;
             Ok(Listener::Unix(listener, path.clone()))
         }
-        Listen::Tcp(address) => {
-            let listener = match address.strip_prefix(':') {
-                Some(port) => TcpListener::bind(format!("[::]:{port}"))
-                    .or_else(|_| TcpListener::bind(format!("0.0.0.0:{port}")))?,
-                None => TcpListener::bind(address.as_str())?,
+        Listen::Tcp(address) => Ok(Listener::Tcp(bind_tcp(address, true)?)),
+        Listen::Https(address) => {
+            let Some(tls) = tls else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "missing TLS configuration for https:// listener",
+                ));
             };
-            let ip = listener.local_addr()?.ip();
-            if !ip.is_loopback() {
-                crate::complain!(
-                    "slurmrestd",
-                    "warning: {address} is open to the network and nothing here is encrypted: \
-                     put a proxy that speaks TLS in front"
-                );
-            }
-            listener.set_nonblocking(true)?;
-            Ok(Listener::Tcp(listener))
+            Ok(Listener::Https(bind_tcp(address, false)?, Arc::clone(tls)))
         }
     }
 }
@@ -81,6 +95,19 @@ impl Listener {
                     // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort TCP_NODELAY optimization on accepted socket
                     let _ = s.set_nodelay(true);
                     Ok(Some((Stream::Tcp(s), Peer::Net(address))))
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+                Err(e) => Err(e),
+            },
+            Self::Https(listener, tls) => match listener.accept() {
+                Ok((s, address)) => {
+                    s.set_nonblocking(false)?;
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort TCP_NODELAY optimization on accepted socket
+                    let _ = s.set_nodelay(true);
+                    Ok(Some((
+                        Stream::PendingTls(s, Arc::clone(tls)),
+                        Peer::Net(address),
+                    )))
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
                 Err(e) => Err(e),

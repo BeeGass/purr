@@ -27,9 +27,10 @@ pub use group::group;
 /// Runs the command and returns its exit status.
 #[must_use]
 pub fn run(args: Vec<String>) -> i32 {
-    launch::status(read(CMD, &args).and_then(|job| submit(CMD, &job)))
+    launch::status(group::run_sbatch(CMD, &args))
 }
 
+#[derive(Clone)]
 struct Script {
     text: Vec<u8>,
     /// What the job is called unless `--job-name` says otherwise.
@@ -188,36 +189,11 @@ fn words(line: &str) -> Result<Vec<String>, &'static str> {
 
 /// The options in the `#SBATCH` lines before the first command of the script.
 fn directives(text: &[u8]) -> Result<Vec<Given>, Halt> {
-    let mut given = Vec::new();
-    let mut foreign = false;
-    for (index, line) in String::from_utf8_lossy(text).lines().enumerate() {
-        let rest = if let Some(rest) = line.strip_prefix("#SBATCH") {
-            rest
-        } else if let Some(rest) = line.strip_prefix("#SLURM") {
-            CMD.complain(
-                "Change from #SLURM to #SBATCH in your script and verify the options are valid \
-                 in sbatch",
-            );
-            rest
-        } else if line.trim().is_empty() || line.trim_start().starts_with('#') {
-            foreign |= line.starts_with("#PBS") || line.starts_with("#BSUB");
-            continue;
-        } else {
-            break;
-        };
-        let given_words = words(rest)
-            .map_err(|why| CMD.usage(&format!("Invalid directive on line {}: {why}", index + 1)))?;
-        let (options, operands) = read_args(CMD, Order::Any, given_words)?;
-        if let Some(word) = operands.first() {
-            let why = format!("Invalid directive found in batch script: {word}");
-            return Err(CMD.usage(&why));
-        }
-        given.extend(options);
+    let mut stanzas = group::directive_stanzas(text)?;
+    if stanzas.len() > 1 {
+        return Err(CMD.fail("#SBATCH hetjob is only supported for top-level sbatch submissions"));
     }
-    if foreign {
-        CMD.say("warning: #PBS and #BSUB lines are ignored; write them as #SBATCH lines");
-    }
-    Ok(given)
+    Ok(stanzas.pop().unwrap_or_default())
 }
 
 /// The environment of the job.
@@ -323,9 +299,8 @@ impl Job {
     }
 }
 
-/// Reads the options and the script and puts the job together. For `purr agent run` what
-/// follows `--` is the command the job runs.
-pub(crate) fn read(cmd: Cmd, args: &[String]) -> Result<Job, Halt> {
+/// Reads the options and operands for `sbatch`, enforcing `--json` and `--parsable` rules.
+fn read_options(cmd: Cmd, args: &[String]) -> Result<(Vec<Given>, Vec<String>), Halt> {
     plugins::load(cmd);
     let (typed, operands) = read_args(cmd, Order::OptionsFirst, args.iter().cloned())?;
     if typed.iter().any(|g| g.0 == Key::QuoteJson) {
@@ -338,14 +313,21 @@ pub(crate) fn read(cmd: Cmd, args: &[String]) -> Result<Job, Halt> {
         }
         agent::quote_mode();
     }
+    if cmd == CMD && typed.iter().any(|g| g.0 == Key::Parsable) {
+        agent::as_slurm();
+    }
+    Ok((typed, operands))
+}
+
+/// Reads the options and the script and puts the job together. For `purr agent run` what
+/// follows `--` is the command the job runs.
+pub(crate) fn read(cmd: Cmd, args: &[String]) -> Result<Job, Halt> {
+    let (typed, operands) = read_options(cmd, args)?;
     let after = args
         .iter()
         .position(|a| a == "--")
         .map(|at| &args[at + 1..]);
     let command = cmd == Cmd::AgentRun && after == Some(&operands[..]);
-    if cmd == CMD && typed.iter().any(|g| g.0 == Key::Parsable) {
-        agent::as_slurm();
-    }
     prepare(cmd, &typed, &operands, command, args)
 }
 
@@ -386,9 +368,22 @@ pub(crate) fn prepare(
         check(&script.text)?;
         script
     };
-
-    let var = |name: &str| std::env::var(name).ok();
     let header = directives(&script.text)?;
+    prepare_with_script(cmd, typed, words, command, args, &line, script, header)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_with_script(
+    cmd: Cmd,
+    typed: &[Given],
+    words: &[String],
+    command: bool,
+    args: &[String],
+    line: &Settings,
+    script: Script,
+    header: Vec<Given>,
+) -> Result<Job, Halt> {
+    let var = |name: &str| std::env::var(name).ok();
     if line.race_group.is_some() && typed.iter().chain(&header).any(|g| g.0 == Key::Scope) {
         return Err(cmd.fail("--race-group conflicts with --scope"));
     }

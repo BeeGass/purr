@@ -294,6 +294,36 @@ fn update_values_become_changes() {
     );
     assert_eq!(made("QOS=high"), Ok(JobChange::Qos("high".into())));
     assert_eq!(
+        made("NumNodes=2"),
+        Ok(JobChange::NumNodes {
+            min: 2,
+            max: Some(2),
+        })
+    );
+    assert_eq!(
+        made("Nodes=1-3"),
+        Ok(JobChange::NumNodes {
+            min: 1,
+            max: Some(3),
+        })
+    );
+    assert_eq!(
+        made("NumNodes=0"),
+        Ok(JobChange::NumNodes {
+            min: 0,
+            max: Some(0),
+        })
+    );
+    assert_eq!(
+        made("NumNodes=ALL"),
+        Ok(JobChange::NumNodes {
+            min: u32::MAX,
+            max: Some(u32::MAX),
+        })
+    );
+    assert!(made("NumNodes=3-2").is_err());
+    assert!(made("NumNodes=abc").is_err());
+    assert_eq!(
         made("Account=sci"),
         Ok(JobChange::Account {
             name: "sci".into(),
@@ -465,4 +495,13 @@ fn reservations_show_in_the_records_of_jobs_nodes_and_partitions() {
     assert!(line(&partition).contains(" ReqResv=NO "));
     partition.require_reservation = true;
     assert!(line(&partition).contains(" ReqResv=YES "));
+}
+
+#[test]
+fn daemons_and_aliases_entities_resolve_without_collision() {
+    assert_eq!(keyword(ENTITIES, "daemons"), Some("daemons"));
+    assert_eq!(keyword(ENTITIES, "da"), Some("daemons"));
+    assert_eq!(keyword(ENTITIES, "aliases"), Some("aliases"));
+    assert_eq!(keyword(ENTITIES, "al"), Some("aliases"));
+    assert_eq!(keyword(ENTITIES, "assoc_mgr"), Some("assoc_mgr"));
 }

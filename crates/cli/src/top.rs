@@ -2,6 +2,7 @@
 //! `purr gpus` and `purr why` say, from the same code. The queue changes with the events of
 //! the controller; what is measured rather than happens is read again every few seconds.
 
+pub mod dashboard;
 mod data;
 mod draw;
 mod keys;
@@ -23,18 +24,23 @@ use rustix::io::Errno;
 use rustix::process::Signal;
 use rustix::termios::isatty;
 
+use self::dashboard::{
+    DashboardFilter, DashboardSnapshot, render_dashboard, render_dashboard_json,
+};
 use self::data::Source;
 use self::keys::Key;
 use self::model::{Command, Model, Screen};
 use self::term::Terminal;
 use crate::args::Args;
 use crate::ctl::Target;
+use crate::facts::People;
 use crate::launch::Signals;
 use crate::{Stop, multi, text};
 
 const CMD: &str = "purr top";
 
-const OPTIONS: &str = "clusters=M delay=d me help:h version:V";
+const OPTIONS: &str =
+    "clusters=M delay=d me: partition=p user=u state=s json: dashboard: help:h version:V";
 
 const HELP: &str = "\
 Usage: purr top [OPTIONS]
@@ -44,9 +50,14 @@ is watched. Choose a job with the arrows and press enter for why it waits and fo
 its output; c cancels it, h holds it and r releases it, after a question; / filters by name,
 user or state; ? lists the keys.
 
-  -d, --delay=SECONDS   how often what jobs and GPUs use is read again (default 3)
-      --me              only your own jobs
-  -M, --clusters=NAME   of this cluster
+  -d, --delay=SECONDS     how often what jobs and GPUs use is read again (default 3)
+      --me                only your own jobs
+  -M, --clusters=NAME     of this cluster
+  -p, --partition=NAME    filter dashboard snapshot by partition
+  -u, --user=USER         filter by login name or UID
+  -s, --state=STATE       filter by job state or short code (e.g. R, PENDING)
+      --dashboard         print one SSH-friendly headless dashboard snapshot and exit
+      --json              print one JSON dashboard snapshot and exit
 
 With NO_COLOR set there are no colours.
 ";
@@ -69,6 +80,9 @@ struct Options {
     clusters: Option<String>,
     delay: Duration,
     me: bool,
+    filter: DashboardFilter,
+    json: bool,
+    dashboard: bool,
 }
 
 fn parse(args: Vec<String>) -> Result<Options, Stop> {
@@ -85,10 +99,22 @@ fn parse(args: Vec<String>) -> Result<Options, Stop> {
             .filter(|d| Instant::now().checked_add(*d).is_some())
             .ok_or_else(|| fail(format!("Invalid delay: {value}")))?,
     };
+    let me = args.has("me");
+    let user = args
+        .get("user")
+        .map(str::to_owned)
+        .or_else(|| me.then(|| rustix::process::getuid().as_raw().to_string()));
     Ok(Options {
         clusters: args.get("clusters").map(str::to_owned),
         delay,
-        me: args.has("me"),
+        me,
+        filter: DashboardFilter {
+            partition: args.get("partition").map(str::to_owned),
+            user,
+            state: args.get("state").map(str::to_owned),
+        },
+        json: args.has("json"),
+        dashboard: args.has("dashboard"),
     })
 }
 
@@ -318,9 +344,19 @@ fn watch(target: Target, options: &Options) -> Result<(), String> {
     let signals = Signals::watch(&wanted).map_err(failed)?;
     let own = rustix::process::getuid().as_raw();
     let skew = shot.now.0 - text::now().0;
+    let mut initial_filter = Vec::new();
+    if !options.me
+        && let Some(user) = options.filter.user.as_deref()
+    {
+        initial_filter.push(format!("u:{user}"));
+    }
+    if let Some(state) = options.filter.state.as_deref() {
+        initial_filter.push(format!("s:{state}"));
+    }
     let mut model = Model {
         shot,
         mine: options.me.then_some(own),
+        filter: initial_filter.join(" "),
         ..Model::default()
     };
     model.settle();
@@ -346,6 +382,63 @@ fn watch(target: Target, options: &Options) -> Result<(), String> {
     watch.run(&mut terminal, &signals).map_err(failed)
 }
 
+fn snapshot_once(target: Target, options: &Options) -> Result<(), String> {
+    use purr_core::job::JobState;
+    use purr_core::view::{Answer, JobFilter, Query};
+
+    let mut ctl = target.connect().map_err(|e| e.to_string())?;
+    let cluster = ctl.cluster().map_err(|e| e.to_string())?;
+    let mut jobs = ctl
+        .jobs(JobFilter {
+            states: vec![JobState::Pending, JobState::Running, JobState::Suspended],
+            brief: true,
+            ..JobFilter::default()
+        })
+        .map_err(|e| e.to_string())?;
+    let ended = ctl
+        .jobs(JobFilter {
+            states: vec![
+                JobState::Cancelled,
+                JobState::Failed,
+                JobState::Completed,
+                JobState::Timeout,
+                JobState::NodeFail,
+                JobState::Preempted,
+                JobState::OutOfMemory,
+            ],
+            brief: true,
+            ..JobFilter::default()
+        })
+        .map_err(|e| e.to_string())?;
+    jobs.jobs
+        .extend(ended.jobs.into_iter().filter(|j| j.ending.is_some()));
+    let stats = match ctl.ask(Query::Stats) {
+        Ok(Answer::Stats(view)) => Some(*view),
+        _ => None,
+    };
+    let people = People::default();
+    let snapshot = DashboardSnapshot::from_views(
+        &cluster,
+        &jobs,
+        stats.as_ref(),
+        None,
+        &people,
+        &options.filter,
+    );
+    let rendered = if options.json {
+        render_dashboard_json(&snapshot, &options.filter)
+    } else {
+        let width = if isatty(rustix::stdio::stdout()) {
+            term::size().0
+        } else {
+            80
+        };
+        render_dashboard(&snapshot, &options.filter, width)
+    };
+    crate::emit(&rendered);
+    Ok(())
+}
+
 /// Runs the command and returns its exit status.
 pub fn run(args: Vec<String>) -> i32 {
     let options = match parse(args) {
@@ -356,6 +449,15 @@ pub fn run(args: Vec<String>) -> i32 {
         Ok(target) => target,
         Err(status) => return status,
     };
+    if options.json || options.dashboard {
+        return match snapshot_once(target, &options) {
+            Ok(()) => 0,
+            Err(why) => {
+                crate::complain!(CMD, "{why}");
+                1
+            }
+        };
+    }
     let terminal = isatty(rustix::stdio::stdin()) && isatty(rustix::stdio::stdout());
     if !terminal || std::env::var_os("TERM").is_some_and(|t| t == "dumb") {
         crate::complain!(CMD, "it needs a terminal that can move the cursor");
