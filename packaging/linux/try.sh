@@ -8,9 +8,24 @@ case $file in
     # Newer versions of rpm refuse packages without a signature unless they are told.
     *.rpm) rpm -i --nosignature "$file" ;;
     *.pkg.tar.zst) pacman -U --noconfirm "$file" ;;
-    *.tar.gz) tar -xzf "$file" -C /tmp && install -m 755 /tmp/purr-*/purr /usr/local/bin/purr ;;
+    *.apk) apk add --allow-untrusted "$file" ;;
+    *.tar.gz)
+        tar -xzf "$file" -C /tmp
+        install -m 755 /tmp/purr-*/purr /usr/local/bin/purr
+        for daemon_bin in /tmp/purr-*/purr-daemon; do
+            if [ -f "$daemon_bin" ]; then
+                install -m 755 "$daemon_bin" /usr/local/bin/purr-daemon
+            fi
+        done
+        ;;
 esac
 purr version
+if command -v purr-daemon >/dev/null 2>&1; then
+    purr-daemon version
+fi
+purr completions bash >/dev/null
+purr completions zsh >/dev/null
+purr completions fish >/dev/null
 purr links /usr/local/bin
 purr daemon --state-dir /tmp/state >/tmp/daemon.log 2>&1 &
 daemon=$!

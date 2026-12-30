@@ -583,6 +583,15 @@ mod tests {
         assert_eq!(report.failure, None);
     }
 
+    #[test]
+    fn undoing_cancellation_of_a_yielding_guest_records_preempted() {
+        // A two-node guest job begins yielding, one node reports Yielded, the user cancels and
+        // then undoes the cancellation before the second node finishes yielding: the attempt's
+        // history record legitimately stays Preempted while the job returns to the queue.
+        let report = play(41_046_571, None);
+        assert_eq!(report.failure, None);
+    }
+
     /// A sample of the histories that `purr-sim faults` plays by the million.
     #[test]
     fn histories_keep_their_promises() {

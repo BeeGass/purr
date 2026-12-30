@@ -1,0 +1,37 @@
+# Static musl package for Alpine Linux (.apk), built by nfpm in .github/workflows/release.yml.
+name: purr
+arch: ${ARCH}
+version: ${VERSION}
+version_schema: semver
+section: admin
+priority: optional
+maintainer: BeeGass <BeeGass@users.noreply.github.com>
+description: |
+  A small, fast workload manager with the commands of Slurm (static musl build).
+homepage: https://github.com/BeeGass/purr
+license: MIT
+umask: 0o022
+
+contents:
+  - src: dist/bin/purr
+    dst: /usr/bin/purr
+    file_info:
+      mode: 0755
+  - src: dist/bin/purr-daemon
+    dst: /usr/bin/purr-daemon
+    file_info:
+      mode: 0755
+  - src: dist/completions/purr.bash
+    dst: /usr/share/bash-completion/completions/purr
+  - src: dist/completions/_purr
+    dst: /usr/share/zsh/site-functions/_purr
+  - src: dist/completions/purr.fish
+    dst: /usr/share/fish/vendor_completions.d/purr.fish
+  - src: packaging/man/purr.1
+    dst: /usr/share/man/man1/purr.1
+  - src: LICENSE
+    dst: /usr/share/doc/purr/copyright
+  - src: README.md
+    dst: /usr/share/doc/purr/README.md
+  - src: CHANGELOG.md
+    dst: /usr/share/doc/purr/CHANGELOG.md

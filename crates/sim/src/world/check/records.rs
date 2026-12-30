@@ -303,7 +303,8 @@ impl World<'_> {
                 }
             }
             Some(EndCause::Requeue { .. }) => {
-                if !matches!(state, JobState::Cancelled | JobState::NodeFail) {
+                let preempted = state == JobState::Preempted && job.node_end == NodeEnd::Yielded;
+                if !matches!(state, JobState::Cancelled | JobState::NodeFail) && !preempted {
                     return wrong("it was sent back to the queue");
                 }
             }

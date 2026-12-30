@@ -1,0 +1,27 @@
+# Standalone or HA controller daemon of a cluster, without running compute jobs locally.
+# Needs the cluster's key, see KeyFile.
+[Unit]
+Description=purr controller daemon
+Documentation=https://github.com/BeeGass/purr/tree/main/docs
+After=network-online.target remote-fs.target
+Wants=network-online.target
+Conflicts=slurmctld.service purr.service purr-login.service
+
+[Service]
+Type=notify
+ExecStart=purr ctld
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=1
+KillMode=process
+RuntimeDirectory=purr
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=restart
+LimitNOFILE=524288
+LimitMEMLOCK=infinity
+LimitSTACK=infinity
+TasksMax=infinity
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target

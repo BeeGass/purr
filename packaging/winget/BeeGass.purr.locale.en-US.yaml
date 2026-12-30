@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: BeeGass.purr
+PackageVersion: 0.2.0
+PackageLocale: en-US
+Publisher: BeeGass
+PublisherUrl: https://github.com/BeeGass
+PackageName: purr
+PackageUrl: https://github.com/BeeGass/purr
+License: MIT
+LicenseUrl: https://github.com/BeeGass/purr/blob/main/LICENSE
+ShortDescription: Fast, formally verified workload manager compatible with Slurm commands
+Description: >-
+  Native Windows launcher (x64 and ARM64) for purr, forwarding purr and Slurm CLI commands
+  seamlessly into WSL 2 with automatic Windows-to-Linux path and environment translation.
+Tags:
+  - hpc
+  - scheduler
+  - slurm
+  - wsl2
+  - workload-manager
+ReleaseNotesUrl: https://github.com/BeeGass/purr/releases/tag/v0.2.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

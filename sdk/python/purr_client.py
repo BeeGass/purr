@@ -10,6 +10,8 @@ import socket
 import ssl
 import urllib.parse
 
+__version__ = "0.2.0"
+
 __all__ = [
     "ClusterPing",
     "JobSubmitSpec",
@@ -18,6 +20,7 @@ __all__ = [
     "PartitionSummary",
     "PurrClient",
     "PurrClientError",
+    "__version__",
 ]
 
 DEFAULT_API_VERSION = "v0.0.41"

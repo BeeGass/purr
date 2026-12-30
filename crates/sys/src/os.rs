@@ -113,10 +113,51 @@ pub fn process_end(pid: Pid) -> io::Result<OwnedFd> {
 /// Returns an error if creating the kqueue or registering exit watching fails.
 #[cfg(target_os = "macos")]
 pub fn process_end(pid: Pid) -> io::Result<OwnedFd> {
+    use rustix::io::Errno;
     use std::os::fd::AsFd;
     let queue = crate::kqueue::new()?;
-    crate::kqueue::watch_exit(queue.as_fd(), pid)?;
-    Ok(queue)
+    match crate::kqueue::watch_exit(queue.as_fd(), pid) {
+        Ok(()) => Ok(queue),
+        // Darwin `EVFILT_PROC` returns `ESRCH` when an unwaited child has already entered
+        // `P_LEXIT` / `SZOMB` before `kevent` attaches; return a pre-signaled pipe descriptor
+        // so callers still drain output and reap the child via `waitpid`.
+        Err(err) if Errno::from_io_error(&err) == Some(Errno::SRCH) && child_unwaited(pid) => {
+            already_ended_fd()
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn child_unwaited(pid: Pid) -> bool {
+    let Ok(raw_pid) = libc::id_t::try_from(pid.as_raw_nonzero().get()) else {
+        return false;
+    };
+    // SAFETY: `siginfo_t` is a plain C pod struct valid when all-zero initialized.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` points to writable `siginfo_t` storage, and `WNOHANG | WNOWAIT` probes
+    // whether `raw_pid` is an unwaited child without blocking or reaping it.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            raw_pid,
+            &raw mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    rc == 0
+}
+
+#[cfg(target_os = "macos")]
+fn already_ended_fd() -> io::Result<OwnedFd> {
+    use rustix::io::{FdFlags, fcntl_setfd, write};
+    let (rx, tx) = rustix::pipe::pipe()?;
+    fcntl_setfd(&rx, FdFlags::CLOEXEC)?;
+    if write(&tx, &[0])? == 0 {
+        return Err(io::Error::from(io::ErrorKind::WriteZero));
+    }
+    drop(tx);
+    Ok(rx)
 }
 
 /// Tells systemd how the process is doing, if it asked to be told: `READY=1`, `STOPPING=1`.
@@ -253,6 +294,20 @@ mod tests {
         assert!(!over(Duration::ZERO));
         child.kill().unwrap();
         assert!(over(Duration::from_secs(10)));
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn the_end_of_an_already_exited_child_is_seen() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let end = process_end(Pid::from_child(&child)).unwrap();
+        let wait = Timespec::try_from(Duration::ZERO).unwrap();
+        let mut fds = [PollFd::new(&end, PollFlags::IN)];
+        assert_eq!(poll(&mut fds, Some(&wait)).unwrap(), 1);
         child.wait().unwrap();
     }
 
