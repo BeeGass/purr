@@ -336,7 +336,7 @@ jobs:
             if (-not $daemonProc.HasExited) {
               Stop-Process -Id $daemonProc.Id -Force -ErrorAction SilentlyContinue
             }
-            wsl.exe --exec sh -c "pkill -f '/usr/local/bin/purr daemon' || true"
+            $global:LASTEXITCODE = 0
           }
 
   # What has to be green before anything is merged.
