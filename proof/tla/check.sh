@@ -26,7 +26,7 @@ trap 'rm -rf "$work"' EXIT
 # The verdict a TLC log stands for.
 verdict() {
     local log=$1 cfg=$2 name
-    if name=$(grep -m1 -oE 'Error: (Invariant|Temporal property|Action property) [A-Za-z]+ (is|was) violated' "$log"); then
+    if name=$(grep -m1 -oE 'Error: (Invariant|Temporal property|Action property) [A-Za-z0-9_]+ (is|was) violated' "$log"); then
         echo "violates $(awk '{print $(NF-2)}' <<<"$name")"
     elif grep -q 'Error: Temporal properties were violated' "$log"; then
         echo "violates $(sed -n '/^PROPERTIES/{n;s/^ *//p;}' "$cfg")"
