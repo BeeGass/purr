@@ -21,8 +21,27 @@ const PURR: &str = env!("CARGO_BIN_EXE_purr");
 const PATIENCE: Duration = Duration::from_secs(15);
 
 fn free_port() -> Result<u16, Box<dyn std::error::Error>> {
+    static USED: std::sync::Mutex<BTreeSet<u16>> = std::sync::Mutex::new(BTreeSet::new());
+    let mut used = USED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let base = 12_000u32;
+    let span = 20_000u32;
+    let seed = std::process::id().wrapping_mul(263);
+    for step in 0..span {
+        let candidate = u16::try_from(base + ((seed.wrapping_add(step)) % span)).unwrap_or(16_000);
+        if used.contains(&candidate) {
+            continue;
+        }
+        if TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
+            used.insert(candidate);
+            return Ok(candidate);
+        }
+    }
     let listener = TcpListener::bind("127.0.0.1:0")?;
-    Ok(listener.local_addr()?.port())
+    let port = listener.local_addr()?.port();
+    used.insert(port);
+    Ok(port)
 }
 
 fn until<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> Result<T, String> {
