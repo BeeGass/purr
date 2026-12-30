@@ -3,7 +3,11 @@
 Versions follow [semantic versioning](https://semver.org). Until 1.0, a minor version may change
 how something behaves; what it stores stays readable for every later version.
 
-## Unreleased
+## 0.2.0 (2026-12-30)
+
+- Expanded multi-architecture release packaging and user housekeeping:
+  - Added Linux `x86_64` and `aarch64` (`glibc >= 2.28` `.deb`, `.rpm`, Arch `.pkg.tar.zst`, `.tar.gz`), static `musl` archives + Alpine `.apk` (`x86_64` and `aarch64`), IBM POWER `ppc64le` and RISC-V `riscv64` (`.deb`, `.rpm`, `.tar.gz`), macOS Universal2 + Apple Silicon `arm64` + Intel `x86_64` archives, Windows `x86_64` + `arm64` WSL 2 launcher `.zip` archives, multi-arch `ghcr.io/beegass/purr:0.2.0` (`linux/amd64`, `linux/arm64`), and zero-dependency Python `purr_client-0.2.0` wheel/sdist.
+  - Bundled `purr`, slim `purr-daemon`, `/usr/lib/purr/libpmi{,2}.so`, `purr completions bash|zsh|fish`, `purr(1)` manpage, dedicated `purr-ctld.service` unit, and `CITATION.cff`, and updated `install.sh` to auto-detect architecture and static `musl` fallback.
 
 - Completed Format-7 Revision-12 end-to-end daemon, CLI, formal, and hardware
   qualification wave (`docs/benchmarks/slurm-comparison.md`,

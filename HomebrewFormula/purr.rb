@@ -11,7 +11,9 @@ class Purr < Formula
   depends_on "rust" => :build
 
   def install
-    system "cargo", "install", *std_cargo_args(path: "crates/purr")
+    system "cargo", "install", *std_cargo_args(path: "crates/purr"), "--bin", "purr"
+    man1.install "packaging/man/purr.1"
+    generate_completions_from_executable(bin/"purr", "completions")
   end
 
   # On a Mac this is the way to a cluster of Linux machines, see docs/installation.md. The commands

@@ -1,5 +1,7 @@
-# Builds everything that a release consists of and tries it on many distributions. When a tag such
-# as v0.1.0 is pushed, it is published as well.
+# Builds everything that a release consists of across Linux (x86_64, aarch64, static musl,
+# Alpine .apk, ppc64le, riscv64), macOS (Universal2, arm64, x86_64), Windows (x86_64, arm64),
+# Python (wheel + sdist), and multi-arch containers, and tries packages across distributions.
+# When a tag such as v0.2.0 is pushed, it is attested and published as well.
 name: Release
 
 on:
@@ -30,7 +32,7 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-  # Built where the C library is old, so that the program runs on every distribution since 2018.
+  # Built where the C library is old (glibc 2.28), so binaries run on every distribution since 2018.
   linux:
     needs: version
     strategy:
@@ -48,8 +50,10 @@ jobs:
         run: packaging/linux/build.sh
       - name: Archive
         run: |
-          mkdir "$NAME"
-          cp -r dist/purr LICENSE README.md CHANGELOG.md packaging/systemd "$NAME"
+          mkdir -p "$NAME/man"
+          cp dist/bin/purr dist/bin/purr-daemon LICENSE README.md CHANGELOG.md CITATION.cff "$NAME/"
+          cp -r dist/lib dist/completions packaging/systemd "$NAME/"
+          cp packaging/man/purr.1 "$NAME/man/purr.1"
           tar -czf "dist/$NAME.tar.gz" "$NAME"
       - name: Packages
         env:
@@ -66,9 +70,118 @@ jobs:
           name: linux-${{ matrix.arch }}
           path: dist
 
-  # Installs each package on systems that it is for, and runs jobs with it.
+  # Static musl archives (any Linux kernel / libc) and native Alpine Linux .apk packages.
+  linux-musl:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, package: amd64, target: x86_64-unknown-linux-musl, os: ubuntu-24.04 }
+          - { arch: aarch64, package: arm64, target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      NAME: purr-${{ needs.version.outputs.version }}-linux-${{ matrix.arch }}-musl
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install musl toolchain and build static purr + purr-daemon
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add "${{ matrix.target }}"
+          cargo build --release --locked -p purr --bin purr --bin purr-daemon --target "${{ matrix.target }}"
+          install -D -m 755 "target/${{ matrix.target }}/release/purr" dist/bin/purr
+          install -D -m 755 "target/${{ matrix.target }}/release/purr-daemon" dist/bin/purr-daemon
+          mkdir -p dist/completions "$NAME/man"
+          dist/bin/purr completions bash > dist/completions/purr.bash
+          dist/bin/purr completions zsh > dist/completions/_purr
+          dist/bin/purr completions fish > dist/completions/purr.fish
+          cp dist/bin/purr dist/bin/purr-daemon LICENSE README.md CHANGELOG.md CITATION.cff "$NAME/"
+          cp -r dist/completions packaging/systemd "$NAME/"
+          cp packaging/man/purr.1 "$NAME/man/purr.1"
+          tar -czf "dist/$NAME.tar.gz" "$NAME"
+      - name: Alpine .apk package
+        env:
+          ARCH: ${{ matrix.package }}
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/src" -w /src -e ARCH -e VERSION \
+            goreleaser/nfpm:v2.49.2 package --config packaging/linux/nfpm-apk.yaml \
+            --packager apk --target dist/
+          ls -l dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-musl-${{ matrix.arch }}
+          path: dist
+
+  # Additional 64-bit Linux HPC / server architectures (IBM POWER ppc64le and RISC-V riscv64).
+  linux-cross:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - arch: ppc64le
+            package: ppc64le
+            target: powerpc64le-unknown-linux-gnu
+            gcc_pkg: gcc-powerpc64le-linux-gnu
+            linker_var: CARGO_TARGET_POWERPC64LE_UNKNOWN_LINUX_GNU_LINKER
+            linker: powerpc64le-linux-gnu-gcc
+            elf_match: 64-bit LSB.*PowerPC
+          - arch: riscv64
+            package: riscv64
+            target: riscv64gc-unknown-linux-gnu
+            gcc_pkg: gcc-riscv64-linux-gnu
+            linker_var: CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER
+            linker: riscv64-linux-gnu-gcc
+            elf_match: 64-bit LSB.*UCB RISC-V
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      NAME: purr-${{ needs.version.outputs.version }}-linux-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Cross-build purr, purr-daemon, and libpmi for ${{ matrix.arch }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y "${{ matrix.gcc_pkg }}" file
+          rustup target add "${{ matrix.target }}"
+          export "${{ matrix.linker_var }}=${{ matrix.linker }}"
+          cargo build --locked -p purr --bin purr
+          mkdir -p dist/completions
+          target/debug/purr completions bash > dist/completions/purr.bash
+          target/debug/purr completions zsh > dist/completions/_purr
+          target/debug/purr completions fish > dist/completions/purr.fish
+          cargo build --release --locked -p purr --bin purr --bin purr-daemon --target "${{ matrix.target }}"
+          cargo build --release --locked --manifest-path packaging/pmi/Cargo.toml --target "${{ matrix.target }}"
+          install -D -m 755 "target/${{ matrix.target }}/release/purr" dist/bin/purr
+          install -D -m 755 "target/${{ matrix.target }}/release/purr-daemon" dist/bin/purr-daemon
+          install -D -m 755 "packaging/pmi/target/${{ matrix.target }}/release/libpurr_pmi.so" dist/lib/libpmi.so
+          install -D -m 755 "packaging/pmi/target/${{ matrix.target }}/release/libpurr_pmi.so" dist/lib/libpmi2.so
+          file dist/bin/purr | grep -E "${{ matrix.elf_match }}"
+          mkdir -p "$NAME/man"
+          cp dist/bin/purr dist/bin/purr-daemon LICENSE README.md CHANGELOG.md CITATION.cff "$NAME/"
+          cp -r dist/lib dist/completions packaging/systemd "$NAME/"
+          cp packaging/man/purr.1 "$NAME/man/purr.1"
+          tar -czf "dist/$NAME.tar.gz" "$NAME"
+      - name: Packages (.deb and .rpm) for ${{ matrix.arch }}
+        env:
+          ARCH: ${{ matrix.package }}
+        run: |
+          for format in deb rpm; do
+            docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/src" -w /src -e ARCH -e VERSION \
+              goreleaser/nfpm:v2.49.2 package --config packaging/linux/nfpm-cross.yaml \
+              --packager "$format" --target dist/
+          done
+          ls -l dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-cross-${{ matrix.arch }}
+          path: dist
+
+  # Installs each native package on systems that it is for, and runs jobs with it.
   try:
-    needs: linux
+    needs: [linux, linux-musl]
     strategy:
       fail-fast: false
       matrix:
@@ -87,60 +200,113 @@ jobs:
           - { image: "amazonlinux:2023", kind: rpm }
           - { image: "debian:12", kind: tar.gz }
           - { image: "archlinux:latest", kind: pkg.tar.zst }
-    name: try (${{ matrix.image }}, ${{ matrix.kind }}, ${{ matrix.arch || 'x86_64' }})
+          - { image: "alpine:latest", kind: apk, artifact: linux-musl-x86_64 }
+          - { image: "alpine:latest", kind: tar.gz, artifact: linux-musl-x86_64 }
+          - { image: "alpine:latest", kind: apk, arch: aarch64, artifact: linux-musl-aarch64 }
+    name: try (${{ matrix.image }}, ${{ matrix.kind }}, ${{ matrix.artifact || matrix.arch || 'x86_64' }})
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          name: linux-${{ matrix.arch || 'x86_64' }}
+          name: ${{ matrix.artifact || format('linux-{0}', matrix.arch || 'x86_64') }}
           path: dist
       - run: |
           file=$(basename dist/*.${{ matrix.kind }})
           docker run --rm -v "$PWD:/src:ro" ${{ matrix.image }} \
             sh /src/packaging/linux/try.sh "/src/dist/$file"
 
-  # The client: jobs run on Linux.
+  # The client: Universal2, Apple Silicon arm64, and Intel x86_64 archives.
   macos:
     needs: version
     runs-on: macos-latest
     env:
-      NAME: purr-${{ needs.version.outputs.version }}-macos
+      VERSION: ${{ needs.version.outputs.version }}
       MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
       - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - run: |
-          cargo build --release --locked -p purr --target aarch64-apple-darwin --target x86_64-apple-darwin
-          mkdir -p "$NAME" dist
-          lipo -create -output "$NAME/purr" target/{aarch64,x86_64}-apple-darwin/release/purr
-          "$NAME/purr" version
-          cp LICENSE README.md CHANGELOG.md "$NAME"
-          tar -czf "dist/$NAME.tar.gz" "$NAME"
+          cargo build --release --locked -p purr --bin purr \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+          mkdir -p dist completions
+          target/aarch64-apple-darwin/release/purr completions bash > completions/purr.bash
+          target/aarch64-apple-darwin/release/purr completions zsh > completions/_purr
+          target/aarch64-apple-darwin/release/purr completions fish > completions/purr.fish
+
+          pack_macos() {
+            local dir=$1 bin=$2
+            mkdir -p "$dir/man"
+            cp "$bin" "$dir/purr"
+            chmod 755 "$dir/purr"
+            cp LICENSE README.md CHANGELOG.md CITATION.cff "$dir/"
+            cp -r completions "$dir/"
+            cp packaging/man/purr.1 "$dir/man/purr.1"
+            tar -czf "dist/$dir.tar.gz" "$dir"
+          }
+
+          lipo -create -output universal-purr \
+            target/aarch64-apple-darwin/release/purr \
+            target/x86_64-apple-darwin/release/purr
+          ./universal-purr version
+
+          pack_macos "purr-${VERSION}-macos" universal-purr
+          pack_macos "purr-${VERSION}-macos-arm64" target/aarch64-apple-darwin/release/purr
+          pack_macos "purr-${VERSION}-macos-x86_64" target/x86_64-apple-darwin/release/purr
+          ls -l dist
       - uses: actions/upload-artifact@v7
         with:
           name: macos
           path: dist
 
-  # A program that calls the purr in the Windows Subsystem for Linux.
+  # Native Windows launchers (x86_64 + arm64) that call purr inside WSL 2.
   windows:
     needs: version
     runs-on: windows-latest
     env:
-      NAME: purr-${{ needs.version.outputs.version }}-windows
+      VERSION: ${{ needs.version.outputs.version }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: |
-          cargo build --release --locked --manifest-path packaging/windows/Cargo.toml
-          mkdir -p "$NAME" dist
-          cp packaging/windows/target/release/purr.exe packaging/windows/install.ps1 LICENSE README.md "$NAME"
-          7z a "dist/$NAME.zip" "$NAME"
+          rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+          cargo build --release --locked --manifest-path packaging/windows/Cargo.toml \
+            --target x86_64-pc-windows-msvc --target aarch64-pc-windows-msvc
+          mkdir -p dist
+          for pair in "windows:x86_64-pc-windows-msvc" \
+                      "windows-x86_64:x86_64-pc-windows-msvc" \
+                      "windows-arm64:aarch64-pc-windows-msvc"; do
+            suffix="${pair%:*}"
+            target="${pair#*:}"
+            dir="purr-${VERSION}-${suffix}"
+            mkdir -p "$dir"
+            cp "packaging/windows/target/${target}/release/purr.exe" \
+              packaging/windows/install.ps1 LICENSE README.md CHANGELOG.md CITATION.cff "$dir/"
+            7z a "dist/${dir}.zip" "$dir"
+          done
+          ls -l dist
       - uses: actions/upload-artifact@v7
         with:
           name: windows
+          path: dist
+
+  # Zero-dependency Python 3 client SDK wheel and sdist.
+  python-sdk:
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          python3 -m unittest discover -s sdk/python -p "test_*.py" -v
+          python3 -B packaging/python/build_dist.py dist
+          ls -l dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-sdk
           path: dist
 
   # The launcher finds the purr in Linux, and paths arrive there as Linux writes them.
@@ -159,7 +325,7 @@ jobs:
           distribution: Ubuntu-24.04
       - run: |
           Expand-Archive built/windows/purr-*-windows.zip .
-          $linux = (Resolve-Path built/linux-x86_64/purr).Path.Replace('\', '/')
+          $linux = (Resolve-Path built/linux-x86_64/bin/purr).Path.Replace('\', '/')
           $there = wsl.exe --exec wslpath $linux
           wsl.exe --user root --exec install -m 755 $there /usr/local/bin/purr
           $purr = (Resolve-Path purr-*-windows/purr.exe).Path
@@ -171,7 +337,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "the path did not arrive" }
 
   publish:
-    needs: [version, linux, try, macos, windows, try-windows]
+    needs: [version, linux, linux-musl, linux-cross, try, macos, windows, python-sdk, try-windows]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     permissions:
@@ -192,7 +358,10 @@ jobs:
           cp built/*/purr[-_]* dist/
           (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
           for each in x86_64:amd64 aarch64:arm64; do
-            install -D -m 755 "built/linux-${each%:*}/purr" "image/${each#*:}/purr"
+            install -D -m 755 "built/linux-${each%:*}/bin/purr" "image/${each#*:}/purr"
+            install -D -m 755 "built/linux-${each%:*}/bin/purr-daemon" "image/${each#*:}/purr-daemon"
+            install -D -m 755 "built/linux-${each%:*}/lib/libpmi.so" "image/${each#*:}/lib/libpmi.so"
+            install -D -m 755 "built/linux-${each%:*}/lib/libpmi2.so" "image/${each#*:}/lib/libpmi2.so"
           done
           cp packaging/container/start.sh image/
       - uses: actions/attest-build-provenance@v4

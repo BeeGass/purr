@@ -1,8 +1,9 @@
 # The packages for Debian, Ubuntu, Fedora, RHEL, openSUSE and Arch, made by nfpm (nfpm.goreleaser.com)
 # in .github/workflows/release.yml. ARCH and VERSION come from there.
 #
-# They bring one program and units that nobody has started. The commands of Slurm are not in them,
-# so that purr can be installed next to it: `purr links /usr/local/bin` puts them there.
+# They bring purr, the slim purr-daemon binary, libpmi/libpmi2 shims, completions, manpage, and
+# systemd units that nobody has started. The commands of Slurm are not in them, so that purr can
+# be installed next to it: `purr links /usr/local/bin` puts them there.
 name: purr
 arch: ${ARCH}
 version: ${VERSION}
@@ -20,18 +21,40 @@ license: MIT
 umask: 0o022
 
 contents:
-  - src: dist/purr
+  - src: dist/bin/purr
     dst: /usr/bin/purr
+    file_info:
+      mode: 0755
+  - src: dist/bin/purr-daemon
+    dst: /usr/bin/purr-daemon
+    file_info:
+      mode: 0755
+  - src: dist/lib/libpmi.so
+    dst: /usr/lib/purr/libpmi.so
+    file_info:
+      mode: 0755
+  - src: dist/lib/libpmi2.so
+    dst: /usr/lib/purr/libpmi2.so
     file_info:
       mode: 0755
   - src: packaging/systemd/purr.service
     dst: /usr/lib/systemd/system/purr.service
+  - src: packaging/systemd/purr-ctld.service
+    dst: /usr/lib/systemd/system/purr-ctld.service
   - src: packaging/systemd/purr-node.service
     dst: /usr/lib/systemd/system/purr-node.service
   - src: packaging/systemd/purr-login.service
     dst: /usr/lib/systemd/system/purr-login.service
   - src: packaging/systemd/purr-user.service
     dst: /usr/lib/systemd/user/purr.service
+  - src: dist/completions/purr.bash
+    dst: /usr/share/bash-completion/completions/purr
+  - src: dist/completions/_purr
+    dst: /usr/share/zsh/site-functions/_purr
+  - src: dist/completions/purr.fish
+    dst: /usr/share/fish/vendor_completions.d/purr.fish
+  - src: packaging/man/purr.1
+    dst: /usr/share/man/man1/purr.1
   - src: LICENSE
     dst: /usr/share/doc/purr/copyright
   - src: README.md

@@ -98,6 +98,7 @@ For whoever looks after the machine
   hardware    describe this machine as `slurmd -C` does (-G: its GPUs)
   keygen FILE write a new cluster key
   links DIR   create links named after the Slurm commands in DIR
+  completions print shell completions for bash, zsh or fish
   version     print the version
 The commands of Slurm
   sacct sacctmgr salloc sattach sbatch sbcast scancel scontrol scrontab sdiag
@@ -283,6 +284,7 @@ fn dispatch(name: String, mut args: Vec<String>) -> i32 {
             "login" => explained(daemons::HELP, &args, || report(daemons::login(&args))),
             "tunnel" => report(daemons::carry()),
             "links" => explained(admin::LINKS_HELP, &args, || report(admin::links(&args))),
+            "completions" => purr_cli::completions::run(&args),
             "check" => explained(admin::CHECK_HELP, &args, || admin::check(&args)),
             "plugin" => explained(plugin::HELP, &args, || report(plugin::test(&args))),
             "keygen" => explained(admin::KEYGEN_HELP, &args, || report(admin::keygen(&args))),

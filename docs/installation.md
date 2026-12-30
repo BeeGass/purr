@@ -21,17 +21,21 @@ From the [latest release](https://github.com/BeeGass/purr/releases/latest):
 
 | System | How |
 |---|---|
-| Debian, Ubuntu | `sudo apt install ./purr_0.1.0_amd64.deb` |
-| Fedora, RHEL | `sudo dnf install ./purr-0.1.0-1.x86_64.rpm` |
-| openSUSE | `sudo zypper install --allow-unsigned-rpm ./purr-0.1.0-1.x86_64.rpm` |
-| Arch | `sudo pacman -U purr-0.1.0-1-x86_64.pkg.tar.zst` |
-| Any other Linux | Unpack `purr-0.1.0-linux-x86_64.tar.gz`, or run [`install.sh`](../install.sh) |
-| macOS, as a client | `brew tap beegass/purr https://github.com/BeeGass/purr && brew install beegass/purr/purr`, or `purr-0.1.0-macos.tar.gz` |
-| Windows, through WSL 2 | Unpack `purr-0.1.0-windows.zip` and run `install.ps1` in it |
-| Just to look at it, anywhere | `docker run -it --rm ghcr.io/beegass/purr` |
+| Debian, Ubuntu (`amd64`, `arm64`, `ppc64el`, `riscv64`) | `sudo apt install ./purr_0.2.0_amd64.deb` |
+| Fedora, RHEL, Rocky, Alma (`x86_64`, `aarch64`, `ppc64le`, `riscv64`) | `sudo dnf install ./purr-0.2.0-1.x86_64.rpm` |
+| openSUSE | `sudo zypper install --allow-unsigned-rpm ./purr-0.2.0-1.x86_64.rpm` |
+| Arch Linux (`x86_64`, `aarch64`) | `sudo pacman -U purr-0.2.0-1-x86_64.pkg.tar.zst` |
+| Alpine Linux (`x86_64`, `aarch64`, static `musl`) | `sudo apk add --allow-untrusted ./purr_0.2.0_x86_64.apk` |
+| Any other Linux (`glibc` or static `musl`) | Unpack `purr-0.2.0-linux-x86_64.tar.gz` (or `-musl.tar.gz`), or run [`install.sh`](../install.sh) |
+| macOS, as a client (Universal2, `arm64`, `x86_64`) | `brew tap beegass/purr https://github.com/BeeGass/purr && brew install beegass/purr/purr`, or `purr-0.2.0-macos.tar.gz` |
+| Windows, through WSL 2 (`x86_64`, `arm64`) | Unpack `purr-0.2.0-windows.zip` (or `purr-0.2.0-windows-arm64.zip`) and run `install.ps1` in it |
+| Python 3 REST client SDK | `pip install ./purr_client-0.2.0-py3-none-any.whl` |
+| Just to look at it, anywhere | `docker run -it --rm ghcr.io/beegass/purr:0.2.0` |
 
-There are files for ARM as well (`arm64`, `aarch64`). `SHA256SUMS` has the checksums, and
-`gh attestation verify FILE --repo BeeGass/purr` proves that a file was built from this repository.
+There are files for `arm64`/`aarch64`, static `musl`, `ppc64le`, and `riscv64` as well. `SHA256SUMS`
+has the checksums, and `gh attestation verify FILE --repo BeeGass/purr` proves that a file was built
+from this repository. Linux packages also install `purr-daemon`, `/usr/lib/purr/libpmi{,2}.so`,
+`purr(1)`, and shell completions (`purr completions bash|zsh|fish`).
 
 The Linux packages install the program and the units, start nothing, and leave the commands of
 an installed Slurm alone until you say `purr links`.
@@ -119,16 +123,9 @@ Slurm's files, so Slurm goes on where it stopped.
    | Host | Service |
    |---|---|
    | Controller that also runs jobs | `purr.service` |
+   | Controller only (standalone or HA) | `purr-ctld.service` |
    | Compute node | `purr-node.service` |
    | Login node, or a workstation that only submits | `purr-login.service` |
-
-   For a controller that runs no jobs, say `sudo systemctl edit purr` and write
-
-   ```
-   [Service]
-   ExecStart=
-   ExecStart=purr ctld
-   ```
 
 Two TCP ports are used: `SlurmctldPort` on the controller and `SlurmdPort` on the nodes. All hosts
 connect to the controller, and those where `srun` is used connect to the nodes. `srun` needs no
