@@ -364,3 +364,28 @@ At 10,000 nodes and 10,000 pending jobs (`purr-sim bench`, [scheduler.tsv](../be
 See [Format-6 metadata](../bench/results/format6/metadata.json) and the consolidated
 [Purr vs Slurm 25.11.2 scorecard](benchmarks/slurm-comparison.md) for axis-by-axis verdicts and
 unmeasured external gates.
+
+## Format-7 (Revision 12) measurements vs Slurm 25.11.2
+
+Format-7 Revision 12 ([metadata.json](../bench/results/format7/metadata.json),
+[unconditional-gate.json](../bench/results/format7/unconditional-gate.json); stripped
+`purr-daemon` `6,490,120` B / SHA-256
+`d28f5bce948a3ab142f35ea5c74f23ed495a70e96caf6a74962e4b4343e7263c`, stripped `purr`
+`9,851,008` B / SHA-256 `d8e3c5a729f7b7c9afa4182b2009119e0507e5bb42574deda4562e8c16ed3f9b`)
+eliminates the Format-6 binary-size, empty-PSS, 10k `squeue`, and multi-node qualification gaps
+while adding physical NVMe, physical RTX PRO 6000 GPU, 3-distro real MPI, and 64-node Noise-TCP +
+HA head-to-head benchmarks against Slurm `25.11.2`:
+
+| Workload / Axis | Purr Format-7 (Rev 12) | Slurm 25.11.2 (tuned) | Ratio / Outcome | Raw Evidence |
+|---|--:|--:|---|---|
+| Single-node `srun /bin/true` p50 (`tmpfs`) | **1.64–2.40 ms** | 26.80 ms | **11.17x–16.38x faster** | [idle-5round.tsv](../bench/results/format7/idle-5round.tsv), [unconditional-gate.json](../bench/results/format7/unconditional-gate.json) |
+| 10,000-job `squeue` listing p50 (columnar `QueueView`) | **7.19 ms** (`-l` **7.83 ms**) | 32.13 ms (`-l` 32.37 ms) | **4.13x–4.47x faster** | [squeue-columnar-10k.tsv](../bench/results/format7/squeue-columnar-10k.tsv) |
+| Daemon empty PSS / 10,000-job PSS / idle wakeups | **2.36–4.96 MB** / **25.78 MB** / **0.00/s** | 7.87 MB / 76.25 MB / 131.66/s | **1.59x–3.34x / 2.96x less RAM** (`644 kB` `RssAnon`, `6.49 MB` binary) | [footprint-sub5mb.tsv](../bench/results/format7/footprint-sub5mb.tsv) |
+| Physical `btrfs` NVMe `qd=1` `fdatasync` / 1k burst / 1k makespan | **3.26 ms** (p95 **4.87 ms**) / **2,891.3 jobs/s** / **10.147 s** | 1.38 ms (no fsync) / 2,731.2 jobs/s / 22.492 s | **2.22x faster drain**; **0/200 vs 200/200 lost on `SIGKILL`** | [nvme-qd1-and-burst.tsv](../bench/results/format7/nvme-qd1-and-burst.tsv) |
+| 32-client × 5k-job read storm QPS / loaded `sbatch` / loaded `srun` | **1,160.1 q/s** / **0.96 ms** / **2.30 ms** | 635.5 q/s / 161.12 ms / 416.24 ms | **1.83x QPS**, **167.8x / 181.0x faster writers** | [live-replica-scale.tsv](../bench/results/format7/live-replica-scale.tsv) |
+| Physical RTX PRO 6000 `4 × 1 GiB` CUDA makespan & lending | **1.667 s** (`EnforceShards=yes`), **99.33%** owner speed | 10.006 s (whole GPU) / 2.005 s (unenforced shards) | **6.00x / 1.20x faster** + VRAM OOM fence + `821.88 J` NVML energy | [gpu-purr-vs-slurm.tsv](../bench/results/format7/gpu-purr-vs-slurm.tsv), [physical-gpu-rtx6000.json](../bench/results/format7/physical-gpu-rtx6000.json) |
+| 3-distro real MPI (`Debian 12`, `Ubuntu 26.04`, `Rocky 9`) + 4-node 16-rank PMI-2 | **92/92 passed**, **20.95 ms** (p95 **21.79 ms**) | 139.63 ms (p95 142.14 ms) | **6.67x faster collective startup** (`Open MPI`, `MPICH`, `MVAPICH2`, `libpmi2.so`) | [mpi-3distro-real.json](../bench/results/format7/mpi-3distro-real.json), [mpi-purr-vs-slurm.tsv](../bench/results/format7/mpi-purr-vs-slurm.tsv) |
+| 64-node live Noise-TCP + HA cluster (`srun -N64 -n64` / `squeue` / PSS / failover) | **136.16 ms** / **6,084.0 q/s** / **49.28 MB** / **180.3 ms** RTO | 1,773.71 ms / 2,061.1 q/s / 107.89 MB / n/a | **13.03x faster `srun`**, **2.95x `squeue`**, **2.19x less RAM**, **0 lost jobs** | [cluster-64node-vs-slurm.tsv](../bench/results/format7/cluster-64node-vs-slurm.tsv) |
+
+See the full [Purr Format-7 (Revision 12) vs Slurm 25.11.2 Comparison Scorecard](benchmarks/slurm-comparison.md)
+for all axis verdicts, methodology notes, and external multi-rack hardware gates.

@@ -5,6 +5,63 @@ how something behaves; what it stores stays readable for every later version.
 
 ## Unreleased
 
+- Completed Format-7 Revision-12 end-to-end daemon, CLI, formal, and hardware
+  qualification wave (`docs/benchmarks/slurm-comparison.md`,
+  `bench/results/format7/unconditional-gate.json`):
+  - **Live controller HA & transparent CLI failover**: wired `DaemonHaBridge`
+    (`PHAR`/`PHSF` TCP WAL replication across separate controller `state_dir`s,
+    `crates/ctld/src/ha/daemon_bridge.rs`), deferred standby `SlurmctldPort`
+    Noise-TCP listener binding until promotion
+    (`crates/purr/src/daemons/{ha_boot.rs,roles.rs}`), and transparent
+    multi-`SlurmctldHost` CLI retry (`crates/cli/src/read_route/ctl_failover.rs`,
+    `daemon_cli_ha_e2e`).
+  - **Live `srun --x11`, 5-phase `plugstack.conf` SPANK, and Format-7 durable
+    ecosystem**: multiplexed X11 streams over the live step protocol with
+    deferred proxy-cookie validation (`crates/node/src/shepherd/x11_mux.rs`,
+    `srun_x11_live_e2e`); wired `plugstack.conf` + `--spank-*` 5-phase
+    out-of-process JSON-over-stdio hooks into `purr-node` shepherd
+    (`crates/node/src/shepherd/spank_hooks.rs`, `spank_live_daemon_e2e`); and
+    persisted `--wckey`, `--bb`/`--bbf` (`StageOutFailed` teardown fence),
+    `scontrol show bbstat|burstbuffer|power`, and `sreport` wckey reports in
+    Format-7 WAL (`crates/ctld/src/ecosystem_live.rs`,
+    `ecosystem_live_daemon_e2e`).
+  - **`HetJob` `:`, live `NumNodes=` resize, `CoreCnt=` reservations, live
+    `PartitionName=` updates, LZ4 K-ary `sbcast`, `libpmi` shims, enterprise
+    mTLS/YAML REST, and RAPL/NVML energy**: added `sbatch :` / `#SBATCH hetjob`
+    / `salloc :` / `srun :` (`--het-group`) atomic placement and live
+    `scontrol update JobId=<id> NumNodes=<N>` pending + running shrink/expand
+    (`hetjob_and_resize`); sub-node `CoreCnt=` reservations, `Accounts=` ACLs,
+    comma-separated `--reservation=a,b` fallback lists, live
+    `scontrol update PartitionName=<p>`, `PriorityWeightTRES` license weights,
+    and demand-sampled `/sys/class/powercap` RAPL + NVML energy accounting
+    (`reservations_partitions_energy`); pure-safe-Rust LZ4
+    `sbcast --compress --treewidth=K` / `srun --bcast` + `BcastExclude`
+    (`sbcast_compress_tree`); clean-room `packaging/pmi` (`libpmi.so` /
+    `libpmi2.so`) C ABI shims (`libpmi_shim`); and pure-safe-Rust TLS 1.3
+    `TLS_AES_256_GCM_SHA384` + `rsa_pss_rsae_sha256` + `--tls-ca-client` mTLS +
+    YAML + `/slurmdb/v0.0.41..46/` `POST`/`DELETE` mutations
+    (`rest_enterprise_tls_yaml`).
+  - **Formal verification & head-to-head qualification vs Slurm `25.11.2`**:
+    verified `Lz4AndTreeBcast.lean`, `HetJobResizeAndResv.lean`, and
+    `MtlsX11AndDaemonHa.lean` (**`4,942` Lean 4 theorems / `9,621` declarations
+    across `72` modules**, standard axioms only) plus
+    `StepX11AndSpankLive.tla`, `HetJobResizeAndEcosystem.tla`, and
+    `DaemonHaCliFailover.tla` (**`74` TLA+ modules / `588/588` quick + live
+    `Trace_rts*` trace checks**); **`2,362/2,362` passing workspace tests** +
+    `stage1_unconditional_conformance` (`8/8`), **`208/208` Slurm `25.11.2`
+    differential CLI cases** (`185` exact, `23` deliberate diffs, `0`
+    unclassified), **`92/92` 3-distro real MPI checks** (`6.67x` faster 4-node
+    16-rank PMI-2 collective startup: `20.95 ms` vs `139.63 ms`), **physical
+    RTX PRO 6000 Blackwell GPU qualification** (`4/4` checks, `6.00x` vs
+    whole-GPU & `1.20x` vs unenforced Slurm shards on `4 × 1 GiB` CUDA,
+    `99.33%` owner retention, `821,880 mJ` NVML energy), **physical `btrfs`
+    NVMe** (`3.26 ms` `qd=1` `fdatasync`, `2,891.3 jobs/s` burst, `2.22x`
+    faster 1k-job makespan, `0/200` lost on `SIGKILL` vs `200/200` in Slurm),
+    **64-node live Noise-TCP + HA cluster** (`136.16 ms` vs `1,773.71 ms` =
+    `13.03x` faster `srun -N64 -n64`, `6,084.0 vs 2,061.1 q/s` = `2.95x`
+    `squeue`, `49.28 vs 107.89 MB` PSS, `180.3 ms` `SIGKILL` failover RTO), and
+    **`22/22` root VM suites** (`0` failures; `purr` `9.85 MB`, `purr-daemon`
+    `6.49 MB`, `0` strict guardrail errors/warnings across `1,523` files).
 - Added deduplicated `StringPool` + columnar `QueueView` wire projection
   (`crates/core/src/queue_view.rs`, `crates/ctld/src/queue_query.rs`,
   `crates/cli/src/squeue/fast.rs`) with dual-generation `(state_gen,

@@ -36,11 +36,14 @@ A single machine needs one daemon and no database, no munge and no configuration
 needs one shared key, and several clusters can use each other.
 
 **Development tree.** The [requirements register](docs/feature-coverage.md) separates the
-published 0.1.0 package from features being tested here. The source includes
+published 0.1.0 package from features verified on `dev` ([Format 7](docs/design/format-7.md) and
+the [Purr vs Slurm 25.11.2 scorecard](docs/benchmarks/slurm-comparison.md)). The source includes
 [checkpoint-aware preemption](docs/preemption.md), [shared budgets](docs/placement.md),
-[MPI launch](docs/mpi.md) and [site policies](docs/plugins.md). Use separate state
+[MPI launch](docs/mpi.md) (`Open MPI`, `MPICH`, `MVAPICH2`, and `libpmi.so`/`libpmi2.so`),
+replicated controller HA failover, enterprise TLS 1.3 / mTLS REST, `HetJob` `:` & live job resize,
+and [site policies](docs/plugins.md). Use separate state
 directories for trials. Back up an existing store before upgrading. The development
-format can read the release store, while 0.1.0 cannot read new records.
+format reads stores 1–6 (`fixture-v1..v6`), while 0.1.0 cannot read new records.
 The [format 5 checks](docs/format-5-checks.md) cover earlier clients, hardware
 recovery and private Linux guests. The [format 4 checks](docs/development-checks.md#format-4-verification)
 preserve the earlier measurements and their limits.
@@ -210,7 +213,8 @@ what it does not.
 | [Commands](docs/commands.md) | [Configuration](docs/configuration.md) | [Correctness](docs/correctness.md) |
 | [Coding agents](docs/agents.md) | [Keeping GPUs busy](docs/gpus.md) | [Architecture](docs/design/architecture.md) |
 | [Compatibility](docs/compatibility.md) | [Operations](docs/operations.md) | [Contributing](CONTRIBUTING.md) |
-| [API & verification](docs/API_AND_VERIFICATION.md) | [Development checks](docs/development-checks.md) | [Security](SECURITY.md) |
+| [API & verification](docs/API_AND_VERIFICATION.md) | [Development checks](docs/development-checks.md) | [Slurm 25.11.2 comparison](docs/benchmarks/slurm-comparison.md) |
+| | | [Security](SECURITY.md) |
 
 ## The name
 

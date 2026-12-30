@@ -27,6 +27,7 @@ resources idle.
 | Time limits are checked every 30 s | They are kept to the second | |
 | Job ids of array tasks are taken as tasks start | The tasks of an array have consecutive ids from the start | Every task can be named from the beginning |
 | Without `bf_licenses`, a job that waits for licences keeps none of them, and smaller ones can go past it for ever | Licences are planned for like nodes | It gets its turn |
+| Without an external `BurstBufferType` plugin configured, `sbatch --bb=...` silently ignores malformed or empty burst-buffer directives | Built-in `BurstBufferBook` validates `--bb` and `--bbf` directives fail-closed at submission | Catch typos and capacity errors at submit time rather than losing stage-in work |
 
 ### Reliability
 
@@ -45,12 +46,14 @@ resources idle.
 | A job whose limit is longer than its reservation is ended with the reservation | It gets the shorter limit when it starts, or does not start for the last minute | `squeue` tells the truth, and the warning of `--signal` comes in time |
 | Jobs that still wait when their reservation ends are held | They wait with the reason `ReservationDeleted`, and go on if there is one of that name again or they are moved out of it | |
 
-`scontrol create reservation` knows names, users, groups, nodes or a number of nodes, licences, times,
-and the flags `MAINT`, `OVERLAP`, `IGNORE_JOBS`, `HOURLY`, `DAILY`, `WEEKLY` and `LICENSE_ONLY`
-(`ANY_NODES`) for a reservation of licences alone. Reservations of cores or accounts, and the other
-flags, are refused, and so are `Users=-name` and `Nodes=+name` (`Users-=` and
-`Nodes+=` work). `--reservation` names one reservation, not a list. `scontrol show reservation` gives no
-partition and no `SPEC_NODES` flag, and `sacct` no `ReservationId`, since purr has none of these.
+`scontrol create reservation` knows names, users, groups, accounts (`Accounts=`, including `-account`
+exclusions), nodes or a number of nodes, sub-node core counts (`CoreCnt=`), licences, times, and the
+flags `MAINT`, `OVERLAP`, `IGNORE_JOBS`, `HOURLY`, `DAILY`, `WEEKLY` and `LICENSE_ONLY`
+(`ANY_NODES`) for a reservation of licences alone. `Users=-name` and `Nodes=+name` are refused
+(`Users-=` and `Nodes+=` work). `--reservation` accepts either a single reservation or a
+comma-separated fallback list (`--reservation=r1,r2`), selecting the first active authorized
+reservation in list order. `scontrol show reservation` gives no partition and no `SPEC_NODES` flag,
+and `sacct` no `ReservationId`, since purr has none of these.
 
 ### Accounts and fair share
 
@@ -66,11 +69,11 @@ them, [accounts](design/accounts.md) are part of the controller's own state.
 | `sprio` shows the priority of a job in each partition | One priority for the job, on the row of each partition | purr orders a job by one priority |
 | [`scontrol top`](https://slurm.schedmd.com/scontrol.html) reorders by nice within an owner's queue | One atomic [reorder](commands.md#reorder-pending-jobs) of up to 131,072 movable jobs in one scope and tenant. Unrepresentable orderings and single-job `Modify` hooks cause refusal. | Avoid partial changes, bypassing policy or borrowing priority from another queue |
 | `sreport` knows from the database when nodes were down or reserved | Persists node and reservation history spans in `nodes-*.log` (`NODE_HISTORY = 6`) and computes `Down`, `PLND Down`, `Planned` and `Idle` with exact conservation against `Reported` | Pre-v6 snapshots retain historical segments without backfill |
-| Energy of jobs | Always 0 | Not measured |
+| Energy of jobs | Measured on Linux via demand-sampled `/sys/class/powercap` RAPL package counters (`PURR_RAPL_SYSFS`) and whole-device NVML GPU counters (`GPUEnergyMJ`, `ConsumedEnergyRaw`, `ConsumedEnergy`), or 0 where neither counter is exposed or an external process shares the GPU | Zero background polling threads; `UsageAccounting.tla` fences false shared-card billing |
 | `sacctmgr show cluster` gives the controller's address and protocol | They are empty or 0 | There is no database to register with |
 | `sacctmgr load` of the file of another cluster | With `cluster=` and the own cluster's name | A controller keeps one cluster |
-| `scontrol update` of a partition's `QOS`, `AllowQos`, `AllowAccounts` and the like | Change `slurm.conf` and `scontrol reconfigure` | |
-| Licences in `PriorityWeightTRES` | They change no priority | |
+| `scontrol update` of a partition's `State`, `MaxTime`, `DefaultTime`, `MaxNodes`, `MinNodes`, `DefMemPerCPU`, `MaxMemPerCPU`, `DefMemPerNode`, `MaxMemPerNode`, `PriorityTier`, `PriorityJobFactor`, `PreemptMode`, `AllowAccounts`, `AllowQos`, `Alternate`, and `GraceTime` | Applied live and persisted in the Format-7 WAL across restarts; node membership (`Nodes=`) still uses `slurm.conf` and `scontrol reconfigure` | Keeps topology inventory declarative while allowing live operational tuning |
+| Licences in `PriorityWeightTRES` | `PriorityWeightTRES=...,license/<name>=<weight>` contributes `weight * count` to multifactor TRES priority and `sprio` | |
 
 ### Several clusters
 
@@ -230,15 +233,15 @@ that `sattach` can join them.
 | `HealthCheckProgram` | Runs when the node joins and every `HealthCheckInterval` after that, in any state of the node, and is ended after a minute. Without a positive interval periodic checks are disabled. A requested restart can still require a startup check. |
 | `job_submit`, `cli_filter` | [External programs](plugins.md) can apply site rules to submissions and changes, set defaults and add options. A [separately built Lua 5.4 helper](../packaging/lua/README.md) supports the documented subset of script callbacks. |
 | MIG | `gres.conf` names each slice with `MultipleFiles`, and `slurmd -G` prints the lines. A job opens only what its slices need, and `CUDA_VISIBLE_DEVICES` names them by UUID. There are no compute times and no guests beside an owner. Built from NVIDIA's documentation and tested with made-up answers: it has not run on a divided card. |
-| MPI | `srun` connects the ranks with PMI-1, PMI-2 and PMIx, see [MPI programs](mpi.md). Spawning, connecting jobs, groups of processes (MPI sessions) and, with PMIx, publishing names are refused. `cray_shasta` is not offered; as `MpiDefault` it gives a warning and no PMI, where Slurm would load the plugin. Of `MpiParams` only `disable_slurm_hydra_bootstrap` is read. There is no `libpmi.so` for programs built against Slurm's own. A node without libpmix refuses the step, not `srun` before it asks. |
-| `sstat` | Live requests read `/proc` and the available step figures. `sacct` includes [resource counters](commands.md#resource-counters-in-sacct) for completed steps, including cgroup throttling, memory, OOM and measured GPU usage. A whole device can report exclusive energy intervals. Host CPU frequency and complete host energy are unavailable. |
+| MPI | `srun` connects the ranks with PMI-1, PMI-2 and PMIx, see [MPI programs](mpi.md), and `packaging/pmi` builds clean-room `libpmi.so` and `libpmi2.so` C ABI shims for legacy PMI-1/PMI-2 binaries (qualified across Open MPI, MPICH and MVAPICH2 on Debian 12, Ubuntu 26.04 and Rocky Linux 9). Spawning, connecting jobs, groups of processes (MPI sessions) and, with PMIx, publishing names are refused. `cray_shasta` is not offered; as `MpiDefault` it gives a warning and no PMI, where Slurm would load the plugin. Of `MpiParams` only `disable_slurm_hydra_bootstrap` is read. A node without libpmix refuses the step, not `srun` before it asks. |
+| `sstat` | Live requests read `/proc` and the available step figures. `sacct` includes [resource counters](commands.md#resource-counters-in-sacct) for completed steps, including cgroup throttling, memory, OOM, Linux RAPL CPU package energy (`ConsumedEnergyRaw`, `ConsumedEnergy`), and measured GPU usage/energy (`GPUEnergyMJ`). A whole device reports exclusive energy intervals when no external process shares the card. Host CPU frequency is unavailable. |
 | `sattach` | `--layout`, `-l`, the three filters and `--pty`. Whoever joins sees the last 4 KB that the tasks wrote, and what follows. What it does not read in time is left out for it, with a warning, and the step goes on. At most 16 join one step. |
-| `sbcast`, `srun --bcast` | Files go as they are over the connections of the cluster, which are encrypted between hosts: `--compress` and `--treewidth` change nothing. `BcastExclude` and `BcastParameters` of `slurm.conf` are not read; libraries under `/lib`, `/usr/lib`, `/lib64` and `/usr/lib64` are not sent unless `--exclude` or `--bcast-exclude` says otherwise. What `srun --bcast` sends is removed when the job ends. |
-| `slurmrestd` | The [paths of v0.0.41 to v0.0.46](rest.md#paths) for ping, diag, jobs, nodes, partitions, reservations, licences, shares and reconfigure, plus OpenAPI v0.0.41 schema discovery and native RFC 8446 TLS 1.3 (`--tls-cert`, `--tls-key`). Read-only `slurmdb` records for jobs, accounts, QOS, associations and TRES. No `util`, YAML or heterogeneous jobs. |
-| `pam_slurm_adopt` | `purr adopt` by `pam_exec`; no namespaces of jobs to join during SSH adoption (interactive X11 forwarding is provided through `srun --x11`). |
-| `srun --x11` | Rootless per-job proxy-cookie Unix/TCP X11 display relay (`0700` socket directory + `SO_PEERCRED` owner-UID verification). The caller's real `~/.Xauthority` cookie never touches compute-node disk and the relay socket is removed on job exit. |
-| SPANK plugins | Out-of-process 5-phase (`init`, `user_init`, `task_init_priv`, `task_init`, `task_exit`) JSON-over-stdio plugin bridge with sanitized environment variables, bounded per-hook timeout, and `SIGKILL` fault isolation. Binary C `spank.h` `.so` libraries are not loaded into the daemon. |
-| Burst buffers, power saving, dynamic nodes & remote licences | `EcosystemCoordinator` supports `BurstBufferBook` (`StageOutFailed` teardown fencing and `scontrol show bbstat|burstbuffer`), `PowerSaveBook` (`scontrol show power`), `dynamic_nodes` registration/drain lifecycle, `RemoteLicenseBook` (`sacctmgr` remote `resource` with outage floors), and `WckeyBook` (`sreport` wckey reports). |
+| `sbcast`, `srun --bcast` | Files go over the encrypted connections of the cluster in configurable K-ary waves (`--treewidth=N|off`, `TreeWidth`, `BcastParameters`) with pure-safe-Rust LZ4 block compression (`--compress[=lz4|none]`) and automatic incompressible raw fallback. `BcastExclude` in `slurm.conf` and `--exclude` / `--bcast-exclude` control shared-library exclusions (defaulting to `/lib`, `/usr/lib`, `/lib64` and `/usr/lib64`). What `srun --bcast` sends is removed when the job ends. |
+| `slurmrestd` | The [paths of v0.0.41 to v0.0.46](rest.md#paths) for ping, diag, jobs, nodes, partitions, topology, reservations, licences, shares and reconfigure, OpenAPI v0.0.41/v3 schema discovery, JSON and YAML (`Accept: application/x-yaml`, `Content-Type: application/x-yaml`, `--yaml`), native RFC 8446 TLS 1.3 (`TLS_AES_256_GCM_SHA384` + `TLS_CHACHA20_POLY1305_SHA256`, `rsa_pss_rsae_sha256` + `Ed25519`, `--tls-cert`, `--tls-key`, and `--tls-ca-client` mTLS), and `slurmdb` reads plus `POST`/`DELETE` mutations on `accounts`, `users`, `qos` and `associations`. Heterogeneous job groups (`:` and `#SBATCH hetjob`) are supported on `sbatch`, `salloc` and `srun`, and live `scontrol update JobId=... NumNodes=...` resizes pending and running allocations. |
+| `pam_slurm_adopt` | `purr adopt` by `pam_exec`; no namespaces of jobs to join during SSH adoption (interactive X11 forwarding is provided end-to-end through `srun --x11`). |
+| `srun --x11` | End-to-end `srun --x11[=first|last|all]` step-protocol stream multiplexing with a rootless per-job proxy-cookie Unix/TCP X11 display relay (`0700` socket directory + `SO_PEERCRED` owner-UID verification + deferred local X11 connect). The caller's real `~/.Xauthority` cookie never touches compute-node disk and all channels and sockets are torn down on step exit. |
+| SPANK plugins | Live `plugstack.conf` (`required`/`optional`) and `--spank-*` CLI/`#SBATCH` options driving the out-of-process 5-phase (`init`, `user_init`, `task_init_priv`, `task_init`, `task_exit`) JSON-over-stdio plugin bridge in `purr-node` shepherd with sanitized environment variables, bounded per-hook timeout, and `SIGKILL` fault isolation. Binary C `spank.h` `.so` libraries are not loaded into the daemon. |
+| Burst buffers, power saving, dynamic nodes, remote licences & WCKeys | Format-7 WAL-durable `EcosystemCoordinator` wiring `--bb`/`--bbf` (`BurstBufferBook` with `StageOutFailed` teardown fencing and `scontrol show bbstat|burstbuffer`), `PowerSaveBook` (`scontrol show power`), `dynamic_nodes` registration/drain lifecycle, `RemoteLicenseBook` (`sacctmgr` remote `resource` with outage floors), and `--wckey` (`WckeyBook` across `squeue`, `sacct` and `sreport` wckey reports). |
 
 ## Not supported
 
