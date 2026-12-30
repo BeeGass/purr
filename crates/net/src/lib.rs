@@ -23,6 +23,7 @@ pub mod seats;
 pub mod sites;
 pub mod sizing;
 pub mod sparing;
+pub mod tls13;
 pub mod token;
 pub mod tunnel;
 mod wire;

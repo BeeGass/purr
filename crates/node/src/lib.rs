@@ -33,6 +33,7 @@ mod spool;
 mod tenant;
 pub mod tenant_fabric;
 mod tenants;
+pub mod x11_relay;
 
 use std::io;
 use std::os::unix::net::UnixStream;

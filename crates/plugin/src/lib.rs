@@ -10,6 +10,7 @@ pub mod json;
 pub mod listing;
 pub mod policy;
 pub mod run;
+pub mod spank_bridge;
 pub mod trust;
 
 pub use answer::Answer;

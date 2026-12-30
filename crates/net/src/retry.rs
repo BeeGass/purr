@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::time::Duration;
 
+pub mod sdk;
+
 /// Default maximum redirect hops before failing closed.
 pub const DEFAULT_MAX_HOPS: usize = 5;
 
