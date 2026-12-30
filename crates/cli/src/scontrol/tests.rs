@@ -466,3 +466,12 @@ fn reservations_show_in_the_records_of_jobs_nodes_and_partitions() {
     partition.require_reservation = true;
     assert!(line(&partition).contains(" ReqResv=YES "));
 }
+
+#[test]
+fn daemons_and_aliases_entities_resolve_without_collision() {
+    assert_eq!(keyword(ENTITIES, "daemons"), Some("daemons"));
+    assert_eq!(keyword(ENTITIES, "da"), Some("daemons"));
+    assert_eq!(keyword(ENTITIES, "aliases"), Some("aliases"));
+    assert_eq!(keyword(ENTITIES, "al"), Some("aliases"));
+    assert_eq!(keyword(ENTITIES, "assoc_mgr"), Some("assoc_mgr"));
+}

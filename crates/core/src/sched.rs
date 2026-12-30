@@ -31,6 +31,7 @@ mod openings;
 mod pass;
 mod place;
 mod queue;
+pub mod remote_license;
 mod request;
 mod routes;
 mod shape;

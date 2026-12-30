@@ -97,6 +97,7 @@ here because dropping the suffix could select a different allocation.
 | `sattach` says nothing about a task that a signal ended, and exits with 0 | It says so and exits with 128 plus the signal, as `srun` does | A script learns that something died |
 | A line of `--multi-prog` with a quote that does not end fails the task that would run it | `srun` refuses the file before it asks for anything | It is a typing mistake |
 | A `--task-prolog` that is not a fully qualified path fails each task | `srun` refuses it | It could never run |
+| `srun --export=NONE true` calls `execve` with no default `PATH` and fails with exit code 2 | The shepherd strips caller environment variables except `SLURM_*`, and resolves bare command names against POSIX default `PATH` (`/usr/local/bin:/usr/bin:/bin`) | Matches `execvp(3)` semantics; absolute paths behave identically |
 
 ### Output
 

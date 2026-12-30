@@ -31,6 +31,11 @@ impl Scontrol {
             Some("partitions") => self.show_partitions(value),
             Some("steps") => self.show_steps(value),
             Some("configuration") => self.show_config(),
+            Some("daemons") => {
+                agent::as_slurm();
+                crate::emit("slurmctld slurmd\n");
+            }
+            Some("aliases") => self.show_aliases(value),
             Some(form @ ("hostnames" | "hostlist" | "hostlistsorted")) => {
                 self.show_hosts(form, value);
             }
@@ -340,6 +345,30 @@ impl Scontrol {
         };
         if let Some(config) = self.ask(call, Controller::config) {
             crate::emit(&show::config(&config, &host, started, text::now()));
+        }
+    }
+
+    fn show_aliases(&mut self, filter: Option<&str>) {
+        agent::as_slurm();
+        let Some(view) = self.ask("slurm_load_node", Controller::cluster) else {
+            return;
+        };
+        let patterns = match crate::glob::list(filter) {
+            Ok(list) => list,
+            Err(why) => return self.fail(why),
+        };
+        let mut names: Vec<&str> = view
+            .nodes
+            .iter()
+            .map(|n| n.config.name.as_str())
+            .filter(|name| filter.is_none() || crate::glob::any(&patterns, name))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        if names.is_empty() {
+            crate::emit("\n");
+        } else {
+            crate::emit(&format!("{}\n", names.join(" ")));
         }
     }
 

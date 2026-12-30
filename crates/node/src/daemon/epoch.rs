@@ -14,13 +14,14 @@ const EPOCH_FILE: &str = "ha_epoch";
 
 /// Durable monotonic leader epoch guard held by `purr-node`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct LeaderFence {
+pub struct LeaderFence {
     observed_epoch: u64,
 }
 
 impl LeaderFence {
     /// Load persisted `observed_epoch` from `spool_dir` (defaults to `0` if absent).
-    pub(crate) fn load(spool_dir: &Path) -> Self {
+    #[must_use]
+    pub fn load(spool_dir: &Path) -> Self {
         let path = spool_dir.join(EPOCH_FILE);
         let observed_epoch = fs::read(path)
             .ok()
@@ -30,8 +31,8 @@ impl LeaderFence {
     }
 
     /// Return the highest leader epoch accepted so far.
-    #[cfg(test)]
-    pub(crate) const fn observed(self) -> u64 {
+    #[must_use]
+    pub const fn observed(self) -> u64 {
         self.observed_epoch
     }
 
@@ -39,7 +40,12 @@ impl LeaderFence {
     ///
     /// Returns `Ok(())` when `incoming_epoch >= observed_epoch`, and `Err(PermissionDenied)`
     /// when a stale leader attempts to issue an order.
-    pub(crate) fn accept(&mut self, spool_dir: &Path, incoming_epoch: u64) -> io::Result<()> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::PermissionDenied`] if `incoming_epoch` is strictly older than
+    /// the persisted `observed_epoch`, or an I/O error if writing `ha_epoch` fails.
+    pub fn accept(&mut self, spool_dir: &Path, incoming_epoch: u64) -> io::Result<()> {
         if incoming_epoch < self.observed_epoch {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,

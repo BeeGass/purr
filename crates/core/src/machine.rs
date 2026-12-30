@@ -7,6 +7,7 @@
 mod accounting;
 mod accrual;
 mod artifact;
+pub mod burst_buffer;
 mod compact;
 mod configure;
 mod content;
@@ -21,6 +22,7 @@ mod mail;
 mod nodes;
 mod pairing;
 mod power;
+pub mod power_save;
 mod preempt;
 mod priority;
 mod reboot;

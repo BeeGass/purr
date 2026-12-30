@@ -109,6 +109,8 @@ const ENTITIES: &[(&str, usize)] = &[
     ("partitions", 1),
     ("steps", 2),
     ("configuration", 1),
+    ("daemons", 2),
+    ("aliases", 2),
     ("hostnames", 5),
     ("hostlist", 5),
     ("hostlistsorted", 9),

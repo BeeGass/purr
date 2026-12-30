@@ -12,6 +12,7 @@ use crate::ctl::{Controller, CtlError};
 use crate::{multi, text};
 
 mod reports;
+pub mod wckey;
 
 const HELP: &str = "\
 Usage: sreport [OPTIONS] REPORT_TYPE REPORT [CONDITIONS]
@@ -34,15 +35,23 @@ Conditions:
 ";
 
 /// How amounts of time are written.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Unit {
+pub enum Unit {
+    /// Raw seconds.
     Seconds,
+    /// Rounded minutes (default).
     #[default]
     Minutes,
+    /// Rounded hours.
     Hours,
+    /// Percentage of total reported window.
     Percent,
+    /// Seconds with percentage in parentheses.
     SecPer,
+    /// Minutes with percentage in parentheses.
     MinPer,
+    /// Hours with percentage in parentheses.
     HourPer,
 }
 
@@ -141,13 +150,6 @@ const REPORTS: &[(&str, &str, Report)] = &[
     ("reservation", "utilization", Report::Reservations),
 ];
 
-const WCKEY_REPORTS: &[(&str, &str)] = &[
-    ("cluster", "wckeyutilizationbyuser"),
-    ("cluster", "userutilizationbywckey"),
-    ("job", "sizesbyaccountandwckey"),
-    ("job", "sizesbywckey"),
-];
-
 fn fits(full: &str, word: &str) -> bool {
     !word.is_empty() && full.starts_with(word)
 }
@@ -163,16 +165,14 @@ fn report(kind: &str, name: &str) -> Option<Report> {
     found.next().is_none().then_some(first)
 }
 
-/// True if the two words uniquely name a WCKey report that purr does not keep.
+/// True if the two words uniquely name a WCKey report without an active `WckeyBook` store.
 fn is_wckey_report(kind: &str, name: &str) -> bool {
-    let kind = kind.to_ascii_lowercase();
-    let name = name.to_ascii_lowercase();
+    let kind_l = kind.to_ascii_lowercase();
+    let name_l = name.to_ascii_lowercase();
     !REPORTS
         .iter()
-        .any(|(k, n, _)| fits(k, &kind) && fits(n, &name))
-        && WCKEY_REPORTS
-            .iter()
-            .any(|(k, n)| fits(k, &kind) && fits(n, &name))
+        .any(|(k, n, _)| fits(k, &kind_l) && fits(n, &name_l))
+        && wckey::WckeyReportKind::parse(kind, name).is_some()
 }
 
 fn parse(args: Vec<String>, now: Time) -> Result<Asked, String> {

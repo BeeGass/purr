@@ -11,12 +11,14 @@ pub mod bundle;
 mod conn;
 pub mod federation;
 pub mod gate;
+pub mod ha_rpc;
 pub mod http;
 pub mod json;
 pub mod layer;
 pub mod paths;
 pub mod poll;
 pub mod relay;
+pub mod retry;
 pub mod seats;
 pub mod sites;
 pub mod sizing;
@@ -26,7 +28,10 @@ pub mod tunnel;
 mod wire;
 
 pub use conn::{Conn, Endpoint, Listener};
-pub use wire::{MAX_FRAME, WireError, encode, encode_within};
+pub use wire::{
+    MAX_FRAME, WireError, encode, encode_raw, encode_raw_within, encode_within, to_vec,
+    to_vec_within,
+};
 
 use purr_core::ids::JobId;
 use purr_core::msg::{NodeHello, Reply, Request};

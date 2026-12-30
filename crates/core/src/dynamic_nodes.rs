@@ -131,6 +131,12 @@ impl fmt::Display for DynamicNodeError {
 impl std::error::Error for DynamicNodeError {}
 
 /// Apply one [`DynamicNodeEvent`] to `records`, checking uniqueness against `static_names`.
+///
+/// # Errors
+///
+/// Returns [`DynamicNodeError`] if the node name is invalid/collides with a static node,
+/// if the referenced dynamic node does not exist, if a state transition is invalid, or if
+/// eviction is attempted while runs remain active.
 pub fn apply(
     records: &mut Vec<DynamicNodeRecord>,
     static_names: &[String],

@@ -74,8 +74,10 @@ impl HaWalEnvelope {
     /// Encode this envelope into a self-contained checksummed byte frame.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
+        const MAX_PREALLOC: usize = 64 << 20;
         let payload_len = u32::try_from(self.payload.len()).unwrap_or(u32::MAX);
-        let mut out = Vec::with_capacity(HA_WAL_HEADER + self.payload.len());
+        let cap = HA_WAL_HEADER + self.payload.len().min(MAX_PREALLOC);
+        let mut out = Vec::with_capacity(cap);
         out.extend_from_slice(&HA_WAL_MAGIC);
         out.extend_from_slice(&self.epoch.to_le_bytes());
         out.extend_from_slice(&self.term_index.to_le_bytes());
@@ -88,6 +90,10 @@ impl HaWalEnvelope {
     }
 
     /// Decode and verify an encoded frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HaWalError`] if `bytes` is truncated, carries invalid magic, or fails CRC-32C verification.
     pub fn decode(bytes: &[u8]) -> Result<Self, HaWalError> {
         if bytes.len() < HA_WAL_HEADER {
             return Err(HaWalError::Truncated);
@@ -147,6 +153,11 @@ pub struct EpochCursor {
 
 impl EpochCursor {
     /// Validate and advance the cursor for `env`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HaWalError::StaleEpoch`] if `env.epoch` regressed or
+    /// [`HaWalError::NonMonotonic`] if `(epoch, term_index)` did not strictly advance.
     pub fn accept(&mut self, env: &HaWalEnvelope) -> Result<(), HaWalError> {
         if env.epoch < self.epoch {
             return Err(HaWalError::StaleEpoch {

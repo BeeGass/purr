@@ -6,6 +6,9 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
+pub mod runtime;
+pub use purr_store::ha::{EpochCursor, HaWalEnvelope, HaWalError, QuorumTracker};
+
 /// Role of a controller node in an HA cluster.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HaRole {

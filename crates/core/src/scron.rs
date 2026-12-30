@@ -730,6 +730,10 @@ impl TzRule {
     }
 
     /// Parse an optional `CRON_TZ` name (`None` means UTC).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TzError`] if `name` is non-empty and cannot be parsed as a valid zone or POSIX TZ rule.
     pub fn parse_opt(name: Option<&str>) -> Result<Self, TzError> {
         match name.map(str::trim) {
             None | Some("") => Ok(Self::UTC),
@@ -738,6 +742,10 @@ impl TzRule {
     }
 
     /// Parse a `CRON_TZ` zone name, common IANA alias, fixed `UTC±HH[:MM]`, or POSIX TZ string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TzError`] if `raw` is not a recognized timezone alias, UTC offset, or POSIX TZ string.
     pub fn parse(raw: &str) -> Result<Self, TzError> {
         let s = raw.trim();
         let posix = match s {

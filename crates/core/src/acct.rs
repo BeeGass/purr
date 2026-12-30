@@ -22,6 +22,7 @@ mod reason;
 mod shares;
 mod tres;
 mod usage;
+pub mod wckey;
 
 pub use access::{Asked, Grant, Refusal};
 pub use caps::{Cap, Overrides, Profile, Subject, Whose};
