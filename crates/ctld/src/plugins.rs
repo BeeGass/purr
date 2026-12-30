@@ -144,6 +144,15 @@ pub(crate) struct Answered {
     pub(crate) result: Result<Answer, Failure>,
 }
 
+/// Delivery counters for an independent accounting observer plugin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AccountingStats {
+    pub(crate) delivered: u64,
+    pub(crate) retried: u64,
+    pub(crate) failed: u64,
+    pub(crate) dropped: u64,
+}
+
 /// One plugin and what waits for it.
 struct Resident {
     plugin: Plugin,
@@ -156,6 +165,7 @@ struct Resident {
     failures: u32,
     /// Not before then is it started again.
     not_before: Instant,
+    accounting: AccountingStats,
 }
 
 impl Subject {
@@ -245,6 +255,7 @@ impl Plugins {
                     asked: None,
                     failures: 0,
                     not_before: Instant::now(),
+                    accounting: AccountingStats::default(),
                 },
             };
             if changed || resident.plugin.command != plugin.command {
@@ -316,9 +327,10 @@ impl Plugins {
             .filter(|r| r.plugin.asks(Hook::Account))
         {
             if !queue_fits(resident.queue.len(), resident.queued, policy::MAX_LINE) {
+                resident.accounting.dropped = resident.accounting.dropped.saturating_add(1);
                 self.complaints.push(format!(
-                    "plugin {}: accounting queue full, dropped record",
-                    resident.plugin.name
+                    "plugin {}: accounting queue full, dropped record (dropped={})",
+                    resident.plugin.name, resident.accounting.dropped
                 ));
                 continue;
             }
@@ -335,6 +347,59 @@ impl Plugins {
             resident.queued += waiting.bytes;
             resident.queue.push_back(waiting);
         }
+    }
+
+    /// Records the outcome of an accounting observer delivery, retrying once when the
+    /// bounded queue still has room, and returns a diagnostic log line on retry or failure.
+    pub(crate) fn record_accounting(
+        &mut self,
+        plugin: &str,
+        mut waiting: Waiting,
+        ok: bool,
+    ) -> Option<String> {
+        let Some(resident) = self.residents.iter_mut().find(|r| r.plugin.name == plugin) else {
+            return (!ok).then(|| {
+                format!("plugin {plugin}: accounting record was not acknowledged (plugin removed)")
+            });
+        };
+        if ok {
+            resident.accounting.delivered = resident.accounting.delivered.saturating_add(1);
+            return None;
+        }
+        if !waiting.retried && queue_fits(resident.queue.len(), resident.queued, waiting.bytes) {
+            waiting.retried = true;
+            waiting.due = Some(
+                Instant::now() + Duration::from_millis(resident.plugin.timeout.0.unsigned_abs()),
+            );
+            resident.accounting.retried = resident.accounting.retried.saturating_add(1);
+            resident.queued += waiting.bytes;
+            resident.queue.push_back(waiting);
+            return Some(format!(
+                "plugin {plugin}: accounting record unacknowledged, retrying once (retried={})",
+                resident.accounting.retried
+            ));
+        }
+        resident.accounting.failed = resident.accounting.failed.saturating_add(1);
+        if waiting.retried {
+            Some(format!(
+                "plugin {plugin}: accounting record failed after retry (failed={}, dropped={})",
+                resident.accounting.failed, resident.accounting.dropped
+            ))
+        } else {
+            resident.accounting.dropped = resident.accounting.dropped.saturating_add(1);
+            Some(format!(
+                "plugin {plugin}: accounting retry queue full, dropped record (failed={}, dropped={})",
+                resident.accounting.failed, resident.accounting.dropped
+            ))
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn accounting_stats(&self, plugin: &str) -> Option<AccountingStats> {
+        self.residents
+            .iter()
+            .find(|r| r.plugin.name == plugin)
+            .map(|r| r.accounting)
     }
 
     /// Hands a request on to the next plugin.

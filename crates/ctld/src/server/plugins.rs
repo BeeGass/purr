@@ -463,10 +463,9 @@ impl Server {
             result,
         } = done;
         if matches!(waiting.subject, Subject::Account(_)) {
-            if !result.is_ok_and(|a| a.refuse.is_none()) {
-                self.log.sparingly(format!(
-                    "plugin {plugin}: accounting record was not acknowledged"
-                ));
+            let ok = result.is_ok_and(|a| a.refuse.is_none());
+            if let Some(msg) = self.plugins.record_accounting(&plugin, waiting, ok) {
+                self.log.sparingly(msg);
             }
             return;
         }
