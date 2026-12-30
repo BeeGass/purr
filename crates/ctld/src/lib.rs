@@ -28,6 +28,7 @@ mod periods;
 mod plugins;
 mod previous;
 mod query;
+mod queue_query;
 mod quota;
 mod reader;
 pub mod replica;

@@ -42,6 +42,7 @@ pub mod plugin;
 pub mod pool;
 pub mod preemption;
 pub mod pressure;
+pub mod queue_view;
 pub mod reboot;
 pub mod reserve;
 pub mod sched;

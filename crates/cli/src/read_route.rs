@@ -4,6 +4,11 @@
 //! Falls back cleanly to the Primary endpoint when no replicas are configured or
 //! when a replica reports lag beyond `max_staleness_seq`.
 
+pub mod socket_pool;
+pub use socket_pool::{
+    EntryRecord, HaClientPool, PoolError, ReadEndpointRouter, ReadSnapshot, WriteReceipt,
+};
+
 /// Observed sequence status of one candidate replica endpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplicaStatus {

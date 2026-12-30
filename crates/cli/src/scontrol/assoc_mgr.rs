@@ -377,6 +377,7 @@ impl Scontrol {
             match c.ask(Query::Accounts)? {
                 Answer::Accounts(view) => Ok(view),
                 Answer::Jobs(_)
+                | Answer::Queue(_)
                 | Answer::Cluster(_)
                 | Answer::Config(_)
                 | Answer::Stats(_)

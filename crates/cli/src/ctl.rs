@@ -11,6 +11,7 @@ use purr_core::cluster::ClusterConfig;
 use purr_core::ids::JobId;
 use purr_core::job::Job;
 use purr_core::msg::{ApiError, ErrorCode, JobSel, PROTOCOL, Reply, Request};
+use purr_core::queue_view::{QueueFilter, QueueView};
 #[cfg(target_os = "linux")]
 use purr_core::spec::Cred;
 use purr_core::spec::JobSpec;
@@ -189,7 +190,36 @@ impl Controller {
     pub fn jobs(&mut self, filter: JobFilter) -> Result<JobsView, CtlError> {
         match self.ask(Query::Jobs(filter))? {
             Answer::Jobs(view) => Ok(view),
-            Answer::Cluster(_)
+            Answer::Queue(_)
+            | Answer::Cluster(_)
+            | Answer::Config(_)
+            | Answer::Stats(_)
+            | Answer::History(_)
+            | Answer::Script(_)
+            | Answer::Pong { .. }
+            | Answer::Explained(_)
+            | Answer::News(_)
+            | Answer::Scopes(..)
+            | Answer::Accounts(_)
+            | Answer::Priorities(_)
+            | Answer::Report(_)
+            | Answer::Accounting(_)
+            | Answer::Bundle(_)
+            | Answer::ConfigFile(..)
+            | Answer::Crontab(_)
+            | Answer::Triggers(_) => Err(CtlError::Unexpected),
+        }
+    }
+
+    /// Compact columnar queue projection for `filter`.
+    ///
+    /// # Errors
+    /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::Queue`.
+    pub fn queue(&mut self, filter: QueueFilter) -> Result<QueueView, CtlError> {
+        match self.ask(Query::Queue(filter))? {
+            Answer::Queue(view) => Ok(*view),
+            Answer::Jobs(_)
+            | Answer::Cluster(_)
             | Answer::Config(_)
             | Answer::Stats(_)
             | Answer::History(_)
@@ -217,6 +247,7 @@ impl Controller {
         match self.ask(Query::History(filter))? {
             Answer::History(view) => Ok(view),
             Answer::Jobs(_)
+            | Answer::Queue(_)
             | Answer::Cluster(_)
             | Answer::Config(_)
             | Answer::Stats(_)
@@ -266,6 +297,7 @@ impl Controller {
         match self.ask(Query::Cluster)? {
             Answer::Cluster(view) => Ok(view),
             Answer::Jobs(_)
+            | Answer::Queue(_)
             | Answer::Config(_)
             | Answer::Stats(_)
             | Answer::History(_)
@@ -293,6 +325,7 @@ impl Controller {
         match self.ask(Query::Config)? {
             Answer::Config(config) => Ok(config),
             Answer::Jobs(_)
+            | Answer::Queue(_)
             | Answer::Cluster(_)
             | Answer::Stats(_)
             | Answer::History(_)
@@ -338,6 +371,7 @@ impl Controller {
         match self.ask(Query::Script(job))? {
             Answer::Script(script) => Ok(script),
             Answer::Jobs(_)
+            | Answer::Queue(_)
             | Answer::Cluster(_)
             | Answer::Config(_)
             | Answer::Stats(_)

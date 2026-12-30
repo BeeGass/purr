@@ -10,8 +10,8 @@ use crate::json::{Json, Remark};
 
 /// The versions of the data parser whose paths are answered. What they return is that of
 /// [`VERSION`].
-pub(super) const VERSIONS: [&str; 6] = [
-    "v0.0.41", "v0.0.42", "v0.0.43", "v0.0.44", "v0.0.45", "v0.0.46",
+pub(super) const VERSIONS: [&str; 7] = [
+    "v0.0.40", "v0.0.41", "v0.0.42", "v0.0.43", "v0.0.44", "v0.0.45", "v0.0.46",
 ];
 
 pub(super) const VERSION: &str = "v0.0.44";
@@ -380,6 +380,10 @@ mod tests {
 
     #[test]
     fn versions_methods_and_fixed_paths() {
+        assert_eq!(
+            summary("GET", "slurm/v0.0.40/ping").0,
+            "whether the controller answers"
+        );
         let args = summary("GET", "slurm/v0.0.41/job/12_3").1;
         assert_eq!(args, ["12_3"]);
         assert_eq!(
@@ -392,7 +396,7 @@ mod tests {
         };
         assert_eq!(methods, ["POST"]);
         for nothing in [
-            "slurm/v0.0.40/ping",
+            "slurm/v0.0.39/ping",
             "slurm/v0.0.44/pings",
             "slurm/v0.0.44",
             "slurm/v0.0.44/job/1/2",

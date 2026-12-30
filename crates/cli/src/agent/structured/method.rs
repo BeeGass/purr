@@ -20,6 +20,7 @@ pub(crate) fn method(msg: &ClientMsg) -> &'static str {
         ClientMsg::Request(r) => request(r),
         ClientMsg::Query(q) => match q {
             Query::Jobs(_) => "jobs",
+            Query::Queue(_) => "queue",
             Query::Cluster => "cluster",
             Query::Config => "config",
             Query::ExportConfig => "export_config",

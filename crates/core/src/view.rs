@@ -57,6 +57,8 @@ pub enum Query {
     Crontab(Option<u32>),
     /// List registered event triggers matching the filter.
     Triggers(crate::trigger::TriggerFilter),
+    /// Compact columnar queue listing for `squeue`.
+    Queue(crate::queue_view::QueueFilter),
 }
 
 /// In a question: whoever asks, who may have another number where they are than in the cluster
@@ -161,6 +163,8 @@ pub enum Answer {
     Crontab(Option<Vec<u8>>),
     /// Matching registered event triggers.
     Triggers(Vec<crate::trigger::TriggerView>),
+    /// To `Queue`.
+    Queue(Box<crate::queue_view::QueueView>),
 }
 
 /// What a batch job was made of besides what its record holds.

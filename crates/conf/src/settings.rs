@@ -1,6 +1,13 @@
 //! What to say about settings that are not read into the configuration. Each answer is
 //! whether the difference is severe, and why.
 
+pub(crate) mod ha;
+
+pub(crate) use ha::{
+    ControllerEndpoint, DEFAULT_CONTROLLER_PORT, DEFAULT_HA_HEARTBEAT_MS, DEFAULT_HA_LEASE_MS,
+    HaSettings, MAX_HA_CONTROLLERS, MAX_HA_READ_REPLICAS, parse_controller_endpoint,
+};
+
 type Verdict = (bool, &'static str);
 
 const NO_EFFECT: Verdict = (false, "has no effect in purr");
@@ -68,7 +75,7 @@ const IRRELEVANT: &str = "
     PrologEpilogTimeout PrologTimeout PropagatePrioProcess PropagateResourceLimitsExcept
     ReconfigFlags ResumeFailProgram ResumeProgram ResumeRate
     SlurmSchedLogFile
-    SlurmSchedLogLevel SlurmctldDebug SlurmctldParameters SlurmctldPidFile
+    SlurmSchedLogLevel SlurmctldDebug SlurmctldPidFile
     SlurmctldPrimaryOffProg SlurmctldPrimaryOnProg SlurmctldSyslogDebug SlurmctldTimeout
     SlurmdDebug SlurmdParameters SlurmdPidFile SlurmdSyslogDebug SlurmdUser SrunPortRange
     SuspendExcNodes SuspendExcParts SuspendExcStates SuspendProgram SuspendRate SuspendTime
@@ -90,6 +97,9 @@ fn keeps(value: &str, allowed: &str) -> bool {
 
 /// A setting of slurm.conf; `None` if it asks for what happens anyway.
 pub(crate) fn unused(key: &str, value: &str) -> Option<Verdict> {
+    if key.eq_ignore_ascii_case("SlurmctldParameters") {
+        return ha::validate_slurmctld_parameters(value);
+    }
     if key.eq_ignore_ascii_case("AuthType") {
         return Some(if keeps(value, "auth/munge auth/slurm") {
             (

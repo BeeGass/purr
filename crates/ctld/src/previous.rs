@@ -49,6 +49,7 @@ pub(crate) fn allowed(version: u32, message: &ClientMsg) -> bool {
             ClientMsg::Query(Query::Accounting) => version >= 2,
             ClientMsg::Query(
                 Query::Stats
+                | Query::Queue(_)
                 | Query::Explain(_)
                 | Query::News(_)
                 | Query::Scopes(_)

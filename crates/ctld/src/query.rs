@@ -59,11 +59,11 @@ pub(crate) struct Context {
 }
 
 /// True if a selector names the job.
-fn named(job: &Job, sel: &JobSel) -> bool {
+pub(crate) fn named(job: &Job, sel: &JobSel) -> bool {
     sel.names(job.id, job.array)
 }
 
-fn in_partition(job: &Job, partitions: &[String], names: &Names) -> bool {
+pub(crate) fn in_partition(job: &Job, partitions: &[String], names: &Names) -> bool {
     partitions.is_empty()
         || job.parts.iter().any(|p| {
             names
@@ -73,7 +73,7 @@ fn in_partition(job: &Job, partitions: &[String], names: &Names) -> bool {
         })
 }
 
-fn in_scope(job: &Job, scope: Option<&str>) -> bool {
+pub(crate) fn in_scope(job: &Job, scope: Option<&str>) -> bool {
     scope.is_none_or(|outer| {
         let path = job.spec.scope.as_deref();
         path.is_some_and(|path| is_within(path, outer))

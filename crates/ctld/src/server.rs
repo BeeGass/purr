@@ -375,6 +375,8 @@ impl Server {
             after_sync();
         };
         let store_options = purr_store::Options::default();
+        std::fs::create_dir_all(&options.state_dir)?;
+        let _nocow = purr_sys::nocow::set_nocow_dir(&options.state_dir).unwrap_or(false);
         let (store, state) = Store::open_with_events(
             &options.state_dir,
             store_options,
@@ -529,6 +531,7 @@ impl Server {
             "purr {version} controller of cluster {cluster} is ready"
         ));
         sd_notify("READY=1");
+        purr_sys::os::release_cold_startup_pages();
         let mut ready = Vec::new();
         while !self.done() {
             self.poller.wait(self.timeout(), &mut ready)?;

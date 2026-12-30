@@ -347,8 +347,9 @@ pub(super) fn document() -> String {
             j.str("title", "purr REST API");
             j.str(
                 "description",
-                "The REST API of Slurm as purr has it. There is no TLS here: put a proxy that \
-                 speaks it in front.",
+                "The REST API of Slurm as purr has it. Native TLS 1.3 is enabled with https:// \
+                 listeners plus --tls-cert and --tls-key. OpenAPI path prefixes v0.0.40 through \
+                 v0.0.46 are accepted.",
             );
             j.str("version", env!("CARGO_PKG_VERSION"));
         });

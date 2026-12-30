@@ -423,6 +423,11 @@ pub(crate) fn query(query: &Query, st: &State) -> Check {
             optional_scope(f.scope.as_deref())?;
             filter(&f.jobs, &f.uids, [&f.partitions, &f.names], st)
         }
+        Query::Queue(f) => {
+            at_most(f.states.len(), FEW, "states")?;
+            optional_scope(f.scope.as_deref())?;
+            filter(&f.jobs, &f.uids, [&f.partitions, &f.names], st)
+        }
         Query::History(f) => {
             optional_scope(f.scope.as_deref())?;
             filter(&f.jobs, &f.uids, [&f.partitions, &f.names], st)

@@ -9,7 +9,7 @@ use purr_core::hostlist;
 use purr_core::job::{Job, JobState, StepId};
 use purr_core::view::{Answer, JobFilter, LicenseView, NodeView, Query};
 
-use super::{ENTITIES, Scontrol, keyword, show};
+use super::{ENTITIES, Scontrol, ecosystem, keyword, show};
 use crate::agent;
 use crate::ctl::{Controller, CtlError};
 use crate::facts::{self, Facts, People};
@@ -43,6 +43,8 @@ impl Scontrol {
             Some("assoc_mgr") => self.show_assoc_mgr(words.get(1..).unwrap_or_default()),
             Some("licenses") => self.show_licenses(value),
             Some("topology") => self.show_topology(value),
+            Some("bbstat" | "burstbuffer") => self.show_burst_buffer(value),
+            Some("power") => self.show_power(value),
             _ => self.fail(format_args!("invalid entity:{entity} for keyword:show")),
         }
     }
@@ -90,6 +92,74 @@ impl Scontrol {
                 l.reserved,
             ));
         }
+    }
+
+    fn show_burst_buffer(&mut self, name: Option<&str>) {
+        let Some(cluster) = self.ask("slurm_load_burst_stat", Controller::cluster) else {
+            return;
+        };
+        if let Err(why) = crate::glob::list(name) {
+            return self.fail(why);
+        }
+        let view = purr_core::machine::ecosystem::BurstBufferStatusView::default();
+        if self.options.json {
+            return crate::emit(&ecosystem::bbstat_json(
+                &view,
+                &cluster.name,
+                &["show", "bbstat"],
+            ));
+        }
+        if self.answers_programs() {
+            return crate::emit(&ecosystem::bbstat_compact(&view));
+        }
+        crate::emit(&ecosystem::format_bbstat(&view, self.options.oneliner));
+    }
+
+    fn show_power(&mut self, names: Option<&str>) {
+        let Some(cluster) = self.ask("slurm_load_node", Controller::cluster) else {
+            return;
+        };
+        let Some(config) = self.ask("slurm_load_ctl_conf", Controller::config) else {
+            return;
+        };
+        let mut view = ecosystem::power_view_from_cluster(&cluster, Some(&config));
+        if let Some(names) = names {
+            let patterns = match crate::glob::nodes(names) {
+                Ok(patterns) => patterns,
+                Err(why) => return self.fail(why),
+            };
+            let mut matched = Vec::new();
+            for pattern in &patterns {
+                let mut found = false;
+                for node in &view.nodes {
+                    if crate::glob::matches(pattern, &node.name, false) {
+                        found = true;
+                        if !matched.iter().any(
+                            |n: &purr_core::machine::ecosystem::PowerNodeStatus| {
+                                n.node == node.node
+                            },
+                        ) {
+                            matched.push(node.clone());
+                        }
+                    }
+                }
+                if !found {
+                    self.fail(format_args!("Node {pattern} not found"));
+                }
+            }
+            view.nodes = matched;
+        }
+        if self.options.json {
+            return crate::emit(&ecosystem::power_json(
+                &view,
+                &cluster.name,
+                &["show", "power"],
+            ));
+        }
+        if self.answers_programs() {
+            return crate::emit(&ecosystem::power_compact(&view));
+        }
+        crate::emit(&ecosystem::format_power(&view, self.options.oneliner));
     }
 
     fn show_jobs(&mut self, id: Option<&str>) {
@@ -323,6 +393,7 @@ impl Scontrol {
         let ping = |c: &mut Controller| match c.ask(Query::Ping)? {
             Answer::Pong { host, started, .. } => Ok((host, started)),
             Answer::Jobs(_)
+            | Answer::Queue(_)
             | Answer::Cluster(_)
             | Answer::Config(_)
             | Answer::Stats(_)

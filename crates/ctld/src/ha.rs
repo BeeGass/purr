@@ -7,7 +7,12 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 pub mod runtime;
+pub mod service;
 pub use purr_store::ha::{EpochCursor, HaWalEnvelope, HaWalError, QuorumTracker};
+pub use service::{
+    ClientHaRequest, ClientHaResponse, CommittedEntry, HaClusterRuntime, HaNodeConfig,
+    HaReplicaNode, HaSocketHandle, PeerEndpoint, WriteRejected,
+};
 
 /// Role of a controller node in an HA cluster.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

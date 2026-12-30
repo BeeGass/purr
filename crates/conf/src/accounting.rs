@@ -5,6 +5,8 @@ use purr_core::acct::{PriorityFlags, ResetPeriod};
 use crate::ConfError;
 use crate::load::{Builder, Field, list};
 
+pub(crate) mod ecosystem;
+
 impl Builder {
     /// `AccountingStorageEnforce`: `limits`, `qos` and `safe` imply `associations`, and
     /// `safe` implies `limits`.

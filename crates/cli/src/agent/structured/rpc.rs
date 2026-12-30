@@ -103,6 +103,12 @@ fn answer(j: &mut Json, a: &Answer) -> &'static str {
                 "history"
             }
         }
+        Answer::Queue(v) => {
+            j.str("cluster", &v.names.cluster);
+            j.raw("count", v.rows.len());
+            j.raw("missing", v.missing.len());
+            "queue"
+        }
         Answer::Cluster(v) => {
             j.str("cluster", &v.name);
             j.raw("nodes", v.nodes.len());

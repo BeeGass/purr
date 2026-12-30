@@ -12,8 +12,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use purr_core::ids::JobId;
+use purr_core::job::JobState;
 use purr_core::machine::Core;
 use purr_core::msg::{ApiError, ErrorCode, Reply};
+use purr_core::queue_view::{QueueFilter, QueueView};
 use purr_core::state::{JobTable, State};
 use purr_core::time::Time;
 use purr_core::view::accounting::ReportFilter;
@@ -23,6 +25,7 @@ use purr_net::{MAX_FRAME, ServerMsg};
 use purr_store::{Bundles, History, NodeHistory};
 
 use crate::query::{self, Context};
+use crate::queue_query;
 use crate::report::{self, Snapshot};
 use crate::sight::Viewer;
 
@@ -35,11 +38,15 @@ const MAX_INFLIGHT: usize = 64;
 /// Monotonic batch identifier so coalescing never relies on heap addresses.
 static NEXT_BATCH_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Maximum cached serialized frame size shared directly across connections.
+pub(crate) const MAX_CACHED_FRAME: usize = 4 << 20;
+
 /// Why an answer that no frame can hold is not given.
 pub(crate) const TOO_MUCH: &str = "too many jobs to answer at once; ask for fewer";
 
 pub(crate) enum Question {
     Jobs(JobFilter, Option<Range<u32>>),
+    Queue(QueueFilter, Option<Range<u32>>),
     Cluster(Arc<purr_core::view::ClusterView>),
     Export(
         Arc<purr_conf::ConfigSource>,
@@ -64,6 +71,34 @@ impl Question {
             _ => None,
         };
         Self::Jobs(filter, ids)
+    }
+
+    pub(crate) fn queue(state: &State, filter: QueueFilter) -> Self {
+        let ids = match filter.jobs.as_slice() {
+            [sel] => state
+                .array_ids(sel.job)
+                .filter(|ids| ids.len() <= state.jobs.len().max(64)),
+            _ => None,
+        };
+        Self::Queue(filter, ids)
+    }
+}
+
+const fn is_queue_cacheable(viewer: &Viewer, filter: &QueueFilter) -> bool {
+    !viewer.guest && viewer.is_unconfined() && !viewer.tenant_only && filter.is_unfiltered()
+}
+
+struct CachedQueueListing {
+    viewer: Viewer,
+    filter: QueueFilter,
+    frame: Arc<[u8]>,
+    cached_at: Time,
+    time_independent: bool,
+}
+
+impl CachedQueueListing {
+    fn allows(&self, now: Time) -> bool {
+        self.cached_at == now || (self.time_independent && self.cached_at.secs() == now.secs())
     }
 }
 
@@ -92,6 +127,7 @@ pub(crate) struct ReadBatch {
     pub(crate) jobs: JobTable,
     applied: u64,
     listed: OnceLock<CachedListing>,
+    queued: OnceLock<CachedQueueListing>,
 }
 
 impl ReadBatch {
@@ -102,13 +138,15 @@ impl ReadBatch {
             jobs,
             applied,
             listed: OnceLock::new(),
+            queued: OnceLock::new(),
         }
     }
 
     pub(crate) fn reusable(&self, core: &Core, layout: &query::Layout, now: Time) -> bool {
         let cx = &self.context;
         let sched = core.scheduler();
-        let clock_ok = self.listed.get().is_none_or(|cached| cached.allows(now));
+        let clock_ok = self.listed.get().is_none_or(|cached| cached.allows(now))
+            && self.queued.get().is_none_or(|cached| cached.allows(now));
         clock_ok
             && self.applied == core.state().applied
             && self.jobs.same_snapshot(&core.state().jobs)
@@ -141,6 +179,30 @@ impl ReadBatch {
     ) -> Option<Arc<[u8]>> {
         self.lookup_entry(viewer, filter, now)
             .map(|entry| Arc::clone(&entry.frame))
+    }
+
+    #[must_use]
+    pub(crate) fn lookup_queue_shared(
+        &self,
+        viewer: &Viewer,
+        filter: &QueueFilter,
+        now: Time,
+    ) -> Option<Arc<[u8]>> {
+        self.lookup_queue_entry(viewer, filter, now)
+            .map(|entry| Arc::clone(&entry.frame))
+    }
+
+    fn lookup_queue_entry(
+        &self,
+        viewer: &Viewer,
+        filter: &QueueFilter,
+        now: Time,
+    ) -> Option<&CachedQueueListing> {
+        if !is_queue_cacheable(viewer, filter) {
+            return None;
+        }
+        let entry = self.queued.get()?;
+        (entry.viewer == *viewer && entry.filter == *filter && entry.allows(now)).then_some(entry)
     }
 
     fn lookup_entry(
@@ -645,6 +707,18 @@ fn is_time_independent(cx: &Context, view: &purr_core::view::JobsView) -> bool {
         })
 }
 
+fn is_queue_time_independent(cx: &Context, view: &QueueView) -> bool {
+    cx.planned.is_empty()
+        && cx.nodes.empty()
+        && !view.has_planned
+        && view.rows.iter().all(|row| {
+            row.state == JobState::Pending
+                && row.start.is_none()
+                && row.end.is_none()
+                && row.begin.is_none()
+        })
+}
+
 fn answer(work: Work) -> (Answered, Option<CachedOutcome>) {
     let started = Instant::now();
     let brief = matches!(&work.question, Question::Jobs(filter, _) if filter.brief);
@@ -665,8 +739,41 @@ fn answer(work: Work) -> (Answered, Option<CachedOutcome>) {
         &adjusted
     };
     let mut share = None;
+    let mut share_queue = None;
     let mut time_independent = false;
     let (answer, kind, mut failure) = match work.question {
+        Question::Queue(filter, ids) => {
+            if is_queue_cacheable(&viewer, &filter)
+                && let Some(entry) = snapshot.lookup_queue_entry(&viewer, &filter, work_now)
+            {
+                return (
+                    Answered {
+                        conn: work.conn,
+                        ticket: work.ticket,
+                        frame: entry.frame.to_vec(),
+                        kind: "query queue",
+                        took: started.elapsed(),
+                        failure: None,
+                    },
+                    None,
+                );
+            }
+            let view = if let Some(ids) = ids {
+                let rows = ids.filter_map(|id| snapshot.jobs.get(JobId(id)));
+                queue_query::queue(cx, rows, &filter, &viewer)
+            } else {
+                queue_query::queue(cx, snapshot.jobs.iter(), &filter, &viewer)
+            };
+            if is_queue_cacheable(&viewer, &filter) {
+                time_independent = is_queue_time_independent(cx, &view);
+                share_queue = Some(filter);
+            }
+            (
+                ServerMsg::Answer(Answer::Queue(Box::new(view))),
+                "query queue",
+                None,
+            )
+        }
         Question::Jobs(filter, ids) => {
             if brief
                 && !viewer.guest
@@ -792,6 +899,21 @@ fn answer(work: Work) -> (Answered, Option<CachedOutcome>) {
                 failure: failure.clone(),
                 cached_at: work_now,
                 time_independent: true,
+            });
+        }
+    } else if let Some(filter) = share_queue {
+        let shared_frame: Arc<[u8]> = Arc::from(frame.as_slice());
+        if shared_frame.len() <= MAX_CACHED_FRAME
+            && snapshot.queued.get().is_none()
+            && Arc::strong_count(&snapshot) > 1
+        {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=OnceLock::set race is benign; first reader thread wins cached frame
+            let _ = snapshot.queued.set(CachedQueueListing {
+                viewer,
+                filter,
+                frame: shared_frame,
+                cached_at: work_now,
+                time_independent,
             });
         }
     } else if let Some(filter) = share {
@@ -1272,5 +1394,96 @@ mod tests {
         line.closed = true;
         assert!(line.pop().is_none());
         assert!(line.busy.is_empty());
+    }
+
+    #[test]
+    fn queue_cache_enforces_viewer_scope_tenant_filter_and_clock_isolation() {
+        use purr_core::machine::Caller;
+        use purr_core::spec::Cred;
+
+        let core = Core::new(
+            purr_core::cluster::ClusterConfig::default(),
+            State::default(),
+            Time(10),
+        );
+        let layout = crate::query::Layout::of(&core);
+        let snapshot = ReadBatch::new(
+            Context {
+                now: Time(10),
+                layout: layout.clone(),
+                nodes: crate::absent::Nodes::default(),
+                planned: vec![],
+                throttles: vec![],
+            },
+            core.state().jobs.clone(),
+            core.state().applied,
+        );
+        let viewer = Viewer::new(&Caller::from(Cred::default()), false);
+        let unfiltered = QueueFilter::default();
+        assert!(
+            snapshot
+                .queued
+                .set(CachedQueueListing {
+                    viewer: viewer.clone(),
+                    filter: unfiltered.clone(),
+                    frame: Arc::from([9_u8, 8].as_slice()),
+                    cached_at: Time(10),
+                    time_independent: true,
+                })
+                .is_ok()
+        );
+        assert!(snapshot.reusable(&core, &layout, Time(15)));
+        assert!(!snapshot.reusable(&core, &layout, Time(1_000)));
+        assert_eq!(
+            snapshot
+                .lookup_queue_shared(&viewer, &unfiltered, Time(15))
+                .as_deref(),
+            Some([9_u8, 8].as_slice())
+        );
+        assert!(
+            snapshot
+                .lookup_queue_shared(&viewer, &unfiltered, Time(1_000))
+                .is_none()
+        );
+        let filtered = QueueFilter {
+            names: vec!["job".into()],
+            ..QueueFilter::default()
+        };
+        assert!(
+            snapshot
+                .lookup_queue_shared(&viewer, &filtered, Time(10))
+                .is_none()
+        );
+        let guest = Viewer::new(
+            &Caller {
+                guest: true,
+                ..Caller::from(Cred::default())
+            },
+            false,
+        );
+        assert!(
+            snapshot
+                .lookup_queue_shared(&guest, &unfiltered, Time(10))
+                .is_none()
+        );
+        let scoped = Viewer::new(
+            &Caller {
+                scope: Some("root/a".into()),
+                ..Caller::from(Cred::default())
+            },
+            false,
+        );
+        assert!(
+            snapshot
+                .lookup_queue_shared(&scoped, &unfiltered, Time(10))
+                .is_none()
+        );
+        let mut tenant = viewer.clone();
+        tenant.tenant_only = true;
+        assert!(
+            snapshot
+                .lookup_queue_shared(&tenant, &unfiltered, Time(10))
+                .is_none()
+        );
     }
 }

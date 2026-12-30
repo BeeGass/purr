@@ -15,7 +15,7 @@ use crate::table::{Heading, Layout};
 use crate::{nodes, text};
 
 /// Writes the header line of a layout; node lists keep their header words.
-fn header_line(layout: &Layout<Heading>, out: &mut String) {
+pub(super) fn header_line(layout: &Layout<Heading>, out: &mut String) {
     layout.line(out, |column, buffer| {
         buffer.push_str(column.header);
         matches!(

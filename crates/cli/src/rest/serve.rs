@@ -16,6 +16,7 @@ use purr_net::http::{self, Framing, Head, Response};
 use purr_net::poll::Poller;
 use purr_net::seats::more_descriptors;
 use purr_net::sparing::Sparing;
+use purr_net::tls13::Tls13ServerConfig;
 use rustix::process::Signal;
 
 use super::auth::{self, Peer, Proof, Way, Who};
@@ -193,22 +194,34 @@ impl Server {
     }
 
     /// Serves a connection in a thread of its own, if there is room for one.
-    fn take_in(self: &Arc<Self>, stream: Stream, peer: Peer) {
+    fn take_in(self: &Arc<Self>, mut stream: Stream, peer: Peer) {
         let from = source(&peer);
         if !self.enter(from) {
-            let why = Failure::new(503, "Too many connections", "try again later", "http");
-            let response = document_of(&why);
-            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort 503 response before dropping refused connection
-            let _ = response.write(
-                &mut Timed::new(&stream, Duration::from_secs(1)),
-                false,
-                false,
-            );
+            if !stream.is_pending_tls() {
+                let why = Failure::new(503, "Too many connections", "try again later", "http");
+                let response = document_of(&why);
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort 503 response before dropping refused connection
+                let _ = response.write(
+                    &mut Timed::new(&mut stream, Duration::from_secs(1)),
+                    false,
+                    false,
+                );
+            }
             return;
         }
         let server = Arc::clone(self);
         let serve = move || {
-            server.converse(&stream, &peer);
+            match stream.finish_tls(REQUEST) {
+                Ok(mut stream) => {
+                    server.converse(&mut stream, &peer);
+                    stream.shutdown_tls();
+                }
+                Err(err) => {
+                    if err.kind() != io::ErrorKind::UnexpectedEof {
+                        crate::complain!("slurmrestd", "TLS handshake failed: {err}");
+                    }
+                }
+            }
             server.leave(from);
         };
         let thread = std::thread::Builder::new().stack_size(STACK);
@@ -219,7 +232,7 @@ impl Server {
     }
 
     /// One request after the other, as long as the connection is good for more.
-    fn converse(&self, stream: &Stream, peer: &Peer) {
+    fn converse(&self, stream: &mut Stream, peer: &Peer) {
         let mut reader = BufReader::with_capacity(8 << 10, Timed::new(stream, IDLE));
         loop {
             reader.get_mut().within(IDLE);
@@ -227,20 +240,21 @@ impl Server {
                 return;
             }
             reader.get_mut().within(REQUEST);
-            if self.exchange(&mut reader, stream, peer) == Next::Close {
+            if self.exchange(&mut reader, peer) == Next::Close {
                 return;
             }
         }
     }
 
     /// Reads one request and answers it.
-    fn exchange(&self, reader: &mut BufReader<Timed<'_>>, stream: &Stream, peer: &Peer) -> Next {
+    fn exchange(&self, reader: &mut BufReader<Timed<'_>>, peer: &Peer) -> Next {
         let read = http::read_head(reader, HEAD);
         let head = match read.and_then(|head| head.framing().map(|f| (head, f))) {
             Ok(head) => head,
             Err(why) => {
                 if let Some(why) = unread(&why) {
-                    let out = &mut Timed::new(stream, ANSWER);
+                    let out = reader.get_mut();
+                    out.within(ANSWER);
                     // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort error response before closing malformed request
                     let _ = document_of(&why).write(out, false, false);
                 }
@@ -254,7 +268,6 @@ impl Server {
             framing,
             head,
             peer,
-            stream,
         };
         self.respond(reader, &request)
     }
@@ -267,22 +280,21 @@ struct Request<'a> {
     head_only: bool,
     has_body: bool,
     peer: &'a Peer,
-    stream: &'a Stream,
 }
 
 impl Request<'_> {
     /// Sends an answer. A body that was not read leaves the connection good for nothing.
-    fn send(&self, response: &Response, body_read: bool) -> Next {
+    fn send(&self, out: &mut Timed<'_>, response: &Response, body_read: bool) -> Next {
         let keep = self.head.keep_alive() && (body_read || !self.has_body);
-        let out = &mut Timed::new(self.stream, ANSWER);
+        out.within(ANSWER);
         match response.write(out, keep, self.head_only) {
             Ok(()) if keep => Next::Keep,
             _ => Next::Close,
         }
     }
 
-    fn refuse(&self, why: &Failure) -> Next {
-        self.send(&document_of(why), false)
+    fn refuse(&self, out: &mut Timed<'_>, why: &Failure) -> Next {
+        self.send(out, &document_of(why), false)
     }
 
     /// Who the request is from, checked at once where the check is a token.
@@ -306,7 +318,7 @@ impl Request<'_> {
 impl Server {
     fn respond(&self, reader: &mut BufReader<Timed<'_>>, request: &Request<'_>) -> Next {
         let Some((segments, params)) = http::target(&request.head.target) else {
-            return request.refuse(&Failure::bad("the path cannot be read"));
+            return request.refuse(reader.get_mut(), &Failure::bad("the path cannot be read"));
         };
         let method = if request.head_only {
             "GET"
@@ -315,13 +327,19 @@ impl Server {
         };
         let words: Vec<&str> = segments.iter().map(String::as_str).collect();
         match words[..] {
-            ["healthz"] if method == "GET" => return request.send(&plain(200, "HEALTHY"), false),
-            ["livez"] if method == "GET" => return request.send(&plain(200, "LIVE"), false),
-            ["readyz"] if method == "GET" => return request.send(&self.ready(), false),
+            ["healthz"] if method == "GET" => {
+                return request.send(reader.get_mut(), &plain(200, "HEALTHY"), false);
+            }
+            ["livez"] if method == "GET" => {
+                return request.send(reader.get_mut(), &plain(200, "LIVE"), false);
+            }
+            ["readyz"] if method == "GET" => {
+                return request.send(reader.get_mut(), &self.ready(), false);
+            }
             ["openapi" | "openapi.json"] | ["openapi", "v3"] if method == "GET" => {
                 return match request.way(self) {
-                    Ok(_) => request.send(&json(200, openapi::document()), false),
-                    Err(why) => request.refuse(&why),
+                    Ok(_) => request.send(reader.get_mut(), &json(200, openapi::document()), false),
+                    Err(why) => request.refuse(reader.get_mut(), &why),
                 };
             }
             // A stream has no head alone to give.
@@ -332,11 +350,13 @@ impl Server {
                     Ok(stream) => {
                         // Nothing more is read: the stream ends with the connection.
                         stream.follow(&mut |bytes| {
-                            Timed::new(request.stream, ANSWER).write_all(bytes).is_ok()
+                            let out = reader.get_mut();
+                            out.within(ANSWER);
+                            out.write_all(bytes).is_ok()
                         });
                         Next::Close
                     }
-                    Err(why) => request.refuse(&why),
+                    Err(why) => request.refuse(reader.get_mut(), &why),
                 };
             }
             _ => {} // exhaustive-ok: URL path segment slice; non-special paths fall through to router
@@ -347,20 +367,23 @@ impl Server {
                 let why = Failure::new(405, "Method Not Allowed", "see Allow", "http");
                 let mut response = document_of(&why);
                 response.fields.push(("Allow", methods.join(", ")));
-                return request.send(&response, false);
+                return request.send(reader.get_mut(), &response, false);
             }
             Found::Nothing => {
                 let why = format!("there is nothing at {}", request.head.target);
-                return request.refuse(&Failure::new(404, "Not Found", why, "http"));
+                return request.refuse(
+                    reader.get_mut(),
+                    &Failure::new(404, "Not Found", why, "http"),
+                );
             }
         };
         let way = match request.way(self) {
             Ok(way) => way,
-            Err(why) => return request.refuse(&why),
+            Err(why) => return request.refuse(reader.get_mut(), &why),
         };
         let (body, _room) = match self.body(reader, request) {
             Ok(body) => body,
-            Err(why) => return request.refuse(&why),
+            Err(why) => return request.refuse(reader.get_mut(), &why),
         };
         let mut call = Call {
             way,
@@ -375,7 +398,7 @@ impl Server {
             Peer::Local(_) => String::new(),
         };
         let response = answer(route, &mut call, &from);
-        request.send(&response, true)
+        request.send(reader.get_mut(), &response, true)
     }
 
     /// The body of a request, and the room it takes until it is dropped.
@@ -395,7 +418,8 @@ impl Server {
             return Err(Failure::new(503, "Service Unavailable", why, "http"));
         };
         if request.has_body && request.head.expects_continue() {
-            let out = &mut Timed::new(request.stream, ANSWER);
+            let out = reader.get_mut();
+            out.within(ANSWER);
             // A connection that does not take this much takes nothing.
             // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort 100-Continue; closed socket fails body read next
             let _ = out.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
@@ -527,19 +551,27 @@ fn run(options: &Options) -> Result<(), String> {
     // Each connection takes a descriptor of its own, and one to the controller.
     // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort RLIMIT_NOFILE raise
     let _ = more_descriptors();
+    let tls = match (&options.tls_cert, &options.tls_key) {
+        (Some(cert), Some(key)) => Some(Arc::new(
+            Tls13ServerConfig::from_pem_files(cert, key)
+                .map_err(|e| format!("cannot load TLS certificate/key: {e}"))?,
+        )),
+        _ => None, // exhaustive-ok: options::parse ensures tls_cert and tls_key are set together
+    };
     let server = Arc::new(Server::new(options));
     if options.listen.is_empty() {
-        let (stream, peer) =
+        let (mut stream, peer) =
             standard_input().map_err(|e| format!("cannot serve standard input: {e}"))?;
-        server.converse(&stream, &peer);
+        server.converse(&mut stream, &peer);
         return Ok(());
     }
     let mut listeners = Vec::new();
     for listen in &options.listen {
-        let bound = bind(listen).map_err(|e| {
+        let bound = bind(listen, tls.as_ref()).map_err(|e| {
             let at = match listen {
                 Listen::Unix(path) => path.display().to_string(),
                 Listen::Tcp(address) => address.clone(),
+                Listen::Https(address) => format!("https://{address}"),
             };
             format!("cannot listen on {at}: {e}")
         })?;

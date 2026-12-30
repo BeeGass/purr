@@ -2,9 +2,11 @@
 
 mod bcast;
 mod extras;
+pub mod options;
 mod rank;
 mod session;
 mod streams;
+pub mod x11_forward;
 
 use std::path::Path;
 
@@ -280,8 +282,10 @@ fn start(args: &[String]) -> Result<i32, Halt> {
 
 fn start_with(args: &[String], pick: Option<rank::Pick>) -> Result<i32, Halt> {
     plugins::load(Cmd::Srun);
-    let (typed, command) = read_args(Cmd::Srun, Order::OptionsFirst, args.iter().cloned())?;
-    launch_with(Cmd::Srun, &typed, command, args, pick)
+    let (x11_mode, filtered) =
+        options::extract_x11(args).map_err(|err| Cmd::Srun.usage(&err.to_string()))?;
+    let (typed, command) = read_args(Cmd::Srun, Order::OptionsFirst, filtered)?;
+    launch_with_x11(Cmd::Srun, &typed, command, args, pick, x11_mode)
 }
 
 /// Runs a command as these options say, for `srun` or for `purr run`. `args` is the whole
@@ -292,15 +296,16 @@ pub(crate) fn launch(
     command: Vec<String>,
     args: &[String],
 ) -> Result<i32, Halt> {
-    launch_with(cmd, typed, command, args, None)
+    launch_with_x11(cmd, typed, command, args, None, None)
 }
 
-fn launch_with(
+fn launch_with_x11(
     cmd: Cmd,
     typed: &[Given],
     mut command: Vec<String>,
     args: &[String],
     pick: Option<rank::Pick>,
+    x11_mode: Option<options::X11Mode>,
 ) -> Result<i32, Halt> {
     plugins::load(cmd);
     let var = |name: &str| std::env::var(name).ok();
@@ -391,9 +396,19 @@ fn launch_with(
             || set.bcast.is_some()
             || set.task_prolog.is_some()
             || set.task_epilog.is_some()
+            || x11_mode.is_some()
             || set.mpi != Some(purr_core::mpi::Mpi::None))
     {
-        return Err(cmd.usage("OCI needs --mpi=none and cannot use rank shells, PTYs, multi-prog, broadcast or task hooks"));
+        return Err(cmd.usage("OCI needs --mpi=none and cannot use rank shells, PTYs, multi-prog, broadcast, X11 forwarding or task hooks"));
+    }
+    if let Some(mode) = x11_mode {
+        let session = x11_forward::prepare_from_env(mode)
+            .map_err(|err| cmd.fail(&format!("--x11: {err}")))?;
+        return Err(cmd.fail(&format!(
+            "--x11={} validated {} and minted a per-job proxy cookie, but step-protocol X11 tunnel transport is not yet enabled; refusing to forward host XAUTHORITY",
+            session.mode(),
+            session.display().display_string()
+        )));
     }
     // The command of `--multi-prog` is a file that says what each task runs.
     let multi_prog = if set.multi_prog {

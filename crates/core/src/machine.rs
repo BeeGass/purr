@@ -15,6 +15,7 @@ mod credits;
 mod deadline;
 mod delays;
 mod depend;
+pub mod ecosystem;
 mod federation;
 mod group;
 mod historical;

@@ -62,6 +62,7 @@ fn ask(way: &mut Way, filter: &NewsFilter) -> Result<NewsView, CtlError> {
     match way.ctl()?.ask(Query::News(filter.clone()))? {
         Answer::News(view) => Ok(view),
         Answer::Jobs(_)
+        | Answer::Queue(_)
         | Answer::Cluster(_)
         | Answer::Config(_)
         | Answer::Stats(_)

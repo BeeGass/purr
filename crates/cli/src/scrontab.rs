@@ -116,6 +116,7 @@ fn fetch_crontab(ctl: &mut Controller, target: Option<u32>) -> Result<Option<Vec
     match ctl.ask(Query::Crontab(target))? {
         Answer::Crontab(raw) => Ok(raw),
         Answer::Jobs(_)
+        | Answer::Queue(_)
         | Answer::Cluster(_)
         | Answer::Config(_)
         | Answer::Stats(_)

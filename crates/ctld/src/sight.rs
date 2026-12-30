@@ -92,6 +92,11 @@ impl Viewer {
         Arc::new(job)
     }
 
+    /// True if the caller is not confined to a scope.
+    pub(crate) const fn is_unconfined(&self) -> bool {
+        self.scope.is_none()
+    }
+
     /// True if the end of the job's output is for this caller.
     pub(crate) fn owns(&self, job: &Job) -> bool {
         self.operator || job.spec.cred.uid == self.uid
@@ -136,6 +141,7 @@ pub(crate) fn restrict(query: &mut Query, caller: &Caller, operator: bool) {
     let uid = caller.cred.uid;
     let uids = match query {
         Query::Jobs(f) => &mut f.uids[..],
+        Query::Queue(f) => &mut f.uids[..],
         Query::History(f) => &mut f.uids[..],
         Query::News(f) => &mut f.uids[..],
         Query::Scopes(f) => f.uid.as_mut_slice(),
@@ -190,6 +196,7 @@ pub(crate) fn restrict(query: &mut Query, caller: &Caller, operator: bool) {
         // says what the machine and the controller do, not anybody's work: a program needs it
         // to ask for what it can get. The accounts are everybody's to look at.
         Query::Jobs(_)
+        | Query::Queue(_)
         | Query::Accounts
         | Query::Priorities
         | Query::Report(_)

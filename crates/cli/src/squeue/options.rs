@@ -5,6 +5,7 @@ use std::time::Duration;
 use purr_conf::grammar;
 use purr_core::job::{Job, JobState, StepId};
 use purr_core::msg::JobSel;
+use purr_core::queue_view::QueueRow;
 use purr_core::time::Span;
 use purr_core::view::ME;
 
@@ -73,6 +74,21 @@ impl Wanted {
             Self::Completing => job.ending.is_some(),
             Self::RequeueHold => facts::requeue_held(job),
             Self::SpecialExit => facts::special_exit(job),
+            Self::Never => false,
+        }
+    }
+
+    pub(super) fn matches_row(self, row: &QueueRow) -> bool {
+        match self {
+            Self::Base(state) => {
+                row.state == state
+                    && !row.is_completing()
+                    && !row.requeue_held()
+                    && !row.special_exit()
+            }
+            Self::Completing => row.is_completing(),
+            Self::RequeueHold => row.requeue_held(),
+            Self::SpecialExit => row.special_exit(),
             Self::Never => false,
         }
     }

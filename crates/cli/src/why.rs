@@ -219,6 +219,7 @@ fn answer(controller: &mut Controller, options: &Options) -> Result<(String, i32
         match controller.ask(Query::Accounts)? {
             Answer::Accounts(view) => Some(view),
             Answer::Jobs(_)
+            | Answer::Queue(_)
             | Answer::Cluster(_)
             | Answer::Config(_)
             | Answer::Stats(_)

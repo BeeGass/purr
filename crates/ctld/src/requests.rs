@@ -882,6 +882,7 @@ impl Server {
                 Query::News(f) => sight::only(&mut f.uids, viewer.uid),
                 Query::History(f) => sight::only(&mut f.uids, viewer.uid),
                 Query::Jobs(_)
+                | Query::Queue(_)
                 | Query::Cluster
                 | Query::Config
                 | Query::Stats
@@ -921,7 +922,55 @@ impl Server {
                 .request("query jobs cached", started.elapsed());
             return;
         }
+        if let Query::Queue(filter) = &query
+            && !viewer.guest
+            && viewer.is_unconfined()
+            && !viewer.tenant_only
+            && filter.is_unfiltered()
+            && length <= 4096
+            && answers.len() < 16
+            && let Some(frame) = self.read_batch.as_ref().and_then(|b| {
+                (b.context.planned == self.core.scheduler().planned())
+                    .then(|| b.lookup_queue_shared(&viewer, filter, now))
+                    .flatten()
+            })
+            && frame.len() <= crate::reader::MAX_CACHED_FRAME
+        {
+            self.owe_shared_frame(id, frame, answers);
+            self.counters
+                .request("query queue cached", started.elapsed());
+            return;
+        }
         let (answer, kind) = match query {
+            // To look up the names of users, which a guest is told, may take long.
+            Query::Queue(filter)
+                if !filter.jobs.is_empty()
+                    && filter.jobs.len() <= INLINE
+                    && !viewer.guest
+                    && filter
+                        .jobs
+                        .iter()
+                        .all(|sel| query::small_selection(self.core.state(), sel, INLINE)) =>
+            {
+                let picked = query::pick(self.core.state(), &filter.jobs);
+                if picked.len() > INLINE_JOBS {
+                    let question = Question::queue(self.core.state(), filter);
+                    return self.ask_reader(id, question, viewer, now, length);
+                }
+                let mut arrays: Vec<JobId> =
+                    picked.iter().filter_map(|j| Some(j.array?.base)).collect();
+                arrays.dedup();
+                let context = self.context(now, arrays.into_iter());
+                let view = crate::queue_query::queue(&context, picked.iter(), &filter, &viewer);
+                (
+                    ServerMsg::Answer(Answer::Queue(Box::new(view))),
+                    "query queue",
+                )
+            }
+            Query::Queue(filter) => {
+                let question = Question::queue(self.core.state(), filter);
+                return self.ask_reader(id, question, viewer, now, length);
+            }
             // To look up the names of users, which a guest is told, may take long.
             Query::Jobs(filter)
                 if !filter.jobs.is_empty()
