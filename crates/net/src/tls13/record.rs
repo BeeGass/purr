@@ -7,6 +7,7 @@ use super::crypto::{
     aes_128_gcm_open, aes_128_gcm_seal, chacha20_poly1305_open, chacha20_poly1305_seal, wipe_bytes,
 };
 use super::schedule::{CipherSuite, IV_LEN, TrafficKeys};
+use super::sha384_aes256::{aes_256_gcm_open, aes_256_gcm_seal};
 use super::{MAX_TLS_PREALLOC, TlsError};
 
 /// Five-byte TLS record header length.
@@ -55,6 +56,8 @@ pub(crate) const ALERT_BAD_CERTIFICATE: u8 = 42;
 pub(crate) const ALERT_UNSUPPORTED_CERTIFICATE: u8 = 43;
 /// Alert description: `illegal_parameter`.
 pub(crate) const ALERT_ILLEGAL_PARAMETER: u8 = 47;
+/// Alert description: `unknown_ca`.
+pub(crate) const ALERT_UNKNOWN_CA: u8 = 48;
 /// Alert description: `decode_error`.
 pub(crate) const ALERT_DECODE_ERROR: u8 = 50;
 /// Alert description: `decrypt_error`.
@@ -63,6 +66,8 @@ pub(crate) const ALERT_DECRYPT_ERROR: u8 = 51;
 pub(crate) const ALERT_PROTOCOL_VERSION: u8 = 70;
 /// Alert description: `missing_extension`.
 pub(crate) const ALERT_MISSING_EXTENSION: u8 = 109;
+/// Alert description: `certificate_required`.
+pub(crate) const ALERT_CERTIFICATE_REQUIRED: u8 = 116;
 /// Alert description: `no_application_protocol`.
 pub(crate) const ALERT_NO_APPLICATION_PROTOCOL: u8 = 120;
 
@@ -131,6 +136,14 @@ impl TrafficCipher {
                     .map_err(|_| TlsError::Crypto("invalid AES-128-GCM key length"))?;
                 Ok(aes_128_gcm_seal(key, nonce, aad, plaintext_and_type))
             }
+            CipherSuite::Aes256GcmSha384 => {
+                let key: &[u8; 32] = self
+                    .key
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| TlsError::Crypto("invalid AES-256-GCM key length"))?;
+                Ok(aes_256_gcm_seal(key, nonce, aad, plaintext_and_type))
+            }
             CipherSuite::Chacha20Poly1305Sha256 => {
                 let key: &[u8; 32] = self
                     .key
@@ -157,6 +170,14 @@ impl TrafficCipher {
                     .try_into()
                     .map_err(|_| TlsError::Crypto("invalid AES-128-GCM key length"))?;
                 aes_128_gcm_open(key, nonce, aad, ciphertext, tag)
+            }
+            CipherSuite::Aes256GcmSha384 => {
+                let key: &[u8; 32] = self
+                    .key
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| TlsError::Crypto("invalid AES-256-GCM key length"))?;
+                aes_256_gcm_open(key, nonce, aad, ciphertext, tag)
             }
             CipherSuite::Chacha20Poly1305Sha256 => {
                 let key: &[u8; 32] = self
@@ -444,13 +465,20 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
-    use crate::tls13::schedule::{KeySchedule, sha256, traffic_keys};
+    use crate::tls13::schedule::{DigestBuf, HashAlg, KeySchedule, sha256, traffic_keys};
 
     #[test]
     fn aead_round_trip_and_tamper_rejection() -> Result<(), TlsError> {
         for suite in CipherSuite::PREFERRED {
-            let schedule = KeySchedule::new()?;
-            let hs = schedule.derive_handshake_secrets(&[0x55_u8; 32], &sha256(b"hs"))?;
+            let alg = suite.hash_alg();
+            let schedule = KeySchedule::new(alg)?;
+            let hs_hash = match alg {
+                HashAlg::Sha256 => DigestBuf::from_sha256(sha256(b"hs")),
+                HashAlg::Sha384 => {
+                    DigestBuf::from_sha384(crate::tls13::sha384_aes256::sha384(b"hs"))
+                }
+            };
+            let hs = schedule.derive_handshake_secrets(&[0x55_u8; 32], &hs_hash)?;
             let keys = traffic_keys(&hs.server_hs_traffic, suite)?;
 
             let mut writer = RecordLayer::new();
@@ -485,8 +513,9 @@ mod tests {
 
     #[test]
     fn max_plaintext_boundary_and_sequence_exhaustion() -> Result<(), TlsError> {
-        let schedule = KeySchedule::new()?;
-        let hs = schedule.derive_handshake_secrets(&[0x33_u8; 32], &sha256(b"bound"))?;
+        let schedule = KeySchedule::new(HashAlg::Sha256)?;
+        let hs = schedule
+            .derive_handshake_secrets(&[0x33_u8; 32], &DigestBuf::from_sha256(sha256(b"bound")))?;
         let keys = traffic_keys(&hs.client_hs_traffic, CipherSuite::Aes128GcmSha256)?;
 
         let mut writer = RecordLayer::new();
@@ -519,8 +548,9 @@ mod tests {
 
     #[test]
     fn middlebox_ccs_only_accepted_when_allowed() -> Result<(), TlsError> {
-        let schedule = KeySchedule::new()?;
-        let hs = schedule.derive_handshake_secrets(&[0x22_u8; 32], &sha256(b"ccs"))?;
+        let schedule = KeySchedule::new(HashAlg::Sha256)?;
+        let hs = schedule
+            .derive_handshake_secrets(&[0x22_u8; 32], &DigestBuf::from_sha256(sha256(b"ccs")))?;
         let keys = traffic_keys(&hs.client_hs_traffic, CipherSuite::Chacha20Poly1305Sha256)?;
         let mut wire = Vec::new();
         let mut reader = RecordLayer::new();

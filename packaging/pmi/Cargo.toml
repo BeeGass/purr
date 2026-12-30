@@ -1,0 +1,38 @@
+# Clean-room libpmi.so and libpmi2.so C ABI shim for Purr. Kept standalone (like
+# packaging/lua and packaging/windows) with zero external dependencies so offline
+# builds stay isolated from the main workspace Cargo.lock.
+[package]
+name = "purr-pmi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "Clean-room libpmi and libpmi2 C ABI shim for Purr"
+license = "MIT"
+publish = false
+
+[lib]
+name = "purr_pmi"
+crate-type = ["cdylib", "rlib"]
+
+[workspace]
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+improper_ctypes = "deny"
+improper_ctypes_definitions = "deny"
+unsafe_attr_outside_unsafe = "deny"
+unused_must_use = "deny"
+non_ascii_idents = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -2 }
+pedantic = { level = "warn", priority = -2 }
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+mem_forget = "deny"
+rc_mutex = "deny"

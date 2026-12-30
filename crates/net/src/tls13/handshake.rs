@@ -9,19 +9,21 @@ use super::crypto::{
     x25519_basepoint, x25519_scalarmult,
 };
 use super::record::{
-    ALERT_BAD_CERTIFICATE, ALERT_DECODE_ERROR, ALERT_HANDSHAKE_FAILURE, ALERT_ILLEGAL_PARAMETER,
-    ALERT_MISSING_EXTENSION, ALERT_NO_APPLICATION_PROTOCOL, ALERT_PROTOCOL_VERSION,
-    ALERT_UNEXPECTED_MESSAGE, ALERT_UNSUPPORTED_CERTIFICATE, CONTENT_ALERT,
-    CONTENT_CHANGE_CIPHER_SPEC, CONTENT_HANDSHAKE, LEGACY_RECORD_VERSION, MAX_PLAINTEXT_LEN,
-    RecordLayer,
+    ALERT_BAD_CERTIFICATE, ALERT_CERTIFICATE_REQUIRED, ALERT_DECODE_ERROR, ALERT_DECRYPT_ERROR,
+    ALERT_HANDSHAKE_FAILURE, ALERT_ILLEGAL_PARAMETER, ALERT_MISSING_EXTENSION,
+    ALERT_NO_APPLICATION_PROTOCOL, ALERT_PROTOCOL_VERSION, ALERT_UNEXPECTED_MESSAGE,
+    ALERT_UNSUPPORTED_CERTIFICATE, CONTENT_ALERT, CONTENT_CHANGE_CIPHER_SPEC, CONTENT_HANDSHAKE,
+    LEGACY_RECORD_VERSION, MAX_PLAINTEXT_LEN, RecordLayer,
 };
+use super::rsa_pss::{rsa_pss_sign_sha256, rsa_pss_verify_sha256};
 use super::schedule::{
-    CipherSuite, HASH_LEN, KeySchedule, Secret, Transcript, finished_verify_data, traffic_keys,
+    CipherSuite, DigestBuf, KeySchedule, Secret, Transcript, finished_verify_data, traffic_keys,
     verify_finished,
 };
 use super::{
     LeafPublicKey, MAX_TLS_PREALLOC, ServerSigningKey, Tls13ClientConfig, Tls13ServerConfig,
     TlsError, cert_matches_server_name, parse_x509_cert, verify_certificate_chain,
+    verify_client_certificate_chain,
 };
 
 /// Handshake message type: `client_hello`.
@@ -34,6 +36,8 @@ pub(crate) const HS_NEW_SESSION_TICKET: u8 = 4;
 pub(crate) const HS_ENCRYPTED_EXTENSIONS: u8 = 8;
 /// Handshake message type: `certificate`.
 pub(crate) const HS_CERTIFICATE: u8 = 11;
+/// Handshake message type: `certificate_request`.
+pub(crate) const HS_CERTIFICATE_REQUEST: u8 = 13;
 /// Handshake message type: `certificate_verify`.
 pub(crate) const HS_CERTIFICATE_VERIFY: u8 = 15;
 /// Handshake message type: `finished`.
@@ -61,6 +65,8 @@ const GROUP_X25519: u16 = 0x001d;
 
 /// Signature scheme: `ecdsa_secp256r1_sha256`.
 pub(crate) const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+/// Signature scheme: `rsa_pss_rsae_sha256`.
+pub(crate) const SIG_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
 /// Signature scheme: `ed25519`.
 pub(crate) const SIG_ED25519: u16 = 0x0807;
 
@@ -77,6 +83,8 @@ const MAX_HANDSHAKE_BUF_LEN: usize = 131_072;
 
 /// Context string prefix for server `CertificateVerify` (RFC 8446 §4.4.3).
 const SERVER_CERT_VERIFY_CONTEXT: &[u8] = b"TLS 1.3, server CertificateVerify\0";
+/// Context string prefix for client `CertificateVerify` (RFC 8446 §4.4.3).
+const CLIENT_CERT_VERIFY_CONTEXT: &[u8] = b"TLS 1.3, client CertificateVerify\0";
 
 /// Result of a completed TLS 1.3 handshake.
 pub(crate) struct HandshakeOutcome {
@@ -509,15 +517,72 @@ fn parse_client_hello(body: &[u8]) -> Result<ParsedClientHello, TlsError> {
     Ok(out)
 }
 
-/// Build the 130-byte signed input for `CertificateVerify` (RFC 8446 §4.4.3).
-fn build_cert_verify_input(transcript_hash: &[u8; HASH_LEN]) -> Vec<u8> {
-    let mut input = Vec::with_capacity(
-        (64 + SERVER_CERT_VERIFY_CONTEXT.len() + HASH_LEN).min(MAX_TLS_PREALLOC),
-    );
+/// Build the signed input for `CertificateVerify` (RFC 8446 §4.4.3).
+fn build_cert_verify_input(context: &[u8], transcript_hash: &DigestBuf) -> Vec<u8> {
+    let hash_bytes = transcript_hash.as_bytes();
+    let mut input =
+        Vec::with_capacity((64 + context.len() + hash_bytes.len()).min(MAX_TLS_PREALLOC));
     input.resize(64, 0x20);
-    input.extend_from_slice(SERVER_CERT_VERIFY_CONTEXT);
-    input.extend_from_slice(transcript_hash);
+    input.extend_from_slice(context);
+    input.extend_from_slice(hash_bytes);
     input
+}
+
+/// Encode and write a TLS 1.3 `Certificate` message with `context` and `chain`.
+fn write_certificate_message<W: Write>(
+    io: &mut W,
+    records: &mut RecordLayer,
+    transcript: &mut Transcript,
+    context: &[u8],
+    chain: &[Vec<u8>],
+) -> Result<(), TlsError> {
+    let ctx_len = u8::try_from(context.len())
+        .map_err(|_| TlsError::Crypto("certificate_request_context exceeds u8"))?;
+    let mut cert_list = Vec::new();
+    for der in chain {
+        let len = der.len();
+        cert_list.push(((len >> 16) & 0xff) as u8);
+        cert_list.push(((len >> 8) & 0xff) as u8);
+        cert_list.push((len & 0xff) as u8);
+        cert_list.extend_from_slice(der);
+        cert_list.extend_from_slice(&[0x00, 0x00]); // per-certificate extensions
+    }
+    let mut cert_body =
+        Vec::with_capacity((1 + context.len() + 3 + cert_list.len()).min(MAX_TLS_PREALLOC));
+    cert_body.push(ctx_len);
+    cert_body.extend_from_slice(context);
+    let total = cert_list.len();
+    cert_body.push(((total >> 16) & 0xff) as u8);
+    cert_body.push(((total >> 8) & 0xff) as u8);
+    cert_body.push((total & 0xff) as u8);
+    cert_body.extend_from_slice(&cert_list);
+    write_handshake(io, records, transcript, HS_CERTIFICATE, &cert_body)
+}
+
+/// Verify a `CertificateVerify` signature against a leaf certificate public key.
+fn verify_cert_verify_signature(
+    public_key: &LeafPublicKey,
+    scheme: u16,
+    cv_input: &[u8],
+    sig: &[u8],
+    scheme_mismatch_alert: u8,
+) -> Result<(), TlsError> {
+    match (public_key, scheme) {
+        (LeafPublicKey::EcdsaP256(pub_bytes), SIG_ECDSA_SECP256R1_SHA256) => {
+            let digest = sha256(cv_input);
+            p256_ecdsa_verify_der(pub_bytes, &digest, sig)
+        }
+        (LeafPublicKey::Ed25519(pub_bytes), SIG_ED25519) => {
+            ed25519_verify(pub_bytes, cv_input, sig)
+        }
+        (LeafPublicKey::Rsa(pub_key), SIG_RSA_PSS_RSAE_SHA256) => {
+            rsa_pss_verify_sha256(pub_key, cv_input, sig)
+        }
+        _ => Err(TlsError::Alert(
+            scheme_mismatch_alert,
+            "CertificateVerify scheme does not match leaf public key",
+        )),
+    }
 }
 
 /// Select the preferred shared ECDHE key share and compute the shared secret.
@@ -550,7 +615,7 @@ fn negotiate_key_share(shares: &[(u16, Vec<u8>)]) -> Result<(u16, Vec<u8>, Secre
             let shared_res = x25519_scalarmult(&priv_bytes, peer_key);
             wipe_bytes(&mut priv_bytes);
             let shared = shared_res?;
-            Ok((group, server_pub, Secret::new(shared)))
+            Ok((group, server_pub, Secret::from_sha256(shared)))
         }
         GROUP_SECP256R1 => {
             if peer_bytes.len() != 65 || peer_bytes[0] != 0x04 {
@@ -565,7 +630,7 @@ fn negotiate_key_share(shares: &[(u16, Vec<u8>)]) -> Result<(u16, Vec<u8>, Secre
             wipe_bytes(&mut priv_bytes);
             let server_pub = pub_res?.to_vec();
             let shared = shared_res?;
-            Ok((group, server_pub, Secret::new(shared)))
+            Ok((group, server_pub, Secret::from_sha256(shared)))
         }
         _ => Err(TlsError::Alert(
             ALERT_HANDSHAKE_FAILURE,
@@ -582,7 +647,6 @@ pub(crate) fn server_handshake<S: Read + Write>(
 ) -> Result<HandshakeOutcome, TlsError> {
     let mut hs_reader = HandshakeReader::new();
     let mut transcript = Transcript::new();
-    let schedule = KeySchedule::new()?;
 
     let (msg_type, ch_raw) = hs_reader.read_message(io, records, false, true)?;
     if msg_type != HS_CLIENT_HELLO || !hs_reader.is_empty() {
@@ -600,6 +664,9 @@ pub(crate) fn server_handshake<S: Read + Write>(
             ALERT_HANDSHAKE_FAILURE,
             "no mutually supported TLS 1.3 cipher suite",
         ))?;
+    let hash_alg = suite.hash_alg();
+    let hash_len = hash_alg.len();
+    let schedule = KeySchedule::new(hash_alg)?;
 
     let sig_scheme = config.signing_key.scheme();
     if !ch.signature_algorithms.contains(&sig_scheme) {
@@ -660,7 +727,7 @@ pub(crate) fn server_handshake<S: Read + Write>(
     RecordLayer::write_ccs(io)?;
 
     // Switch to handshake traffic keys.
-    let ch_sh_hash = transcript.current_hash();
+    let ch_sh_hash = transcript.current_hash(hash_alg);
     let hs_secrets = schedule.derive_handshake_secrets(shared_secret.as_bytes(), &ch_sh_hash)?;
     drop(shared_secret);
     let client_hs_keys = traffic_keys(&hs_secrets.client_hs_traffic, suite)?;
@@ -692,28 +759,39 @@ pub(crate) fn server_handshake<S: Read + Write>(
         &ee_body,
     )?;
 
-    // Certificate.
-    let mut cert_list = Vec::new();
-    for der in &config.cert_chain_der {
-        let len = der.len();
-        cert_list.push(((len >> 16) & 0xff) as u8);
-        cert_list.push(((len >> 8) & 0xff) as u8);
-        cert_list.push((len & 0xff) as u8);
-        cert_list.extend_from_slice(der);
-        cert_list.extend_from_slice(&[0x00, 0x00]); // per-certificate extensions
+    // Optional CertificateRequest for mutual TLS (RFC 8446 §4.3.2).
+    if config.client_ca_der.is_some() {
+        let mut cr_sig_algs = Vec::with_capacity(8);
+        cr_sig_algs.extend_from_slice(&6_u16.to_be_bytes());
+        cr_sig_algs.extend_from_slice(&SIG_ECDSA_SECP256R1_SHA256.to_be_bytes());
+        cr_sig_algs.extend_from_slice(&SIG_ED25519.to_be_bytes());
+        cr_sig_algs.extend_from_slice(&SIG_RSA_PSS_RSAE_SHA256.to_be_bytes());
+        let mut cr_exts = Vec::with_capacity(12);
+        push_ext(&mut cr_exts, EXT_SIGNATURE_ALGORITHMS, &cr_sig_algs)?;
+        let mut cr_body = Vec::with_capacity((3 + cr_exts.len()).min(MAX_TLS_PREALLOC));
+        cr_body.push(0x00); // empty certificate_request_context
+        let cr_exts_len = u16::try_from(cr_exts.len())
+            .map_err(|_| TlsError::Crypto("CertificateRequest extensions exceed u16"))?;
+        cr_body.extend_from_slice(&cr_exts_len.to_be_bytes());
+        cr_body.extend_from_slice(&cr_exts);
+        write_handshake(
+            io,
+            records,
+            &mut transcript,
+            HS_CERTIFICATE_REQUEST,
+            &cr_body,
+        )?;
     }
-    let mut cert_body = Vec::with_capacity((4 + cert_list.len()).min(MAX_TLS_PREALLOC));
-    cert_body.push(0x00); // certificate_request_context (empty)
-    let total = cert_list.len();
-    cert_body.push(((total >> 16) & 0xff) as u8);
-    cert_body.push(((total >> 8) & 0xff) as u8);
-    cert_body.push((total & 0xff) as u8);
-    cert_body.extend_from_slice(&cert_list);
-    write_handshake(io, records, &mut transcript, HS_CERTIFICATE, &cert_body)?;
+
+    // Certificate.
+    write_certificate_message(io, records, &mut transcript, &[], &config.cert_chain_der)?;
 
     // CertificateVerify.
-    let cv_input = build_cert_verify_input(&transcript.current_hash());
-    let signature = sign_server_message(&config.signing_key, &cv_input)?;
+    let cv_input = build_cert_verify_input(
+        SERVER_CERT_VERIFY_CONTEXT,
+        &transcript.current_hash(hash_alg),
+    );
+    let signature = sign_message(&config.signing_key, &cv_input)?;
     let sig_len = u16::try_from(signature.len())
         .map_err(|_| TlsError::Crypto("signature length exceeds u16"))?;
     let mut cv_body = Vec::with_capacity((4 + signature.len()).min(MAX_TLS_PREALLOC));
@@ -729,17 +807,75 @@ pub(crate) fn server_handshake<S: Read + Write>(
     )?;
 
     // Server Finished.
-    let server_verify =
-        finished_verify_data(&hs_secrets.server_hs_traffic, &transcript.current_hash())?;
-    write_handshake(io, records, &mut transcript, HS_FINISHED, &server_verify)?;
+    let server_verify = finished_verify_data(
+        &hs_secrets.server_hs_traffic,
+        &transcript.current_hash(hash_alg),
+    )?;
+    write_handshake(
+        io,
+        records,
+        &mut transcript,
+        HS_FINISHED,
+        server_verify.as_bytes(),
+    )?;
     io.flush()?;
 
     // Application traffic secrets use the transcript hash through server Finished.
-    let ap_secrets = hs_secrets.derive_application_secrets(&transcript.current_hash())?;
+    let ap_secrets = hs_secrets.derive_application_secrets(&transcript.current_hash(hash_alg))?;
+
+    // Optional mTLS client Certificate + CertificateVerify (RFC 8446 §4.4.2-4.4.3).
+    if let Some(client_ca_der) = &config.client_ca_der {
+        let (cc_type, cc_raw) = hs_reader.read_message(io, records, true, false)?;
+        if cc_type != HS_CERTIFICATE {
+            return Err(TlsError::Alert(
+                ALERT_UNEXPECTED_MESSAGE,
+                "expected client Certificate message",
+            ));
+        }
+        let client_chain = parse_certificate_message(&cc_raw[4..], &[], true)?;
+        if client_chain.is_empty() {
+            return Err(TlsError::Alert(
+                ALERT_CERTIFICATE_REQUIRED,
+                "client certificate required",
+            ));
+        }
+        verify_client_certificate_chain(&client_chain, client_ca_der)?;
+        let client_leaf = parse_x509_cert(&client_chain[0])?;
+        transcript.update(&cc_raw);
+
+        let (ccv_type, ccv_raw) = hs_reader.read_message(io, records, true, false)?;
+        if ccv_type != HS_CERTIFICATE_VERIFY {
+            return Err(TlsError::Alert(
+                ALERT_UNEXPECTED_MESSAGE,
+                "expected client CertificateVerify message",
+            ));
+        }
+        let mut ccv_reader = WireReader::new(&ccv_raw[4..]);
+        let ccv_scheme = ccv_reader.read_u16()?;
+        let ccv_sig = ccv_reader.read_vec_u16()?;
+        if !ccv_reader.is_empty() {
+            return Err(TlsError::Alert(
+                ALERT_DECODE_ERROR,
+                "trailing bytes in client CertificateVerify",
+            ));
+        }
+        let client_cv_input = build_cert_verify_input(
+            CLIENT_CERT_VERIFY_CONTEXT,
+            &transcript.current_hash(hash_alg),
+        );
+        verify_cert_verify_signature(
+            &client_leaf.public_key,
+            ccv_scheme,
+            &client_cv_input,
+            ccv_sig,
+            ALERT_DECRYPT_ERROR,
+        )?;
+        transcript.update(&ccv_raw);
+    }
 
     // Client Finished (middlebox CCS allowed until client switches to application keys).
     let (fin_type, fin_raw) = hs_reader.read_message(io, records, true, false)?;
-    if fin_type != HS_FINISHED || !hs_reader.is_empty() || fin_raw.len() != 4 + HASH_LEN {
+    if fin_type != HS_FINISHED || !hs_reader.is_empty() || fin_raw.len() != 4 + hash_len {
         return Err(TlsError::Alert(
             ALERT_UNEXPECTED_MESSAGE,
             "expected standalone client Finished",
@@ -747,7 +883,7 @@ pub(crate) fn server_handshake<S: Read + Write>(
     }
     verify_finished(
         &hs_secrets.client_hs_traffic,
-        &transcript.current_hash(),
+        &transcript.current_hash(hash_alg),
         &fin_raw[4..],
     )?;
 
@@ -766,13 +902,14 @@ pub(crate) fn server_handshake<S: Read + Write>(
     })
 }
 
-fn sign_server_message(key: &ServerSigningKey, message: &[u8]) -> Result<Vec<u8>, TlsError> {
+fn sign_message(key: &ServerSigningKey, message: &[u8]) -> Result<Vec<u8>, TlsError> {
     match key {
         ServerSigningKey::EcdsaP256(private_scalar) => {
             let digest = sha256(message);
             p256_ecdsa_sign_der(private_scalar, &digest)
         }
         ServerSigningKey::Ed25519(seed) => Ok(ed25519_sign(seed, message).to_vec()),
+        ServerSigningKey::Rsa(rsa_key) => rsa_pss_sign_sha256(rsa_key, message),
     }
 }
 
@@ -918,13 +1055,64 @@ fn parse_encrypted_extensions(body: &[u8]) -> Result<Option<Vec<u8>>, TlsError> 
     Ok(alpn)
 }
 
-fn parse_certificate_message(body: &[u8]) -> Result<Vec<Vec<u8>>, TlsError> {
+fn parse_certificate_request(body: &[u8]) -> Result<(Vec<u8>, Vec<u16>), TlsError> {
+    let mut r = WireReader::new(body);
+    let context = r.read_vec_u8()?.to_vec();
+    let exts_bytes = r.read_vec_u16()?;
+    if !r.is_empty() {
+        return Err(TlsError::Alert(
+            ALERT_DECODE_ERROR,
+            "trailing bytes in CertificateRequest",
+        ));
+    }
+    let mut er = WireReader::new(exts_bytes);
+    let mut seen_exts = Vec::new();
+    let mut sig_algs = Vec::new();
+    while !er.is_empty() {
+        let ext_type = er.read_u16()?;
+        let ext_data = er.read_vec_u16()?;
+        if seen_exts.contains(&ext_type) {
+            return Err(TlsError::Alert(
+                ALERT_ILLEGAL_PARAMETER,
+                "duplicate extension in CertificateRequest",
+            ));
+        }
+        seen_exts.push(ext_type);
+        if ext_type == EXT_SIGNATURE_ALGORITHMS {
+            let mut sr = WireReader::new(ext_data);
+            let algs = sr.read_vec_u16()?;
+            if !sr.is_empty() || algs.is_empty() || algs.len() % 2 != 0 {
+                return Err(TlsError::Alert(
+                    ALERT_DECODE_ERROR,
+                    "malformed signature_algorithms in CertificateRequest",
+                ));
+            }
+            let mut list = WireReader::new(algs);
+            while !list.is_empty() && sig_algs.len() < 64 {
+                sig_algs.push(list.read_u16()?);
+            }
+        }
+    }
+    if sig_algs.is_empty() {
+        return Err(TlsError::Alert(
+            ALERT_MISSING_EXTENSION,
+            "CertificateRequest missing signature_algorithms extension",
+        ));
+    }
+    Ok((context, sig_algs))
+}
+
+fn parse_certificate_message(
+    body: &[u8],
+    expected_context: &[u8],
+    allow_empty: bool,
+) -> Result<Vec<Vec<u8>>, TlsError> {
     let mut r = WireReader::new(body);
     let context = r.read_vec_u8()?;
-    if !context.is_empty() {
+    if context != expected_context {
         return Err(TlsError::Alert(
             ALERT_ILLEGAL_PARAMETER,
-            "unexpected non-empty certificate_request_context",
+            "unexpected certificate_request_context",
         ));
     }
     let list_bytes = r.read_vec_u24()?;
@@ -947,7 +1135,7 @@ fn parse_certificate_message(body: &[u8]) -> Result<Vec<Vec<u8>>, TlsError> {
         }
         certs.push(cert_der.to_vec());
     }
-    if certs.is_empty() {
+    if certs.is_empty() && !allow_empty {
         return Err(TlsError::Alert(
             ALERT_BAD_CERTIFICATE,
             "server sent empty certificate chain",
@@ -969,7 +1157,6 @@ pub(crate) fn client_handshake<S: Read + Write>(
     }
     let mut hs_reader = HandshakeReader::new();
     let mut transcript = Transcript::new();
-    let schedule = KeySchedule::new()?;
 
     let mut client_random = [0_u8; 32];
     let mut session_id = [0_u8; 32];
@@ -1004,10 +1191,11 @@ pub(crate) fn client_handshake<S: Read + Write>(
     groups.extend_from_slice(&GROUP_SECP256R1.to_be_bytes());
     push_ext(&mut exts, EXT_SUPPORTED_GROUPS, &groups)?;
 
-    let mut sig_algs = Vec::with_capacity(6_usize.min(MAX_TLS_PREALLOC));
-    sig_algs.extend_from_slice(&4_u16.to_be_bytes());
+    let mut sig_algs = Vec::with_capacity(8_usize.min(MAX_TLS_PREALLOC));
+    sig_algs.extend_from_slice(&6_u16.to_be_bytes());
     sig_algs.extend_from_slice(&SIG_ECDSA_SECP256R1_SHA256.to_be_bytes());
     sig_algs.extend_from_slice(&SIG_ED25519.to_be_bytes());
+    sig_algs.extend_from_slice(&SIG_RSA_PSS_RSAE_SHA256.to_be_bytes());
     push_ext(&mut exts, EXT_SIGNATURE_ALGORITHMS, &sig_algs)?;
 
     let mut alpn_ext = Vec::with_capacity((3 + HTTP_1_1_ALPN.len()).min(MAX_TLS_PREALLOC));
@@ -1031,7 +1219,8 @@ pub(crate) fn client_handshake<S: Read + Write>(
     ch_body.extend_from_slice(&client_random);
     ch_body.push(session_id.len() as u8);
     ch_body.extend_from_slice(&session_id);
-    ch_body.extend_from_slice(&4_u16.to_be_bytes());
+    ch_body.extend_from_slice(&6_u16.to_be_bytes());
+    ch_body.extend_from_slice(&CipherSuite::Aes256GcmSha384.wire_id().to_be_bytes());
     ch_body.extend_from_slice(&CipherSuite::Aes128GcmSha256.wire_id().to_be_bytes());
     ch_body.extend_from_slice(&CipherSuite::Chacha20Poly1305Sha256.wire_id().to_be_bytes());
     ch_body.extend_from_slice(&[0x01, 0x00]); // legacy_compression_methods = [null]
@@ -1074,10 +1263,13 @@ pub(crate) fn client_handshake<S: Read + Write>(
     })?;
     let shared = x25519_scalarmult(&priv_key.0, peer_pub)?;
     drop(priv_key);
-    let shared_secret = Secret::new(shared);
+    let shared_secret = Secret::from_sha256(shared);
 
-    let hs_secrets =
-        schedule.derive_handshake_secrets(shared_secret.as_bytes(), &transcript.current_hash())?;
+    let hash_alg = sh.suite.hash_alg();
+    let hash_len = hash_alg.len();
+    let schedule = KeySchedule::new(hash_alg)?;
+    let hs_secrets = schedule
+        .derive_handshake_secrets(shared_secret.as_bytes(), &transcript.current_hash(hash_alg))?;
     drop(shared_secret);
     let server_hs_keys = traffic_keys(&hs_secrets.server_hs_traffic, sh.suite)?;
     let client_hs_keys = traffic_keys(&hs_secrets.client_hs_traffic, sh.suite)?;
@@ -1095,15 +1287,29 @@ pub(crate) fn client_handshake<S: Read + Write>(
     let alpn = parse_encrypted_extensions(&ee_raw[4..])?;
     transcript.update(&ee_raw);
 
-    // Certificate.
-    let (cert_type, cert_raw) = hs_reader.read_message(io, records, true, false)?;
-    if cert_type != HS_CERTIFICATE {
+    // Optional CertificateRequest followed by server Certificate.
+    let (next_type, next_raw) = hs_reader.read_message(io, records, true, false)?;
+    let (cert_request, cert_raw) = if next_type == HS_CERTIFICATE_REQUEST {
+        let req = parse_certificate_request(&next_raw[4..])?;
+        transcript.update(&next_raw);
+        let (cert_type, cert_msg) = hs_reader.read_message(io, records, true, false)?;
+        if cert_type != HS_CERTIFICATE {
+            return Err(TlsError::Alert(
+                ALERT_UNEXPECTED_MESSAGE,
+                "expected Certificate message after CertificateRequest",
+            ));
+        }
+        (Some(req), cert_msg)
+    } else if next_type == HS_CERTIFICATE {
+        (None, next_raw)
+    } else {
         return Err(TlsError::Alert(
             ALERT_UNEXPECTED_MESSAGE,
-            "expected Certificate message",
+            "expected Certificate or CertificateRequest message",
         ));
-    }
-    let chain = parse_certificate_message(&cert_raw[4..])?;
+    };
+
+    let chain = parse_certificate_message(&cert_raw[4..], &[], false)?;
     verify_certificate_chain(&chain, &config.trust_anchors_der)?;
     let leaf = parse_x509_cert(&chain[0])?;
     if let Some(name) = &config.server_name
@@ -1132,27 +1338,22 @@ pub(crate) fn client_handshake<S: Read + Write>(
             "trailing bytes in CertificateVerify",
         ));
     }
-    let cv_input = build_cert_verify_input(&transcript.current_hash());
-    match (&leaf.public_key, scheme) {
-        (LeafPublicKey::EcdsaP256(pub_bytes), SIG_ECDSA_SECP256R1_SHA256) => {
-            let digest = sha256(&cv_input);
-            p256_ecdsa_verify_der(pub_bytes, &digest, sig)?;
-        }
-        (LeafPublicKey::Ed25519(pub_bytes), SIG_ED25519) => {
-            ed25519_verify(pub_bytes, &cv_input, sig)?;
-        }
-        _ => {
-            return Err(TlsError::Alert(
-                ALERT_UNSUPPORTED_CERTIFICATE,
-                "CertificateVerify scheme does not match leaf public key",
-            ));
-        }
-    }
+    let cv_input = build_cert_verify_input(
+        SERVER_CERT_VERIFY_CONTEXT,
+        &transcript.current_hash(hash_alg),
+    );
+    verify_cert_verify_signature(
+        &leaf.public_key,
+        scheme,
+        &cv_input,
+        sig,
+        ALERT_UNSUPPORTED_CERTIFICATE,
+    )?;
     transcript.update(&cv_raw);
 
     // Server Finished.
     let (sf_type, sf_raw) = hs_reader.read_message(io, records, true, false)?;
-    if sf_type != HS_FINISHED || !hs_reader.is_empty() || sf_raw.len() != 4 + HASH_LEN {
+    if sf_type != HS_FINISHED || !hs_reader.is_empty() || sf_raw.len() != 4 + hash_len {
         return Err(TlsError::Alert(
             ALERT_UNEXPECTED_MESSAGE,
             "expected standalone server Finished",
@@ -1160,18 +1361,54 @@ pub(crate) fn client_handshake<S: Read + Write>(
     }
     verify_finished(
         &hs_secrets.server_hs_traffic,
-        &transcript.current_hash(),
+        &transcript.current_hash(hash_alg),
         &sf_raw[4..],
     )?;
     transcript.update(&sf_raw);
 
-    let ap_secrets = hs_secrets.derive_application_secrets(&transcript.current_hash())?;
+    let ap_secrets = hs_secrets.derive_application_secrets(&transcript.current_hash(hash_alg))?;
 
-    // Send middlebox CCS and client Finished under handshake traffic keys.
+    // Send middlebox CCS, optional client Certificate + CertificateVerify, and client Finished.
     RecordLayer::write_ccs(io)?;
-    let client_verify =
-        finished_verify_data(&hs_secrets.client_hs_traffic, &transcript.current_hash())?;
-    write_handshake(io, records, &mut transcript, HS_FINISHED, &client_verify)?;
+    if let Some((ctx, req_sig_algs)) = cert_request {
+        if let Some((client_chain, client_key)) = &config.client_identity
+            && req_sig_algs.contains(&client_key.scheme())
+        {
+            write_certificate_message(io, records, &mut transcript, &ctx, client_chain)?;
+            let client_cv_input = build_cert_verify_input(
+                CLIENT_CERT_VERIFY_CONTEXT,
+                &transcript.current_hash(hash_alg),
+            );
+            let client_sig = sign_message(client_key, &client_cv_input)?;
+            let client_sig_len = u16::try_from(client_sig.len())
+                .map_err(|_| TlsError::Crypto("client signature length exceeds u16"))?;
+            let mut client_cv_body =
+                Vec::with_capacity((4 + client_sig.len()).min(MAX_TLS_PREALLOC));
+            client_cv_body.extend_from_slice(&client_key.scheme().to_be_bytes());
+            client_cv_body.extend_from_slice(&client_sig_len.to_be_bytes());
+            client_cv_body.extend_from_slice(&client_sig);
+            write_handshake(
+                io,
+                records,
+                &mut transcript,
+                HS_CERTIFICATE_VERIFY,
+                &client_cv_body,
+            )?;
+        } else {
+            write_certificate_message(io, records, &mut transcript, &ctx, &[])?;
+        }
+    }
+    let client_verify = finished_verify_data(
+        &hs_secrets.client_hs_traffic,
+        &transcript.current_hash(hash_alg),
+    )?;
+    write_handshake(
+        io,
+        records,
+        &mut transcript,
+        HS_FINISHED,
+        client_verify.as_bytes(),
+    )?;
     io.flush()?;
 
     // Switch both directions to application traffic keys.

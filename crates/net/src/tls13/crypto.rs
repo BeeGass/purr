@@ -537,11 +537,11 @@ pub(crate) fn chacha20_poly1305_open(
 // AES-128-GCM AEAD (FIPS 197 + NIST SP 800-38D), branchless GF arithmetic
 // ============================================================================
 
-/// Round constants for AES-128 key schedule (FIPS 197 §5.2).
-const AES_RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+/// Round constants for AES key schedule (FIPS 197 §5.2).
+pub(crate) const AES_RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
 
 /// Branchless multiplication by `x` in `GF(2^8)` modulo `x^8 + x^4 + x^3 + x + 1`.
-fn aes_xtime(byte: u8) -> u8 {
+pub(crate) fn aes_xtime(byte: u8) -> u8 {
     let hi_mask = 0_u8.wrapping_sub(byte >> 7);
     (byte << 1) ^ (0x1b & hi_mask)
 }
@@ -559,7 +559,7 @@ fn gf256_mul(mut left: u8, mut right: u8) -> u8 {
 }
 
 /// Branchless AES S-box via `GF(2^8)` inversion (`x^254`) and FIPS 197 affine transform.
-fn aes_sbox(byte: u8) -> u8 {
+pub(crate) fn aes_sbox(byte: u8) -> u8 {
     let sq2 = gf256_mul(byte, byte);
     let pow3 = gf256_mul(sq2, byte);
     let pow6 = gf256_mul(pow3, pow3);
@@ -683,7 +683,7 @@ fn ghash_update(state: &mut [u8; 16], subkey: &[u8; 16], input: &[u8]) {
     }
 }
 
-fn ghash(subkey: &[u8; 16], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
+pub(crate) fn ghash(subkey: &[u8; 16], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
     let mut state = [0_u8; 16];
     ghash_update(&mut state, subkey, aad);
     ghash_update(&mut state, subkey, ciphertext);
@@ -698,14 +698,14 @@ fn ghash(subkey: &[u8; 16], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
     gf128_mul(&state, subkey)
 }
 
-fn aes_gcm_j0(nonce: &[u8; 12]) -> [u8; 16] {
+pub(crate) fn aes_gcm_j0(nonce: &[u8; 12]) -> [u8; 16] {
     let mut j0 = [0_u8; 16];
     j0[..12].copy_from_slice(nonce);
     j0[15] = 1;
     j0
 }
 
-fn gcm_inc32(counter: &mut [u8; 16]) {
+pub(crate) fn gcm_inc32(counter: &mut [u8; 16]) {
     let val = u32::from_be_bytes([counter[12], counter[13], counter[14], counter[15]]);
     counter[12..16].copy_from_slice(&val.wrapping_add(1).to_be_bytes());
 }

@@ -18,7 +18,8 @@ use purr_core::ids::BlobId;
 use crate::blobs::{Blobs, Source, locked};
 use crate::bundles::Bundles;
 use crate::format::{
-    HEAD, HEADER, Kind, OpenFile, create, header, must, note, patiently, random, seal,
+    GROWTH, HEAD, HEADER, Kind, OpenFile, PREALLOC, create, header, is_full, must, note, patiently,
+    random, seal,
 };
 use crate::history::{Appender, Keys};
 use crate::node_history::{NodeAppender, NodeKeys};
@@ -33,7 +34,7 @@ const GROUP: usize = 64 << 20;
 /// The log is filled with zeros this far ahead. To write over them changes nothing but the
 /// data, so a file system that writes in place has less to sync: on ext4 and XFS a commit
 /// takes less than half as long as when the file grows with each.
-const AHEAD: u64 = 1 << 20;
+const AHEAD: u64 = GROWTH;
 
 /// What one commit holds.
 #[derive(Debug)]
@@ -188,19 +189,47 @@ pub(crate) struct Segment {
 }
 
 impl Segment {
-    /// Creates the segment whose first frame will hold ticket `first`.
+    /// Creates the segment whose first frame will hold ticket `first`, pre-zeroing up to
+    /// [`PREALLOC`] bytes up front so early commits overwrite allocated blocks below `i_size`.
+    ///
+    /// Note: `purr-store` does not depend on `purr-sys` (and forbids `unsafe` code), so
+    /// `FS_NOCOW_FL` is inherited from the store directory configured via
+    /// `purr_sys::nocow::set_nocow_dir` before opening the store.
     pub(crate) fn create(dir: &Path, first: u64, sync: bool) -> io::Result<Self> {
+        Self::create_with_extent(dir, first, sync, PREALLOC)
+    }
+
+    /// Creates a log segment pre-zeroed up to `initial_extent` bytes (at least [`HEADER`]).
+    ///
+    /// If the filesystem runs out of space while pre-zeroing after the header is written,
+    /// `filled` records the exact byte offset written so commits degrade cleanly instead of
+    /// failing before the log is full.
+    pub(crate) fn create_with_extent(
+        dir: &Path,
+        first: u64,
+        sync: bool,
+        initial_extent: u64,
+    ) -> io::Result<Self> {
         let path = Kind::Log.path(dir, first);
         let salt = u32::from_le_bytes(random()?);
+        let target = initial_extent.max(HEADER as u64);
+        let mut filled = HEADER as u64;
         create(&path, sync, |f| {
-            f.write_all(&header(Kind::Log, first, salt))
+            f.write_all(&header(Kind::Log, first, salt))?;
+            f.flush()?;
+            filled = match fill_range(f.get_ref(), HEADER as u64, target) {
+                Ok(end) => end,
+                Err(e) if is_full(&e) => HEADER as u64,
+                Err(e) => return Err(e),
+            };
+            Ok(())
         })?;
         Ok(Self {
             file: Arc::new(OpenFile::open(path)?),
             first,
             salt,
             len: HEADER as u64,
-            filled: HEADER as u64,
+            filled,
         })
     }
 
@@ -231,13 +260,24 @@ impl Segment {
 }
 
 /// Writes zeros from `at` to the next multiple of [`AHEAD`], and says where that is.
-fn fill(file: &File, mut at: u64) -> io::Result<u64> {
-    let end = at.next_multiple_of(AHEAD);
-    let zeros = vec![0; 64 << 10];
+fn fill(file: &File, at: u64) -> io::Result<u64> {
+    fill_range(file, at, at.next_multiple_of(AHEAD))
+}
+
+/// Writes zeros over `at..end`, stopping early on `ENOSPC`/`EDQUOT` and returning the offset
+/// actually reached.
+fn fill_range(file: &File, mut at: u64, end: u64) -> io::Result<u64> {
+    if at >= end {
+        return Ok(at);
+    }
+    let zeros = vec![0_u8; 64 << 10];
     while at < end {
         let some = zeros.len().min((end - at) as usize);
-        file.write_all_at(&zeros[..some], at)?;
-        at += some as u64;
+        match file.write_all_at(&zeros[..some], at) {
+            Ok(()) => at += some as u64,
+            Err(e) if is_full(&e) || e.kind() == io::ErrorKind::FileTooLarge => return Ok(at),
+            Err(e) => return Err(e),
+        }
     }
     Ok(end)
 }
@@ -523,6 +563,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let progress = Arc::new(Progress::default());
         let mut writer = test_writer(dir.path(), false, Arc::clone(&progress), || {});
+        writer.log = Segment::create_with_extent(dir.path(), 1, false, HEADER as u64)
+            .expect("creates minimal log segment");
 
         let first = test_batch(b"urgent");
         let first_end = HEADER as u64 + first.buf.len() as u64;
@@ -552,6 +594,64 @@ mod tests {
             "{after_normal:?}"
         );
         assert_eq!(after_normal.urgent_commits, 1);
+    }
+
+    #[test]
+    fn wal_segment_upfront_nocow_prezero_verified() -> io::Result<()> {
+        use std::io::Read as _;
+
+        use crate::format::{Frames, Next};
+
+        let dir = tempfile::tempdir()?;
+        let progress = Arc::new(Progress::default());
+        let mut writer = test_writer(dir.path(), true, Arc::clone(&progress), || {});
+
+        // Fresh segment is pre-zeroed up to PREALLOC before the first record append.
+        assert_eq!(writer.log.len, HEADER as u64);
+        assert_eq!(writer.log.filled, PREALLOC);
+        assert_eq!(writer.log.file.file.metadata()?.len(), PREALLOC);
+        let mut bytes = Vec::new();
+        File::open(&writer.log.file.path)?.read_to_end(&mut bytes)?;
+        assert_eq!(bytes.len() as u64, PREALLOC);
+        assert!(bytes[HEADER..].iter().all(|&b| b == 0));
+
+        // Recovery treats a freshly pre-zeroed empty segment as clean EOF.
+        let mut empty_frames =
+            Frames::open(&writer.log.file.path, Kind::Log, 1).map_err(io::Error::other)?;
+        assert!(matches!(empty_frames.next()?, Next::End));
+
+        // Early commits overwrite pre-zeroed bytes in place with zero fill work or i_size growth.
+        writer.write(test_batch(b"commit-one"), 1, false);
+        writer.write(test_batch(b"commit-two"), 2, true);
+        assert_eq!(writer.log.filled, PREALLOC);
+        assert_eq!(writer.log.file.file.metadata()?.len(), PREALLOC);
+        let telemetry = progress.telemetry();
+        assert_eq!(telemetry.fill_us, 0);
+        assert_eq!(telemetry.fill_max_us, 0);
+        assert_eq!(telemetry.urgent_commits, 1);
+        assert_eq!(telemetry.nocow_segments, 0);
+
+        // Crossing PREALLOC extends on the GROWTH boundary and keeps CRC framing intact.
+        let large_payload = vec![b'z'; PREALLOC as usize];
+        writer.write(test_batch(&large_payload), 3, false);
+        assert!(writer.log.filled > PREALLOC);
+        assert_eq!(writer.log.filled % GROWTH, 0);
+        assert_eq!(writer.log.file.file.metadata()?.len(), writer.log.filled);
+
+        let mut frames =
+            Frames::open(&writer.log.file.path, Kind::Log, 1).map_err(io::Error::other)?;
+        let mut count = 0_usize;
+        loop {
+            match frames.next()? {
+                Next::Frame(_) => count += 1,
+                Next::End => break,
+                Next::Bad(offset) => {
+                    return Err(io::Error::other(format!("corrupt frame at {offset}")));
+                }
+            }
+        }
+        assert_eq!(count, 3);
+        Ok(())
     }
 
     #[test]

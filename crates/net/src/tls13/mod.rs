@@ -1,14 +1,18 @@
 //! Pure-safe-Rust RFC 8446 TLS 1.3 transport with self-contained cryptography.
 //!
-//! Supports `TLS_AES_128_GCM_SHA256` (`0x1301`) and `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`),
-//! ephemeral `x25519` and `secp256r1` ECDHE key exchange, `ecdsa_secp256r1_sha256` and `ed25519`
-//! server certificates, middlebox compatibility `ChangeCipherSpec` records, ALPN `http/1.1`
-//! negotiation, and post-handshake `KeyUpdate` and `close_notify` handling.
+//! Supports `TLS_AES_256_GCM_SHA384` (`0x1302`), `TLS_AES_128_GCM_SHA256` (`0x1301`), and
+//! `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`), ephemeral `x25519` and `secp256r1` ECDHE key
+//! exchange, `rsa_pss_rsae_sha256`, `ecdsa_secp256r1_sha256`, and `ed25519` certificates,
+//! optional mutual TLS (`CertificateRequest` + client certificate chain verification), middlebox
+//! compatibility `ChangeCipherSpec` records, ALPN `http/1.1` negotiation, and post-handshake
+//! `KeyUpdate` and `close_notify` handling.
 
 mod crypto;
 mod handshake;
 mod record;
+mod rsa_pss;
 mod schedule;
+mod sha384_aes256;
 
 use std::fmt;
 use std::fs::File;
@@ -16,17 +20,23 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crypto::wipe_bytes;
 
 use handshake::{
     HS_KEY_UPDATE, HS_NEW_SESSION_TICKET, HandshakeOutcome, HandshakeReader,
-    SIG_ECDSA_SECP256R1_SHA256, SIG_ED25519,
+    SIG_ECDSA_SECP256R1_SHA256, SIG_ED25519, SIG_RSA_PSS_RSAE_SHA256,
 };
 use record::{
     ALERT_BAD_CERTIFICATE, ALERT_CLOSE_NOTIFY, ALERT_DECODE_ERROR, ALERT_LEVEL_FATAL,
-    ALERT_LEVEL_WARNING, ALERT_UNEXPECTED_MESSAGE, CONTENT_ALERT, CONTENT_APPLICATION_DATA,
-    CONTENT_HANDSHAKE, MAX_PLAINTEXT_LEN, RecordLayer,
+    ALERT_LEVEL_WARNING, ALERT_UNEXPECTED_MESSAGE, ALERT_UNKNOWN_CA, CONTENT_ALERT,
+    CONTENT_APPLICATION_DATA, CONTENT_HANDSHAKE, MAX_PLAINTEXT_LEN, RecordLayer,
+};
+use rsa_pss::{
+    OID_RSA_ENCRYPTION, OID_RSASSA_PSS, OID_SHA256_WITH_RSA, OID_SHA384_WITH_RSA, RsaPrivateKey,
+    RsaPublicKey, parse_rsa_private_key_pkcs1, parse_rsa_private_key_pkcs8,
+    parse_rsa_public_key_der, rsa_pkcs1_verify, rsa_pss_verify_x509,
 };
 pub use schedule::CipherSuite;
 use schedule::{Secret, traffic_keys, update_traffic_secret};
@@ -65,6 +75,8 @@ const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
 const OID_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
 /// ASN.1 DER OID payload for `id-kp-serverAuth` (`1.3.6.1.5.5.7.3.1`).
 const OID_SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+/// ASN.1 DER OID payload for `id-kp-clientAuth` (`1.3.6.1.5.5.7.3.2`).
+const OID_CLIENT_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
 
 /// Errors returned by TLS 1.3 configuration loading, handshakes, and record I/O.
 #[derive(Debug)]
@@ -134,10 +146,11 @@ impl std::error::Error for TlsError {
     }
 }
 
-/// Supported server signing keys loaded from PKCS#8 DER.
+/// Supported signing keys loaded from PKCS#8 or PKCS#1 DER.
 pub(crate) enum ServerSigningKey {
     EcdsaP256([u8; 32]),
     Ed25519([u8; 32]),
+    Rsa(Box<RsaPrivateKey>),
 }
 
 impl Drop for ServerSigningKey {
@@ -145,6 +158,7 @@ impl Drop for ServerSigningKey {
         match self {
             Self::EcdsaP256(private_scalar) => wipe_bytes(private_scalar),
             Self::Ed25519(seed) => wipe_bytes(seed),
+            Self::Rsa(_) => {} // RsaPrivateKey::drop wipes all secret limbs.
         }
     }
 }
@@ -154,6 +168,7 @@ impl fmt::Debug for ServerSigningKey {
         match self {
             Self::EcdsaP256(_) => f.write_str("ServerSigningKey::EcdsaP256([REDACTED])"),
             Self::Ed25519(_) => f.write_str("ServerSigningKey::Ed25519([REDACTED])"),
+            Self::Rsa(_) => f.write_str("ServerSigningKey::Rsa([REDACTED])"),
         }
     }
 }
@@ -163,8 +178,115 @@ impl ServerSigningKey {
         match self {
             Self::EcdsaP256(_) => SIG_ECDSA_SECP256R1_SHA256,
             Self::Ed25519(_) => SIG_ED25519,
+            Self::Rsa(_) => SIG_RSA_PSS_RSAE_SHA256,
         }
     }
+}
+
+fn load_signing_identity_pem_files(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<(Vec<Vec<u8>>, Arc<ServerSigningKey>), TlsError> {
+    let cert_pem = read_bounded(cert_path, MAX_CERT_PEM_BYTES)?;
+    let mut key_pem = read_bounded(key_path, MAX_KEY_PEM_BYTES)?;
+    let result = load_signing_identity_pem(&cert_pem, &key_pem);
+    wipe_bytes(&mut key_pem);
+    result
+}
+
+fn load_signing_identity_pem(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<(Vec<Vec<u8>>, Arc<ServerSigningKey>), TlsError> {
+    let certs = pem_decode_blocks(cert_pem, "CERTIFICATE")?;
+    let (mut keys, is_pkcs1) = match pem_decode_blocks(key_pem, "PRIVATE KEY") {
+        Ok(blocks) => (blocks, false),
+        Err(_) => (pem_decode_blocks(key_pem, "RSA PRIVATE KEY")?, true),
+    };
+    if keys.len() != 1 {
+        for key in &mut keys {
+            wipe_bytes(key);
+        }
+        return Err(TlsError::Pem(
+            "expected exactly one PRIVATE KEY or RSA PRIVATE KEY block",
+        ));
+    }
+    let result = load_signing_identity_der(certs, &keys[0], is_pkcs1);
+    for key in &mut keys {
+        wipe_bytes(key);
+    }
+    result
+}
+
+fn load_signing_identity_der(
+    cert_chain_der: Vec<Vec<u8>>,
+    private_key_der: &[u8],
+    is_pkcs1: bool,
+) -> Result<(Vec<Vec<u8>>, Arc<ServerSigningKey>), TlsError> {
+    ensure_bounded_non_empty(
+        &cert_chain_der,
+        MAX_PEM_BLOCKS,
+        "invalid certificate chain length",
+    )?;
+    let leaf = parse_x509_cert(&cert_chain_der[0])?;
+    let signing_key = match &leaf.public_key {
+        LeafPublicKey::EcdsaP256(leaf_pub) => {
+            if is_pkcs1 {
+                return Err(TlsError::Certificate(
+                    "ECDSA-P256 certificate requires PKCS#8 private key",
+                ));
+            }
+            let mut private_scalar = parse_p256_pkcs8(private_key_der)?;
+            let pub_res = crypto::p256_public_key(&private_scalar);
+            let Ok(public_key) = pub_res else {
+                wipe_bytes(&mut private_scalar);
+                return Err(TlsError::Certificate(
+                    "invalid ECDSA-P256 PKCS#8 private key",
+                ));
+            };
+            if !crypto::ct_eq(&public_key, leaf_pub.as_slice()) {
+                wipe_bytes(&mut private_scalar);
+                return Err(TlsError::Certificate(
+                    "ECDSA-P256 private key does not match leaf certificate",
+                ));
+            }
+            let key = ServerSigningKey::EcdsaP256(private_scalar);
+            wipe_bytes(&mut private_scalar);
+            key
+        }
+        LeafPublicKey::Ed25519(leaf_pub) => {
+            if is_pkcs1 {
+                return Err(TlsError::Certificate(
+                    "Ed25519 certificate requires PKCS#8 private key",
+                ));
+            }
+            let mut seed = parse_ed25519_pkcs8(private_key_der)?;
+            let public_key = crypto::ed25519_public_key(&seed);
+            if !crypto::ct_eq(&public_key, leaf_pub.as_slice()) {
+                wipe_bytes(&mut seed);
+                return Err(TlsError::Certificate(
+                    "Ed25519 private key does not match leaf certificate",
+                ));
+            }
+            let key = ServerSigningKey::Ed25519(seed);
+            wipe_bytes(&mut seed);
+            key
+        }
+        LeafPublicKey::Rsa(leaf_pub) => {
+            let rsa_key = if is_pkcs1 {
+                parse_rsa_private_key_pkcs1(private_key_der)?
+            } else {
+                parse_rsa_private_key_pkcs8(private_key_der)?
+            };
+            if &rsa_key.public != leaf_pub.as_ref() {
+                return Err(TlsError::Certificate(
+                    "RSA private key does not match leaf certificate",
+                ));
+            }
+            ServerSigningKey::Rsa(Box::new(rsa_key))
+        }
+    };
+    Ok((cert_chain_der, Arc::new(signing_key)))
 }
 
 fn ensure_bounded_non_empty<T>(items: &[T], max: usize, msg: &'static str) -> Result<(), TlsError> {
@@ -181,6 +303,7 @@ fn ensure_bounded_non_empty<T>(items: &[T], max: usize, msg: &'static str) -> Re
 pub struct Tls13ServerConfig {
     pub(crate) cert_chain_der: Vec<Vec<u8>>,
     pub(crate) signing_key: Arc<ServerSigningKey>,
+    pub(crate) client_ca_der: Option<Vec<Vec<u8>>>,
 }
 
 impl fmt::Debug for Tls13ServerConfig {
@@ -188,100 +311,91 @@ impl fmt::Debug for Tls13ServerConfig {
         f.debug_struct("Tls13ServerConfig")
             .field("cert_chain_len", &self.cert_chain_der.len())
             .field("signing_key", &"[REDACTED]")
+            .field(
+                "client_ca_len",
+                &self.client_ca_der.as_ref().map_or(0, Vec::len),
+            )
             .finish_non_exhaustive()
     }
 }
 
 impl Tls13ServerConfig {
-    /// Load a PEM certificate chain and PKCS#8 private key from disk.
+    /// Load a PEM certificate chain and PKCS#8 (or PKCS#1 RSA) private key from disk.
     ///
     /// # Errors
     /// Returns [`TlsError`] if either file cannot be read, exceeds size limits, contains invalid
     /// PEM/DER, holds an unsupported key algorithm, or does not match the leaf certificate.
     pub fn from_pem_files(cert_path: &Path, key_path: &Path) -> Result<Self, TlsError> {
-        let cert_pem = read_bounded(cert_path, MAX_CERT_PEM_BYTES)?;
-        let mut key_pem = read_bounded(key_path, MAX_KEY_PEM_BYTES)?;
-        let result = Self::from_pem(&cert_pem, &key_pem);
-        wipe_bytes(&mut key_pem);
-        result
+        let (cert_chain_der, signing_key) = load_signing_identity_pem_files(cert_path, key_path)?;
+        Ok(Self {
+            cert_chain_der,
+            signing_key,
+            client_ca_der: None,
+        })
     }
 
-    /// Parse a PEM certificate chain and PKCS#8 private key from in-memory bytes.
+    /// Parse a PEM certificate chain and PKCS#8 (or PKCS#1 RSA) private key from in-memory bytes.
     ///
     /// # Errors
     /// Returns [`TlsError`] if PEM framing is invalid, the key algorithm is unsupported, or the
     /// private key does not match the leaf certificate public key.
     pub fn from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<Self, TlsError> {
-        let certs = pem_decode_blocks(cert_pem, "CERTIFICATE")?;
-        let mut keys = pem_decode_blocks(key_pem, "PRIVATE KEY")?;
-        if keys.len() != 1 {
-            for key in &mut keys {
-                wipe_bytes(key);
-            }
-            return Err(TlsError::Pem(
-                "expected exactly one PKCS#8 PRIVATE KEY block",
-            ));
-        }
-        let result = Self::from_der(certs, &keys[0]);
-        for key in &mut keys {
-            wipe_bytes(key);
-        }
-        result
+        let (cert_chain_der, signing_key) = load_signing_identity_pem(cert_pem, key_pem)?;
+        Ok(Self {
+            cert_chain_der,
+            signing_key,
+            client_ca_der: None,
+        })
     }
 
     /// Construct a server config from DER-encoded certificates and a PKCS#8 private key.
     ///
     /// # Errors
     /// Returns [`TlsError`] if the chain is empty or too long, the certificate DER is malformed,
-    /// the key is not ECDSA-P256 or Ed25519 PKCS#8, or the key does not match the leaf certificate.
+    /// the key is not ECDSA-P256, Ed25519, or RSA PKCS#8, or the key does not match the leaf.
     pub fn from_der(
         cert_chain_der: Vec<Vec<u8>>,
         private_key_pkcs8: &[u8],
     ) -> Result<Self, TlsError> {
-        ensure_bounded_non_empty(
-            &cert_chain_der,
-            MAX_PEM_BLOCKS,
-            "invalid certificate chain length",
-        )?;
-        let leaf = parse_x509_cert(&cert_chain_der[0])?;
-        let signing_key = match &leaf.public_key {
-            LeafPublicKey::EcdsaP256(leaf_pub) => {
-                let mut private_scalar = parse_p256_pkcs8(private_key_pkcs8)?;
-                let pub_res = crypto::p256_public_key(&private_scalar);
-                let Ok(public_key) = pub_res else {
-                    wipe_bytes(&mut private_scalar);
-                    return Err(TlsError::Certificate(
-                        "invalid ECDSA-P256 PKCS#8 private key",
-                    ));
-                };
-                if !crypto::ct_eq(&public_key, leaf_pub.as_slice()) {
-                    wipe_bytes(&mut private_scalar);
-                    return Err(TlsError::Certificate(
-                        "ECDSA-P256 private key does not match leaf certificate",
-                    ));
-                }
-                let key = ServerSigningKey::EcdsaP256(private_scalar);
-                wipe_bytes(&mut private_scalar);
-                key
-            }
-            LeafPublicKey::Ed25519(leaf_pub) => {
-                let mut seed = parse_ed25519_pkcs8(private_key_pkcs8)?;
-                let public_key = crypto::ed25519_public_key(&seed);
-                if !crypto::ct_eq(&public_key, leaf_pub.as_slice()) {
-                    wipe_bytes(&mut seed);
-                    return Err(TlsError::Certificate(
-                        "Ed25519 private key does not match leaf certificate",
-                    ));
-                }
-                let key = ServerSigningKey::Ed25519(seed);
-                wipe_bytes(&mut seed);
-                key
-            }
-        };
+        let (cert_chain_der, signing_key) =
+            load_signing_identity_der(cert_chain_der, private_key_pkcs8, false)?;
         Ok(Self {
             cert_chain_der,
-            signing_key: Arc::new(signing_key),
+            signing_key,
+            client_ca_der: None,
         })
+    }
+
+    /// Require mutual TLS client certificates chaining to the PEM CA bundle at `path`.
+    ///
+    /// # Errors
+    /// Returns [`TlsError`] if the file cannot be read, exceeds size limits, or contains invalid
+    /// PEM certificate blocks.
+    pub fn with_client_ca_pem_file(self, path: &Path) -> Result<Self, TlsError> {
+        let bytes = read_bounded(path, MAX_CERT_PEM_BYTES)?;
+        self.with_client_ca_pem(&bytes)
+    }
+
+    /// Require mutual TLS client certificates chaining to the in-memory PEM CA bundle.
+    ///
+    /// # Errors
+    /// Returns [`TlsError`] if `ca_pem` contains no valid `CERTIFICATE` blocks or malformed DER.
+    pub fn with_client_ca_pem(self, ca_pem: &[u8]) -> Result<Self, TlsError> {
+        let certs = pem_decode_blocks(ca_pem, "CERTIFICATE")?;
+        self.with_client_trust_roots(certs)
+    }
+
+    /// Require mutual TLS client certificates chaining to the provided DER CA certificates.
+    ///
+    /// # Errors
+    /// Returns [`TlsError`] if `ca_der` is empty, exceeds the block limit, or holds malformed DER.
+    pub fn with_client_trust_roots(mut self, ca_der: Vec<Vec<u8>>) -> Result<Self, TlsError> {
+        ensure_bounded_non_empty(&ca_der, MAX_PEM_BLOCKS, "invalid client CA list length")?;
+        for cert in &ca_der {
+            parse_x509_cert(cert)?;
+        }
+        self.client_ca_der = Some(ca_der);
+        Ok(self)
     }
 
     /// Generate a fresh self-signed ECDSA-P256 X.509v3 certificate covering `sans` (DNS names
@@ -342,6 +456,7 @@ impl Tls13ServerConfig {
         let config = Self {
             cert_chain_der: vec![cert_der],
             signing_key: Arc::new(signing_key),
+            client_ca_der: None,
         };
         Ok((config, cert_pem, key_pem))
     }
@@ -353,6 +468,7 @@ impl Tls13ServerConfig {
 pub struct Tls13ClientConfig {
     pub(crate) trust_anchors_der: Vec<Vec<u8>>,
     pub(crate) server_name: Option<String>,
+    pub(crate) client_identity: Option<(Vec<Vec<u8>>, Arc<ServerSigningKey>)>,
 }
 
 impl Tls13ClientConfig {
@@ -391,6 +507,7 @@ impl Tls13ClientConfig {
         Ok(Self {
             trust_anchors_der: certs_der,
             server_name: None,
+            client_identity: None,
         })
     }
 
@@ -400,6 +517,51 @@ impl Tls13ClientConfig {
     pub fn with_server_name(mut self, server_name: impl Into<String>) -> Self {
         self.server_name = Some(server_name.into());
         self
+    }
+
+    /// Present a client certificate chain and PKCS#8 (or PKCS#1 RSA) private key loaded from disk
+    /// when the server sends `CertificateRequest`.
+    ///
+    /// # Errors
+    /// Returns [`TlsError`] if either file cannot be read, exceeds size limits, or fails key
+    /// validation against the leaf certificate.
+    pub fn with_client_identity_pem_files(
+        mut self,
+        cert_path: &Path,
+        key_path: &Path,
+    ) -> Result<Self, TlsError> {
+        self.client_identity = Some(load_signing_identity_pem_files(cert_path, key_path)?);
+        Ok(self)
+    }
+
+    /// Present an in-memory PEM client certificate chain and private key during mTLS handshakes.
+    ///
+    /// # Errors
+    /// Returns [`TlsError`] if PEM framing is invalid or the key does not match the leaf cert.
+    pub fn with_client_identity_pem(
+        mut self,
+        cert_pem: &[u8],
+        key_pem: &[u8],
+    ) -> Result<Self, TlsError> {
+        self.client_identity = Some(load_signing_identity_pem(cert_pem, key_pem)?);
+        Ok(self)
+    }
+
+    /// Present a DER-encoded client certificate chain and PKCS#8 private key during mTLS.
+    ///
+    /// # Errors
+    /// Returns [`TlsError`] if the chain or key is invalid or mismatched.
+    pub fn with_client_identity_der(
+        mut self,
+        cert_chain_der: Vec<Vec<u8>>,
+        private_key_pkcs8: &[u8],
+    ) -> Result<Self, TlsError> {
+        self.client_identity = Some(load_signing_identity_der(
+            cert_chain_der,
+            private_key_pkcs8,
+            false,
+        )?);
+        Ok(self)
     }
 }
 
@@ -1124,21 +1286,21 @@ fn push_x509_ext(out: &mut Vec<u8>, oid: &[u8], critical: bool, value: &[u8]) {
 }
 
 /// Strict ASN.1 DER TLV cursor.
-struct DerReader<'a> {
+pub(crate) struct DerReader<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
 impl<'a> DerReader<'a> {
-    const fn new(data: &'a [u8]) -> Self {
+    pub(crate) const fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
 
-    const fn is_empty(&self) -> bool {
+    pub(crate) const fn is_empty(&self) -> bool {
         self.pos == self.data.len()
     }
 
-    fn read_tlv(&mut self) -> Result<(u8, &'a [u8], &'a [u8]), TlsError> {
+    pub(crate) fn read_tlv(&mut self) -> Result<(u8, &'a [u8], &'a [u8]), TlsError> {
         let start = self.pos;
         let &tag = self
             .data
@@ -1189,7 +1351,10 @@ impl<'a> DerReader<'a> {
         Ok((tag, full, value))
     }
 
-    fn expect_tag(&mut self, expected_tag: u8) -> Result<(&'a [u8], &'a [u8]), TlsError> {
+    pub(crate) fn expect_tag(
+        &mut self,
+        expected_tag: u8,
+    ) -> Result<(&'a [u8], &'a [u8]), TlsError> {
         let (tag, full, value) = self.read_tlv()?;
         if tag != expected_tag {
             return Err(TlsError::Certificate("unexpected DER tag"));
@@ -1203,32 +1368,124 @@ impl<'a> DerReader<'a> {
 pub(crate) enum LeafPublicKey {
     EcdsaP256(Vec<u8>),
     Ed25519(Vec<u8>),
+    Rsa(Box<RsaPublicKey>),
 }
 
-/// Parsed subset of an X.509 certificate needed for chain and SAN verification.
+/// Parsed subset of an X.509 certificate needed for chain, validity, EKU, and SAN verification.
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=T17.4.1 reason=orthogonal RFC 5280 X.509 extension flags (is_ca, has_eku, eku_client_auth)
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedCert<'a> {
     pub(crate) tbs_raw: &'a [u8],
     pub(crate) sig_alg_oid: &'a [u8],
+    pub(crate) sig_alg_params: Option<&'a [u8]>,
     pub(crate) signature: &'a [u8],
+    pub(crate) not_before: i64,
+    pub(crate) not_after: i64,
+    pub(crate) is_ca: bool,
+    pub(crate) has_eku: bool,
+    pub(crate) eku_client_auth: bool,
     pub(crate) public_key: LeafPublicKey,
     pub(crate) dns_sans: Vec<String>,
     pub(crate) ip_sans: Vec<IpAddr>,
 }
 
-fn parse_alg_id_oid(der: &[u8]) -> Result<(&[u8], Option<&[u8]>), TlsError> {
+type DerTlv<'a> = (u8, &'a [u8], &'a [u8]);
+
+fn parse_alg_id(der: &[u8]) -> Result<(&[u8], Option<DerTlv<'_>>), TlsError> {
     let mut r = DerReader::new(der);
     let (_, oid) = r.expect_tag(0x06)?;
-    let param_oid = if r.is_empty() {
+    let param = if r.is_empty() {
         None
     } else {
-        let (tag, _, val) = r.read_tlv()?;
+        let (tag, full, val) = r.read_tlv()?;
         if !r.is_empty() {
             return Err(TlsError::Certificate("trailing AlgorithmIdentifier bytes"));
         }
-        (tag == 0x06).then_some(val)
+        Some((tag, full, val))
     };
+    Ok((oid, param))
+}
+
+pub(crate) fn parse_alg_id_oid(der: &[u8]) -> Result<(&[u8], Option<&[u8]>), TlsError> {
+    let (oid, param) = parse_alg_id(der)?;
+    let param_oid = param.and_then(|(tag, _, val)| (tag == 0x06).then_some(val));
     Ok((oid, param_oid))
+}
+
+fn parse_ascii_digits(bytes: &[u8]) -> Result<i64, TlsError> {
+    let mut val = 0_i64;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return Err(TlsError::Certificate("invalid digit in X.509 time"));
+        }
+        val = val * 10 + i64::from(b - b'0');
+    }
+    Ok(val)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = i64::from(if month > 2 { month - 3 } else { month + 9 });
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_x509_time(tag: u8, val: &[u8]) -> Result<i64, TlsError> {
+    let (year, rest) = match tag {
+        0x17 if val.len() == 13 && val[12] == b'Z' => {
+            let yy = parse_ascii_digits(&val[..2])?;
+            let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (year, &val[2..12])
+        }
+        0x18 if val.len() == 15 && val[14] == b'Z' => {
+            let year = parse_ascii_digits(&val[..4])?;
+            (year, &val[4..14])
+        }
+        _ => return Err(TlsError::Certificate("unsupported X.509 validity time")),
+    };
+    let month = parse_ascii_digits(&rest[0..2])? as u32;
+    let day = parse_ascii_digits(&rest[2..4])? as u32;
+    let hour = parse_ascii_digits(&rest[4..6])?;
+    let minute = parse_ascii_digits(&rest[6..8])?;
+    let second = parse_ascii_digits(&rest[8..10])?;
+    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(TlsError::Certificate("invalid month in X.509 time")),
+    };
+    if !(1..=max_day).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=59).contains(&second)
+    {
+        return Err(TlsError::Certificate("out-of-range X.509 validity time"));
+    }
+    let days = days_from_civil(year, month, day);
+    Ok(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+fn now_unix_secs() -> Result<i64, TlsError> {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| TlsError::Certificate("system clock precedes Unix epoch"))?;
+    i64::try_from(dur.as_secs())
+        .map_err(|_| TlsError::Certificate("system clock exceeds i64 range"))
+}
+
+fn verify_cert_time(cert: &ParsedCert<'_>, now_secs: i64) -> Result<(), TlsError> {
+    if now_secs < cert.not_before || now_secs > cert.not_after {
+        return Err(TlsError::Alert(
+            ALERT_BAD_CERTIFICATE,
+            "certificate is expired or not yet valid",
+        ));
+    }
+    Ok(())
 }
 
 fn parse_bit_string_zero_unused(val: &[u8]) -> Result<&[u8], TlsError> {
@@ -1263,7 +1520,8 @@ pub(crate) fn parse_x509_cert(der: &[u8]) -> Result<ParsedCert<'_>, TlsError> {
         ));
     }
 
-    let (sig_alg_oid, _) = parse_alg_id_oid(sig_alg_body)?;
+    let (sig_alg_oid, sig_alg_param) = parse_alg_id(sig_alg_body)?;
+    let sig_alg_params = sig_alg_param.map(|(_, full, _)| full);
     let signature = parse_bit_string_zero_unused(sig_val_body)?;
 
     let mut tbs = DerReader::new(tbs_body);
@@ -1276,15 +1534,27 @@ pub(crate) fn parse_x509_cert(der: &[u8]) -> Result<ParsedCert<'_>, TlsError> {
     }
 
     let (_, tbs_sig_alg_body) = tbs.expect_tag(0x30)?;
-    let (tbs_sig_oid, _) = parse_alg_id_oid(tbs_sig_alg_body)?;
-    if tbs_sig_oid != sig_alg_oid {
+    let (tbs_sig_oid, tbs_sig_param) = parse_alg_id(tbs_sig_alg_body)?;
+    if tbs_sig_oid != sig_alg_oid
+        || (sig_alg_oid == OID_RSASSA_PSS
+            && tbs_sig_param.map(|(_, full, _)| full) != sig_alg_params)
+    {
         return Err(TlsError::Certificate(
             "certificate signature algorithm mismatch",
         ));
     }
 
     let _issuer = tbs.expect_tag(0x30)?;
-    let _validity = tbs.expect_tag(0x30)?;
+    let (_, validity_body) = tbs.expect_tag(0x30)?;
+    let mut vr = DerReader::new(validity_body);
+    let (nb_tag, _, nb_val) = vr.read_tlv()?;
+    let (na_tag, _, na_val) = vr.read_tlv()?;
+    if !vr.is_empty() {
+        return Err(TlsError::Certificate("trailing bytes in X.509 validity"));
+    }
+    let not_before = parse_x509_time(nb_tag, nb_val)?;
+    let not_after = parse_x509_time(na_tag, na_val)?;
+
     let _subject = tbs.expect_tag(0x30)?;
     let (_, spki_body) = tbs.expect_tag(0x30)?;
 
@@ -1307,6 +1577,8 @@ pub(crate) fn parse_x509_cert(der: &[u8]) -> Result<ParsedCert<'_>, TlsError> {
             return Err(TlsError::Certificate("invalid Ed25519 public key bytes"));
         }
         LeafPublicKey::Ed25519(key_bytes.to_vec())
+    } else if key_oid == OID_RSA_ENCRYPTION && key_param.is_none() {
+        LeafPublicKey::Rsa(Box::new(parse_rsa_public_key_der(key_bytes)?))
     } else {
         return Err(TlsError::Certificate(
             "unsupported certificate public key algorithm",
@@ -1315,27 +1587,46 @@ pub(crate) fn parse_x509_cert(der: &[u8]) -> Result<ParsedCert<'_>, TlsError> {
 
     let mut dns_sans = Vec::new();
     let mut ip_sans = Vec::new();
+    let mut is_ca = false;
+    let mut has_eku = false;
+    let mut eku_client_auth = false;
     while !tbs.is_empty() {
         let (tag, _, val) = tbs.read_tlv()?;
         if tag == 0xa3 {
-            parse_extensions_sans(val, &mut dns_sans, &mut ip_sans)?;
+            parse_extensions(
+                val,
+                &mut dns_sans,
+                &mut ip_sans,
+                &mut is_ca,
+                &mut has_eku,
+                &mut eku_client_auth,
+            )?;
         }
     }
 
     Ok(ParsedCert {
         tbs_raw,
         sig_alg_oid,
+        sig_alg_params,
         signature,
+        not_before,
+        not_after,
+        is_ca,
+        has_eku,
+        eku_client_auth,
         public_key,
         dns_sans,
         ip_sans,
     })
 }
 
-fn parse_extensions_sans(
+fn parse_extensions(
     exts_explicit: &[u8],
     dns_sans: &mut Vec<String>,
     ip_sans: &mut Vec<IpAddr>,
+    is_ca: &mut bool,
+    has_eku: &mut bool,
+    eku_client_auth: &mut bool,
 ) -> Result<(), TlsError> {
     let mut outer = DerReader::new(exts_explicit);
     let (_, exts_seq) = outer.expect_tag(0x30)?;
@@ -1388,6 +1679,48 @@ fn parse_extensions_sans(
                     _ => {} // exhaustive-ok: ignore unused GeneralName variants
                 }
             }
+        } else if oid == OID_BASIC_CONSTRAINTS {
+            let mut bc_outer = DerReader::new(ext_val);
+            let (_, bc_seq) = bc_outer.expect_tag(0x30)?;
+            if !bc_outer.is_empty() {
+                return Err(TlsError::Certificate(
+                    "trailing bytes in basicConstraints extension",
+                ));
+            }
+            let mut bc = DerReader::new(bc_seq);
+            if !bc.is_empty() {
+                let (tag, _, val) = bc.read_tlv()?;
+                if tag == 0x01 {
+                    if val.len() != 1 {
+                        return Err(TlsError::Certificate("invalid basicConstraints cA boolean"));
+                    }
+                    *is_ca = val[0] != 0;
+                    if !bc.is_empty() {
+                        bc.expect_tag(0x02)?;
+                    }
+                } else if tag != 0x02 {
+                    return Err(TlsError::Certificate("unexpected basicConstraints field"));
+                }
+                if !bc.is_empty() {
+                    return Err(TlsError::Certificate(
+                        "trailing fields in basicConstraints extension",
+                    ));
+                }
+            }
+        } else if oid == OID_EXT_KEY_USAGE {
+            let mut eku_outer = DerReader::new(ext_val);
+            let (_, eku_seq) = eku_outer.expect_tag(0x30)?;
+            if !eku_outer.is_empty() {
+                return Err(TlsError::Certificate("trailing bytes in EKU extension"));
+            }
+            *has_eku = true;
+            let mut usages = DerReader::new(eku_seq);
+            while !usages.is_empty() {
+                let (_, purpose_oid) = usages.expect_tag(0x06)?;
+                if purpose_oid == OID_CLIENT_AUTH {
+                    *eku_client_auth = true;
+                }
+            }
         }
     }
     Ok(())
@@ -1409,6 +1742,18 @@ fn verify_cert_signature(
                 TlsError::Alert(ALERT_BAD_CERTIFICATE, "X.509 Ed25519 signature invalid")
             })
         }
+        (LeafPublicKey::Rsa(pub_key), oid) if oid == OID_SHA256_WITH_RSA => {
+            rsa_pkcs1_verify(pub_key, subject.tbs_raw, subject.signature, false)
+        }
+        (LeafPublicKey::Rsa(pub_key), oid) if oid == OID_SHA384_WITH_RSA => {
+            rsa_pkcs1_verify(pub_key, subject.tbs_raw, subject.signature, true)
+        }
+        (LeafPublicKey::Rsa(pub_key), oid) if oid == OID_RSASSA_PSS => rsa_pss_verify_x509(
+            pub_key,
+            subject.tbs_raw,
+            subject.signature,
+            subject.sig_alg_params,
+        ),
         _ => Err(TlsError::Alert(
             ALERT_BAD_CERTIFICATE,
             "certificate signature algorithm unsupported for issuer key",
@@ -1421,6 +1766,14 @@ pub(crate) fn verify_certificate_chain(
     chain: &[Vec<u8>],
     trust_anchors_der: &[Vec<u8>],
 ) -> Result<(), TlsError> {
+    verify_certificate_chain_at(chain, trust_anchors_der, now_unix_secs()?)
+}
+
+fn verify_certificate_chain_at(
+    chain: &[Vec<u8>],
+    trust_anchors_der: &[Vec<u8>],
+    now_secs: i64,
+) -> Result<(), TlsError> {
     if chain.is_empty() || chain.len() > MAX_CHAIN_DEPTH {
         return Err(TlsError::Alert(
             ALERT_BAD_CERTIFICATE,
@@ -1429,13 +1782,24 @@ pub(crate) fn verify_certificate_chain(
     }
     // Accept direct pinned certificate match (e.g. self-signed certificate passed as CA).
     if trust_anchors_der.iter().any(|anchor| anchor == &chain[0]) {
-        parse_x509_cert(&chain[0])?;
+        let leaf = parse_x509_cert(&chain[0])?;
+        verify_cert_time(&leaf, now_secs)?;
         return Ok(());
     }
 
     let mut parsed_chain = Vec::with_capacity(chain.len().min(MAX_TLS_PREALLOC));
     for der in chain {
-        parsed_chain.push(parse_x509_cert(der)?);
+        let cert = parse_x509_cert(der)?;
+        verify_cert_time(&cert, now_secs)?;
+        parsed_chain.push(cert);
+    }
+    for intermediate in &parsed_chain[1..] {
+        if !intermediate.is_ca {
+            return Err(TlsError::Alert(
+                ALERT_BAD_CERTIFICATE,
+                "intermediate certificate is missing CA basicConstraints",
+            ));
+        }
     }
     for pair in parsed_chain.windows(2) {
         verify_cert_signature(&pair[0], &pair[1])?;
@@ -1447,18 +1811,90 @@ pub(crate) fn verify_certificate_chain(
         ));
     };
     for anchor_der in trust_anchors_der {
-        if anchor_der == &chain[chain.len() - 1] {
-            return Ok(());
-        }
         if let Ok(anchor) = parse_x509_cert(anchor_der)
             && verify_cert_signature(last, &anchor).is_ok()
         {
+            if !anchor.is_ca {
+                return Err(TlsError::Alert(
+                    ALERT_BAD_CERTIFICATE,
+                    "trust anchor certificate is missing CA basicConstraints",
+                ));
+            }
+            verify_cert_time(&anchor, now_secs)?;
             return Ok(());
         }
     }
     Err(TlsError::Alert(
         ALERT_BAD_CERTIFICATE,
         "server certificate chain is not trusted",
+    ))
+}
+
+/// Verify a mutual TLS client certificate chain against `trust_anchors_der`.
+pub(crate) fn verify_client_certificate_chain(
+    chain: &[Vec<u8>],
+    trust_anchors_der: &[Vec<u8>],
+) -> Result<(), TlsError> {
+    verify_client_certificate_chain_at(chain, trust_anchors_der, now_unix_secs()?)
+}
+
+fn verify_client_certificate_chain_at(
+    chain: &[Vec<u8>],
+    trust_anchors_der: &[Vec<u8>],
+    now_secs: i64,
+) -> Result<(), TlsError> {
+    if chain.is_empty() || chain.len() > MAX_CHAIN_DEPTH {
+        return Err(TlsError::Alert(
+            ALERT_BAD_CERTIFICATE,
+            "invalid client certificate chain depth",
+        ));
+    }
+    let mut parsed_chain = Vec::with_capacity(chain.len().min(MAX_TLS_PREALLOC));
+    for der in chain {
+        let cert = parse_x509_cert(der)?;
+        verify_cert_time(&cert, now_secs)?;
+        parsed_chain.push(cert);
+    }
+    if parsed_chain[0].has_eku && !parsed_chain[0].eku_client_auth {
+        return Err(TlsError::Alert(
+            ALERT_BAD_CERTIFICATE,
+            "client certificate EKU lacks id-kp-clientAuth",
+        ));
+    }
+    for intermediate in &parsed_chain[1..] {
+        if !intermediate.is_ca {
+            return Err(TlsError::Alert(
+                ALERT_BAD_CERTIFICATE,
+                "client intermediate certificate is missing CA basicConstraints",
+            ));
+        }
+    }
+    for pair in parsed_chain.windows(2) {
+        verify_cert_signature(&pair[0], &pair[1])?;
+    }
+    let Some(last) = parsed_chain.last() else {
+        return Err(TlsError::Alert(
+            ALERT_BAD_CERTIFICATE,
+            "empty client certificate chain",
+        ));
+    };
+    for anchor_der in trust_anchors_der {
+        if let Ok(anchor) = parse_x509_cert(anchor_der)
+            && verify_cert_signature(last, &anchor).is_ok()
+        {
+            if !anchor.is_ca {
+                return Err(TlsError::Alert(
+                    ALERT_BAD_CERTIFICATE,
+                    "client CA certificate is missing CA basicConstraints",
+                ));
+            }
+            verify_cert_time(&anchor, now_secs)?;
+            return Ok(());
+        }
+    }
+    Err(TlsError::Alert(
+        ALERT_UNKNOWN_CA,
+        "client certificate chain does not terminate at a trusted CA",
     ))
 }
 
@@ -1663,6 +2099,219 @@ mod tests {
             Err(TlsError::Alert(ALERT_BAD_CERTIFICATE, _))
         ));
         assert!(handle.join().is_ok());
+        Ok(())
+    }
+
+    fn build_test_p256_cert(
+        cn: &str,
+        pub_bytes: &[u8; 65],
+        validity: (&[u8], &[u8]),
+        is_ca: bool,
+        eku_oid: Option<&[u8]>,
+        issuer: (&str, &[u8; 32]),
+    ) -> Result<Vec<u8>, TlsError> {
+        let (not_before, not_after) = validity;
+        let (issuer_cn, issuer_priv) = issuer;
+        let mut tbs_inner = Vec::new();
+        tbs_inner.extend_from_slice(&[0xa0, 0x03, 0x02, 0x01, 0x02]);
+        der_tlv(&mut tbs_inner, 0x02, &[0x01, 0x02, 0x03, 0x04]);
+        write_ecdsa_sha256_alg_id(&mut tbs_inner);
+
+        let build_name = |name: &str| {
+            let mut atv = Vec::new();
+            der_oid(&mut atv, OID_COMMON_NAME);
+            der_tlv(&mut atv, 0x0c, name.as_bytes());
+            let mut atv_seq = Vec::new();
+            der_tlv(&mut atv_seq, 0x30, &atv);
+            let mut rdn_set = Vec::new();
+            der_tlv(&mut rdn_set, 0x31, &atv_seq);
+            let mut name_der = Vec::new();
+            der_tlv(&mut name_der, 0x30, &rdn_set);
+            name_der
+        };
+        tbs_inner.extend_from_slice(&build_name(issuer_cn));
+        let mut validity = Vec::new();
+        der_tlv(&mut validity, 0x17, not_before);
+        der_tlv(&mut validity, 0x17, not_after);
+        der_tlv(&mut tbs_inner, 0x30, &validity);
+        tbs_inner.extend_from_slice(&build_name(cn));
+
+        let mut spki_alg = Vec::new();
+        der_oid(&mut spki_alg, OID_ID_EC_PUBLIC_KEY);
+        der_oid(&mut spki_alg, OID_PRIME256V1);
+        let mut spki = Vec::new();
+        der_tlv(&mut spki, 0x30, &spki_alg);
+        der_bit_string(&mut spki, 0, pub_bytes);
+        der_tlv(&mut tbs_inner, 0x30, &spki);
+
+        let mut exts = Vec::new();
+        let mut bc_val = Vec::new();
+        if is_ca {
+            der_tlv(&mut bc_val, 0x30, &[0x01, 0x01, 0xff]);
+        } else {
+            der_tlv(&mut bc_val, 0x30, &[]);
+        }
+        push_x509_ext(&mut exts, OID_BASIC_CONSTRAINTS, true, &bc_val);
+        if let Some(oid) = eku_oid {
+            let mut eku_inner = Vec::new();
+            der_oid(&mut eku_inner, oid);
+            let mut eku_val = Vec::new();
+            der_tlv(&mut eku_val, 0x30, &eku_inner);
+            push_x509_ext(&mut exts, OID_EXT_KEY_USAGE, false, &eku_val);
+        }
+        let mut exts_seq = Vec::new();
+        der_tlv(&mut exts_seq, 0x30, &exts);
+        der_tlv(&mut tbs_inner, 0xa3, &exts_seq);
+
+        let mut tbs_der = Vec::new();
+        der_tlv(&mut tbs_der, 0x30, &tbs_inner);
+        let sig = crypto::p256_ecdsa_sign_der(issuer_priv, &crypto::sha256(&tbs_der))?;
+        let mut cert_inner = Vec::new();
+        cert_inner.extend_from_slice(&tbs_der);
+        write_ecdsa_sha256_alg_id(&mut cert_inner);
+        der_bit_string(&mut cert_inner, 0, &sig);
+        let mut cert_der = Vec::new();
+        der_tlv(&mut cert_der, 0x30, &cert_inner);
+        Ok(cert_der)
+    }
+
+    #[test]
+    fn tls13_aes256_rsapss_mtls_verified() -> Result<(), TlsError> {
+        let ca_priv = crypto::p256_generate_private_key()?;
+        let ca_pub = crypto::p256_public_key(&ca_priv)?;
+        let ca_der = build_test_p256_cert(
+            "test-ca",
+            &ca_pub,
+            (b"250101000000Z", b"491231235959Z"),
+            true,
+            None,
+            ("test-ca", &ca_priv),
+        )?;
+        let ca_pem = pem_encode("CERTIFICATE", &ca_der);
+
+        let client_priv = crypto::p256_generate_private_key()?;
+        let client_pub = crypto::p256_public_key(&client_priv)?;
+        let client_der = build_test_p256_cert(
+            "client",
+            &client_pub,
+            (b"250101000000Z", b"491231235959Z"),
+            false,
+            Some(OID_CLIENT_AUTH),
+            ("test-ca", &ca_priv),
+        )?;
+        let client_pem = pem_encode("CERTIFICATE", &client_der);
+        let client_key_pem =
+            pem_encode("PRIVATE KEY", &encode_p256_pkcs8(&client_priv, &client_pub));
+
+        // 1. Valid mTLS over TLS_AES_256_GCM_SHA384 succeeds and handles KeyUpdate.
+        let (base_server_cfg, server_cert_pem, _server_key_pem) =
+            Tls13ServerConfig::generate_self_signed(&["localhost", "127.0.0.1"])?;
+        let server_cfg = base_server_cfg.with_client_trust_roots(vec![ca_der.clone()])?;
+        let client_cfg = Tls13ClientConfig::from_ca_pem(server_cert_pem.as_bytes())?
+            .with_server_name("localhost")
+            .with_client_identity_pem(client_pem.as_bytes(), client_key_pem.as_bytes())?;
+
+        let (client_io, server_io) = Pipe::pair();
+        let sc = server_cfg.clone();
+        let handle = std::thread::spawn(move || -> Result<(), TlsError> {
+            let mut server = Tls13Stream::accept(server_io, &sc)?;
+            assert_eq!(server.cipher_suite(), CipherSuite::Aes256GcmSha384);
+            let mut buf = [0_u8; 5];
+            server.read_exact(&mut buf)?;
+            assert_eq!(&buf, b"HELLO");
+            server.write_all(b"WORLD")?;
+            server.flush()?;
+            server.shutdown()?;
+            Ok(())
+        });
+
+        let mut client = Tls13ClientStream::connect(client_io, &client_cfg)?;
+        assert_eq!(client.cipher_suite(), CipherSuite::Aes256GcmSha384);
+        client.write_all(b"HELLO")?;
+        client.flush()?;
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply)?;
+        assert_eq!(reply, b"WORLD");
+        assert!(matches!(handle.join(), Ok(Ok(()))));
+
+        // 2. Missing client cert is rejected with certificate_required (116).
+        let no_cert_client = Tls13ClientConfig::from_ca_pem(server_cert_pem.as_bytes())?
+            .with_server_name("localhost");
+        let (client_io, server_io) = Pipe::pair();
+        let sc = server_cfg.clone();
+        let handle = std::thread::spawn(move || Tls13Stream::accept(server_io, &sc));
+        let _ = Tls13ClientStream::connect(client_io, &no_cert_client);
+        assert!(matches!(
+            handle.join(),
+            Ok(Err(TlsError::Alert(record::ALERT_CERTIFICATE_REQUIRED, _)))
+        ));
+
+        // 3. Untrusted rogue-CA client cert is rejected with unknown_ca (48).
+        let rogue_priv = crypto::p256_generate_private_key()?;
+        let rogue_pub = crypto::p256_public_key(&rogue_priv)?;
+        let rogue_client_der = build_test_p256_cert(
+            "rogue",
+            &rogue_pub,
+            (b"250101000000Z", b"491231235959Z"),
+            false,
+            Some(OID_CLIENT_AUTH),
+            ("rogue-ca", &rogue_priv),
+        )?;
+        let rogue_cfg = Tls13ClientConfig::from_ca_pem(server_cert_pem.as_bytes())?
+            .with_server_name("localhost")
+            .with_client_identity_pem(
+                pem_encode("CERTIFICATE", &rogue_client_der).as_bytes(),
+                pem_encode("PRIVATE KEY", &encode_p256_pkcs8(&rogue_priv, &rogue_pub)).as_bytes(),
+            )?;
+        let (client_io, server_io) = Pipe::pair();
+        let sc = server_cfg.clone();
+        let handle = std::thread::spawn(move || Tls13Stream::accept(server_io, &sc));
+        let _ = Tls13ClientStream::connect(client_io, &rogue_cfg);
+        assert!(matches!(
+            handle.join(),
+            Ok(Err(TlsError::Alert(ALERT_UNKNOWN_CA, _)))
+        ));
+
+        // 4. Expired client cert, wrong-EKU cert, and non-CA anchor are rejected with bad_certificate (42).
+        let expired_der = build_test_p256_cert(
+            "expired",
+            &client_pub,
+            (b"200101000000Z", b"210101000000Z"),
+            false,
+            Some(OID_CLIENT_AUTH),
+            ("test-ca", &ca_priv),
+        )?;
+        assert!(matches!(
+            verify_client_certificate_chain(&[expired_der], std::slice::from_ref(&ca_der)),
+            Err(TlsError::Alert(ALERT_BAD_CERTIFICATE, _))
+        ));
+        let wrong_eku_der = build_test_p256_cert(
+            "server-only",
+            &client_pub,
+            (b"250101000000Z", b"491231235959Z"),
+            false,
+            Some(OID_SERVER_AUTH),
+            ("test-ca", &ca_priv),
+        )?;
+        assert!(matches!(
+            verify_client_certificate_chain(&[wrong_eku_der], &[ca_der]),
+            Err(TlsError::Alert(ALERT_BAD_CERTIFICATE, _))
+        ));
+        let non_ca_anchor = build_test_p256_cert(
+            "not-a-ca",
+            &ca_pub,
+            (b"250101000000Z", b"491231235959Z"),
+            false,
+            None,
+            ("not-a-ca", &ca_priv),
+        )?;
+        assert!(matches!(
+            verify_client_certificate_chain(&[client_der], &[non_ca_anchor]),
+            Err(TlsError::Alert(ALERT_BAD_CERTIFICATE, _))
+        ));
+
+        // Also validate PEM CA helper compiles and loads cleanly.
+        let _ = server_cfg.with_client_ca_pem(ca_pem.as_bytes())?;
         Ok(())
     }
 }

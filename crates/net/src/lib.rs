@@ -7,6 +7,7 @@
 //!
 //! The first frame on a connection to the controller is a [`Hello`].
 
+pub mod bcast_tree;
 pub mod bundle;
 mod conn;
 pub mod federation;
@@ -15,6 +16,7 @@ pub mod ha_rpc;
 pub mod http;
 pub mod json;
 pub mod layer;
+pub mod lz4;
 pub mod paths;
 pub mod poll;
 pub mod relay;
