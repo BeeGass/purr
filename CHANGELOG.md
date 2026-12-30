@@ -5,6 +5,56 @@ how something behaves; what it stores stays readable for every later version.
 
 ## Unreleased
 
+- Split slim `purr-daemon` binary (`crates/purr/src/bin/purr-daemon.rs`,
+  `5,997,320` bytes stripped / `6.00 MB` vs `8.90 MB` full `purr` and `16.36 MB`
+  Format-6 baseline) and trimmed the `720 kB` preallocated store channel
+  (`QUEUE = 512` boxed batches) + lazy `reader`/`remove` worker threads
+  (`512 KiB` stacks), cutting `RssAnon` by `-42.7%` to `796 kB`, empty-queue
+  PSS to `5.3 MB` (`5,524 kB`, `0.1` wakeups/s, `0%` CPU — `-30.3%` below
+  Slurm 25.11.2 tuned's `7.6 MB` at `130.8` wakeups/s), and 10k-job queue PSS
+  to `29.4 MB` (`< 30.0 MB` target met, `2.86x` below Slurm's `84.1 MB`), while
+  5-round alternating `tmpfs` benchmarks verify `srun true` p50 `2.400 ms` vs
+  `26.800 ms` (`11.17x` faster), 1,000-job array burst `0.566 s` vs `8.252 s`
+  (`14.59x` faster), and 16-asker read-storm loaded `srun` `16.33 ms` vs
+  `1,005.01 ms` (`61.5x` faster).
+- Unified remaining raw `postcard::to_stdvec` callers in `purr-net` and
+  `purr-node` onto the single `Bounded` wire flavor (`encode_raw_within`,
+  `to_vec_within`).
+- Optimized 10k-job `squeue` listing path: raised zero-copy `owe_shared_frame`
+  cap to `4 MiB`, enabled `ReadBatch` snapshot reuse when `cx.planned ==
+  sched.planned()`, preallocated `query::jobs` output vectors, and eliminated
+  per-cell heap allocations in `squeue` sorting and table rendering
+  (`Layout::line_with`, `partitions_cow`, printable-ASCII `text::safe` fast
+  path, and single-pass inline `[SortKey; 3]` lexical sorting).
+- Added HA replication, redirect, read-replica, and ecosystem parity modules:
+  SHA-256 authenticated `AppendEntries`/`AppendAck`/`InstallSnapshot` wire RPCs
+  (`purr_net::ha_rpc`), bounded `NotLeader` redirect tracker (`purr_net::retry`),
+  deterministic election/heartbeat/witness runtime (`purr_ctld::ha::runtime`),
+  end-to-end HA failover/partition/fencing suites (`ha_kill9`, `ha_partition`,
+  `ha_fencing`, `ha_failover`), lock-free `ReadReplica` barrier snapshots
+  (`purr_ctld::replica`) and `ReadRouter` client fallback (`purr_cli::read_route`),
+  `PowerSaveBook` (`purr_core::machine::power_save`), `BurstBufferBook` + node
+  hook runner with `StageOutFailed` teardown fencing
+  (`purr_core::machine::burst_buffer`, `purr_node::burst_buffer`),
+  `RemoteLicenseBook` (`purr_core::sched::remote_license`), `WckeyBook` +
+  `sreport::wckey` formatters (`purr_core::acct::wckey`,
+  `purr_cli::sreport::wckey`), `scontrol show daemons` & `scontrol show aliases`,
+  clean-room ABI/wire/SPANK scoping ADR (`docs/design/slurm-bridge-adr.md`), and
+  operator migration guide (`docs/migration-from-slurm.md`).
+- Expanded `tests/slurm-diff/` against Slurm 25.11.2 from `64` to `105` cases
+  (`100` exact matches, `5` deliberate diffs, `0` unclassified diffs).
+- Formally verified Format-7 HA, read replicas, wire/store/CLI optimizations,
+  and ecosystem state machines in Lean 4 (`v4.37.1`, zero Mathlib,
+  `-DwarningAsError=true`) and TLA+ (`v1.8.0`): added `HaFailover.lean`,
+  `ReadReplicaOpt.lean`, `WireAndQueueOpt.lean`, and `EcosystemOpt.lean`
+  (**`3,998` audited theorems / `7,626` declarations**, standard axioms only),
+  added `ReadReplica.tla` (`5/5`), `BurstBufferPower.tla` (`6/6`), and
+  `WireBatchQueue.tla` (`5/5`) (**`68` TLA+ modules / `565` `.cfg` files,
+  `570/570` quick suite checks green**), and added live Rust Stage-1 exhaustive
+  BFS + property conformance suites (`lean_format7_opt`,
+  `formal_trace_conformance`; **`2,100` workspace tests passed, `0` failed**,
+  `check_api_guardrails.py --strict` `0` errors / `0` warnings across `1,438`
+  files).
 - Format-7 store evolution (`docs/design/format-7.md`, `VERSION = 7` with
   `since_7`/`before_7` append-only compatibility and authentic `fixture-v6`
   recovery test): reads Formats 1–6 verbatim (`fixture-v1..v6` verified).

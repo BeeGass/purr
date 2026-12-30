@@ -1,0 +1,4 @@
+mode	jobs_in_state	queries_or_askers	elapsed_or_samples	queries_per_s	loaded_sbatch_p50_ms	loaded_srun_p50_ms	vs_slurm_tuned_qps_x
+purr_read_replica_2x_inproc	5000	50000	0.36ms	139922371.1	N/A	N/A	550875.5
+purr_daemon_live_16askers	5000	16	n=25	552	5.07	16.33	2.17
+slurm_25_11_2_tuned_16askers	5000	16	n=25	254	25.32	1005.01	1.00

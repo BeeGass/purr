@@ -12,12 +12,13 @@ CLUSTER=purrbench
 CTLD_PORT=${BENCH_CTLD_PORT:-27817}
 SLURMD_PORT_BASE=${BENCH_SLURMD_PORT_BASE:-27900}
 LINKS=${BENCH_LINKS:?directory with the purr commands}
+DAEMON_BIN=${PURR_DAEMON_BIN:-$LINKS/purr}
 NODES=${BENCH_NODES:-1}
 NODE_CPUS=${BENCH_NODE_CPUS:-8}
 NODE_MEM=${BENCH_NODE_MEM:-49152}
 PROFILE=${BENCH_PROFILE:-default}
 CONF=$BENCH_ROOT/etc/slurm.conf
-RUN=/run/user/$(id -u)/purr-bench
+RUN=${PURR_BENCH_RUN_DIR:-/run/user/$(id -u)/purr-bench}
 
 die() { echo "adapter-purr: $*" >&2; exit 1; }
 
@@ -69,7 +70,7 @@ start_controller() {
   local i state
   env -i HOME="$HOME" USER="$(id -un)" LOGNAME="$(id -un)" PATH=/usr/bin:/bin LC_ALL=C \
     XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" \
-    setsid "$LINKS/purr" daemon --config="$CONF" --run-dir="$RUN" --name=bench1 \
+    setsid "$DAEMON_BIN" daemon --config="$CONF" --run-dir="$RUN" --name=bench1 \
     </dev/null >>"$BENCH_ROOT/log/daemon.log" 2>&1 &
   for ((i = 0; i < 300; i++)); do
     state=$(client sinfo -h -N -o %T 2>/dev/null || true)

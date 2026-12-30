@@ -1,0 +1,7 @@
+metric	unit	rounds	purr_median	purr_min	purr_max	slurm_tuned_median	slurm_tuned_min	slurm_tuned_max	speedup_x
+srun_true_p50_ms	ms	5	2.400	2.380	2.430	26.800	25.820	31.180	11.17
+srun_true_p90_ms	ms	5	2.540	2.440	2.650	29.570	26.340	34.760	11.64
+srun_true_p99_ms	ms	5	2.890	2.470	5.080	35.540	26.960	45.780	12.30
+squeue_empty_p50_ms	ms	5	0.670	0.600	0.690	1.250	1.180	1.520	1.87
+burst_separate_idle_s	s	5	0.783	0.626	0.804	7.469	6.412	8.429	9.54
+burst_array_idle_s	s	5	0.566	0.548	0.575	8.252	7.735	8.881	14.59

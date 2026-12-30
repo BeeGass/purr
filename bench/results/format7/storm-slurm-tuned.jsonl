@@ -1,0 +1,6 @@
+{"scenario":"storm","system":"slurm","profile":"tuned","metric":"conditions","time":"2026-12-30T01:56:07-05:00","cpus_allowed":"4-6,20-22","cpu_count":6,"host_loadavg":"16.01 25.29 19.56","host_mem_available_mb":15563,"host_swap_used_mb":24054,"adapter":"slurm","version":"25.11.2","scheduler_parameters":"bf_interval=1,batch_sched_delay=0","extra_conf":"Epilog=/usr/bin/true","nodes":1,"node_cpus":4,"node_mem_mb":8192}
+{"scenario":"storm","system":"slurm","profile":"tuned","metric":"calm_sbatch","n":25,"unit":"ms","min":1.43,"p50":1.66,"p90":1.76,"p99":1.91,"max":1.91,"mean":1.67,"failures":0}
+{"scenario":"storm","system":"slurm","profile":"tuned","metric":"calm_srun","n":25,"unit":"ms","min":154.92,"p50":1003.73,"p90":1004.60,"p99":1013.36,"max":1013.36,"mean":970.20}
+{"scenario":"storm","system":"slurm","profile":"tuned","metric":"storm_sbatch","n":25,"unit":"ms","min":5.89,"p50":25.32,"p90":34.34,"p99":39.45,"max":39.45,"mean":24.87,"failures":0}
+{"scenario":"storm","system":"slurm","profile":"tuned","metric":"storm_srun","n":25,"unit":"ms","min":925.29,"p50":1005.01,"p90":1034.72,"p99":1129.17,"max":1129.17,"mean":1004.72}
+{"scenario":"storm","system":"slurm","profile":"tuned","metric":"storm_queries","askers":16,"jobs_listed":5000,"queries":6553,"queries_per_s":254}

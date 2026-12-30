@@ -1,0 +1,6 @@
+{"scenario":"storm","system":"purr","profile":"daemon","metric":"conditions","time":"2026-12-30T01:56:03-05:00","cpus_allowed":"4-6,20-22","cpu_count":6,"host_loadavg":"16.01 25.29 19.56","host_mem_available_mb":15362,"host_swap_used_mb":24055,"adapter":"purr","version":"0.1.0","scheduler_parameters":"","extra_conf":"","nodes":1,"node_cpus":4,"node_mem_mb":8192}
+{"scenario":"storm","system":"purr","profile":"daemon","metric":"calm_sbatch","n":25,"unit":"ms","min":0.75,"p50":0.80,"p90":0.84,"p99":0.86,"max":0.86,"mean":0.80,"failures":0}
+{"scenario":"storm","system":"purr","profile":"daemon","metric":"calm_srun","n":25,"unit":"ms","min":3.03,"p50":3.16,"p90":3.25,"p99":3.83,"max":3.83,"mean":3.18}
+{"scenario":"storm","system":"purr","profile":"daemon","metric":"storm_sbatch","n":25,"unit":"ms","min":1.33,"p50":5.07,"p90":10.85,"p99":13.27,"max":13.27,"mean":5.72,"failures":0}
+{"scenario":"storm","system":"purr","profile":"daemon","metric":"storm_srun","n":25,"unit":"ms","min":8.95,"p50":16.33,"p90":24.60,"p99":26.83,"max":26.83,"mean":17.47}
+{"scenario":"storm","system":"purr","profile":"daemon","metric":"storm_queries","askers":16,"jobs_listed":5000,"queries":340,"queries_per_s":552}

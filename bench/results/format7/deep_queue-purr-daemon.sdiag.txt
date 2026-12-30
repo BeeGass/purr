@@ -1,0 +1,44 @@
+*******************************************************
+sdiag output at Wed Dec 30 01:55:38 2026 (1798613738)
+Data since      Wed Dec 30 01:55:18 2026 (1798613718)
+*******************************************************
+Server memory (KB):   45604
+
+Jobs submitted: 10104
+Jobs started:   1
+Jobs finished:  50
+
+Job states ts:  Wed Dec 30 01:55:38 2026 (1798613738)
+Jobs pending:   10053
+Jobs running:   1
+
+Main schedule statistics (microseconds):
+	Last cycle:   29
+	Max cycle:    1300
+	Total cycles: 5087
+	Mean cycle:   16
+	Mean depth cycle:  3
+	Cycles per minute: 5087
+	Last queue length: 10053
+
+Scheduler passes
+	From the head of the queue: 2
+	Continued: 5085
+	Queue entries examined: 20203
+	Settled by a remembered failure: 20002
+	Plans made: 200
+
+State log
+	Batches written: 3710
+	Bytes written: 4237300
+	Mean sync time: 0
+
+Remote Procedure Call statistics by message type
+	submit                                   count:10104  ave_time:4      total_time:46756
+	query jobs                               count:123    ave_time:2938   total_time:361437
+	query config                             count:72     ave_time:2      total_time:175
+	cancel                                   count:50     ave_time:4      total_time:218
+	query cluster                            count:21     ave_time:43     total_time:905
+	query stats                              count:2      ave_time:58     total_time:117
+	node registration                        count:1      ave_time:5      total_time:5
+	node report                              count:1      ave_time:0      total_time:0

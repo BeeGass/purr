@@ -1,0 +1,3 @@
+binary	stripped_bytes	empty_pss_kb	rss_anon_kb	rss_file_kb	threads
+purr	8904480	7356	856	2744	5
+purr-daemon	5997320	5524	796	2720	5
