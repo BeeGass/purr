@@ -154,7 +154,11 @@ fn unsafe_env_vars_and_nul_bytes_are_rejected_atomically() -> Result<(), Box<dyn
     for script in [&ld_preload, &ld_library, &path_hijack] {
         let stack = SpankStack::parse_str(&format!("required {}\n", script.display()), None)?;
         let err = stack.run_phase(&ctx, &config);
-        assert!(matches!(err, Err(SpankError::UnsafeEnvVar { .. })));
+        assert!(
+            matches!(err, Err(SpankError::UnsafeEnvVar { .. })),
+            "expected UnsafeEnvVar for {}, got {err:?}",
+            script.display()
+        );
     }
 
     let opt_stack = SpankStack::parse_str(&format!("optional {}\n", ld_preload.display()), None)?;
@@ -165,10 +169,11 @@ fn unsafe_env_vars_and_nul_bytes_are_rejected_atomically() -> Result<(), Box<dyn
     assert!(!report.diagnostics[0].fatal);
 
     let nul_stack = SpankStack::parse_str(&format!("required {}\n", nul_emit.display()), None)?;
-    assert!(matches!(
-        nul_stack.run_phase(&ctx, &config),
-        Err(SpankError::Protocol { .. })
-    ));
+    let nul_res = nul_stack.run_phase(&ctx, &config);
+    assert!(
+        matches!(nul_res, Err(SpankError::Protocol { .. })),
+        "expected Protocol error for NUL byte, got {nul_res:?}"
+    );
     Ok(())
 }
 
