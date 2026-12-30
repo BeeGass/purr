@@ -70,6 +70,9 @@ import PurrProofs.EcosystemOpt
 import PurrProofs.ColumnarQueueOpt
 import PurrProofs.NocowGroupCommit
 import PurrProofs.Tls13AndIsolation
+import PurrProofs.Lz4AndTreeBcast
+import PurrProofs.HetJobResizeAndResv
+import PurrProofs.MtlsX11AndDaemonHa
 
 /-!
 # Audit

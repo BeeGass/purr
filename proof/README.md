@@ -343,3 +343,26 @@ with live Rust Stage-1 BFS/property conformance tests in
   (`seq_nonce_injective`), out-of-process SPANK crash/timeout daemon isolation
   (`spank_crash_or_timeout_preserves_daemon_invariant`), and per-job X11 proxy-cookie/UID
   isolation (`x11_proxy_cookie_uid_and_token_isolation`).
+- [`PurrProofs/Lz4AndTreeBcast.lean`](PurrProofs/Lz4AndTreeBcast.lean) — bounded LZ4
+  token-stream codec (`decode_encode_literal_roundtrip`, `decode_maxOut_strict_bound`,
+  `decode_zero_offset_rejected`, `decode_oob_offset_rejected`, `decodeFrame_encodeFrame_exact`,
+  `encodeFrame_never_expands`) and K-ary `--treewidth` broadcast tree topology
+  (`parent_strict_descent`, `children_parent_bijection`, `children_fanout_bound`,
+  `reachesRoot_all_below`).
+- [`PurrProofs/HetJobResizeAndResv.lean`](PurrProofs/HetJobResizeAndResv.lean) — atomic
+  multi-component `HetJob` placement (`hetjob_component_disjointness`,
+  `hetjob_capacity_conservation_total`, `hetjob_failure_zero_partial_hold`), live running-job
+  `NumNodes` shrink (`resize_shrink_capacity_conservation`,
+  `resize_shrink_no_oversubscription`, `resize_shrink_enables_waiting_job`,
+  `resize_grow_unauthorized_rejected`), `CoreCnt=` partial-node core reservation ACL/fallback
+  (`acl_deny_overrides_allow`, `select_first_eligible_sound`, `admit_on_resv_preserves_wf`),
+  and monotonic RAPL/NVML wrap-around energy deltas (`counterDelta_telescoping_single_wrap`,
+  `multiDeviceEnergy_telescoping`).
+- [`PurrProofs/MtlsX11AndDaemonHa.lean`](PurrProofs/MtlsX11AndDaemonHa.lean) — TLS 1.3
+  `mTLS` dual-transcript binding (`mtls_accept_implies_full_binding`,
+  `mtls_client_identity_non_equivocation`, `mtls_cipher_downgrade_detected`), multiplexed
+  step-protocol X11 channel isolation (`x11_cross_channel_isolation`,
+  `x11_setup_iff_uid_and_cookie`, `x11_xauthority_zero_real_bytes`, `x11_teardown_closes_all`),
+  and live `purr-daemon` HA failover with `FS_NOCOW_FL` WAL segment rotation
+  (`failover_causal_ryw_monotonic`, `promotion_preserves_committed_jobs`,
+  `wal_rotation_preserves_all_committed_frames`).
