@@ -1,0 +1,6 @@
+metric	purr	slurm_25_11_2	advantage
+nvme_qd1_durable_sbatch_p50_ms	3.26	2.01	Purr fdatasync WAL vs Slurm async RAM-only ack (btrfs)
+nvme_qd1_durable_sbatch_p95_ms	4.87	2.43	Upfront FS_NOCOW_FL + 1 MiB pre-zeroed WAL eliminates extent allocation spikes
+nvme_burst_1000_submit_jobs_per_s	2891.3	2731.2	1.06x group-commit durable throughput
+nvme_burst_1000_makespan_s	10.147	22.492	2.22x faster 1000-job drain
+nvme_sigkill_200_acked_jobs_lost	0	200	Purr lost 0/200 (strict ack durability); Slurm lost 200/200

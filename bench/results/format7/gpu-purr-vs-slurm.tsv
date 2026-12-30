@@ -1,0 +1,5 @@
+metric	purr	slurm_25_11_2	speedup_x	notes
+srun_gpu_cuda_kernel_p50_ms	305.31	307.54	1.007	15 rounds real CUDA malloc+kernel+sync on RTX PRO 6000
+srun_gpu_cuda_kernel_p95_ms	404.09	334.18	0.827	p95 end-to-end CUDA step latency
+concurrent_4x1gb_cuda_makespan_vs_whole_gpu_s	1.667	10.006	6.002	Purr VRAM-enforced shard:16 vs Slurm default whole-GPU gres=gpu:1
+concurrent_4x1gb_cuda_makespan_vs_slurm_shard_s	1.667	2.005	1.203	Purr VRAM-enforced shard:16 vs Slurm unenforced shard:16 (tuned)

@@ -9,30 +9,89 @@
   "tla_quick_ok": true,
   "tests_ok": true,
   "sim_ok": true,
-  "workspace_tests_passed": 2376,
+  "workspace_tests_passed": 2362,
   "workspace_tests_failed": 0,
   "workspace_tests_ignored": 29,
+  "pmi_shim_tests_passed": 1,
+  "guardrail_summary": [
+    "API_GUARDRAILS PASS: scanned 1523 source file(s) in 3848.73 ms | errors=0 warnings=0 | codes={}"
+  ],
   "lean4_summary": [
-    "audit: 4390 theorems, 8597 declarations, axioms within propext, Classical.choice and Quot.sound"
+    "audit: 4942 theorems, 9621 declarations, axioms within propext, Classical.choice and Quot.sound"
   ],
   "tla_summary": [
-    "585 checks, 0 not as expected"
+    "TOTAL: 588 checks, 0 mismatches"
   ],
+  "slurm_diff_summary": [
+    "SLURM_DIFF: total=208 counts={'exact_match': 185, 'deliberate_diff': 23}"
+  ],
+  "daemon_sanity": {
+    "purr_daemon_empty_pss_kb": 5074,
+    "purr_daemon_empty_pss_mb": 4.955,
+    "purr_daemon_rss_anon_kb": 644,
+    "purr_daemon_idle_threads": 3,
+    "srun_true_p50_ms": 1.636
+  },
+  "purr_bytes": 9851008,
+  "purr_sha256": "d8e3c5a729f7b7c9afa4182b2009119e0507e5bb42574deda4562e8c16ed3f9b",
+  "purr_daemon_bytes": 6490120,
+  "purr_daemon_sha256": "d28f5bce948a3ab142f35ea5c74f23ed495a70e96caf6a74962e4b4343e7263c",
   "gates": [
     {
-      "name": "slurm_diff_137",
+      "name": "strict_guardrails",
       "command": [
         "python3",
         "-B",
-        "tests/slurm-diff/run.py",
-        "--purr",
-        "/cache/cargo/target/release/purr",
-        "--verify-zero-unclassified",
-        "--out",
-        "/work/Projects/ruslurm/bench/results/format7/slurm-diff-135.json"
+        "scripts/check_api_guardrails.py",
+        "--root",
+        ".",
+        "--strict"
       ],
       "exit_code": 0,
-      "elapsed_s": 4.09
+      "elapsed_s": 3.884
+    },
+    {
+      "name": "guardrails_non_vacuous",
+      "command": [
+        "python3",
+        "-B",
+        "scripts/test_guardrails_non_vacuous.py"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 0.123
+    },
+    {
+      "name": "python_sdk_tests",
+      "command": [
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "sdk/python"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 3.579
+    },
+    {
+      "name": "tla_quick_and_traces",
+      "command": [
+        "python3",
+        "-B",
+        "proof/tla/check.sh --zero-rm-rf quick --with-traces"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 239.325
+    },
+    {
+      "name": "lean4_proof_check",
+      "command": [
+        "sh",
+        "proof/check.sh"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 12.679
     },
     {
       "name": "fmt",
@@ -44,10 +103,10 @@
         "--check"
       ],
       "exit_code": 0,
-      "elapsed_s": 1.602
+      "elapsed_s": 1.758
     },
     {
-      "name": "clippy",
+      "name": "clippy_workspace",
       "command": [
         "cargo",
         "clippy",
@@ -60,7 +119,23 @@
         "warnings"
       ],
       "exit_code": 0,
-      "elapsed_s": 0.132
+      "elapsed_s": 0.286
+    },
+    {
+      "name": "clippy_pmi_shim",
+      "command": [
+        "cargo",
+        "clippy",
+        "--manifest-path",
+        "packaging/pmi/Cargo.toml",
+        "--all-targets",
+        "--offline",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 0.025
     },
     {
       "name": "cargo_deny",
@@ -70,49 +145,19 @@
         "check"
       ],
       "exit_code": 0,
-      "elapsed_s": 0.566
+      "elapsed_s": 0.576
     },
     {
-      "name": "strict_guardrails",
+      "name": "pmi_shim_tests",
       "command": [
-        "python3",
-        "-B",
-        "scripts/check_api_guardrails.py",
-        "--root",
-        ".",
-        "--strict"
+        "cargo",
+        "test",
+        "--offline",
+        "--manifest-path",
+        "packaging/pmi/Cargo.toml"
       ],
       "exit_code": 0,
-      "elapsed_s": 3.666
-    },
-    {
-      "name": "guardrails_non_vacuous",
-      "command": [
-        "python3",
-        "-B",
-        "scripts/test_guardrails_non_vacuous.py"
-      ],
-      "exit_code": 0,
-      "elapsed_s": 0.146
-    },
-    {
-      "name": "lean4_proof_check",
-      "command": [
-        "sh",
-        "proof/check.sh"
-      ],
-      "exit_code": 0,
-      "elapsed_s": 18.584
-    },
-    {
-      "name": "tla_quick_585",
-      "command": [
-        "bash",
-        "proof/tla/check.sh",
-        "quick"
-      ],
-      "exit_code": 0,
-      "elapsed_s": 401.618
+      "elapsed_s": 0.057
     },
     {
       "name": "workspace_tests",
@@ -120,26 +165,65 @@
         "cargo",
         "test",
         "--workspace",
+        "--no-fail-fast",
         "--locked",
         "--offline",
         "--",
         "--test-threads=4"
       ],
       "exit_code": 0,
-      "elapsed_s": 226.733
+      "elapsed_s": 206.023
     },
     {
-      "name": "purr_sim_faults",
+      "name": "purr_sim_faults_50k",
       "command": [
         "cargo",
-        "test",
+        "run",
+        "--release",
         "--locked",
         "--offline",
         "-p",
-        "purr-sim"
+        "purr-sim",
+        "--",
+        "faults",
+        "--seeds",
+        "50000"
       ],
       "exit_code": 0,
-      "elapsed_s": 4.094
+      "elapsed_s": 84.497
+    },
+    {
+      "name": "purr_sim_fuzz_5k",
+      "command": [
+        "cargo",
+        "run",
+        "--release",
+        "--locked",
+        "--offline",
+        "-p",
+        "purr-sim",
+        "--",
+        "fuzz",
+        "--seeds",
+        "5000"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 301.889
+    },
+    {
+      "name": "slurm_diff_208",
+      "command": [
+        "python3",
+        "-B",
+        "tests/slurm-diff/run.py",
+        "--purr",
+        "/cache/cargo/target/release/purr",
+        "--verify-zero-unclassified",
+        "--out",
+        "/work/Projects/ruslurm/bench/results/format7/slurm-diff-175.json"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 2.32
     }
   ]
 }

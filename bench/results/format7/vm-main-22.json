@@ -1,115 +1,131 @@
 {
-  "image": "purr-vmtest:latest",
-  "image_id": "7156b4ecb217",
-  "host_kernel": "7.0.0-48-generic",
-  "git_sha": "56c42838944e0912453f99cc4e93bcd25876bf9c",
-  "profile": "release",
-  "elapsed_s": 205.51,
+  "provenance": {
+    "image": "purr-vmtest",
+    "image_id": "sha256:7156b4ecb217d05d941b91c5bb76664ee03641937ab07aa26fec7702e0a4f604",
+    "host_kernel": "7.0.0-48-generic"
+  },
   "total": 17,
   "passed": 17,
   "failed": 0,
   "suites": [
     {
       "suite": "node.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "detail": "177 passed, 0 failed"
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 29.333,
+      "tail": "177 passed, 0 failed"
     },
     {
       "suite": "system.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "detail": "47 passed, 0 failed"
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 24.427,
+      "tail": "47 passed, 0 failed"
     },
     {
       "suite": "ssh.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "detail": "20 passed, 0 failed"
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 15.329,
+      "tail": "20 passed, 0 failed"
     },
     {
       "suite": "service.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "detail": "19 passed, 0 failed"
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 17.726,
+      "tail": "19 passed, 0 failed"
     },
     {
       "suite": "hosts.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "detail": "34 passed, 0 failed"
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 86.661,
+      "tail": "34 passed, 0 failed"
     },
     {
       "suite": "pool.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "detail": "10 pool checks passed, 0 failed"
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 3.602,
+      "tail": "10 pool checks passed, 0 failed"
     },
     {
       "suite": "usage.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "detail": "real cgroup throttling, memory components, OOM and recovery passed"
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 6.603,
+      "tail": "real cgroup throttling, memory components, OOM and recovery passed"
     },
     {
       "suite": "rank-shell.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "detail": "rank owner, child leaf, exact cgroup, live container, limits, private namespace, overlay, CPU, stacks and teardown passed"
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 3.796,
+      "tail": "rank owner, child leaf, exact cgroup, live container, limits, private namespace, overlay, CPU, stacks and teardown passed"
     },
     {
       "suite": "nic-affinity.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "detail": "PCIe switches, RDMA discovery, placement, masks, port loss and CPU/GPU binding passed"
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 3.002,
+      "tail": "PCIe switches, RDMA discovery, placement, masks, port loss and CPU/GPU binding passed"
     },
     {
       "suite": "hybrid.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "detail": "mixed CUDA and ROCm ordinals, binding and job device fences passed"
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 2.498,
+      "tail": "mixed CUDA and ROCm ordinals, binding and job device fences passed"
     },
     {
       "suite": "cxl.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "detail": "recovered CXL clearance did not rerun a completed payload"
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 2.577,
+      "tail": "recovered CXL clearance did not rerun a completed payload"
     },
     {
       "suite": "tenant-fabric.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "detail": "disposable protected workers, fresh credentials, failure and UID reuse passed"
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 12.597,
+      "tail": "disposable protected workers, fresh credentials, failure and UID reuse passed"
     },
     {
       "suite": "delegated.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "detail": "sbatch: error: Batch job submission failed: User's group not permitted to use this partition"
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 2.781,
+      "tail": "delegated names, UID, primary and supplementary groups, ownership, isolation and denials passed"
     },
     {
       "suite": "reboot.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "detail": "2026-12-30T10:00:46.798 ctld: stopped"
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 9.906,
+      "tail": "2026-12-30T13:18:14.734 ctld: stopped"
     },
     {
       "suite": "gpu-cleanup.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "detail": "GPU clearance, rootless owners, dirty and stale readbacks, lost supervisor, interrupted erasure and replacement identity passed"
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 14.046,
+      "tail": "GPU clearance, rootless owners, dirty and stale readbacks, lost supervisor, interrupted erasure and replacement identity passed"
     },
     {
       "suite": "mig-layout.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "detail": "empty board provisioned, used and returned to its initial state"
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 3.006,
+      "tail": "empty board provisioned, used and returned to its initial state"
     },
     {
       "suite": "mail.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "detail": "64|2|10|END|COMPLETED|crash@site.invalid||0|"
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 9.022,
+      "tail": "85|2|10|END|COMPLETED|crash@site.invalid||0|"
     }
   ]
 }

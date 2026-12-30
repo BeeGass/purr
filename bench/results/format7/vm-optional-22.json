@@ -1,47 +1,47 @@
 {
-  "image": "purr-vmtest:latest",
-  "image_id": "7156b4ecb217",
-  "host_kernel": "7.0.0-48-generic",
-  "git_sha": "56c42838944e0912453f99cc4e93bcd25876bf9c",
-  "elapsed_s": 106.61,
+  "provenance": {
+    "image": "purr-vmtest",
+    "image_id": "sha256:7156b4ecb217d05d941b91c5bb76664ee03641937ab07aa26fec7702e0a4f604",
+    "host_kernel": "7.0.0-48-generic"
+  },
   "total": 5,
   "passed": 5,
   "failed": 0,
   "suites": [
     {
-      "suite": "run-oci.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "elapsed_s": 25.54,
-      "detail": "all OCI refusal, cancellation and cleanup checks passed"
+      "suite": "run-policy.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 8.555,
+      "tail": "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 142 filtered out; finished in 1.53s"
     },
     {
       "suite": "run-gpu-mode.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "elapsed_s": 24.13,
-      "detail": "9 passed, 0 failed"
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 11.708,
+      "tail": "purr mps-broker: an MPS client is outside its leased namespace"
     },
     {
       "suite": "run-sockets.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "elapsed_s": 18.51,
-      "detail": "Both GPU masks followed the measured physical packages in direct and nested runs"
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 6.103,
+      "tail": "Both GPU masks followed the measured physical packages in direct and nested runs"
     },
     {
       "suite": "run-specialization.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "elapsed_s": 12.16,
-      "detail": "Specialized cpuset, admission, pending updates, charging and inherited steps passed with 2 thread(s) per core"
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 4.78,
+      "tail": "Specialized cpuset, admission, pending updates, charging and inherited steps passed with 2 thread(s) per core"
     },
     {
-      "suite": "run-policy.sh",
-      "status": "ok",
-      "image_id": "7156b4ecb217",
-      "elapsed_s": 26.27,
-      "detail": "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 142 filtered out; finished in 1.55s"
+      "suite": "run-oci.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 3.006,
+      "tail": "all OCI refusal, cancellation and cleanup checks passed"
     }
   ]
 }

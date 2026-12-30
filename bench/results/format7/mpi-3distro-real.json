@@ -1,0 +1,587 @@
+{
+  "total_checks": 92,
+  "total_passed": 92,
+  "total_failed": 0,
+  "all_passed": true,
+  "distros": [
+    {
+      "distro": "debian:12",
+      "image": "purr-mpi-test:debian-12",
+      "total": 29,
+      "passed": 29,
+      "failed": 0,
+      "checks": [
+        {
+          "name": "libpmi2.so: 6-rank KVS Fence+Get across 3 containers",
+          "passed": true,
+          "expected": true,
+          "actual": true
+        },
+        {
+          "name": "mpich: hello on 3 nodes (6 ranks)",
+          "passed": true,
+          "expected": "rank 0 of 6 on n1\nrank 1 of 6 on n1\nrank 2 of 6 on n2\nrank 3 of 6 on n2\nrank 4 of 6 on n3\nrank 5 of 6 on n3",
+          "actual": "rank 0 of 6 on n1\nrank 1 of 6 on n1\nrank 2 of 6 on n2\nrank 3 of 6 on n2\nrank 4 of 6 on n3\nrank 5 of 6 on n3"
+        },
+        {
+          "name": "mpich: uneven tasks (4 ranks)",
+          "passed": true,
+          "expected": "rank 0 of 4 on n1\nrank 1 of 4 on n1\nrank 2 of 4 on n2\nrank 3 of 4 on n3",
+          "actual": "rank 0 of 4 on n1\nrank 1 of 4 on n1\nrank 2 of 4 on n2\nrank 3 of 4 on n3"
+        },
+        {
+          "name": "mpich: 12 ranks across 3 nodes",
+          "passed": true,
+          "expected": 12,
+          "actual": 12
+        },
+        {
+          "name": "mpich: MPI_Abort ends every rank",
+          "passed": true,
+          "expected": 137,
+          "actual": 137
+        },
+        {
+          "name": "mpich: no rank passed barrier after abort",
+          "passed": true,
+          "expected": false,
+          "actual": false
+        },
+        {
+          "name": "mpich: crash with -K ends step",
+          "passed": true,
+          "expected": true,
+          "actual": true
+        },
+        {
+          "name": "mpich: early rank exit with -K ends step",
+          "passed": true,
+          "expected": true,
+          "actual": true
+        },
+        {
+          "name": "mpich: native mpiexec (plain)",
+          "passed": true,
+          "expected": 4,
+          "actual": 4
+        },
+        {
+          "name": "mpich: native mpiexec (with_slurm_mpi_type)",
+          "passed": true,
+          "expected": 4,
+          "actual": 4
+        },
+        {
+          "name": "mpich: nothing left on n1",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "mpich: nothing left on n2",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "mpich: nothing left on n3",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "openmpi: hello on 3 nodes (6 ranks)",
+          "passed": true,
+          "expected": "rank 0 of 6 on n1\nrank 1 of 6 on n1\nrank 2 of 6 on n2\nrank 3 of 6 on n2\nrank 4 of 6 on n3\nrank 5 of 6 on n3",
+          "actual": "rank 0 of 6 on n1\nrank 1 of 6 on n1\nrank 2 of 6 on n2\nrank 3 of 6 on n2\nrank 4 of 6 on n3\nrank 5 of 6 on n3"
+        },
+        {
+          "name": "openmpi: uneven tasks (4 ranks)",
+          "passed": true,
+          "expected": "rank 0 of 4 on n1\nrank 1 of 4 on n1\nrank 2 of 4 on n2\nrank 3 of 4 on n3",
+          "actual": "rank 0 of 4 on n1\nrank 1 of 4 on n1\nrank 2 of 4 on n2\nrank 3 of 4 on n3"
+        },
+        {
+          "name": "openmpi: 12 ranks across 3 nodes",
+          "passed": true,
+          "expected": 12,
+          "actual": 12
+        },
+        {
+          "name": "openmpi: MPI_Abort ends every rank",
+          "passed": true,
+          "expected": 7,
+          "actual": 7
+        },
+        {
+          "name": "openmpi: no rank passed barrier after abort",
+          "passed": true,
+          "expected": false,
+          "actual": false
+        },
+        {
+          "name": "openmpi: crash with -K ends step",
+          "passed": true,
+          "expected": true,
+          "actual": true
+        },
+        {
+          "name": "openmpi: early rank exit with -K ends step",
+          "passed": true,
+          "expected": true,
+          "actual": true
+        },
+        {
+          "name": "openmpi: direct async modex",
+          "passed": true,
+          "expected": "rank 0 of 6 on n1\nrank 1 of 6 on n1\nrank 2 of 6 on n2\nrank 3 of 6 on n2\nrank 4 of 6 on n3\nrank 5 of 6 on n3",
+          "actual": "rank 0 of 6 on n1\nrank 1 of 6 on n1\nrank 2 of 6 on n2\nrank 3 of 6 on n2\nrank 4 of 6 on n3\nrank 5 of 6 on n3"
+        },
+        {
+          "name": "openmpi: nothing left on n1",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "openmpi: nothing left on n2",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "openmpi: nothing left on n3",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "mpich: explicit MPIR_CVAR_PMI_VERSION=2",
+          "passed": true,
+          "expected": "rank 0 of 3 on n1\nrank 1 of 3 on n2\nrank 2 of 3 on n3",
+          "actual": "rank 0 of 3 on n1\nrank 1 of 3 on n2\nrank 2 of 3 on n3"
+        },
+        {
+          "name": "openmpi: overlapping concurrent steps (4 3 5)",
+          "passed": true,
+          "expected": "4 3 5",
+          "actual": "4 3 5"
+        },
+        {
+          "name": "openmpi: cancelled MPI job leaves nothing on n1",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "openmpi: cancelled MPI job leaves nothing on n2",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "openmpi: cancelled MPI job leaves nothing on n3",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        }
+      ]
+    },
+    {
+      "distro": "ubuntu:26.04",
+      "image": "purr-mpi-test:ubuntu-26.04",
+      "total": 29,
+      "passed": 29,
+      "failed": 0,
+      "checks": [
+        {
+          "name": "libpmi2.so: 6-rank KVS Fence+Get across 3 containers",
+          "passed": true,
+          "expected": true,
+          "actual": true
+        },
+        {
+          "name": "mpich: hello on 3 nodes (6 ranks)",
+          "passed": true,
+          "expected": "rank 0 of 6 on n1\nrank 1 of 6 on n1\nrank 2 of 6 on n2\nrank 3 of 6 on n2\nrank 4 of 6 on n3\nrank 5 of 6 on n3",
+          "actual": "rank 0 of 6 on n1\nrank 1 of 6 on n1\nrank 2 of 6 on n2\nrank 3 of 6 on n2\nrank 4 of 6 on n3\nrank 5 of 6 on n3"
+        },
+        {
+          "name": "mpich: uneven tasks (4 ranks)",
+          "passed": true,
+          "expected": "rank 0 of 4 on n1\nrank 1 of 4 on n1\nrank 2 of 4 on n2\nrank 3 of 4 on n3",
+          "actual": "rank 0 of 4 on n1\nrank 1 of 4 on n1\nrank 2 of 4 on n2\nrank 3 of 4 on n3"
+        },
+        {
+          "name": "mpich: 12 ranks across 3 nodes",
+          "passed": true,
+          "expected": 12,
+          "actual": 12
+        },
+        {
+          "name": "mpich: MPI_Abort ends every rank",
+          "passed": true,
+          "expected": 137,
+          "actual": 137
+        },
+        {
+          "name": "mpich: no rank passed barrier after abort",
+          "passed": true,
+          "expected": false,
+          "actual": false
+        },
+        {
+          "name": "mpich: crash with -K ends step",
+          "passed": true,
+          "expected": true,
+          "actual": true
+        },
+        {
+          "name": "mpich: early rank exit with -K ends step",
+          "passed": true,
+          "expected": true,
+          "actual": true
+        },
+        {
+          "name": "mpich: native mpiexec (plain)",
+          "passed": true,
+          "expected": 4,
+          "actual": 4
+        },
+        {
+          "name": "mpich: native mpiexec (with_slurm_mpi_type)",
+          "passed": true,
+          "expected": 4,
+          "actual": 4
+        },
+        {
+          "name": "mpich: nothing left on n1",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "mpich: nothing left on n2",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "mpich: nothing left on n3",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "openmpi: hello on 3 nodes (6 ranks)",
+          "passed": true,
+          "expected": "rank 0 of 6 on n1\nrank 1 of 6 on n1\nrank 2 of 6 on n2\nrank 3 of 6 on n2\nrank 4 of 6 on n3\nrank 5 of 6 on n3",
+          "actual": "rank 0 of 6 on n1\nrank 1 of 6 on n1\nrank 2 of 6 on n2\nrank 3 of 6 on n2\nrank 4 of 6 on n3\nrank 5 of 6 on n3"
+        },
+        {
+          "name": "openmpi: uneven tasks (4 ranks)",
+          "passed": true,
+          "expected": "rank 0 of 4 on n1\nrank 1 of 4 on n1\nrank 2 of 4 on n2\nrank 3 of 4 on n3",
+          "actual": "rank 0 of 4 on n1\nrank 1 of 4 on n1\nrank 2 of 4 on n2\nrank 3 of 4 on n3"
+        },
+        {
+          "name": "openmpi: 12 ranks across 3 nodes",
+          "passed": true,
+          "expected": 12,
+          "actual": 12
+        },
+        {
+          "name": "openmpi: MPI_Abort ends every rank",
+          "passed": true,
+          "expected": 7,
+          "actual": 7
+        },
+        {
+          "name": "openmpi: no rank passed barrier after abort",
+          "passed": true,
+          "expected": false,
+          "actual": false
+        },
+        {
+          "name": "openmpi: crash with -K ends step",
+          "passed": true,
+          "expected": true,
+          "actual": true
+        },
+        {
+          "name": "openmpi: early rank exit with -K ends step",
+          "passed": true,
+          "expected": true,
+          "actual": true
+        },
+        {
+          "name": "openmpi: direct async modex",
+          "passed": true,
+          "expected": "rank 0 of 6 on n1\nrank 1 of 6 on n1\nrank 2 of 6 on n2\nrank 3 of 6 on n2\nrank 4 of 6 on n3\nrank 5 of 6 on n3",
+          "actual": "rank 0 of 6 on n1\nrank 1 of 6 on n1\nrank 2 of 6 on n2\nrank 3 of 6 on n2\nrank 4 of 6 on n3\nrank 5 of 6 on n3"
+        },
+        {
+          "name": "openmpi: nothing left on n1",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "openmpi: nothing left on n2",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "openmpi: nothing left on n3",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "mpich: explicit MPIR_CVAR_PMI_VERSION=2",
+          "passed": true,
+          "expected": "rank 0 of 3 on n1\nrank 1 of 3 on n2\nrank 2 of 3 on n3",
+          "actual": "rank 0 of 3 on n1\nrank 1 of 3 on n2\nrank 2 of 3 on n3"
+        },
+        {
+          "name": "openmpi: overlapping concurrent steps (4 3 5)",
+          "passed": true,
+          "expected": "4 3 5",
+          "actual": "4 3 5"
+        },
+        {
+          "name": "openmpi: cancelled MPI job leaves nothing on n1",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "openmpi: cancelled MPI job leaves nothing on n2",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "openmpi: cancelled MPI job leaves nothing on n3",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        }
+      ]
+    },
+    {
+      "distro": "rockylinux/rockylinux:9",
+      "image": "purr-mpi-test:rockylinux-rockylinux-9",
+      "total": 34,
+      "passed": 34,
+      "failed": 0,
+      "checks": [
+        {
+          "name": "libpmi2.so: 6-rank KVS Fence+Get across 3 containers",
+          "passed": true,
+          "expected": true,
+          "actual": true
+        },
+        {
+          "name": "mpich: hello on 3 nodes (6 ranks)",
+          "passed": true,
+          "expected": "rank 0 of 6 on n1\nrank 1 of 6 on n1\nrank 2 of 6 on n2\nrank 3 of 6 on n2\nrank 4 of 6 on n3\nrank 5 of 6 on n3",
+          "actual": "rank 0 of 6 on n1\nrank 1 of 6 on n1\nrank 2 of 6 on n2\nrank 3 of 6 on n2\nrank 4 of 6 on n3\nrank 5 of 6 on n3"
+        },
+        {
+          "name": "mpich: uneven tasks (4 ranks)",
+          "passed": true,
+          "expected": "rank 0 of 4 on n1\nrank 1 of 4 on n1\nrank 2 of 4 on n2\nrank 3 of 4 on n3",
+          "actual": "rank 0 of 4 on n1\nrank 1 of 4 on n1\nrank 2 of 4 on n2\nrank 3 of 4 on n3"
+        },
+        {
+          "name": "mpich: 12 ranks across 3 nodes",
+          "passed": true,
+          "expected": 12,
+          "actual": 12
+        },
+        {
+          "name": "mpich: MPI_Abort ends every rank",
+          "passed": true,
+          "expected": 137,
+          "actual": 137
+        },
+        {
+          "name": "mpich: no rank passed barrier after abort",
+          "passed": true,
+          "expected": false,
+          "actual": false
+        },
+        {
+          "name": "mpich: crash with -K ends step",
+          "passed": true,
+          "expected": true,
+          "actual": true
+        },
+        {
+          "name": "mpich: early rank exit with -K ends step",
+          "passed": true,
+          "expected": true,
+          "actual": true
+        },
+        {
+          "name": "mpich: native mpiexec (plain)",
+          "passed": true,
+          "expected": 4,
+          "actual": 4
+        },
+        {
+          "name": "mpich: native mpiexec (with_slurm_mpi_type)",
+          "passed": true,
+          "expected": 4,
+          "actual": 4
+        },
+        {
+          "name": "mpich: nothing left on n1",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "mpich: nothing left on n2",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "mpich: nothing left on n3",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "mvapich2: PMI-2 abort ends step cleanly without IB",
+          "passed": true,
+          "expected": 137,
+          "actual": 137
+        },
+        {
+          "name": "mvapich2: srun reports cancellation",
+          "passed": true,
+          "expected": true,
+          "actual": true
+        },
+        {
+          "name": "mvapich2: nothing left on n1",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "mvapich2: nothing left on n2",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "mvapich2: nothing left on n3",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "openmpi: hello on 3 nodes (6 ranks)",
+          "passed": true,
+          "expected": "rank 0 of 6 on n1\nrank 1 of 6 on n1\nrank 2 of 6 on n2\nrank 3 of 6 on n2\nrank 4 of 6 on n3\nrank 5 of 6 on n3",
+          "actual": "rank 0 of 6 on n1\nrank 1 of 6 on n1\nrank 2 of 6 on n2\nrank 3 of 6 on n2\nrank 4 of 6 on n3\nrank 5 of 6 on n3"
+        },
+        {
+          "name": "openmpi: uneven tasks (4 ranks)",
+          "passed": true,
+          "expected": "rank 0 of 4 on n1\nrank 1 of 4 on n1\nrank 2 of 4 on n2\nrank 3 of 4 on n3",
+          "actual": "rank 0 of 4 on n1\nrank 1 of 4 on n1\nrank 2 of 4 on n2\nrank 3 of 4 on n3"
+        },
+        {
+          "name": "openmpi: 12 ranks across 3 nodes",
+          "passed": true,
+          "expected": 12,
+          "actual": 12
+        },
+        {
+          "name": "openmpi: MPI_Abort ends every rank",
+          "passed": true,
+          "expected": 7,
+          "actual": 7
+        },
+        {
+          "name": "openmpi: no rank passed barrier after abort",
+          "passed": true,
+          "expected": false,
+          "actual": false
+        },
+        {
+          "name": "openmpi: crash with -K ends step",
+          "passed": true,
+          "expected": true,
+          "actual": true
+        },
+        {
+          "name": "openmpi: early rank exit with -K ends step",
+          "passed": true,
+          "expected": true,
+          "actual": true
+        },
+        {
+          "name": "openmpi: direct async modex",
+          "passed": true,
+          "expected": "rank 0 of 6 on n1\nrank 1 of 6 on n1\nrank 2 of 6 on n2\nrank 3 of 6 on n2\nrank 4 of 6 on n3\nrank 5 of 6 on n3",
+          "actual": "rank 0 of 6 on n1\nrank 1 of 6 on n1\nrank 2 of 6 on n2\nrank 3 of 6 on n2\nrank 4 of 6 on n3\nrank 5 of 6 on n3"
+        },
+        {
+          "name": "openmpi: nothing left on n1",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "openmpi: nothing left on n2",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "openmpi: nothing left on n3",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "mpich: explicit MPIR_CVAR_PMI_VERSION=2",
+          "passed": true,
+          "expected": "rank 0 of 3 on n1\nrank 1 of 3 on n2\nrank 2 of 3 on n3",
+          "actual": "rank 0 of 3 on n1\nrank 1 of 3 on n2\nrank 2 of 3 on n3"
+        },
+        {
+          "name": "openmpi: overlapping concurrent steps (4 3 5)",
+          "passed": true,
+          "expected": "4 3 5",
+          "actual": "4 3 5"
+        },
+        {
+          "name": "openmpi: cancelled MPI job leaves nothing on n1",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "openmpi: cancelled MPI job leaves nothing on n2",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        },
+        {
+          "name": "openmpi: cancelled MPI job leaves nothing on n3",
+          "passed": true,
+          "expected": "",
+          "actual": ""
+        }
+      ]
+    }
+  ]
+}

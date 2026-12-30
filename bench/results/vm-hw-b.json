@@ -1,0 +1,33 @@
+{
+  "provenance": {
+    "image": "purr-vmtest",
+    "image_id": "sha256:7156b4ecb217d05d941b91c5bb76664ee03641937ab07aa26fec7702e0a4f604",
+    "host_kernel": "7.0.0-48-generic"
+  },
+  "total": 3,
+  "passed": 3,
+  "failed": 0,
+  "suites": [
+    {
+      "suite": "tenant-fabric.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 12.597,
+      "tail": "disposable protected workers, fresh credentials, failure and UID reuse passed"
+    },
+    {
+      "suite": "gpu-cleanup.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 14.046,
+      "tail": "GPU clearance, rootless owners, dirty and stale readbacks, lost supervisor, interrupted erasure and replacement identity passed"
+    },
+    {
+      "suite": "mig-layout.sh",
+      "status": "pass",
+      "returncode": 0,
+      "duration_s": 3.006,
+      "tail": "empty board provisioned, used and returned to its initial state"
+    }
+  ]
+}

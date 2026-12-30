@@ -1,0 +1,3 @@
+metric	purr	slurm_25_11_2	speedup_x	notes
+mpi_4node_16rank_pmi2_fence_p50_ms	20.95	139.63	6.665	4-node 16-rank PMI-2 Init + KVS_Put + KVS_Fence + KVS_Get + Finalize (15 rounds)
+mpi_4node_16rank_pmi2_fence_p95_ms	21.79	142.14	6.523	p95 4-node 16-rank PMI-2 collective startup
