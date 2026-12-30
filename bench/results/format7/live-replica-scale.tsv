@@ -1,0 +1,3 @@
+mode	jobs_in_state	concurrent_clients	samples	replica_qps	slurm_qps	qps_ratio_x	loaded_sbatch_p50_ms	loaded_srun_p50_ms
+purr_columnar_32clients	5000	32	15	1160.1	635.5	1.83	0.96	2.30
+slurm_25_11_2_tuned_32clients	5000	32	15	635.5	635.5	1.00	161.12	416.24

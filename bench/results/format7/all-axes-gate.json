@@ -1,0 +1,145 @@
+{
+  "exit_code": 0,
+  "slurm_diff_ok": true,
+  "fmt_ok": true,
+  "clippy_ok": true,
+  "cargo_deny_ok": true,
+  "strict_guardrails_ok": true,
+  "lean4_ok": true,
+  "tla_quick_ok": true,
+  "tests_ok": true,
+  "sim_ok": true,
+  "workspace_tests_passed": 2376,
+  "workspace_tests_failed": 0,
+  "workspace_tests_ignored": 29,
+  "lean4_summary": [
+    "audit: 4390 theorems, 8597 declarations, axioms within propext, Classical.choice and Quot.sound"
+  ],
+  "tla_summary": [
+    "585 checks, 0 not as expected"
+  ],
+  "gates": [
+    {
+      "name": "slurm_diff_137",
+      "command": [
+        "python3",
+        "-B",
+        "tests/slurm-diff/run.py",
+        "--purr",
+        "/cache/cargo/target/release/purr",
+        "--verify-zero-unclassified",
+        "--out",
+        "/work/Projects/ruslurm/bench/results/format7/slurm-diff-135.json"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 4.09
+    },
+    {
+      "name": "fmt",
+      "command": [
+        "cargo",
+        "fmt",
+        "--all",
+        "--",
+        "--check"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 1.602
+    },
+    {
+      "name": "clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "--workspace",
+        "--all-targets",
+        "--locked",
+        "--offline",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 0.132
+    },
+    {
+      "name": "cargo_deny",
+      "command": [
+        "cargo",
+        "deny",
+        "check"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 0.566
+    },
+    {
+      "name": "strict_guardrails",
+      "command": [
+        "python3",
+        "-B",
+        "scripts/check_api_guardrails.py",
+        "--root",
+        ".",
+        "--strict"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 3.666
+    },
+    {
+      "name": "guardrails_non_vacuous",
+      "command": [
+        "python3",
+        "-B",
+        "scripts/test_guardrails_non_vacuous.py"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 0.146
+    },
+    {
+      "name": "lean4_proof_check",
+      "command": [
+        "sh",
+        "proof/check.sh"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 18.584
+    },
+    {
+      "name": "tla_quick_585",
+      "command": [
+        "bash",
+        "proof/tla/check.sh",
+        "quick"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 401.618
+    },
+    {
+      "name": "workspace_tests",
+      "command": [
+        "cargo",
+        "test",
+        "--workspace",
+        "--locked",
+        "--offline",
+        "--",
+        "--test-threads=4"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 226.733
+    },
+    {
+      "name": "purr_sim_faults",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "-p",
+        "purr-sim"
+      ],
+      "exit_code": 0,
+      "elapsed_s": 4.094
+    }
+  ]
+}

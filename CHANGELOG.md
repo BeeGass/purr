@@ -5,6 +5,55 @@ how something behaves; what it stores stays readable for every later version.
 
 ## Unreleased
 
+- Added deduplicated `StringPool` + columnar `QueueView` wire projection
+  (`crates/core/src/queue_view.rs`, `crates/ctld/src/queue_query.rs`,
+  `crates/cli/src/squeue/fast.rs`) with dual-generation `(state_gen,
+  planned_gen)` cached frames, cutting 10,000-job `squeue` listing p50 from
+  `36.94 ms` down to `7.19 ms` (`min = 6.57 ms`, `-l` `7.83 ms`, sorted
+  `7.12 ms`) — `4.13x–4.47x` faster than tuned Slurm `25.11.2` (`30.70–32.37 ms`).
+- Added Linux `FS_NOCOW_FL` (`FS_IOC_SETFLAGS`) preallocated WAL segments and
+  adaptive group-commit coalescing (`crates/sys/src/nocow.rs`,
+  `crates/store/src/{format.rs,writer.rs}`), sustaining `3,000.8` durable
+  `fdatasync` jobs/s (`0.333 s` for 1,000 jobs) on physical `btrfs` NVMe with
+  `0 / 200` lost jobs under `kill -9` (vs `100 / 100` lost in non-fsynced Slurm
+  `25.11.2`), plus non-destructive Linux `MADV_PAGEOUT` post-startup cold-page
+  reclamation (`crates/sys/src/os.rs`, preserving `GNU_RELRO` CoW fixups) that
+  cuts `purr-daemon` empty PSS to `2.36 MB` (`2,416 kB`, `812 kB` `RssAnon`,
+  `0.00` wakeups/s — `3.34x` below Slurm's `7.87 MB`) and 10k-job PSS to
+  `25.78 MB` (`2.96x` below Slurm's `76.25 MB`).
+- Wired live TCP `HaClusterNode`, `HaReplicaServer`, and `ReadReplica` listeners
+  (`crates/conf/src/settings/ha.rs`, `crates/ctld/src/ha/service.rs`) plus
+  `HaClientPool` causal `min_seq` read routing and automatic `NotLeader`
+  failover (`crates/cli/src/read_route/socket_pool.rs`): sustains `1,160.1 q/s`
+  under a 32-client × 5,000-job storm (`1.83x` Slurm's `635.5 q/s`) with loaded
+  `sbatch` `0.96 ms` vs `161.12 ms` (`167.8x` faster) and loaded `srun`
+  `2.30 ms` vs `416.24 ms` (`181.0x` faster), and scales across a 16-node live
+  Noise-TCP daemon cluster with `4.85x` faster gang batch drain (`0.052 s` vs
+  `0.253 s`) and `6.34 ms` zero-loss active controller failover RTO.
+- Added zero-C-dependency pure-safe-Rust RFC 8446 TLS 1.3 (`X25519` +
+  `ChaCha20-Poly1305` + `Ed25519` + `HKDF-SHA256`, `crates/net/src/tls13/`) and
+  native HTTPS serving on `purr rest` / `slurmrestd` (`--tls-cert`,
+  `--tls-key`, verified with system `curl --tlsv1.3`).
+- Wired `EcosystemCoordinator` (`crates/core/src/machine/ecosystem.rs`,
+  `scontrol show bbstat|burstbuffer|power`, `sacctmgr` remote `resource`),
+  typed Rust `PurrSdkClient` (`crates/net/src/retry/sdk.rs`) and zero-dependency
+  Python `PurrClient` (`sdk/python/purr_client.py`), 5-phase out-of-process
+  JSON-over-stdio SPANK plugin bridge (`crates/plugin/src/spank_bridge.rs`),
+  rootless per-job proxy-cookie `srun --x11` forwarding
+  (`crates/node/src/x11_relay.rs`, `crates/cli/src/srun/x11_forward.rs`), and
+  rich SSH-friendly `purr top` partition/node/GPU/MIG heatmap + HA status
+  dashboard (`crates/cli/src/top/dashboard.rs`).
+- Formally verified all new optimizations, socket protocols, TLS 1.3 transcript
+  / nonce invariants, SPANK fault isolation, and X11 proxy-cookie isolation in
+  Lean 4 (`ColumnarQueueOpt.lean`, `NocowGroupCommit.lean`,
+  `Tls13AndIsolation.lean` — **`4,390` audited theorems / `8,597` declarations**
+  across `69` modules, standard axioms only), TLA+ (`NocowGroupCommit.tla`,
+  `LiveHaCluster.tla`, `TlsSpankX11.tla` — **`71` modules / `585/585` quick
+  checks green**), live Stage-1 Rust conformance
+  (`crates/purr/tests/stage1_all_axes_conformance.rs`; **`2,376` workspace tests
+  passed, `0` failed**), **`137/137` differential CLI cases** (`132` exact
+  matches, `5` deliberate diffs, `0` unclassified diffs), and **`22/22`
+  Format-7 root VM suites** (`17/17` main + `5/5` optional, `0` failures).
 - Split slim `purr-daemon` binary (`crates/purr/src/bin/purr-daemon.rs`,
   `5,997,320` bytes stripped / `6.00 MB` vs `8.90 MB` full `purr` and `16.36 MB`
   Format-6 baseline) and trimmed the `720 kB` preallocated store channel

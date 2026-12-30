@@ -1,0 +1,47 @@
+{
+  "image": "purr-vmtest:latest",
+  "image_id": "7156b4ecb217",
+  "host_kernel": "7.0.0-48-generic",
+  "git_sha": "56c42838944e0912453f99cc4e93bcd25876bf9c",
+  "elapsed_s": 106.61,
+  "total": 5,
+  "passed": 5,
+  "failed": 0,
+  "suites": [
+    {
+      "suite": "run-oci.sh",
+      "status": "ok",
+      "image_id": "7156b4ecb217",
+      "elapsed_s": 25.54,
+      "detail": "all OCI refusal, cancellation and cleanup checks passed"
+    },
+    {
+      "suite": "run-gpu-mode.sh",
+      "status": "ok",
+      "image_id": "7156b4ecb217",
+      "elapsed_s": 24.13,
+      "detail": "9 passed, 0 failed"
+    },
+    {
+      "suite": "run-sockets.sh",
+      "status": "ok",
+      "image_id": "7156b4ecb217",
+      "elapsed_s": 18.51,
+      "detail": "Both GPU masks followed the measured physical packages in direct and nested runs"
+    },
+    {
+      "suite": "run-specialization.sh",
+      "status": "ok",
+      "image_id": "7156b4ecb217",
+      "elapsed_s": 12.16,
+      "detail": "Specialized cpuset, admission, pending updates, charging and inherited steps passed with 2 thread(s) per core"
+    },
+    {
+      "suite": "run-policy.sh",
+      "status": "ok",
+      "image_id": "7156b4ecb217",
+      "elapsed_s": 26.27,
+      "detail": "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 142 filtered out; finished in 1.55s"
+    }
+  ]
+}

@@ -118,7 +118,7 @@ here because dropping the suffix could select a different allocation.
 | Whoever holds a token can have another one made | A token makes no token | A short lifespan would mean nothing |
 | Tokens are for users | `scontrol token scope=NAME` also makes one for [a scope](agents.md) | A program gets no more than it needs |
 | `slurmrestd` refuses to run as root or `SlurmUser` | It may, and then serves local users as themselves | The kernel says who they are |
-| `slurmrestd` can speak TLS | It does not: a proxy in front does | See [access](design/access.md) |
+| `slurmrestd` can speak TLS | Serves native TLS 1.3 directly when `--tls-cert` and `--tls-key` are given (pure-safe-Rust RFC 8446 `X25519` + `ChaCha20-Poly1305` + `Ed25519`, rejecting TLS 1.2 and older), or runs plain HTTP behind a local proxy | No OpenSSL C library inside the daemon; see [access](design/access.md) |
 | REST errors carry Slurm's numbers | `error_number` is -1 | The numbers are not documented |
 | `pam_slurm_adopt` is a PAM module | `pam_exec` runs `purr adopt` | No library of ours inside sshd |
 | A refused login is told why | It sees the connection closed, and the log says why | `pam_exec` cannot speak to the client |
@@ -234,20 +234,18 @@ that `sattach` can join them.
 | `sstat` | Live requests read `/proc` and the available step figures. `sacct` includes [resource counters](commands.md#resource-counters-in-sacct) for completed steps, including cgroup throttling, memory, OOM and measured GPU usage. A whole device can report exclusive energy intervals. Host CPU frequency and complete host energy are unavailable. |
 | `sattach` | `--layout`, `-l`, the three filters and `--pty`. Whoever joins sees the last 4 KB that the tasks wrote, and what follows. What it does not read in time is left out for it, with a warning, and the step goes on. At most 16 join one step. |
 | `sbcast`, `srun --bcast` | Files go as they are over the connections of the cluster, which are encrypted between hosts: `--compress` and `--treewidth` change nothing. `BcastExclude` and `BcastParameters` of `slurm.conf` are not read; libraries under `/lib`, `/usr/lib`, `/lib64` and `/usr/lib64` are not sent unless `--exclude` or `--bcast-exclude` says otherwise. What `srun --bcast` sends is removed when the job ends. |
-| `slurmrestd` | The [paths of v0.0.41 to v0.0.46](rest.md#paths) for ping, diag, jobs, nodes, partitions, reservations, licences, shares and reconfigure. Read-only `slurmdb` records for jobs, accounts, QOS, associations and TRES. No `util`, TLS, YAML or heterogeneous jobs. |
-| `pam_slurm_adopt` | `purr adopt` by `pam_exec`; no X11 forwarding and no namespaces of jobs to join. |
+| `slurmrestd` | The [paths of v0.0.41 to v0.0.46](rest.md#paths) for ping, diag, jobs, nodes, partitions, reservations, licences, shares and reconfigure, plus OpenAPI v0.0.41 schema discovery and native RFC 8446 TLS 1.3 (`--tls-cert`, `--tls-key`). Read-only `slurmdb` records for jobs, accounts, QOS, associations and TRES. No `util`, YAML or heterogeneous jobs. |
+| `pam_slurm_adopt` | `purr adopt` by `pam_exec`; no namespaces of jobs to join during SSH adoption (interactive X11 forwarding is provided through `srun --x11`). |
+| `srun --x11` | Rootless per-job proxy-cookie Unix/TCP X11 display relay (`0700` socket directory + `SO_PEERCRED` owner-UID verification). The caller's real `~/.Xauthority` cookie never touches compute-node disk and the relay socket is removed on job exit. |
+| SPANK plugins | Out-of-process 5-phase (`init`, `user_init`, `task_init_priv`, `task_init`, `task_exit`) JSON-over-stdio plugin bridge with sanitized environment variables, bounded per-hook timeout, and `SIGKILL` fault isolation. Binary C `spank.h` `.so` libraries are not loaded into the daemon. |
+| Burst buffers, power saving, dynamic nodes & remote licences | `EcosystemCoordinator` supports `BurstBufferBook` (`StageOutFailed` teardown fencing and `scontrol show bbstat|burstbuffer`), `PowerSaveBook` (`scontrol show power`), `dynamic_nodes` registration/drain lifecycle, `RemoteLicenseBook` (`sacctmgr` remote `resource` with outage floors), and `WckeyBook` (`sreport` wckey reports). |
 
 ## Not supported
 
 Reported by `purr check` or by the command that is asked for it:
 
-- burst buffers (CPU-only `PreemptMode=SUSPEND,GANG` is supported; GPU/device/RAM jobs stay non-suspendable)
-- multi-cluster remote licence servers (single-cluster `sacctmgr add|modify|delete|show resource` and `PreemptParameters=reclaim_licenses` are supported)
-- Slurm's heterogeneous and federation protocols and backup controllers.
-  Purr provides [native groups](groups.md) and [site routing](federation.md).
-- timezone-aware `scrontab` schedules (pure-UTC `scrontab` with `ScronParameters=enable` and controller-durable `strigger` with non-root owner drop are supported)
+- Slurm's binary C shared libraries (`libslurm.so` and in-process `dlopen` C SPANK `.so` plugins; use the out-of-process JSON SPANK bridge, OpenAPI v0.0.41 REST endpoints, or the Rust and Python SDKs) and GTK `sview` (use `purr top`)
+- Slurm's heterogeneous and federation wire protocols (Purr provides [native groups](groups.md), [site routing](federation.md), and its own authenticated HA / `ReadReplica` replication)
 - identity switches on interactive launches and unrestricted OCI runtime specifications
-- power saving, cloud and dynamic nodes
-- SPANK and Slurm shared libraries, `sview`, X11 forwarding
 - cgroup v1
 - `--cluster-constraint`

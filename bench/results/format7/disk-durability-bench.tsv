@@ -1,0 +1,4 @@
+scenario	storage	nocow_active	btrfs_sync_p50_us	p90_us	p99_us	btrfs_burst_s	burst_jobs_per_s	crash_committed_jobs	crash_recovered_jobs	crash_lost_jobs
+purr_btrfs_nocow	btrfs_nvme	true	3147.7	3342.0	3762.8	0.333	3000.8	200	200	0
+purr_tmpfs	tmpfs	false	724.3	815.7	1006.2	0.189	5288.7	200	200	0
+slurm_25_11_2_tuned_btrfs	btrfs_nvme_async_no_fsync	false	1444.9	1546.8	1701.9	0.227	4408.3	100	0	100

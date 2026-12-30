@@ -1,11 +1,770 @@
 {
-  "purr_binary": "/tmp/purr-foot.3ntj2r4s/bin/purr",
-  "elapsed_s": 4.265,
+  "purr_binary": "/cache/cargo/target/release/purr",
+  "elapsed_s": 5.157,
   "counts": {
-    "exact_match": 100,
+    "exact_match": 132,
     "deliberate_diff": 5
   },
   "cases": [
+    {
+      "id": "all-squeue-long-noheader",
+      "corpus": "all_axes",
+      "argv": [
+        "squeue",
+        "-lh"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-squeue-start-noheader",
+      "corpus": "all_axes",
+      "argv": [
+        "squeue",
+        "--start",
+        "-h"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-squeue-array-noheader",
+      "corpus": "all_axes",
+      "argv": [
+        "squeue",
+        "-rh"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-squeue-only-job-state",
+      "corpus": "all_axes",
+      "argv": [
+        "squeue",
+        "--only-job-state",
+        "-h"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-squeue-notme-empty",
+      "corpus": "all_axes",
+      "argv": [
+        "squeue",
+        "--notme",
+        "-h"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-squeue-priority-flag",
+      "corpus": "all_axes",
+      "argv": [
+        "squeue",
+        "-Ph"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": "squeue: error: --priority: one line is shown for each job\n"
+      }
+    },
+    {
+      "id": "all-squeue-Format-jobid-state",
+      "corpus": "all_axes",
+      "argv": [
+        "squeue",
+        "-h",
+        "-O",
+        "JobID,State,Partition,UserName"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-squeue-Format-account-qos",
+      "corpus": "all_axes",
+      "argv": [
+        "squeue",
+        "-h",
+        "-O",
+        "Account,QOS,Name,NumNodes,NumCPUs"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-squeue-format-full-cols",
+      "corpus": "all_axes",
+      "argv": [
+        "squeue",
+        "-h",
+        "-o",
+        "%i|%P|%j|%u|%T|%M|%l|%D|%C|%R"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-squeue-format-acct-qos-prio",
+      "corpus": "all_axes",
+      "argv": [
+        "squeue",
+        "-h",
+        "-o",
+        "%a|%q|%Q|%f|%b|%k|%Z"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-squeue-sort-name-asc",
+      "corpus": "all_axes",
+      "argv": [
+        "squeue",
+        "-h",
+        "-S",
+        "j",
+        "-o",
+        "%j"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-squeue-sort-time-desc",
+      "corpus": "all_axes",
+      "argv": [
+        "squeue",
+        "-h",
+        "-S",
+        "-M",
+        "-o",
+        "%M"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-squeue-sort-nodes-asc",
+      "corpus": "all_axes",
+      "argv": [
+        "squeue",
+        "-h",
+        "-S",
+        "D",
+        "-o",
+        "%D"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-squeue-states-multi",
+      "corpus": "all_axes",
+      "argv": [
+        "squeue",
+        "-h",
+        "-t",
+        "PD,R,CG",
+        "-o",
+        "%t"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-squeue-bad-sort-key",
+      "corpus": "all_axes",
+      "argv": [
+        "squeue",
+        "-S",
+        "ZZZ_BAD"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "             JOBID PARTITION     NAME     USER ST       TIME  NODES NODELIST(REASON)\n",
+        "stderr": "squeue: error: Invalid sort specification: A\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "squeue: error: Invalid sort specification: ZZZ_BAD\n"
+      }
+    },
+    {
+      "id": "all-squeue-invalid-job-single",
+      "corpus": "all_axes",
+      "argv": [
+        "squeue",
+        "-j",
+        "9999999"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "slurm_load_jobs error: Invalid job id specified\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "slurm_load_jobs error: Invalid job id specified\n"
+      }
+    },
+    {
+      "id": "all-sinfo-part-avail-timelimit",
+      "corpus": "all_axes",
+      "argv": [
+        "sinfo",
+        "-h",
+        "-o",
+        "%P|%a|%l|%D"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "benchq*|up|3-00:00:00|1\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "benchq*|up|3-00:00:00|1\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-sinfo-Format-nodelist-cpus",
+      "corpus": "all_axes",
+      "argv": [
+        "sinfo",
+        "-Nh",
+        "-O",
+        "NodeList:12,CPUs:6,StateLong:12"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "bench1      4     idle        \n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "bench1      4     idle        \n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-sinfo-responding-flag",
+      "corpus": "all_axes",
+      "argv": [
+        "sinfo",
+        "-rh",
+        "-o",
+        "%D"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "1\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "1\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-sinfo-dead-flag-empty",
+      "corpus": "all_axes",
+      "argv": [
+        "sinfo",
+        "-dh",
+        "-o",
+        "%N"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-scontrol-ping-exit",
+      "corpus": "all_axes",
+      "argv": [
+        "scontrol",
+        "ping"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "Slurmctld(primary) at Manifold is UP\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "Slurmctld(primary) at Manifold is UP\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-scontrol-show-part-exit",
+      "corpus": "all_axes",
+      "argv": [
+        "scontrol",
+        "show",
+        "partition"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "PartitionName=benchq\n   AllowGroups=ALL AllowAccounts=ALL AllowQos=ALL\n   AllocNodes=ALL Default=YES QoS=N/A\n   DefaultTime=01:00:00 DisableRootJobs=NO ExclusiveUser=NO ExclusiveTopo=NO GraceTime=0 Hidden=NO\n   MaxNodes=UNLIMITED MaxTime=3-00:00:00 MinNodes=0 LLN=NO MaxCPUsPerNode=UNLIMITED MaxCPUsPerSocket=UNLIMITED\n   NodeSets=ALL\n   Nodes=bench1\n   PriorityJobFactor=1 PriorityTier=1 RootOnly=NO ReqResv=NO OverSubscribe=NO\n   OverTimeLimit=NONE PreemptMode=OFF\n   State=UP TotalCPUs=4 TotalNodes=1 SelectTypeParameters=NONE\n   JobDefaults=(null)\n   DefMemPerCPU=1536 MaxMemPerNode=UNLIMITED\n   TRES=cpu=4,mem=4G,node=1,billing=4\n\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "PartitionName=benchq\n   AllowGroups=ALL AllowAccounts=ALL AllowQos=ALL\n   AllocNodes=ALL Default=YES QoS=N/A\n   DefaultTime=01:00:00 DisableRootJobs=NO ExclusiveUser=NO ExclusiveTopo=NO GraceTime=0 Hidden=NO\n   MaxNodes=UNLIMITED MaxTime=3-00:00:00 MinNodes=0 LLN=NO MaxCPUsPerNode=UNLIMITED MaxCPUsPerSocket=UNLIMITED\n   Nodes=bench1\n   PriorityJobFactor=1 PriorityTier=1 RootOnly=NO ReqResv=NO OverSubscribe=NO\n   OverTimeLimit=NONE PreemptMode=OFF\n   State=UP TotalCPUs=4 TotalNodes=1 SelectTypeParameters=NONE\n   JobDefaults=(null)\n   DefMemPerCPU=1536 MaxMemPerNode=UNLIMITED\n   TRES=cpu=4,mem=4G,node=1,billing=4\n\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-scontrol-show-node-exit",
+      "corpus": "all_axes",
+      "argv": [
+        "scontrol",
+        "show",
+        "node"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "NodeName=bench1 Arch=x86_64 CoresPerSocket=1 \n   CPUAlloc=0 CPUEfctv=4 CPUTot=4 CPULoad=14.68\n   AvailableFeatures=(null)\n   ActiveFeatures=(null)\n   Gres=(null)\n   NodeAddr=127.0.0.1 NodeHostName=Manifold Version=25.11.2\n   OS=Linux 7.0.0-48-generic #48-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 13:12:37 UTC 2026 \n   RealMemory=4096 AllocMem=0 FreeMem=13940 Sockets=4 Boards=1\n   State=IDLE ThreadsPerCore=1 TmpDisk=0 Weight=1 Owner=N/A MCS_label=N/A\n   Partitions=benchq \n   BootTime=2026-12-23T22:02:21 SlurmdStartTime=2026-12-30T05:10:51\n   LastBusyTime=2026-12-30T05:10:51 ResumeAfterTime=None\n   CfgTRES=cpu=4,mem=4G,billing=4\n   AllocTRES=\n   CurrentWatts=0 AveWatts=0\n\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "NodeName=bench1 Arch=x86_64 CoresPerSocket=4 \n   CPUAlloc=0 CPUEfctv=4 CPUTot=4 CPULoad=21.94\n   AvailableFeatures=(null)\n   ActiveFeatures=(null)\n   Gres=(null)\n   NodeAddr=127.0.0.1 NodeHostName=bench1 Version=0.1.0\n   OS=Linux 7.0.0-48-generic \n   RealMemory=4096 AllocMem=0 FreeMem=16395 Sockets=1 Boards=1\n   State=IDLE ThreadsPerCore=1 TmpDisk=0 Weight=1 Owner=N/A MCS_label=N/A\n   Partitions=benchq \n   BootTime=2026-12-23T22:02:21 SlurmdStartTime=2026-12-30T05:10:51\n   LastBusyTime=Unknown ResumeAfterTime=None\n   CfgTRES=cpu=4,mem=4G,billing=4\n   AllocTRES=\n   CurrentWatts=0 AveWatts=0\n   NotEnforced=memory,cores,cpu_time,devices\n\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-scontrol-hostlist-sorted",
+      "corpus": "all_axes",
+      "argv": [
+        "scontrol",
+        "show",
+        "hostlistsorted",
+        "n3,n1,n2"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "n[1-3]\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "n[1-3]\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-scontrol-bad-entity",
+      "corpus": "all_axes",
+      "argv": [
+        "scontrol",
+        "show",
+        "nosuchentityxyz"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "invalid entity:nosuchentityxyz for keyword:show\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "invalid entity:nosuchentityxyz for keyword:show\n"
+      }
+    },
+    {
+      "id": "all-sbatch-usage-exit",
+      "corpus": "all_axes",
+      "argv": [
+        "sbatch",
+        "--usage"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "Usage: sbatch [-N nnodes] [-n ntasks]\n              [-c ncpus] [-r n] [-p partition] [--hold] [--parsable] [-t minutes]\n              [-D path] [--no-kill] [--overcommit]\n              [--input file] [--output file] [--error file]\n              [--time-min=minutes] [--licenses=names] [--clusters=cluster_names]\n              [--chdir=directory] [--oversubscribe] [-m dist] [-J jobname]\n              [--verbose] [--gid=group] [--uid=user]\n              [--contiguous] [--mincpus=n] [--mem=MB] [--tmp=MB] [-C list]\n              [--account=name] [--dependency=type:jobid[+time]] [--comment=name]\n              [--mail-type=type] [--mail-user=user] [--nice[=value]] [--wait]\n              [--requeue[=expedited]] [--no-requeue] [--ntasks-per-node=n]\n              [--propagate] [--nodefile=file] [--nodelist=hosts] [--exclude=hosts]\n              [--network=type] [--mem-per-cpu=MB] [--qos=qos] [--gres=list]\n              [--mem-bind=...] [--reservation=name] [--mcs-label=mcs]\n              [--cpu-freq=min[-max[:gov]]] [--power=flags] [--gres-flags=opts]\n              [--switches=max-switches{@max-time-to-wait}] [--reboot]\n              [--core-spec=cores] [--thread-spec=threads]\n              [--bb=burst_buffer_spec] [--bbf=burst_buffer_file]\n              [--array=index_values] [--profile=...] [--ignore-pbs] [--spread-job]\n              [--spread-segments]\n              [--export[=names]] [--export-file=file|fd] [--delay-boot=mins]\n              [--use-min-nodes]\n              [--cpus-per-gpu=n] [--gpus=n] [--gpu-bind=...] [--gpu-freq=...]\n              [--gpus-per-node=n] [--gpus-per-socket=n] [--gpus-per-task=n]\n              [--mem-per-gpu=MB] [--tres-bind=...] [--tres-per-task=list]\n              [--oom-kill-step[=0|1]]\n              executable [args...]\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "Usage: sbatch [options...] [script [args...]]\n\nOptions:\n  -A, --account=NAME            the account it is charged to\n  -a, --array=TASKS             a job for each of these, as in 0-9 or 1-99%10\n  -b, --begin=TIME              start no sooner: 16:00, tomorrow, now+1hour\n  -D, --chdir=DIR               run there instead of here\n  -M, --clusters=NAMES          the one of these where it starts first\n      --comment=TEXT            recorded with the job\n  -C, --constraint=FEATURES     what its nodes must have, as in ib&a100\n      --container=PATH          rootless OCI bundle on execution nodes\n      --container-id=NAME       OCI name in each task's runtime directory\n      --contiguous              nodes next to each other in the configuration\n  -S, --core-spec=N             reserve N cores on each exclusive node\n      --cores-per-socket=N      select nodes with at least N cores per socket\n      --cpus-per-gpu=N          CPUs for each allocated GPU\n  -c, --cpus-per-task=N         CPUs for each task\n      --deadline=TIME           last possible finish for a new job to start\n  -d, --dependency=WHEN:JOB     wait for a job, as in afterok:123\n  -e, --error=FILE              where errors go, if not with the output\n  -x, --exclude=NODES           nodes that it must not use\n      --exclusive               whole nodes, shared with nobody\n      --export=NAMES            variables it gets: ALL, NONE or A=1,B\n      --export-file=FILE        variables it gets, from a file\n  -B, --extra-node-info=S[:C[:T]]\n                                socket, core and thread minima, * for any\n      --get-user-env            variables as after a login\n      --gid=GROUP               set the primary group (local root only)\n      --gpu-bind=HOW            none, closest, single:N, per_task:N, map or mask\n  -G, --gpus=[MODEL:]N          GPUs for the job\n      --gpus-per-node=[MODEL:]N\n                                GPUs on each node\n      --gpus-per-socket=[MODEL:]N\n                                GPUs per socket (-B or --sockets-per-node)\n      --gpus-per-task=[MODEL:]N\n                                GPUs for each task\n      --gres=NAME:N             devices on each node, as in gpu:2 or shard:8\n  -h, --help                    this text\n      --hint=HOW                nomultithread and others; see --hint=help\n  -H, --hold                    do not start it before it is released\n  -i, --input=FILE              standard input\n  -J, --job-name=NAME           what the job is called\n      --kill-on-invalid-dep=yes|no\n                                cancel it if it can never start\n  -L, --licenses=NAME[:N],...   licences it holds while it runs; a|b takes one\n      --mail-type=EVENTS        notify on BEGIN, END, FAIL, REQUEUE, ...\n      --mail-user=LIST          recipient login or email addresses\n      --mem=SIZE                memory on each node, 0 for all of it\n      --mem-bind=HOW            none, local, rank, map_mem or mask_mem\n      --mem-per-cpu=SIZE        memory for each CPU\n      --mem-per-gpu=SIZE        memory for each GPU\n      --mincpus=N               reserve at least N logical CPUs on each node\n      --nice[=N]                lower its priority by this\n      --no-requeue              no retry on node loss or configured exit codes\n  -F, --nodefile=FILE           like --nodelist, from a file\n  -w, --nodelist=NODES          nodes that it must use, as in n[1-3],n7\n  -N, --nodes=N[-N]             how many nodes\n  -n, --ntasks=N                how many tasks\n      --ntasks-per-core=1|2     how many tasks may share a core\n      --ntasks-per-gpu=N        tasks on each GPU, implies single:N GPU binding\n      --ntasks-per-node=N       how many tasks on each node\n      --ntasks-per-socket=N     at most N tasks per physical socket\n      --open-mode=append|truncate\n                                what to do with output files that exist\n  -o, --output=FILE             where output goes; %j is the id of the job\n  -O, --overcommit              allow more tasks than CPUs\n      --parsable                print only the job's id\n  -p, --partition=NAMES         the partition, or several to choose from\n      --prefer=FEATURES         features it takes first, if it can at once\n      --propagate[=LIMITS]      resource limits that it takes from this shell\n  -q, --qos=NAME                the quality of service it runs with\n  -Q, --quiet                   say nothing but errors\n      --requeue                 retry on node loss or configured exit codes\n      --reservation=NAME        use what is reserved under this name\n      --segment=N               nodes of each block of N go together\n      --signal=[B:]SIG[@SEC]    a signal so many seconds before the time limit\n      --sockets-per-node=N      select nodes with at least N sockets\n      --spread-job              as many nodes as it may, tasks spread evenly\n      --switches=N[@TIME]       at most N leaf switches, if it waits no longer\n      --test-only               only say when it would start\n      --thread-spec=N           reserve N threads on each exclusive node\n      --threads-per-core=1|2    how many threads of each core to use\n  -t, --time=LIMIT              the longest it may run: 30, 2:00:00, 2h30m\n      --time-min=DURATION       minimum run time accepted to start earlier\n      --tmp=SIZE                minimum configured TmpDisk per node\n      --tres-bind=BIND          bind tasks to GPUs, as in gres/gpu:closest\n      --tres-per-task=LIST      for each task, as in cpu=2,gres/gpu=1\n      --uid=USER                submit as this user (local root only)\n      --user=USER               submit as this user (local root only)\n      --usage                   this text\n  -V, --version                 print the version\n  -W, --wait                    wait until it is over and end with its status\n      --wrap=COMMAND            run this in place of a script\n      --quote                   estimate start and cost without submitting\n      --json                    write --quote or --test-only results as JSON\n      --spot                    wait for the site's next cheap credit window\n      --max-credits=N           cap the reservation for all tasks together\n      --hca-bind=HOW            IB/RoCE port: closest, verbose,closest or none\n      --power-watts=N           power in watts for the whole job\n      --hardware-profile=NAME   site hardware profile for an exclusive partition\n      --tenant=NAME             require this protected tenant policy\n      --io-mibps=N              storage I/O in MiB/s for the whole job\n      --network-mbps=N          network megabits/s for the whole job\n      --metadata-ops=N          storage metadata operations/s for the whole job\n      --nvme-mib=N              reserve NVMe scratch capacity in MiB for the job\n      --dataset=TAG             prefer nodes already caching this dataset\n      --domains=L:N,...         at most N distinct locations in each named layer\n      --gpu-sharing=CLASS       share for inference, dev, eval or backfill\n      --race-group=NAME         join an existing race below PURR_SCOPE\n      --cancel-losers-on=RULE   require pass or the race's NAME.OP.VALUE tests\n\nThey mean what they mean in sbatch(1), where there is more about them. Options\nof sbatch that are missing here are refused, or only named if nothing depends\non them. Sizes may be written as in 1.5T.\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-sbatch-parsable-hold",
+      "corpus": "all_axes",
+      "argv": [
+        "sbatch",
+        "--parsable",
+        "-H",
+        "--wrap=/bin/true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "1\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "1\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-sbatch-array-hold",
+      "corpus": "all_axes",
+      "argv": [
+        "sbatch",
+        "--array=1",
+        "-H",
+        "--wrap=/bin/true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "Submitted batch job 2\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "Submitted batch job 2\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-sbatch-wckey-hold",
+      "corpus": "all_axes",
+      "argv": [
+        "sbatch",
+        "--wckey=projalpha",
+        "-H",
+        "--wrap=/bin/true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "Submitted batch job 3\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "Submitted batch job 3\n",
+        "stderr": "sbatch: warning: ignoring --wckey: no effect with purr\n"
+      }
+    },
+    {
+      "id": "all-srun-ntasks-1-echo",
+      "corpus": "all_axes",
+      "argv": [
+        "srun",
+        "-n",
+        "1",
+        "echo",
+        "purr-all-axes"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "purr-all-axes\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "purr-all-axes\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-srun-chdir-tmp-pwd",
+      "corpus": "all_axes",
+      "argv": [
+        "srun",
+        "-D",
+        "/tmp",
+        "pwd"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "/tmp\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "/tmp\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "all-scancel-state-pending",
+      "corpus": "all_axes",
+      "argv": [
+        "scancel",
+        "--me",
+        "-t",
+        "PENDING"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
     {
       "id": "squeue-sort-priority",
       "corpus": "ecosystem",
@@ -127,12 +886,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "",
+        "stdout": "CD\nCD\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "",
+        "stdout": "CD\nCD\n",
         "stderr": ""
       }
     },
@@ -269,12 +1028,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "Wed Dec 30 01:53:27 2026\nPARTITION AVAIL  TIMELIMIT   JOB_SIZE ROOT OVERSUBS     GROUPS  NODES       STATE RESERVATION NODELIST\nbenchq*      up 3-00:00:00 1-infinite   no       NO        all      1        idle             bench1\n",
+        "stdout": "Wed Dec 30 05:10:51 2026\nPARTITION AVAIL  TIMELIMIT   JOB_SIZE ROOT OVERSUBS     GROUPS  NODES       STATE RESERVATION NODELIST\nbenchq*      up 3-00:00:00 1-infinite   no       NO        all      1        idle             bench1\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "Wed Dec 30 01:53:27 2026\nPARTITION AVAIL  TIMELIMIT   JOB_SIZE ROOT OVERSUBS     GROUPS  NODES       STATE RESERVATION NODELIST\nbenchq*      up 3-00:00:00 1-infinite   no       NO        all      1        idle             bench1\n",
+        "stdout": "Wed Dec 30 05:10:51 2026\nPARTITION AVAIL  TIMELIMIT   JOB_SIZE ROOT OVERSUBS     GROUPS  NODES       STATE RESERVATION NODELIST\nbenchq*      up 3-00:00:00 1-infinite   no       NO        all      1        idle             bench1\n",
         "stderr": ""
       }
     },
@@ -438,12 +1197,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "Submitted batch job 1\n",
+        "stdout": "Submitted batch job 6\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "Submitted batch job 1\n",
+        "stdout": "Submitted batch job 6\n",
         "stderr": ""
       }
     },
@@ -462,12 +1221,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "Submitted batch job 2\n",
+        "stdout": "Submitted batch job 7\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "Submitted batch job 2\n",
+        "stdout": "Submitted batch job 7\n",
         "stderr": ""
       }
     },
@@ -487,12 +1246,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "Submitted batch job 3\n",
+        "stdout": "Submitted batch job 8\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "Submitted batch job 3\n",
+        "stdout": "Submitted batch job 8\n",
         "stderr": ""
       }
     },
@@ -512,12 +1271,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "Submitted batch job 4\n",
+        "stdout": "Submitted batch job 9\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "Submitted batch job 4\n",
+        "stdout": "Submitted batch job 9\n",
         "stderr": ""
       }
     },
@@ -536,12 +1295,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "Submitted batch job 5\n",
+        "stdout": "Submitted batch job 10\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "Submitted batch job 5\n",
+        "stdout": "Submitted batch job 10\n",
         "stderr": ""
       }
     },
@@ -561,12 +1320,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "Submitted batch job 6\n",
+        "stdout": "Submitted batch job 11\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "Submitted batch job 6\n",
+        "stdout": "Submitted batch job 11\n",
         "stderr": ""
       }
     },
@@ -585,12 +1344,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "Submitted batch job 7\n",
+        "stdout": "Submitted batch job 12\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "Submitted batch job 7\n",
+        "stdout": "Submitted batch job 12\n",
         "stderr": ""
       }
     },
@@ -609,12 +1368,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "Submitted batch job 8\n",
+        "stdout": "Submitted batch job 13\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "Submitted batch job 8\n",
+        "stdout": "Submitted batch job 13\n",
         "stderr": ""
       }
     },
@@ -633,12 +1392,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "Submitted batch job 9\n",
+        "stdout": "Submitted batch job 14\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "Submitted batch job 9\n",
+        "stdout": "Submitted batch job 14\n",
         "stderr": ""
       }
     },
@@ -705,7 +1464,7 @@
       "slurm": {
         "returncode": 2,
         "stdout": "",
-        "stderr": "[2026-12-30T01:53:27.432] error: execve(): true: No such file or directory\nsrun: error: bench1: task 0: Exited with exit code 2\n"
+        "stderr": "[2026-12-30T05:10:51.827] error: execve(): true: No such file or directory\nsrun: error: bench1: task 0: Exited with exit code 2\n"
       },
       "purr": {
         "returncode": 0,
@@ -752,7 +1511,7 @@
       "slurm": {
         "returncode": 0,
         "stdout": "0: ok\n",
-        "stderr": "srun: job 12 queued and waiting for resources\nsrun: job 12 has been allocated resources\n"
+        "stderr": ""
       },
       "purr": {
         "returncode": 0,
@@ -821,7 +1580,7 @@
       "slurm": {
         "returncode": 0,
         "stdout": "",
-        "stderr": "srun: job 14 queued and waiting for resources\nsrun: job 14 has been allocated resources\n"
+        "stderr": ""
       },
       "purr": {
         "returncode": 0,
@@ -941,7 +1700,7 @@
       },
       "purr": {
         "returncode": 0,
-        "stdout": "Usage: scontrol [options] [command]\n  -a, --all             include hidden partitions\n  -d, --details         more about jobs and nodes\n  -M, --clusters=name   the cluster to talk to\n  -o, --oneliner        one line for each record\n  -Q, --quiet           no messages about failures\n      --json            JSON (show job, show node, show partition, show licenses)\n      --glob            expand wildcards for one explicit control command\n  -h, --help            this text\n  -V, --version         the version\n\nCommands, which may be abbreviated:\n  show job|node|partition|step [id]\n  show config\n  show reservation [name]\n  show assoc_mgr [accounts=..] [users=..] [qos=..] [flags=users,assoc,qos]\n  show hostnames|hostlist|hostlistsorted <list>\n  create reservation key=value ...\n  delete ReservationName=..\n  hold|uhold|release|suspend|resume <job list>\n  top <job,job,...>      move jobs to the front of their matching queue\n  requeue|requeuehold [incomplete] <job list>\n  update JobId=..|NodeName=..|PartitionName=..|ReservationName=.. key=value ...\n  write batch_script <job> [file|-]\n  write config [file]    save the active configuration with a timestamp\n  wait_job <job>         wait for the current attempt on all its nodes\n  listpids [job[.step]] [node]    list process IDs on one node\n  pidinfo <pid>          job and scheduled end of a local process\n  notify <job> <message> send one line to a running job\n  ping, reconfigure, shutdown\n  reboot [ASAP] [FORCE] [nextstate=RESUME|DOWN] [reason=TEXT] NODES\n  cancel_reboot NODES\n  token [username=name] [lifespan=seconds|infinite] [scope=path]\n",
+        "stdout": "Usage: scontrol [options] [command]\n  -a, --all             include hidden partitions\n  -d, --details         more about jobs and nodes\n  -M, --clusters=name   the cluster to talk to\n  -o, --oneliner        one line for each record\n  -Q, --quiet           no messages about failures\n      --json            JSON (show job, show node, show partition, show licenses)\n      --glob            expand wildcards for one explicit control command\n  -h, --help            this text\n  -V, --version         the version\n\nCommands, which may be abbreviated:\n  show job|node|partition|step [id]\n  show config\n  show reservation [name]\n  show assoc_mgr [accounts=..] [users=..] [qos=..] [flags=users,assoc,qos]\n  show bbstat|burstbuffer [name]\n  show power [nodes]\n  show hostnames|hostlist|hostlistsorted <list>\n  create reservation key=value ...\n  delete ReservationName=..\n  hold|uhold|release|suspend|resume <job list>\n  top <job,job,...>      move jobs to the front of their matching queue\n  requeue|requeuehold [incomplete] <job list>\n  update JobId=..|NodeName=..|PartitionName=..|ReservationName=.. key=value ...\n  write batch_script <job> [file|-]\n  write config [file]    save the active configuration with a timestamp\n  wait_job <job>         wait for the current attempt on all its nodes\n  listpids [job[.step]] [node]    list process IDs on one node\n  pidinfo <pid>          job and scheduled end of a local process\n  notify <job> <message> send one line to a running job\n  ping, reconfigure, shutdown\n  reboot [ASAP] [FORCE] [nextstate=RESUME|DOWN] [reason=TEXT] NODES\n  cancel_reboot NODES\n  token [username=name] [lifespan=seconds|infinite] [scope=path]\n",
         "stderr": ""
       }
     },
@@ -1031,7 +1790,7 @@
       "slurm": {
         "returncode": 0,
         "stdout": "hello\n",
-        "stderr": "srun: job 16 queued and waiting for resources\nsrun: job 16 has been allocated resources\n"
+        "stderr": ""
       },
       "purr": {
         "returncode": 0,
@@ -1196,7 +1955,7 @@
       "slurm": {
         "returncode": 2,
         "stdout": "",
-        "stderr": "[2026-12-30T01:53:27.847] error: execve(): /no/such/purr_diff_cmd: No such file or directory\nsrun: error: bench1: task 0: Exited with exit code 2\n"
+        "stderr": "[2026-12-30T05:10:52.258] error: execve(): /no/such/purr_diff_cmd: No such file or directory\nsrun: error: bench1: task 0: Exited with exit code 2\n"
       },
       "purr": {
         "returncode": 2,
@@ -1336,12 +2095,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "Submitted batch job 27\n",
+        "stdout": "Submitted batch job 32\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "Submitted batch job 26\n",
+        "stdout": "Submitted batch job 31\n",
         "stderr": ""
       }
     },
@@ -1359,12 +2118,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "Submitted batch job 28\n",
+        "stdout": "Submitted batch job 33\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "Submitted batch job 27\n",
+        "stdout": "Submitted batch job 32\n",
         "stderr": ""
       }
     },
@@ -1384,12 +2143,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "Submitted batch job 29\n",
+        "stdout": "Submitted batch job 34\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "Submitted batch job 28\n",
+        "stdout": "Submitted batch job 33\n",
         "stderr": ""
       }
     },
@@ -1408,12 +2167,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "Submitted batch job 30\n",
+        "stdout": "Submitted batch job 35\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "Submitted batch job 31\n",
+        "stdout": "Submitted batch job 36\n",
         "stderr": ""
       }
     },
@@ -1594,12 +2353,12 @@
       "slurm": {
         "returncode": 0,
         "stdout": "",
-        "stderr": "sbatch: Job 32 to start at 2026-12-30T02:53:27 a using 1 processors on nodes bench1 in partition benchq\n"
+        "stderr": "sbatch: Job 37 to start at 2026-12-30T06:10:52 a using 1 processors on nodes bench1 in partition benchq\n"
       },
       "purr": {
         "returncode": 0,
         "stdout": "",
-        "stderr": "sbatch: Job 0 to start at 2026-12-30T01:53:27 a using 1 processors on nodes bench1 in partition benchq\n"
+        "stderr": "sbatch: Job 0 to start at 2026-12-30T05:10:52 a using 1 processors on nodes bench1 in partition benchq\n"
       }
     },
     {
@@ -1640,12 +2399,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "33\n",
+        "stdout": "38\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "32\n",
+        "stdout": "37\n",
         "stderr": ""
       }
     },
@@ -1665,12 +2424,12 @@
       "slurm": {
         "returncode": 7,
         "stdout": "",
-        "stderr": "salloc: Pending job allocation 34\nsalloc: job 34 queued and waiting for resources\nsalloc: job 34 has been allocated resources\nsalloc: Granted job allocation 34\nsalloc: Nodes bench1 are ready for job\nsalloc: Relinquishing job allocation 34\n"
+        "stderr": "salloc: Pending job allocation 39\nsalloc: job 39 queued and waiting for resources\nsalloc: job 39 has been allocated resources\nsalloc: Granted job allocation 39\nsalloc: Nodes bench1 are ready for job\nsalloc: Relinquishing job allocation 39\n"
       },
       "purr": {
         "returncode": 7,
         "stdout": "",
-        "stderr": "salloc: Granted job allocation 33\nsalloc: Nodes bench1 are ready for job\nsalloc: Relinquishing job allocation 33\n"
+        "stderr": "salloc: Granted job allocation 38\nsalloc: Nodes bench1 are ready for job\nsalloc: Relinquishing job allocation 38\n"
       }
     },
     {
@@ -1798,12 +2557,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "Configuration data as of 2026-12-30T01:53:28\nAccountingStorageBackupHost = (null)\nAccountingStorageEnforce = none\nAccountingStorageHost   = localhost\nAccountingStorageExternalHost = (null)\nAccountingStorageParameters = (null)\nAccountingStoragePort   = 0\nAccountingStorageTRES   = cpu,mem,energy,node,billing,fs/disk,vmem,pages\nAccountingStorageType   = (null)\nAccountingStoreFlags    = (null)\nAcctGatherEnergyType    = (null)\nAcctGatherFilesystemType = (null)\nAcctGatherInterconnectType = (null)\nAcctGatherNodeFreq      = 0 sec\nAcctGatherProfileType   = (null)\nAllowSpecResourcesUsage = no\nAuthAltTypes            = (null)\nAuthAltParameters       = (null)\nAuthInfo                = (null)\nAuthType                = auth/munge\nBatchStartTimeout       = 10 sec\nBcastExclude            = /lib,/usr/lib,/lib64,/usr/lib64\nBcastParameters         = (null)\nBOOT_TIME               = 2026-12-30T01:53:26\nBurstBufferType         = (null)\nCertgenParameters       = (null)\nCertgenType             = (null)\nCertmgrParameters       = (null)\nCertmgrType             = (null)\nCliFilterParameters     = (null)\nCliFilterPlugins        = (null)\nClusterName             = purrbench\nCommunicationParameters = (null)\nCompleteWait            = 0 sec\nCpuFreqDef              = Unknown\nCpuFreqGovernors        = OnDemand,Performance,UserSpace\nCredType                = cred/munge\nDataParserParameters    = (null)\nDebugFlags              = (null)\nDefMemPerNode           = UNLIMITED\nDependencyParameters    = (null)\nDisableRootJobs         = no\nEioTimeout              = 60\nEnforcePartLimits       = NO\nEpilog[0]               = /usr/bin/true\nEpilogMsgTime           = 2000 usec\nFairShareDampeningFactor = 1\nFederationParameters    = (null)\nFirstJobId              = 1\nGresTypes               = (null)\nGpuFreqDef              = (null)\nGroupUpdateForce        = 1\nGroupUpdateTime         = 600 sec\nHASH_VAL                = Match\nHashPlugin              = hash/k12\nHealthCheckInterval     = 0 sec\nHealthCheckNodeState    = ANY\nHealthCheckProgram      = (null)\nHttpParserType          = http_parser/libhttp_parser\nInactiveLimit           = 0 sec\nInteractiveStepOptions  = --interactive --preserve-env --pty $SHELL\nJobAcctGatherFrequency  = 30\nJobAcctGatherType       = (null)\nJobAcctGatherParams     = (null)\nJobCompHost             = localhost\nJobCompLoc              = (null)\nJobCompParams           = (null)\nJobCompPass             = (null)\nJobCompPort             = 0\nJobCompType             = (null)\nJobCompUser             = root\nJobDefaults             = (null)\nJobFileAppend           = 0\nJobRequeue              = 1\nJobSubmitPlugins        = (null)\nKillOnBadExit           = 0\nKillWait                = 30 sec\nLaunchParameters        = (null)\nLicenses                = (null)\nLogTimeFormat           = iso8601_ms\nMailDomain              = (null)\nMailProg                = /bin/mail\nMaxArraySize            = 1001\nMaxBatchRequeue         = 5\nMaxDBDMsgs              = 0\nMaxJobCount             = 50000\nMaxJobId                = 67043328\nMaxMemPerNode           = UNLIMITED\nMaxNodeCount            = 1\nMaxStepCount            = 40000\nMaxTasksPerNode         = 512\nMCSPlugin               = (null)\nMCSParameters           = (null)\nMessageTimeout          = 10 sec\nMetricsType             = (null)\nMinJobAge               = 300 sec\nMpiDefault              = (null)\nMpiParams               = (null)\nMULTIPLE_SLURMD         = yes\nNamespaceType           = (null)\nNEXT_JOB_ID             = 35\nNodeFeaturesPlugins     = (null)\nOverTimeLimit           = 0 min\nPluginDir               = /usr/lib/x86_64-linux-gnu/slurm-wlm\nPlugStackConfig         = (null)\nPreemptMode             = OFF\nPreemptParameters       = (null)\nPreemptType             = (null)\nPreemptExemptTime       = 00:00:00\nPrEpParameters          = (null)\nPrEpPlugins             = prep/script\nPriorityParameters      = (null)\nPrioritySiteFactorParameters = (null)\nPrioritySiteFactorPlugin = (null)\nPriorityDecayHalfLife   = 7-00:00:00\nPriorityCalcPeriod      = 00:05:00\nPriorityFavorSmall      = no\nPriorityFlags           = \nPriorityMaxAge          = 7-00:00:00\nPriorityType            = priority/multifactor\nPriorityUsageResetPeriod = NONE\nPriorityWeightAge       = 0\nPriorityWeightAssoc     = 0\nPriorityWeightFairShare = 0\nPriorityWeightJobSize   = 0\nPriorityWeightPartition = 0\nPriorityWeightQOS       = 0\nPriorityWeightTRES      = (null)\nPrivateData             = none\nProctrackType           = proctrack/linuxproc\nPrologEpilogTimeout     = 65534\nPrologFlags             = (null)\nPropagatePrioProcess    = 0\nPropagateResourceLimits = ALL\nPropagateResourceLimitsExcept = (null)\nRebootProgram           = (null)\nReconfigFlags           = (null)\nRequeueExit             = (null)\nRequeueExitHold         = (null)\nResumeFailProgram       = (null)\nResumeProgram           = (null)\nResumeRate              = 300 nodes/min\nResumeTimeout           = 60 sec\nResvEpilog              = (null)\nResvOverRun             = 0 min\nResvProlog              = (null)\nReturnToService         = 2\nSchedulerParameters     = bf_interval=1,batch_sched_delay=0\nSchedulerTimeSlice      = 30 sec\nSchedulerType           = sched/backfill\nScronParameters         = (null)\nSelectType              = select/cons_tres\nSelectTypeParameters    = CR_CORE_MEMORY\nSlurmUser               = beegass(1000)\nSlurmctldAddr           = (null)\nSlurmctldDebug          = info\nSlurmctldHost[0]        = Manifold(127.0.0.1)\nSlurmctldLogFile        = /cache/tmp/purr-slurm-diff.jizw7z9m/slurm-private/log/slurmctld.log\nSlurmctldPort           = 39585\nSlurmctldSyslogDebug    = (null)\nSlurmctldPrimaryOffProg = (null)\nSlurmctldPrimaryOnProg  = (null)\nSlurmctldTimeout        = 120 sec\nSlurmctldParameters     = (null)\nSlurmdDebug             = info\nSlurmdLogFile           = /cache/tmp/purr-slurm-diff.jizw7z9m/slurm-private/log/slurmd.%n.log\nSlurmdParameters        = config_overrides\nSlurmdPidFile           = /cache/tmp/purr-slurm-diff.jizw7z9m/slurm-private/run/slurmd.%n.pid\nSlurmdPort              = 38475\nSlurmdSpoolDir          = /cache/tmp/purr-slurm-diff.jizw7z9m/ps/spool/%n\nSlurmdSyslogDebug       = (null)\nSlurmdTimeout           = 300 sec\nSlurmdUser              = beegass(1000)\nSlurmSchedLogFile       = (null)\nSlurmSchedLogLevel      = 0\nSlurmctldPidFile        = /cache/tmp/purr-slurm-diff.jizw7z9m/slurm-private/run/slurmctld.pid\nSLURM_CONF              = /cache/tmp/purr-slurm-diff.jizw7z9m/slurm-private/etc/slurm.conf\nSLURM_VERSION           = 25.11.2\nSrunEpilog              = (null)\nSrunPortRange           = 0-0\nSrunProlog              = (null)\nStateSaveLocation       = /cache/tmp/purr-slurm-diff.jizw7z9m/slurm-private/state\nSuspendExcNodes         = (null)\nSuspendExcParts         = (null)\nSuspendExcStates        = (null)\nSuspendProgram          = (null)\nSuspendRate             = 60 nodes/min\nSuspendTime             = INFINITE\nSuspendTimeout          = 30 sec\nSwitchParameters        = (null)\nSwitchType              = (null)\nTaskEpilog              = (null)\nTaskPlugin              = (null)\nTaskPluginParam         = (null type)\nTaskProlog              = (null)\nTCPTimeout              = 2 sec\nTLSParameters           = (null)\nTLSType                 = tls/none\nTmpFS                   = /tmp\nTopologyParam           = (null)\nTopologyPlugin          = topology/flat\nTrackWCKey              = no\nTreeWidth               = 16\nUsePam                  = no\nUnkillableStepProgram   = (null)\nUnkillableStepTimeout   = 60 sec\nUrlParserType           = url_parser/libhttp_parser\nVSizeFactor             = 0 percent\nWaitTime                = 0 sec\nX11Parameters           = (null)\n\nMPI Plugins Configuration:\nPMIxCliTmpDirBase       = (null)\nPMIxCollFence           = (null)\nPMIxDebug               = 0\nPMIxDirectConn          = yes\nPMIxDirectConnEarly     = no\nPMIxDirectConnUCX       = no\nPMIxDirectSameArch      = no\nPMIxEnv                 = (null)\nPMIxFenceBarrier        = no\nPMIxNetDevicesUCX       = (null)\nPMIxShareServerTopology = no\nPMIxTimeout             = 300\nPMIxTlsUCX              = (null)\n\nSlurmctld(primary) at Manifold is UP\n",
+        "stdout": "Configuration data as of 2026-12-30T05:10:53\nAccountingStorageBackupHost = (null)\nAccountingStorageEnforce = none\nAccountingStorageHost   = localhost\nAccountingStorageExternalHost = (null)\nAccountingStorageParameters = (null)\nAccountingStoragePort   = 0\nAccountingStorageTRES   = cpu,mem,energy,node,billing,fs/disk,vmem,pages\nAccountingStorageType   = (null)\nAccountingStoreFlags    = (null)\nAcctGatherEnergyType    = (null)\nAcctGatherFilesystemType = (null)\nAcctGatherInterconnectType = (null)\nAcctGatherNodeFreq      = 0 sec\nAcctGatherProfileType   = (null)\nAllowSpecResourcesUsage = no\nAuthAltTypes            = (null)\nAuthAltParameters       = (null)\nAuthInfo                = (null)\nAuthType                = auth/munge\nBatchStartTimeout       = 10 sec\nBcastExclude            = /lib,/usr/lib,/lib64,/usr/lib64\nBcastParameters         = (null)\nBOOT_TIME               = 2026-12-30T05:10:51\nBurstBufferType         = (null)\nCertgenParameters       = (null)\nCertgenType             = (null)\nCertmgrParameters       = (null)\nCertmgrType             = (null)\nCliFilterParameters     = (null)\nCliFilterPlugins        = (null)\nClusterName             = purrbench\nCommunicationParameters = (null)\nCompleteWait            = 0 sec\nCpuFreqDef              = Unknown\nCpuFreqGovernors        = OnDemand,Performance,UserSpace\nCredType                = cred/munge\nDataParserParameters    = (null)\nDebugFlags              = (null)\nDefMemPerNode           = UNLIMITED\nDependencyParameters    = (null)\nDisableRootJobs         = no\nEioTimeout              = 60\nEnforcePartLimits       = NO\nEpilog[0]               = /usr/bin/true\nEpilogMsgTime           = 2000 usec\nFairShareDampeningFactor = 1\nFederationParameters    = (null)\nFirstJobId              = 1\nGresTypes               = (null)\nGpuFreqDef              = (null)\nGroupUpdateForce        = 1\nGroupUpdateTime         = 600 sec\nHASH_VAL                = Match\nHashPlugin              = hash/k12\nHealthCheckInterval     = 0 sec\nHealthCheckNodeState    = ANY\nHealthCheckProgram      = (null)\nHttpParserType          = http_parser/libhttp_parser\nInactiveLimit           = 0 sec\nInteractiveStepOptions  = --interactive --preserve-env --pty $SHELL\nJobAcctGatherFrequency  = 30\nJobAcctGatherType       = (null)\nJobAcctGatherParams     = (null)\nJobCompHost             = localhost\nJobCompLoc              = (null)\nJobCompParams           = (null)\nJobCompPass             = (null)\nJobCompPort             = 0\nJobCompType             = (null)\nJobCompUser             = root\nJobDefaults             = (null)\nJobFileAppend           = 0\nJobRequeue              = 1\nJobSubmitPlugins        = (null)\nKillOnBadExit           = 0\nKillWait                = 30 sec\nLaunchParameters        = (null)\nLicenses                = (null)\nLogTimeFormat           = iso8601_ms\nMailDomain              = (null)\nMailProg                = /bin/mail\nMaxArraySize            = 1001\nMaxBatchRequeue         = 5\nMaxDBDMsgs              = 0\nMaxJobCount             = 50000\nMaxJobId                = 67043328\nMaxMemPerNode           = UNLIMITED\nMaxNodeCount            = 1\nMaxStepCount            = 40000\nMaxTasksPerNode         = 512\nMCSPlugin               = (null)\nMCSParameters           = (null)\nMessageTimeout          = 10 sec\nMetricsType             = (null)\nMinJobAge               = 300 sec\nMpiDefault              = (null)\nMpiParams               = (null)\nMULTIPLE_SLURMD         = yes\nNamespaceType           = (null)\nNEXT_JOB_ID             = 40\nNodeFeaturesPlugins     = (null)\nOverTimeLimit           = 0 min\nPluginDir               = /usr/lib/x86_64-linux-gnu/slurm-wlm\nPlugStackConfig         = (null)\nPreemptMode             = OFF\nPreemptParameters       = (null)\nPreemptType             = (null)\nPreemptExemptTime       = 00:00:00\nPrEpParameters          = (null)\nPrEpPlugins             = prep/script\nPriorityParameters      = (null)\nPrioritySiteFactorParameters = (null)\nPrioritySiteFactorPlugin = (null)\nPriorityDecayHalfLife   = 7-00:00:00\nPriorityCalcPeriod      = 00:05:00\nPriorityFavorSmall      = no\nPriorityFlags           = \nPriorityMaxAge          = 7-00:00:00\nPriorityType            = priority/multifactor\nPriorityUsageResetPeriod = NONE\nPriorityWeightAge       = 0\nPriorityWeightAssoc     = 0\nPriorityWeightFairShare = 0\nPriorityWeightJobSize   = 0\nPriorityWeightPartition = 0\nPriorityWeightQOS       = 0\nPriorityWeightTRES      = (null)\nPrivateData             = none\nProctrackType           = proctrack/linuxproc\nPrologEpilogTimeout     = 65534\nPrologFlags             = (null)\nPropagatePrioProcess    = 0\nPropagateResourceLimits = ALL\nPropagateResourceLimitsExcept = (null)\nRebootProgram           = (null)\nReconfigFlags           = (null)\nRequeueExit             = (null)\nRequeueExitHold         = (null)\nResumeFailProgram       = (null)\nResumeProgram           = (null)\nResumeRate              = 300 nodes/min\nResumeTimeout           = 60 sec\nResvEpilog              = (null)\nResvOverRun             = 0 min\nResvProlog              = (null)\nReturnToService         = 2\nSchedulerParameters     = bf_interval=1,batch_sched_delay=0\nSchedulerTimeSlice      = 30 sec\nSchedulerType           = sched/backfill\nScronParameters         = (null)\nSelectType              = select/cons_tres\nSelectTypeParameters    = CR_CORE_MEMORY\nSlurmUser               = beegass(1000)\nSlurmctldAddr           = (null)\nSlurmctldDebug          = info\nSlurmctldHost[0]        = Manifold(127.0.0.1)\nSlurmctldLogFile        = /cache/tmp/purr-slurm-diff.pkmswv19/slurm-private/log/slurmctld.log\nSlurmctldPort           = 34443\nSlurmctldSyslogDebug    = (null)\nSlurmctldPrimaryOffProg = (null)\nSlurmctldPrimaryOnProg  = (null)\nSlurmctldTimeout        = 120 sec\nSlurmctldParameters     = (null)\nSlurmdDebug             = info\nSlurmdLogFile           = /cache/tmp/purr-slurm-diff.pkmswv19/slurm-private/log/slurmd.%n.log\nSlurmdParameters        = config_overrides\nSlurmdPidFile           = /cache/tmp/purr-slurm-diff.pkmswv19/slurm-private/run/slurmd.%n.pid\nSlurmdPort              = 38689\nSlurmdSpoolDir          = /cache/tmp/purr-slurm-diff.pkmswv19/ps/spool/%n\nSlurmdSyslogDebug       = (null)\nSlurmdTimeout           = 300 sec\nSlurmdUser              = beegass(1000)\nSlurmSchedLogFile       = (null)\nSlurmSchedLogLevel      = 0\nSlurmctldPidFile        = /cache/tmp/purr-slurm-diff.pkmswv19/slurm-private/run/slurmctld.pid\nSLURM_CONF              = /cache/tmp/purr-slurm-diff.pkmswv19/slurm-private/etc/slurm.conf\nSLURM_VERSION           = 25.11.2\nSrunEpilog              = (null)\nSrunPortRange           = 0-0\nSrunProlog              = (null)\nStateSaveLocation       = /cache/tmp/purr-slurm-diff.pkmswv19/slurm-private/state\nSuspendExcNodes         = (null)\nSuspendExcParts         = (null)\nSuspendExcStates        = (null)\nSuspendProgram          = (null)\nSuspendRate             = 60 nodes/min\nSuspendTime             = INFINITE\nSuspendTimeout          = 30 sec\nSwitchParameters        = (null)\nSwitchType              = (null)\nTaskEpilog              = (null)\nTaskPlugin              = (null)\nTaskPluginParam         = (null type)\nTaskProlog              = (null)\nTCPTimeout              = 2 sec\nTLSParameters           = (null)\nTLSType                 = tls/none\nTmpFS                   = /tmp\nTopologyParam           = (null)\nTopologyPlugin          = topology/flat\nTrackWCKey              = no\nTreeWidth               = 16\nUsePam                  = no\nUnkillableStepProgram   = (null)\nUnkillableStepTimeout   = 60 sec\nUrlParserType           = url_parser/libhttp_parser\nVSizeFactor             = 0 percent\nWaitTime                = 0 sec\nX11Parameters           = (null)\n\nMPI Plugins Configuration:\nPMIxCliTmpDirBase       = (null)\nPMIxCollFence           = (null)\nPMIxDebug               = 0\nPMIxDirectConn          = yes\nPMIxDirectConnEarly     = no\nPMIxDirectConnUCX       = no\nPMIxDirectSameArch      = no\nPMIxEnv                 = (null)\nPMIxFenceBarrier        = no\nPMIxNetDevicesUCX       = (null)\nPMIxShareServerTopology = no\nPMIxTimeout             = 300\nPMIxTlsUCX              = (null)\n\nSlurmctld(primary) at Manifold is UP\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "Configuration data as of 2026-12-30T01:53:28\nAccountingStorageType   = accounting_storage/purr\nBOOT_TIME               = 2026-12-30T01:53:27\nClusterName             = purrbench\nDefMemPerNode           = UNLIMITED\nEnforcePartLimits       = NO\nEpilogSlurmctld[0]      = (null)\nFirstJobId              = 1\nGresTypes               = (null)\nJobAcctGatherFrequency  = 30\nJobAcctGatherType       = jobacct_gather/linux\nJobRequeue              = 1\nKillWait                = 30 sec\nMaxArraySize            = 1001\nMaxBatchRequeue         = 5\nMaxJobCount             = 50000\nMaxMemPerNode           = UNLIMITED\nMinJobAge               = 300 sec\nOverTimeLimit           = 0 min\nPreemptType             = preempt/none\nPreemptMode             = OFF\nPreemptExemptTime       = 00:00:00\nPriorityFavorSmall      = no\nPriorityMaxAge          = 7-00:00:00\nPriorityType            = priority/basic\nPriorityWeightAge       = 0\nPriorityWeightJobSize   = 0\nPriorityWeightPartition = 0\nPrologSlurmctld[0]      = (null)\nRequeueExit             = (null)\nRequeueExitHold         = (null)\nReturnToService         = 2\nSchedulerParameters     = bf_max_job_test=100,max_switch_wait=300\nAllowSpecResourcesUsage = no\nSchedulerType           = sched/backfill\nSelectType              = select/cons_tres\nSelectTypeParameters    = CR_CORE_MEMORY\nSlurmctldHost[0]        = Manifold\nSlurmdTimeout           = 300 sec\nSLURM_CONF              = /cache/tmp/purr-slurm-diff.jizw7z9m/purr-private/etc/slurm.conf\nSLURM_VERSION           = 0.1.0\nTaskEpilog              = (null)\nTaskProlog              = (null)\nTmpFS                   = /tmp\nUnkillableStepTimeout   = 60 sec\n\nCgroup Support Configuration:\nAllowedRAMSpace         = 100.0%\nAllowedSwapSpace        = 0.0%\nConstrainCores          = no\nConstrainDevices        = no\nConstrainRAMSpace       = no\nConstrainSwapSpace      = no\n\nSlurmctld(primary) at Manifold is UP\n",
+        "stdout": "Configuration data as of 2026-12-30T05:10:53\nAccountingStorageType   = accounting_storage/purr\nBOOT_TIME               = 2026-12-30T05:10:51\nClusterName             = purrbench\nDefMemPerNode           = UNLIMITED\nEnforcePartLimits       = NO\nEpilogSlurmctld[0]      = (null)\nFirstJobId              = 1\nGresTypes               = (null)\nJobAcctGatherFrequency  = 30\nJobAcctGatherType       = jobacct_gather/linux\nJobRequeue              = 1\nKillWait                = 30 sec\nMaxArraySize            = 1001\nMaxBatchRequeue         = 5\nMaxJobCount             = 50000\nMaxMemPerNode           = UNLIMITED\nMinJobAge               = 300 sec\nOverTimeLimit           = 0 min\nPreemptType             = preempt/none\nPreemptMode             = OFF\nPreemptExemptTime       = 00:00:00\nPriorityFavorSmall      = no\nPriorityMaxAge          = 7-00:00:00\nPriorityType            = priority/basic\nPriorityWeightAge       = 0\nPriorityWeightJobSize   = 0\nPriorityWeightPartition = 0\nPrologSlurmctld[0]      = (null)\nRequeueExit             = (null)\nRequeueExitHold         = (null)\nReturnToService         = 2\nSchedulerParameters     = bf_max_job_test=100,max_switch_wait=300\nAllowSpecResourcesUsage = no\nSchedulerType           = sched/backfill\nSelectType              = select/cons_tres\nSelectTypeParameters    = CR_CORE_MEMORY\nSlurmctldHost[0]        = Manifold\nSlurmdTimeout           = 300 sec\nSLURM_CONF              = /cache/tmp/purr-slurm-diff.pkmswv19/purr-private/etc/slurm.conf\nSLURM_VERSION           = 0.1.0\nTaskEpilog              = (null)\nTaskProlog              = (null)\nTmpFS                   = /tmp\nUnkillableStepTimeout   = 60 sec\n\nCgroup Support Configuration:\nAllowedRAMSpace         = 100.0%\nAllowedSwapSpace        = 0.0%\nConstrainCores          = no\nConstrainDevices        = no\nConstrainRAMSpace       = no\nConstrainSwapSpace      = no\n\nSlurmctld(primary) at Manifold is UP\n",
         "stderr": ""
       }
     },
@@ -2053,12 +2812,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "33 PD\n30 PD\n29_[0-2] PD\n28 PD\n9 PD\n8 PD\n7 PD\n6 PD\n5 PD\n4 PD\n3 PD\n2 PD\n1 PD\n",
+        "stdout": "38 PD\n35 PD\n34_[0-2] PD\n33 PD\n14 PD\n13 PD\n12 PD\n11 PD\n10 PD\n9 PD\n8 PD\n7 PD\n6 PD\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "32 PD\n31 PD\n28_[0-2] PD\n27 PD\n9 PD\n8 PD\n7 PD\n6 PD\n5 PD\n4 PD\n3 PD\n2 PD\n1 PD\n",
+        "stdout": "37 PD\n36 PD\n33_[0-2] PD\n32 PD\n14 PD\n13 PD\n12 PD\n11 PD\n10 PD\n9 PD\n8 PD\n7 PD\n6 PD\n",
         "stderr": ""
       }
     },
@@ -2145,12 +2904,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "                33    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                30    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n          29_[0-2]    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                28    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 9    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 8    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 7    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 6    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 5    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 4    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 3    benchq  econame  beegass PD       0:00      1 (JobHeldUser)\n                 2    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 1    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n",
+        "stdout": "                38    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                35    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n          34_[0-2]    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                33    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                14    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                13    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                12    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                11    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                10    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 9    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 8    benchq  econame  beegass PD       0:00      1 (JobHeldUser)\n                 7    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 6    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "                32    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                31    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n          28_[0-2]    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                27    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 9    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 8    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 7    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 6    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 5    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 4    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 3    benchq  econame  beegass PD       0:00      1 (JobHeldUser)\n                 2    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 1    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n",
+        "stdout": "                37    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                36    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n          33_[0-2]    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                32    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                14    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                13    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                12    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                11    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                10    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 9    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 8    benchq  econame  beegass PD       0:00      1 (JobHeldUser)\n                 7    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                 6    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n",
         "stderr": ""
       }
     },
@@ -2241,12 +3000,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "NodeName=bench1 Arch=x86_64 CoresPerSocket=1 \n   CPUAlloc=0 CPUEfctv=4 CPUTot=4 CPULoad=29.55\n   AvailableFeatures=(null)\n   ActiveFeatures=(null)\n   Gres=(null)\n   NodeAddr=127.0.0.1 NodeHostName=Manifold Version=25.11.2\n   OS=Linux 7.0.0-48-generic #48-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 13:12:37 UTC 2026 \n   RealMemory=4096 AllocMem=0 FreeMem=9005 Sockets=4 Boards=1\n   State=IDLE ThreadsPerCore=1 TmpDisk=0 Weight=1 Owner=N/A MCS_label=N/A\n   Partitions=benchq \n   BootTime=2026-12-23T22:02:20 SlurmdStartTime=2026-12-30T01:53:26\n   LastBusyTime=2026-12-30T01:53:28 ResumeAfterTime=None\n   CfgTRES=cpu=4,mem=4G,billing=4\n   AllocTRES=\n   CurrentWatts=0 AveWatts=0\n\n",
+        "stdout": "NodeName=bench1 Arch=x86_64 CoresPerSocket=1 \n   CPUAlloc=0 CPUEfctv=4 CPUTot=4 CPULoad=14.68\n   AvailableFeatures=(null)\n   ActiveFeatures=(null)\n   Gres=(null)\n   NodeAddr=127.0.0.1 NodeHostName=Manifold Version=25.11.2\n   OS=Linux 7.0.0-48-generic #48-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 13:12:37 UTC 2026 \n   RealMemory=4096 AllocMem=0 FreeMem=13940 Sockets=4 Boards=1\n   State=IDLE ThreadsPerCore=1 TmpDisk=0 Weight=1 Owner=N/A MCS_label=N/A\n   Partitions=benchq \n   BootTime=2026-12-23T22:02:21 SlurmdStartTime=2026-12-30T05:10:51\n   LastBusyTime=2026-12-30T05:10:53 ResumeAfterTime=None\n   CfgTRES=cpu=4,mem=4G,billing=4\n   AllocTRES=\n   CurrentWatts=0 AveWatts=0\n\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "NodeName=bench1 Arch=x86_64 CoresPerSocket=4 \n   CPUAlloc=0 CPUEfctv=4 CPUTot=4 CPULoad=36.82\n   AvailableFeatures=(null)\n   ActiveFeatures=(null)\n   Gres=(null)\n   NodeAddr=127.0.0.1 NodeHostName=bench1 Version=0.1.0\n   OS=Linux 7.0.0-48-generic \n   RealMemory=4096 AllocMem=0 FreeMem=16104 Sockets=1 Boards=1\n   State=IDLE ThreadsPerCore=1 TmpDisk=0 Weight=1 Owner=N/A MCS_label=N/A\n   Partitions=benchq \n   BootTime=2026-12-23T22:02:21 SlurmdStartTime=2026-12-30T01:53:27\n   LastBusyTime=Unknown ResumeAfterTime=None\n   CfgTRES=cpu=4,mem=4G,billing=4\n   AllocTRES=\n   CurrentWatts=0 AveWatts=0\n   NotEnforced=memory,cores,cpu_time,devices\n\n",
+        "stdout": "NodeName=bench1 Arch=x86_64 CoresPerSocket=4 \n   CPUAlloc=0 CPUEfctv=4 CPUTot=4 CPULoad=21.94\n   AvailableFeatures=(null)\n   ActiveFeatures=(null)\n   Gres=(null)\n   NodeAddr=127.0.0.1 NodeHostName=bench1 Version=0.1.0\n   OS=Linux 7.0.0-48-generic \n   RealMemory=4096 AllocMem=0 FreeMem=16395 Sockets=1 Boards=1\n   State=IDLE ThreadsPerCore=1 TmpDisk=0 Weight=1 Owner=N/A MCS_label=N/A\n   Partitions=benchq \n   BootTime=2026-12-23T22:02:21 SlurmdStartTime=2026-12-30T05:10:51\n   LastBusyTime=Unknown ResumeAfterTime=None\n   CfgTRES=cpu=4,mem=4G,billing=4\n   AllocTRES=\n   CurrentWatts=0 AveWatts=0\n   NotEnforced=memory,cores,cpu_time,devices\n\n",
         "stderr": ""
       }
     },
@@ -2354,12 +3113,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "Submitted batch job 37\n",
+        "stdout": "Submitted batch job 42\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "Submitted batch job 36\n",
+        "stdout": "Submitted batch job 41\n",
         "stderr": ""
       }
     },
@@ -2377,12 +3136,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "38\n",
+        "stdout": "43\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "37\n",
+        "stdout": "42\n",
         "stderr": ""
       }
     },
@@ -2401,7 +3160,7 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "Submitted batch job 39\n",
+        "stdout": "Submitted batch job 44\n",
         "stderr": ""
       },
       "purr": {
@@ -2468,12 +3227,12 @@
       "slurm": {
         "returncode": 0,
         "stdout": "",
-        "stderr": "salloc: Pending job allocation 40\nsalloc: job 40 queued and waiting for resources\nsalloc: job 40 has been allocated resources\nsalloc: Granted job allocation 40\nsalloc: Nodes bench1 are ready for job\nsalloc: Relinquishing job allocation 40\n"
+        "stderr": "salloc: Pending job allocation 45\nsalloc: job 45 queued and waiting for resources\nsalloc: job 45 has been allocated resources\nsalloc: Granted job allocation 45\nsalloc: Nodes bench1 are ready for job\nsalloc: Relinquishing job allocation 45\n"
       },
       "purr": {
         "returncode": 0,
         "stdout": "",
-        "stderr": "salloc: Granted job allocation 38\nsalloc: Nodes bench1 are ready for job\nsalloc: Relinquishing job allocation 38\n"
+        "stderr": "salloc: Granted job allocation 43\nsalloc: Nodes bench1 are ready for job\nsalloc: Relinquishing job allocation 43\n"
       }
     }
   ]

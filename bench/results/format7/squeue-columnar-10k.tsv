@@ -1,0 +1,4 @@
+workload	jobs	rounds	samples	purr_squeue_10k_p50_ms	purr_p90_ms	purr_p99_ms	purr_min_ms	purr_max_ms	slurm_squeue_10k_p50_ms	slurm_p90_ms	slurm_p99_ms	slurm_min_ms	slurm_max_ms	speedup_x
+squeue_default_10k	10000	5	20	7.19	7.79	13.54	6.57	14.81	32.13	36.51	42.04	27.85	42.19	4.47
+squeue_long_10k	10000	5	20	7.83	8.54	14.57	7.20	15.91	32.37	34.84	35.18	30.69	35.26	4.13
+squeue_sorted_10k	10000	5	20	7.12	7.80	12.86	6.42	14.02	30.70	32.80	33.32	28.63	33.36	4.31
