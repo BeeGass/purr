@@ -12,8 +12,8 @@ provides=('purr')
 conflicts=('purr')
 source_x86_64=("https://github.com/BeeGass/purr/releases/download/v${pkgver}/purr-${pkgver}-linux-x86_64.tar.gz")
 source_aarch64=("https://github.com/BeeGass/purr/releases/download/v${pkgver}/purr-${pkgver}-linux-aarch64.tar.gz")
-sha256sums_x86_64=('0000000000000000000000000000000000000000000000000000000000000000') # PIN:purr-linux-x86_64.tar.gz
-sha256sums_aarch64=('0000000000000000000000000000000000000000000000000000000000000000') # PIN:purr-linux-aarch64.tar.gz
+sha256sums_x86_64=('8e2516e5df8b9dfedf44d780e14ed84e2178650d3b08998c8c27b3958734ce4e') # PIN:purr-linux-x86_64.tar.gz
+sha256sums_aarch64=('d5b9bc50c756f2c811542bf11f3e365f48cdddbb4942ec51a85387efeb821d5b') # PIN:purr-linux-aarch64.tar.gz
 
 package() {
   cd "purr-${pkgver}-linux-${CARCH}"
