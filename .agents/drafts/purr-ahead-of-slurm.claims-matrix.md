@@ -1,20 +1,20 @@
-# Purr vs. Slurm 25.11 — Concrete v3 Claims Matrix (Revision 11)
+# Purr vs. Slurm 25.11 — Concrete v3 Claims Matrix (Revision 12)
 
-- **Ledger:** `.agents/drafts/purr-ahead-of-slurm.v3.draft.jsonl` (revision 11, `0` open tasks)
-- **Policy:** `.agents/verification/policy.toml` (`220` requirements, `220` projections)
-- **Totals:** `319` contracts (`108` parents, `211` leaf tasks, `220` concrete v3 claims)
+- **Ledger:** `.agents/drafts/purr-ahead-of-slurm.v3.draft.jsonl` (revision 12, `0` open tasks)
+- **Policy:** `.agents/verification/policy.toml` (`269` requirements, `269` projections)
+- **Totals:** `391` contracts (`131` parents, `260` leaf tasks, `269` concrete v3 claims)
 
 ## Claims by evaluator
 
 | Evaluator | Claim count |
 | --- | ---: |
-| `ArtifactCheck` | 23 |
-| `AuthorizedReview` | 18 |
-| `MetricComparison` | 32 |
-| `ProofCheck` | 15 |
-| `RuntimeTrace` | 29 |
+| `ArtifactCheck` | 24 |
+| `AuthorizedReview` | 19 |
+| `MetricComparison` | 37 |
+| `ProofCheck` | 23 |
+| `RuntimeTrace` | 33 |
 | `StructuralCheck` | 19 |
-| `TestAccounting` | 84 |
+| `TestAccounting` | 114 |
 
 ## Full claim table
 
@@ -240,3 +240,52 @@
 | `T15.3.2` | `c-t15-3-2` | `MetricComparison` | `zero_unclassified_cli_diffs` | `slurm-25-11` | `bench/results/format7/slurm-diff-135.json` |
 | `T15.4.1` | `c-t15-4-1` | `ArtifactCheck` | `case_passed` | `linux-x86_64` | `bench/results/format7/all-axes-gate.json` |
 | `T15.4.2` | `c-t15-4-2` | `AuthorizedReview` | `dossier_verified` | `linux-x86_64` | `docs/benchmarks/slurm-comparison.md` |
+| `T16.1.1` | `c-t16-1-1` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/ctld/src/ha/daemon_bridge.rs` |
+| `T16.1.2` | `c-t16-1-2` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/cli/src/read_route/ctl_failover.rs` |
+| `T16.1.3` | `c-t16-1-3` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/purr/tests/daemon_cli_ha_e2e.rs` |
+| `T16.2.1` | `c-t16-2-1` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/core/src/step.rs` |
+| `T16.2.2` | `c-t16-2-2` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/node/src/shepherd/x11_mux.rs` |
+| `T16.2.3` | `c-t16-2-3` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/cli/src/srun/x11_forward.rs` |
+| `T16.2.4` | `c-t16-2-4` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/purr/tests/srun_x11_live_e2e.rs` |
+| `T16.3.1` | `c-t16-3-1` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/cli/src/launch/spank_opts.rs` |
+| `T16.3.2` | `c-t16-3-2` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/node/src/shepherd/spank_hooks.rs` |
+| `T16.3.3` | `c-t16-3-3` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/purr/tests/spank_live_daemon_e2e.rs` |
+| `T16.4.1` | `c-t16-4-1` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/core/src/state.rs` |
+| `T16.4.2.1` | `c-t16-4-2-1` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/ctld/src/ecosystem_live.rs` |
+| `T16.4.2.2` | `c-t16-4-2-2` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/cli/src/scontrol/query.rs` |
+| `T16.4.3` | `c-t16-4-3` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/purr/tests/ecosystem_live_daemon_e2e.rs` |
+| `T16.5.1` | `c-t16-5-1` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/store/src/writer.rs` |
+| `T16.5.2` | `c-t16-5-2` | `MetricComparison` | `disk_durability_and_burst_superior` | `slurm-25-11` | `bench/results/format7/nvme-qd1-and-burst.tsv` |
+| `T17.1.1` | `c-t17-1-1` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/cli/src/sbatch/group.rs` |
+| `T17.1.2` | `c-t17-1-2` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/core/src/machine/resize.rs` |
+| `T17.1.3` | `c-t17-1-3` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/purr/tests/hetjob_and_resize.rs` |
+| `T17.2.1` | `c-t17-2-1` | `TestAccounting` | `case_passed` | `linux-x86_64` | `packaging/pmi/src/lib.rs` |
+| `T17.2.2` | `c-t17-2-2` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/purr/tests/libpmi_shim.rs` |
+| `T17.3.1` | `c-t17-3-1` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/net/src/lz4.rs` |
+| `T17.3.2` | `c-t17-3-2` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/purr/tests/sbcast_compress_tree.rs` |
+| `T17.4.1` | `c-t17-4-1` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/net/src/tls13/mod.rs` |
+| `T17.4.2` | `c-t17-4-2` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/cli/src/rest/yaml.rs` |
+| `T17.4.3` | `c-t17-4-3` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/purr/tests/rest_enterprise_tls_yaml.rs` |
+| `T17.5.1` | `c-t17-5-1` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/core/src/reserve.rs` |
+| `T17.5.2` | `c-t17-5-2` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/cli/src/scontrol/part_update.rs` |
+| `T17.5.3` | `c-t17-5-3` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/node/src/energy.rs` |
+| `T17.5.4` | `c-t17-5-4` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/purr/tests/reservations_partitions_energy.rs` |
+| `T18.1.1` | `c-t18-1-1` | `RuntimeTrace` | `gpu_hardware_qualified` | `nvidia-gpu` | `bench/results/format7/physical-gpu-rtx6000.json` |
+| `T18.1.2` | `c-t18-1-2` | `MetricComparison` | `gpu_workload_superior` | `nvidia-gpu` | `bench/results/format7/gpu-purr-vs-slurm.tsv` |
+| `T18.2.1` | `c-t18-2-1` | `RuntimeTrace` | `mpi_multinode_qualified` | `linux-x86_64` | `bench/results/format7/mpi-3distro-real.json` |
+| `T18.2.2` | `c-t18-2-2` | `MetricComparison` | `mpi_startup_superior` | `slurm-25-11` | `bench/results/format7/mpi-purr-vs-slurm.tsv` |
+| `T18.3.1` | `c-t18-3-1` | `MetricComparison` | `cluster_64node_superior` | `slurm-25-11` | `bench/results/format7/cluster-64node-vs-slurm.tsv` |
+| `T19.1.1` | `c-t19-1-1` | `ProofCheck` | `theorems_checked` | `linux-x86_64` | `proof/PurrProofs/Lz4AndTreeBcast.lean` |
+| `T19.1.2` | `c-t19-1-2` | `ProofCheck` | `theorems_checked` | `linux-x86_64` | `proof/PurrProofs/HetJobResizeAndResv.lean` |
+| `T19.1.3` | `c-t19-1-3` | `ProofCheck` | `theorems_checked` | `linux-x86_64` | `proof/PurrProofs/MtlsX11AndDaemonHa.lean` |
+| `T19.1.4` | `c-t19-1-4` | `ProofCheck` | `theorems_checked` | `linux-x86_64` | `proof/AuditRunner.lean` |
+| `T19.2.1` | `c-t19-2-1` | `ProofCheck` | `tlc_safe_and_mutants_killed` | `linux-x86_64` | `proof/tla/StepX11AndSpankLive.tla` |
+| `T19.2.2` | `c-t19-2-2` | `ProofCheck` | `tlc_safe_and_mutants_killed` | `linux-x86_64` | `proof/tla/HetJobResizeAndEcosystem.tla` |
+| `T19.2.3` | `c-t19-2-3` | `ProofCheck` | `tlc_safe_and_mutants_killed` | `linux-x86_64` | `proof/tla/DaemonHaCliFailover.tla` |
+| `T19.2.4` | `c-t19-2-4` | `ProofCheck` | `tlc_safe_and_mutants_killed` | `linux-x86_64` | `proof/tla/README.md` |
+| `T19.3.1` | `c-t19-3-1` | `TestAccounting` | `case_passed` | `linux-x86_64` | `crates/purr/tests/stage1_unconditional_conformance.rs` |
+| `T20.1` | `c-t20-1` | `MetricComparison` | `zero_unclassified_cli_diffs` | `slurm-25-11` | `bench/results/format7/slurm-diff-175.json` |
+| `T20.2.1` | `c-t20-2-1` | `RuntimeTrace` | `vm_suite_passed` | `root-vm` | `bench/results/format7/vm-main-r12.json` |
+| `T20.2.2` | `c-t20-2-2` | `RuntimeTrace` | `vm_suite_passed` | `root-vm` | `bench/results/format7/vm-optional-r12.json` |
+| `T20.3` | `c-t20-3` | `ArtifactCheck` | `case_passed` | `linux-x86_64` | `bench/results/format7/unconditional-gate.json` |
+| `T20.4` | `c-t20-4` | `AuthorizedReview` | `dossier_verified` | `linux-x86_64` | `docs/benchmarks/slurm-comparison.md` |
