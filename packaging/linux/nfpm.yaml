@@ -81,4 +81,4 @@ overrides:
   archlinux:
     depends:
       - glibc
-      - gcc-libs
+      - libgcc_s.so
