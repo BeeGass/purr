@@ -82,10 +82,6 @@ impl Builder {
             let (name, weight) = item.split_once('=').ok_or_else(|| f.wrong())?;
             let weight = weight.parse().map_err(|_| f.wrong())?;
             let name = resource(name).ok_or_else(|| f.wrong())?;
-            if name.starts_with("license/") {
-                self.notice(f.place, &item, true, "licenses change no priority");
-                continue;
-            }
             weights.push((name, weight));
         }
         self.cluster.params.accounting.tres_weights = weights;

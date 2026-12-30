@@ -32,6 +32,51 @@ pub struct Extras {
     /// Set locally from OciStep or OciJoin. Legacy messages stay byte-compatible.
     #[serde(skip)]
     pub oci: Option<crate::oci::Bundle>,
+    /// Set locally from `X11Attach`, `X11Step`, or `X11Join` so legacy
+    /// `AttachWith`, `StepWith`, and `JoinWith` encodings remain unchanged.
+    #[serde(skip)]
+    pub x11: Option<X11StepSpec>,
+}
+
+/// Which allocation ranks or step nodes receive forwarded X11 display sockets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum X11Target {
+    /// Forward X11 to the first node/rank of the step (`--x11` or `--x11=first`).
+    #[default]
+    First,
+    /// Forward X11 to the last node/rank of the step (`--x11=last`).
+    Last,
+    /// Forward X11 to every node/rank of the step (`--x11=all`).
+    All,
+    /// Forward X11 to the batch host node (`--x11=batch`).
+    Batch,
+}
+
+impl X11Target {
+    /// Returns `true` when node position `node_rank` (out of `total_nodes`)
+    /// should host a local X11 proxy listener for this step.
+    #[must_use]
+    pub const fn matches_node(self, node_rank: usize, total_nodes: usize) -> bool {
+        match self {
+            Self::First | Self::Batch => node_rank == 0,
+            Self::Last => total_nodes > 0 && node_rank + 1 == total_nodes,
+            Self::All => node_rank < total_nodes,
+        }
+    }
+}
+
+/// Per-step X11 tunnel parameters sent from `srun` to target shepherds.
+///
+/// Only the freshly minted 16-byte per-step `proxy_cookie` is transmitted;
+/// the caller's real `MIT-MAGIC-COOKIE-1` stays exclusively on the submit host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct X11StepSpec {
+    /// Target node selection (`first`, `last`, `all`, or `batch`).
+    pub target: X11Target,
+    /// X11 screen index (`DISPLAY=:D.<screen>`).
+    pub screen: u16,
+    /// Per-step 16-byte `MIT-MAGIC-COOKIE-1` proxy secret verified by the node listener.
+    pub proxy_cookie: [u8; 16],
 }
 
 impl Extras {

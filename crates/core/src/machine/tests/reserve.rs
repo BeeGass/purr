@@ -527,3 +527,139 @@ fn a_job_that_can_no_longer_be_over_in_time_hears_that() {
     let short = w.submit(whole(50));
     assert_eq!(w.state(short), (JobState::Pending, Reason::Priority));
 }
+
+#[test]
+fn sub_node_core_cnt_shares_remaining_cores_and_protects_reserved_cores() {
+    // One 4-core, 1-thread node.
+    let mut cfg = config(1);
+    cfg.nodes[0] = NodeConfig::simple("n0", 4, 1, 16_000);
+    let mut w = World::with(cfg);
+
+    let sub = ReserveSpec {
+        name: Some("r_sub".into()),
+        start: Some(Time(w.now)),
+        duration: Some(mins(60)),
+        nodes: Some(vec!["n0".into()]),
+        core_cnt: Some(vec![2]),
+        accounts: Some(vec!["ml".into()]),
+        ..ReserveSpec::default()
+    };
+    w.reserve(sub).unwrap();
+    assert_eq!(w.core.state().reservations["r_sub"].core_cnt, vec![2]);
+
+    // Non-reservation 3-CPU job cannot fit alongside the 2 reserved cores -> NodesReserved.
+    let big = w.submit_as(OTHER, batch(3));
+    assert_eq!(w.state(big), (JobState::Pending, Reason::NodesReserved));
+
+    // Non-reservation 2-CPU job runs concurrently on the 2 unreserved cores.
+    let small = w.submit_as(OTHER, batch(2));
+    assert!(w.runs(small));
+
+    // A reservation job for account ml (2 CPUs) runs concurrently on the 2 reserved cores.
+    let mut resv_job = batch(2);
+    resv_job.account = Some("ml".into());
+    resv_job.res.reservation = Some("r_sub".into());
+    let mine = w.submit_as(OTHER, resv_job);
+    assert!(w.runs(mine));
+
+    // While both run, a second non-reservation 1-CPU job must wait (no oversubscription).
+    let extra = w.submit_as(OTHER, batch(1));
+    assert!(!w.runs(extra));
+    w.done(mine);
+    // Even after the reservation job finishes, its 2 cores stay reserved for r_sub.
+    assert!(!w.runs(extra));
+
+    // Auto-select node using CoreCnt alone (without Nodes/NodeCnt).
+    let mut cfg2 = config(2);
+    cfg2.nodes[0] = NodeConfig::simple("n0", 4, 1, 16_000);
+    cfg2.nodes[1] = NodeConfig::simple("n1", 4, 1, 16_000);
+    let mut w2 = World::with(cfg2);
+    let auto = ReserveSpec {
+        name: Some("r_auto".into()),
+        start: Some(Time(w2.now)),
+        duration: Some(mins(30)),
+        core_cnt: Some(vec![2]),
+        uids: Some(vec![USER]),
+        ..ReserveSpec::default()
+    };
+    w2.reserve(auto).unwrap();
+    let r_nodes = {
+        let r = &w2.core.state().reservations["r_auto"];
+        assert_eq!(r.nodes.len(), 1);
+        assert_eq!(r.core_cnt, vec![2]);
+        r.nodes.clone()
+    };
+
+    // Overlapping sub-node reservation fitting within remaining cores succeeds; exceeding fails.
+    let share = ReserveSpec {
+        name: Some("r_share".into()),
+        start: Some(Time(w2.now)),
+        duration: Some(mins(30)),
+        nodes: Some(r_nodes.clone()),
+        core_cnt: Some(vec![2]),
+        uids: Some(vec![OTHER]),
+        ..ReserveSpec::default()
+    };
+    w2.reserve(share).unwrap();
+    let too_many = ReserveSpec {
+        name: Some("r_over".into()),
+        start: Some(Time(w2.now)),
+        duration: Some(mins(30)),
+        nodes: Some(r_nodes),
+        core_cnt: Some(vec![1]),
+        uids: Some(vec![USER]),
+        ..ReserveSpec::default()
+    };
+    assert_eq!(w2.reserve(too_many), Err(ErrorCode::ReservationBusy));
+}
+
+#[test]
+fn comma_list_reservation_picks_active_or_earliest_and_enforces_access_on_all() {
+    let mut w = World::with(config(2));
+    let r_later = ReserveSpec {
+        name: Some("r_later".into()),
+        start: Some(Time(w.now) + mins(30)),
+        duration: Some(mins(30)),
+        nodes: Some(vec!["n0".into()]),
+        uids: Some(vec![USER]),
+        ..ReserveSpec::default()
+    };
+    let r_sub = ReserveSpec {
+        name: Some("r_sub".into()),
+        start: Some(Time(w.now)),
+        duration: Some(mins(30)),
+        nodes: Some(vec!["n1".into()]),
+        uids: Some(vec![USER]),
+        ..ReserveSpec::default()
+    };
+    let r_secret = ReserveSpec {
+        name: Some("r_secret".into()),
+        start: Some(Time(w.now)),
+        duration: Some(mins(30)),
+        nodes: Some(vec!["n0".into()]),
+        uids: Some(vec![OTHER]),
+        overlap: true,
+        ..ReserveSpec::default()
+    };
+    w.reserve(r_later).unwrap();
+    w.reserve(r_sub).unwrap();
+    w.reserve(r_secret).unwrap();
+
+    // Unauthorized reservation anywhere in the list rejects the job.
+    let mut denied = whole(10);
+    denied.res.reservation = Some("r_sub,r_secret".into());
+    assert_eq!(w.refuse(denied), ErrorCode::ReservationAccess);
+
+    // Missing reservation anywhere in the list rejects the job.
+    let mut missing = whole(10);
+    missing.res.reservation = Some("r_sub,r_missing".into());
+    assert_eq!(w.refuse(missing), ErrorCode::Reservation);
+
+    // Active reservation r_sub is chosen over upcoming r_later and starts immediately on n1.
+    let mut fallback = whole(10);
+    fallback.res.reservation = Some("r_later,r_sub".into());
+    let id = w.submit(fallback);
+    assert!(w.runs(id));
+    let on = w.job(id).alloc.as_ref().unwrap().nodes[0].node;
+    assert_eq!(on, NodeIdx(1));
+}

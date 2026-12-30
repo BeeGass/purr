@@ -78,7 +78,8 @@ fn ask(way: &mut Way, filter: &NewsFilter) -> Result<NewsView, CtlError> {
         | Answer::Bundle(_)
         | Answer::ConfigFile(_, _, _)
         | Answer::Crontab(_)
-        | Answer::Triggers(_) => Err(CtlError::Unexpected),
+        | Answer::Triggers(_)
+        | Answer::Ecosystem(_) => Err(CtlError::Unexpected),
     }
 }
 

@@ -157,6 +157,7 @@ mod tests {
             maintenance,
             anywhere: false,
             licenses: Vec::new(),
+            core_cnt: Vec::new(),
         };
         let (both, last) = (list(&[0, 1, 2]), list(&[2, 3]));
         let nodes = Nodes {

@@ -139,7 +139,10 @@ fn stamp(event: &Event) -> Option<Time> {
         | Event::Trigger(_)
         | Event::SuspendUpdated { .. }
         | Event::EpochFence { .. }
-        | Event::DynamicNode(_) => None,
+        | Event::DynamicNode(_)
+        | Event::Ecosystem(_)
+        | Event::JobResized { .. }
+        | Event::PartitionConfigUpdated { .. } => None,
     }
 }
 
@@ -290,7 +293,10 @@ fn compare(trace: Timeline, configs: &[(String, ClusterConfig)]) -> Result<Strin
                     | Event::Trigger(_)
                     | Event::SuspendUpdated { .. }
                     | Event::EpochFence { .. }
-                    | Event::DynamicNode(_) => {}
+                    | Event::DynamicNode(_)
+                    | Event::Ecosystem(_)
+                    | Event::JobResized { .. }
+                    | Event::PartitionConfigUpdated { .. } => {}
                 }
                 state.apply(event).map_err(|e| e.to_string())?;
                 i += 1;

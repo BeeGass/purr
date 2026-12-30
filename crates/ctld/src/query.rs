@@ -333,6 +333,29 @@ fn licenses(core: &Core, now: Time) -> Vec<LicenseView> {
     views
 }
 
+/// Read-only snapshot of live durable ecosystem state (`Query::Ecosystem`).
+pub(crate) fn ecosystem(core: &Core, now: Time) -> purr_core::view::EcosystemView {
+    let mut view = core.state().ecosystem.view(now);
+    let st = core.state();
+    for (idx, name) in st.node_names.iter().enumerate() {
+        let node = NodeIdx(idx as u32);
+        if !view.power_save.nodes.iter().any(|n| n.node == node) {
+            view.power_save
+                .nodes
+                .push(purr_core::machine::ecosystem::PowerNodeStatus {
+                    node,
+                    name: name.clone(),
+                    state: purr_core::machine::power_save::PowerState::Awake,
+                    active_runs: core.jobs_on(node).count() as u32,
+                    idle_secs: None,
+                    fault: None,
+                });
+        }
+    }
+    view.power_save.nodes.sort_by_key(|n| n.node);
+    view
+}
+
 /// Capture live fields once per turn. This unfiltered view never goes on
 /// the wire. Allocation totals and per-viewer masking run on the readers.
 pub(crate) fn inventory(core: &Core, now: Time) -> ClusterView {

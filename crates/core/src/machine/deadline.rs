@@ -31,7 +31,7 @@ impl Core {
                 "the time limit does not fit between the earliest start and the deadline",
             ));
         }
-        if let Some(r) = reservation.and_then(|name| self.st.reservations.get(name))
+        if let Some(r) = reservation.and_then(|name| self.resolve_reservation(name, first))
             && r.period.next(first).is_none_or(|(from, _)| from > latest)
         {
             return Err(invalid(

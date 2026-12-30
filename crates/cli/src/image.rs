@@ -57,6 +57,7 @@ impl Blob {
             home: &Target::own(),
             block: BLOCK,
             patience: Duration::from_secs(30),
+            compress: false,
         };
         sender
             .transfer(to, self.size, from, &msg)

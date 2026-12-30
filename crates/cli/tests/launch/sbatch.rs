@@ -245,9 +245,9 @@ fn sbatch_complains_in_the_words_of_slurm() {
             "sbatch: error: Maximum node count 2 is less than minimum node count 4\n",
         ),
         (
-            &["--reservation=a,b", "--wrap=true"],
-            1,
-            "sbatch: error: --reservation=a,b is not supported by purr\n",
+            &["--reservation=a,,b", "--wrap=true"],
+            255,
+            "sbatch: error: Invalid --reservation specification\n",
         ),
         (
             &["/nonexistent"],

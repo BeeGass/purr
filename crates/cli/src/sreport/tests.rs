@@ -275,20 +275,32 @@ fn top_count_zero_returns_no_rows() {
 }
 
 #[test]
-fn wckey_reports_are_refused_explicitly() {
-    for line in [
-        "cluster WCKeyUtilizationByUser",
-        "cluster UserUtilizationByWCKey",
-        "job SizesByAccountAndWCKey",
-        "job SizesByWckey",
-        "cluster WCKeyUtil",
-        "cluster UserUtilizationByW",
-        "job SizesByAccountAndW",
-        "job SizesByW",
+fn wckey_reports_parse_to_live_wckey_report_variants() {
+    for (line, expected) in [
+        (
+            "cluster WCKeyUtilizationByUser",
+            wckey::WckeyReportKind::ByWckey,
+        ),
+        (
+            "cluster UserUtilizationByWCKey",
+            wckey::WckeyReportKind::ByUser,
+        ),
+        (
+            "job SizesByAccountAndWCKey",
+            wckey::WckeyReportKind::SizesByWckey,
+        ),
+        ("job SizesByWckey", wckey::WckeyReportKind::SizesByWckey),
+        ("cluster WCKeyUtil", wckey::WckeyReportKind::ByWckey),
+        ("cluster UserUtilizationByW", wckey::WckeyReportKind::ByUser),
+        (
+            "job SizesByAccountAndW",
+            wckey::WckeyReportKind::SizesByWckey,
+        ),
+        ("job SizesByW", wckey::WckeyReportKind::SizesByWckey),
     ] {
         assert_eq!(
-            parse(words(line), Time::from_secs(10_000)).unwrap_err(),
-            "purr keeps no wckeys",
+            parse(words(line), Time::from_secs(10_000)).unwrap().report,
+            Report::Wckey(expected),
             "{line}"
         );
     }

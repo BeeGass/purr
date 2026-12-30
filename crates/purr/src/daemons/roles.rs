@@ -15,6 +15,7 @@ use purr_net::paths;
 use purr_net::poll::{Poller, Waker};
 use purr_net::tunnel::Tunnel;
 
+use super::ha_boot::{self, HaBootPlan, PromotionOutcome};
 use super::tunnels::{
     Keys, Trust, once_free, open_gate, read_again, tunnel, ways_out, ways_to_peers,
 };
@@ -205,8 +206,14 @@ pub(crate) fn run(roles: Roles, args: &[String]) -> Result<(), String> {
         Some(node)
     };
     let trust = Trust::of(daemon);
-    let ways = keys.map(|keys| tunnels(roles, &keys, &loaded, &name, &run_dir));
-    let ways = ways.transpose()?.unwrap_or_default();
+    let mut ways = if roles == Roles::Controller {
+        Ways::default()
+    } else {
+        keys.as_ref()
+            .map(|keys| tunnels(roles, keys, &loaded, &name, &run_dir))
+            .transpose()?
+            .unwrap_or_default()
+    };
     if let Some(ready_tx) = ready_tx {
         ready_tx
             .send(())
@@ -235,6 +242,27 @@ pub(crate) fn run(roles: Roles, args: &[String]) -> Result<(), String> {
             "/var/lib/purr",
             user_state(),
         );
+        let ha_plan = ha_boot::prepare(path.as_deref(), &loaded, &name, &run_dir, &state_dir)?;
+        let ha_bridge = match ha_plan {
+            HaBootPlan::Disabled => None,
+            HaBootPlan::Active(bridge) => bridge,
+            HaBootPlan::Standby(standby) => {
+                match ha_boot::wait_for_promotion(standby, &signals, node.as_ref())? {
+                    PromotionOutcome::Shutdown => {
+                        node_stop.wake();
+                        return node.map_or(Ok(()), joined);
+                    }
+                    PromotionOutcome::Promoted(bridge) => bridge,
+                }
+            }
+        };
+        if roles == Roles::Controller {
+            ways = keys
+                .as_ref()
+                .map(|keys| tunnels(roles, keys, &loaded, &name, &run_dir))
+                .transpose()?
+                .unwrap_or_default();
+        }
         drop(loaded);
         drop(args);
         let commands = run_dir.join("bin");
@@ -259,7 +287,11 @@ pub(crate) fn run(roles: Roles, args: &[String]) -> Result<(), String> {
                 .extend(list_plugins(&listed_in, &loaded).err());
             Ok(settings)
         };
-        purr_ctld::run(load, options, ctl_stop, Some(signals)).map_err(|e| e.to_string())
+        let ran = purr_ctld::run(load, options, ctl_stop, Some(signals)).map_err(|e| e.to_string());
+        if let Some(bridge) = ha_bridge {
+            bridge.stop();
+        }
+        ran
     };
     // The node daemon ends before this process does.
     node_stop.wake();

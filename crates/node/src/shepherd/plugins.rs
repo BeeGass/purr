@@ -1,6 +1,8 @@
 //! Programs named by the site. Only the launch order from the controller names a
 //! program. Job and step requests can supply data, never a command to run as root.
 
+#[path = "spank_hooks.rs"]
+pub(super) mod spank_hooks;
 mod task;
 
 use std::io;
@@ -184,6 +186,6 @@ impl Shepherd {
             });
             apply(&decided(plugin, hook, answer)?, env);
         }
-        Ok(())
+        self.spank_task_hook_env(step, rank, env)
     }
 }

@@ -355,4 +355,30 @@ pub enum Event {
     },
     /// Dynamic node lifecycle transition (Format 7).
     DynamicNode(crate::dynamic_nodes::DynamicNodeEvent),
+    /// Durable ecosystem coordinator transition (Format 7).
+    Ecosystem(Box<crate::machine::ecosystem::EcosystemEvent>),
+    /// A pending or running job's node count was resized (Format 7).
+    JobResized {
+        /// Which job.
+        job: JobId,
+        /// New requested minimum node count.
+        min_nodes: u32,
+        /// New requested maximum node count.
+        max_nodes: Option<u32>,
+        /// Updated allocation for a running job (`None` for a pending job).
+        alloc: Option<Arc<Alloc>>,
+        /// Active rank bitset matching `alloc` (`None` for a pending job).
+        active: Option<crate::bits::BitSet>,
+        /// Newly added rank indices in `alloc` (for launch/audit).
+        added: Vec<u32>,
+        /// Nodes removed from the running allocation (for release/audit).
+        removed: Vec<NodeIdx>,
+    },
+    /// Live mutable partition configuration updated (Format 7).
+    PartitionConfigUpdated {
+        /// Which partition.
+        part: PartIdx,
+        /// Override patch merged into `State::part_overrides`.
+        override_patch: Box<crate::cluster::PartitionOverride>,
+    },
 }

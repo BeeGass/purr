@@ -98,10 +98,23 @@ impl Scontrol {
         let Some(cluster) = self.ask("slurm_load_burst_stat", Controller::cluster) else {
             return;
         };
-        if let Err(why) = crate::glob::list(name) {
-            return self.fail(why);
+        let Some(eco) = self.ask("slurm_load_burst_stat", load_ecosystem) else {
+            return;
+        };
+        let filters = match crate::glob::list(name) {
+            Ok(names) => names,
+            Err(why) => return self.fail(why),
+        };
+        let mut view = eco.burst_buffers;
+        for recent in eco.recent_bb {
+            if !view.claims.iter().any(|c| c.job == recent.job) {
+                view.claims.push(recent);
+            }
         }
-        let view = purr_core::machine::ecosystem::BurstBufferStatusView::default();
+        if name.is_some() {
+            view.pools.retain(|p| crate::glob::any(&filters, &p.name));
+            view.claims.retain(|c| crate::glob::any(&filters, &c.pool));
+        }
         if self.options.json {
             return crate::emit(&ecosystem::bbstat_json(
                 &view,
@@ -119,10 +132,18 @@ impl Scontrol {
         let Some(cluster) = self.ask("slurm_load_node", Controller::cluster) else {
             return;
         };
-        let Some(config) = self.ask("slurm_load_ctl_conf", Controller::config) else {
+        let Some(eco) = self.ask("slurm_load_node", load_ecosystem) else {
             return;
         };
-        let mut view = ecosystem::power_view_from_cluster(&cluster, Some(&config));
+        let mut view = if !eco.power_save.nodes.is_empty() || eco.power_save.suspend_time.is_some()
+        {
+            eco.power_save
+        } else {
+            let Some(config) = self.ask("slurm_load_ctl_conf", Controller::config) else {
+                return;
+            };
+            ecosystem::power_view_from_cluster(&cluster, Some(&config))
+        };
         if let Some(names) = names {
             let patterns = match crate::glob::nodes(names) {
                 Ok(patterns) => patterns,
@@ -409,7 +430,8 @@ impl Scontrol {
             | Answer::Bundle(_)
             | Answer::ConfigFile(_, _, _)
             | Answer::Crontab(_)
-            | Answer::Triggers(_) => Err(CtlError::Unexpected),
+            | Answer::Triggers(_)
+            | Answer::Ecosystem(_) => Err(CtlError::Unexpected),
         };
         let Some((host, started)) = self.ask(call, ping) else {
             return;
@@ -637,4 +659,110 @@ pub(crate) fn license(j: &mut Json, l: &LicenseView) {
     j.raw("Free", l.total.saturating_sub(l.used));
     j.raw("Remote", false);
     j.raw("Reserved", l.reserved);
+}
+
+fn load_ecosystem(c: &mut Controller) -> Result<purr_core::view::EcosystemView, CtlError> {
+    match c.ask(Query::Ecosystem)? {
+        Answer::Ecosystem(view) => Ok(*view),
+        Answer::Jobs(_)
+        | Answer::Queue(_)
+        | Answer::Cluster(_)
+        | Answer::Config(_)
+        | Answer::Stats(_)
+        | Answer::History(_)
+        | Answer::Script(_)
+        | Answer::Pong { .. }
+        | Answer::Explained(_)
+        | Answer::News(_)
+        | Answer::Scopes(_, _)
+        | Answer::Accounts(_)
+        | Answer::Priorities(_)
+        | Answer::Report(_)
+        | Answer::Accounting(_)
+        | Answer::Bundle(_)
+        | Answer::ConfigFile(_, _, _)
+        | Answer::Crontab(_)
+        | Answer::Triggers(_) => Err(CtlError::Unexpected),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launch::{Cmd, Key, Settings, Source, read_args, read_env};
+    use crate::opts::Order;
+    use crate::sreport::Unit;
+    use crate::sreport::wckey::{WckeyReportKind, render_live_wckey_report};
+    use purr_core::ids::JobId;
+    use purr_core::machine::burst_buffer::{BbClaim, BbPhase};
+    use purr_core::machine::ecosystem::{BurstBufferPoolStatus, WckeyRow};
+    use purr_core::view::EcosystemView;
+
+    #[test]
+    fn cli_live_wckey_bbstat_sreport_wired() -> Result<(), Box<dyn std::error::Error>> {
+        let env_given = read_env(Cmd::Sbatch, |name| match name {
+            "SLURM_WCKEY" => Some("from-slurm-env".to_owned()),
+            "SBATCH_WCKEY" => Some("from-sbatch-env".to_owned()),
+            _ => None,
+        });
+        assert!(env_given.contains(&(Key::Wckey, Some("from-slurm-env".to_owned()))));
+        assert!(env_given.contains(&(Key::Wckey, Some("from-sbatch-env".to_owned()))));
+
+        let args = ["--wckey=proj-alpha", "--bb=capacity=4G", "--wrap=true"].map(str::to_owned);
+        let (given, _) = read_args(Cmd::Sbatch, Order::OptionsFirst, args)
+            .map_err(|h| format!("parse halted with {}", h.0))?;
+        let mut set = Settings::default();
+        set.apply_all(Cmd::Sbatch, Source::Cli, &given)
+            .map_err(|h| format!("apply halted with {}", h.0))?;
+        assert_eq!(set.wckey.as_deref(), Some("proj-alpha"));
+        assert_eq!(set.burst_buffer.as_deref(), Some("capacity=4G"));
+        assert_eq!(
+            set.vars.get("SLURM_WCKEY").map(String::as_str),
+            Some("proj-alpha")
+        );
+        assert_eq!(
+            set.vars.get("SLURM_BURST_BUFFER").map(String::as_str),
+            Some("capacity=4G")
+        );
+        assert!(!set.ignored.contains(&"wckey"));
+
+        let mut eco = EcosystemView::default();
+        eco.burst_buffers.pools.push(BurstBufferPoolStatus {
+            name: "default".to_owned(),
+            total_gib: 1024,
+            used_gib: 0,
+            free_gib: 1024,
+        });
+        eco.recent_bb.push(BbClaim {
+            job: JobId(7),
+            pool: "default".to_owned(),
+            gib: 4,
+            phase: BbPhase::Released,
+        });
+        let mut view = eco.burst_buffers.clone();
+        view.claims.extend(eco.recent_bb.clone());
+        let formatted = ecosystem::format_bbstat(&view, false);
+        assert!(formatted.contains("Name=default"));
+        assert!(formatted.contains("JobId=7"));
+        assert!(formatted.contains("State=Released"));
+
+        eco.wckeys.push(WckeyRow {
+            user: "alice".to_owned(),
+            name: "proj-alpha".to_owned(),
+            is_default: false,
+            jobs: 1,
+            cpu_secs: 60,
+        });
+        let report = render_live_wckey_report(
+            &eco,
+            &[],
+            "e2e",
+            WckeyReportKind::SizesByWckey,
+            Unit::Minutes,
+            false,
+            Some(false),
+        );
+        assert_eq!(report, "e2e|proj-alpha|1|1\n");
+        Ok(())
+    }
 }

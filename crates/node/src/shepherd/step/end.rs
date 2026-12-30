@@ -73,6 +73,7 @@ impl Shepherd {
         if step.waiting || step.recorded || step.holder {
             return;
         }
+        step.prune_x11_timeouts(&mut self.watcher, now);
         if step.pmi.is_some() && step.all_exited() {
             // The PMI server served the tasks, which are over.
             self.end_pmi(serial);
@@ -257,6 +258,7 @@ impl Shepherd {
             self.watcher.remove(terminal.token, &terminal.master);
         }
         step.close_feed(&mut self.watcher);
+        step.close_x11(&mut self.watcher);
 
         let mut usage = step.used;
         usage.measurements.get_or_insert_default();

@@ -278,6 +278,9 @@ impl Scheduler {
                         } else {
                             node.reserve(at, until, &d.amount);
                         }
+                        if let Some(h) = shape.holder() {
+                            node.add_holder_plan(h, d.amount[node::CORES], at, until);
+                        }
                     }
                     self.pool.reserve(entry.job, &licenses, at, until);
                     self.pass.plans += 1;
@@ -400,7 +403,7 @@ impl Scheduler {
         let holder = shape.holder();
         let open = |i: &NodeIdx| {
             let n = &self.nodes[i.idx()];
-            !n.is_away() && n.is_open(holder, stay, now)
+            !n.is_away() && n.is_open_for(shape, stay, now)
         };
         // Nearly always those will do that did the last time, or when the request was made.
         let known = shape.example.0.map(|at| &self.examples[at as usize]);
@@ -411,16 +414,22 @@ impl Scheduler {
             self.absent_in[id] = (self.nodes_state, now, None);
             return None;
         }
-        let mut table = |until| {
-            let open = self.openings.open(list, until, &mut looked);
+        let table = |until, looked: &mut usize| {
+            let open = self.openings.open(list, until, looked);
             self.within_reach(shape, open)
         };
-        let mut example = table(stay.until(now));
+        let subnode = self.has_subnode_reservations();
+        let mut example = if subnode {
+            looked += list.len();
+            self.within_reach(shape, list.iter().copied().filter(open))
+        } else {
+            table(stay.until(now), &mut looked)
+        };
         let found = if example.is_some() {
             None
-        } else if table(Time(openings::NEVER.0 + 1)).is_none() {
+        } else if table(Time(openings::NEVER.0 + 1), &mut looked).is_none() {
             Some(Reason::ReqNodeNotAvail)
-        } else if holder.is_none() {
+        } else if holder.is_none() || subnode {
             Some(Reason::NodesReserved)
         } else {
             // For the table the nodes of its own reservation are kept for others too.
@@ -552,12 +561,20 @@ impl Scheduler {
         for (idx, cores, amount) in &held {
             let node = &mut self.nodes[idx.idx()];
             node.start(cores, now, until, amount);
+            if let Some(h) = shape.holder() {
+                node.add_holder_job(entry.job, h, cores.len() as u32, until);
+            }
             self.tops.lower(*idx, node.top());
         }
         let throttle = entry
             .throttle
             .and_then(|a| self.throttles.get(&a).map(|t| (a, t.1)));
         self.track(entry.job, held, until, throttle);
+        if let Some(h) = shape.holder()
+            && let Some(entry_held) = self.held.get_mut(&entry.job)
+        {
+            entry_held.holder = Some(h);
+        }
         if let Some(routes) = &mut self.routes {
             routes.add(entry.job, &alloc);
         }

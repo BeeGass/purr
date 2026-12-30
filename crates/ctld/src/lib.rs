@@ -19,6 +19,7 @@ use purr_net::tunnel::Tunnel;
 
 mod absent;
 mod admit;
+mod ecosystem_live;
 mod feed;
 pub mod ha;
 pub use ha::runtime as ha_runtime;

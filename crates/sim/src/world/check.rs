@@ -156,7 +156,10 @@ impl Facts {
             | Event::Trigger(_)
             | Event::SuspendUpdated { .. }
             | Event::EpochFence { .. }
-            | Event::DynamicNode(_) => {}
+            | Event::DynamicNode(_)
+            | Event::Ecosystem(_)
+            | Event::JobResized { .. }
+            | Event::PartitionConfigUpdated { .. } => {}
         }
     }
 

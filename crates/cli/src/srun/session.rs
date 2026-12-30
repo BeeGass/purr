@@ -30,6 +30,7 @@ use rustix::termios::Termios;
 
 use super::bcast::Bcast;
 use super::streams::{Feed, Output, Tally, stream};
+use super::x11_forward::{X11ClientMux, X11ForwardSession};
 use crate::ctl::{Controller, Target};
 use crate::launch::{self, Cmd, Halt, Settings, Signals, in_foreground};
 use crate::plain;
@@ -117,6 +118,7 @@ struct Link {
 pub(super) struct Beside {
     pub(super) extras: Extras,
     pub(super) bcast: Option<Bcast>,
+    pub(super) x11: Option<X11ForwardSession>,
 }
 
 // GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal session flags (over, lost, running, waited, quiet_deaths, capture_failed)
@@ -175,6 +177,8 @@ pub(super) struct Session<'s> {
     /// Only allocated when indexed logs were requested.
     capture: Option<Box<crate::indexed::Capture>>,
     capture_failed: bool,
+    /// Client-side X11 tunnel multiplexer when `--x11` is active.
+    x11: Option<Box<X11ClientMux>>,
 }
 
 impl Drop for Session<'_> {
@@ -193,6 +197,7 @@ enum Ready {
     Input,
     Pipe,
     Output,
+    X11(usize, u32),
 }
 
 fn unreachable(cmd: Cmd, node: &str) -> impl Fn(io::Error) -> Halt {
@@ -253,6 +258,7 @@ impl<'s> Session<'s> {
             pmi: pmi::Pmi::new(set.mpi.unwrap_or_default()),
             capture: None,
             capture_failed: false,
+            x11: None,
         }
     }
 
@@ -268,6 +274,10 @@ impl<'s> Session<'s> {
     ) -> Result<i32, Halt> {
         let mut session = Self::new(cmd, set, job, home, Mode::Job, signals);
         session.extras = beside.extras;
+        if let Some(x11) = beside.x11 {
+            session.extras.x11 = Some(x11.step_spec());
+            session.x11 = Some(Box::new(X11ClientMux::from_env(x11)));
+        }
         session.send_along(beside.bcast);
         session.adopt(ctl);
         // What came along with the answer to the submission.
@@ -293,6 +303,10 @@ impl<'s> Session<'s> {
         };
         let mut session = Self::new(cmd, set, job, home, mode, signals);
         session.extras = beside.extras;
+        if let Some(x11) = beside.x11 {
+            session.extras.x11 = Some(x11.step_spec());
+            session.x11 = Some(Box::new(X11ClientMux::from_env(x11)));
+        }
         // A step waits with its tasks until the program is there.
         session.extras.held = beside.bcast.is_some();
         session.send_along(beside.bcast);
@@ -462,6 +476,22 @@ impl<'s> Session<'s> {
         if let Some(err) = self.out.next() {
             wanted.push((stream(err), PollFlags::OUT, Ready::Output));
         }
+        if let Some(x11) = &self.x11 {
+            let backlog_of = |i: usize| {
+                self.links
+                    .get(i)
+                    .and_then(|l| l.end.as_ref())
+                    .map_or(usize::MAX, Endpoint::backlog)
+            };
+            for (link, channel, fd, want_read, want_write) in x11.poll_fds(backlog_of) {
+                let mut flags = PollFlags::empty();
+                flags.set(PollFlags::IN, want_read);
+                flags.set(PollFlags::OUT, want_write);
+                if !flags.is_empty() {
+                    wanted.push((fd, flags, Ready::X11(link, channel)));
+                }
+            }
+        }
 
         let now = Instant::now();
         let soon = look_again.then(|| now + Duration::from_secs(1));
@@ -493,6 +523,7 @@ impl<'s> Session<'s> {
                 Ready::Output => {
                     self.write_output();
                 }
+                Ready::X11(link, channel) => self.x11_ready(link, channel, events),
             }
         }
         self.pmi_send();

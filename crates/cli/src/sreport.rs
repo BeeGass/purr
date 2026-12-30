@@ -139,6 +139,7 @@ pub(crate) enum Report {
     JobSizes,
     TopUsage,
     Reservations,
+    Wckey(wckey::WckeyReportKind),
 }
 
 const REPORTS: &[(&str, &str, Report)] = &[
@@ -163,16 +164,6 @@ fn report(kind: &str, name: &str) -> Option<Report> {
         .filter(|(k, n, _)| fits(k, &kind) && fits(n, &name));
     let first = found.next()?.2;
     found.next().is_none().then_some(first)
-}
-
-/// True if the two words uniquely name a WCKey report without an active `WckeyBook` store.
-fn is_wckey_report(kind: &str, name: &str) -> bool {
-    let kind_l = kind.to_ascii_lowercase();
-    let name_l = name.to_ascii_lowercase();
-    !REPORTS
-        .iter()
-        .any(|(k, n, _)| fits(k, &kind_l) && fits(n, &name_l))
-        && wckey::WckeyReportKind::parse(kind, name).is_some()
 }
 
 fn parse(args: Vec<String>, now: Time) -> Result<Asked, String> {
@@ -229,8 +220,15 @@ fn parse(args: Vec<String>, now: Time) -> Result<Asked, String> {
     };
     asked.report = match report(&kind, &name) {
         Some(report) => report,
-        None if is_wckey_report(&kind, &name) => return Err("purr keeps no wckeys".to_owned()),
-        None => return Err(format!("Unknown report: {kind} {name}")),
+        None => match (!REPORTS.iter().any(|(k, n, _)| {
+            fits(k, &kind.to_ascii_lowercase()) && fits(n, &name.to_ascii_lowercase())
+        }))
+        .then(|| wckey::WckeyReportKind::parse(&kind, &name))
+        .flatten()
+        {
+            Some(wk) => Report::Wckey(wk),
+            None => return Err(format!("Unknown report: {kind} {name}")),
+        },
     };
     for word in words {
         condition(&mut asked, &word, now)?;
@@ -338,6 +336,31 @@ fn answer(asked: &Asked, now: Time) -> Result<String, i32> {
         1
     };
     let mut controller: Controller = target.connect().map_err(fail)?;
+    if let Report::Wckey(wckey_kind) = asked.report {
+        let Answer::Ecosystem(eco) = controller.ask(Query::Ecosystem).map_err(fail)? else {
+            return Err(fail(CtlError::Unexpected));
+        };
+        let history_filter = purr_core::view::HistoryFilter {
+            since: (start.0 > 0).then_some(start),
+            until: Some(end),
+            ..purr_core::view::HistoryFilter::default()
+        };
+        let history = controller.history(history_filter).map_err(fail)?;
+        let cluster_name = asked
+            .cluster
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .unwrap_or(&history.names.cluster);
+        return Ok(wckey::render_live_wckey_report(
+            &eco,
+            &history.jobs,
+            cluster_name,
+            wckey_kind,
+            asked.unit,
+            asked.header,
+            asked.parsable,
+        ));
+    }
     let Answer::Report(view) = controller.ask(Query::Report(filter)).map_err(fail)? else {
         return Err(fail(CtlError::Unexpected));
     };

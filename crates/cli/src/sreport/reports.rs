@@ -556,6 +556,9 @@ pub(super) fn render(
             unit.replace("CPU", "TRES"),
             reservations(asked, view, tres),
         ),
+        Report::Wckey(_) => {
+            return Err("wckey reports use live ecosystem renderer".to_owned());
+        }
     };
     let mut out = if asked.header {
         banner(&title, view, seconds, &unit)

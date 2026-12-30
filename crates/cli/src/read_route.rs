@@ -4,7 +4,12 @@
 //! Falls back cleanly to the Primary endpoint when no replicas are configured or
 //! when a replica reports lag beyond `max_staleness_seq`.
 
+pub mod ctl_failover;
 pub mod socket_pool;
+pub use ctl_failover::{
+    CAUSAL_MIN_SEQ_VAR, CONTROLLER_ENDPOINTS_VAR, ControllerCandidate, FailoverPolicy,
+    HA_RUN_DIRS_VAR, ordered_controller_endpoints,
+};
 pub use socket_pool::{
     EntryRecord, HaClientPool, PoolError, ReadEndpointRouter, ReadSnapshot, WriteReceipt,
 };

@@ -138,3 +138,105 @@ fn a_grant_crosses_an_upgrade_in_either_direction() {
     let bytes = postcard::to_stdvec(&full).unwrap();
     assert_eq!(postcard::from_bytes::<RunInfo>(&bytes).unwrap(), *full);
 }
+
+#[test]
+fn step_protocol_x11_mux_frames_and_lz4_preserve_v1_wire_compatibility() {
+    let x11 = X11StepSpec {
+        target: X11Target::First,
+        screen: 0,
+        proxy_cookie: [0x5a; 16],
+    };
+    let with_local_x11 = Extras {
+        x11: Some(x11),
+        ..Extras::default()
+    };
+    // Local-only `Extras.x11` is skipped so plain `StepWith`/`JoinWith` bytes never drift.
+    assert_eq!(
+        postcard::to_stdvec(&with_local_x11).unwrap(),
+        postcard::to_stdvec(&Extras::default()).unwrap()
+    );
+    assert!(X11Target::First.matches_node(0, 4));
+    assert!(!X11Target::First.matches_node(1, 4));
+    assert!(X11Target::Last.matches_node(3, 4));
+    assert!(!X11Target::Last.matches_node(2, 4));
+    assert!(X11Target::All.matches_node(2, 4));
+    assert!(X11Target::Batch.matches_node(0, 4));
+
+    let run = Run {
+        job: JobId(91),
+        attempt: 1,
+    };
+    let attach = Knock::X11Attach(run, Box::default(), x11);
+    let attach_bytes = postcard::to_stdvec(&attach).unwrap();
+    assert_eq!(
+        postcard::from_bytes::<Knock>(&attach_bytes).unwrap(),
+        attach
+    );
+
+    let step_knock = Knock::X11Step(
+        Box::new(StepRequest {
+            job: run.job,
+            spec: StepSpec::default(),
+            immediate: false,
+        }),
+        Box::default(),
+        x11,
+    );
+    let step_bytes = postcard::to_stdvec(&step_knock).unwrap();
+    assert_eq!(
+        postcard::from_bytes::<Knock>(&step_bytes).unwrap(),
+        step_knock
+    );
+
+    let join_knock = Knock::X11Join(
+        Box::new(StepPart {
+            run,
+            step: 2,
+            spec: StepSpec::default(),
+            layout: vec![StepNode {
+                rank: 1,
+                first_task: 1,
+                tasks: 1,
+                cpus: 1,
+            }],
+        }),
+        Box::default(),
+        x11,
+    );
+    let join_bytes = postcard::to_stdvec(&join_knock).unwrap();
+    assert_eq!(
+        postcard::from_bytes::<Knock>(&join_bytes).unwrap(),
+        join_knock
+    );
+
+    for frame in [
+        ToStep::X11Data {
+            channel: 7,
+            data: vec![0x6c, 0x00, 0x0b, 0x00],
+        },
+        ToStep::X11Close { channel: 7 },
+        ToStep::StdinLz4 {
+            raw_len: 4096,
+            data: vec![0x1f, 0x01, 0x00],
+        },
+    ] {
+        let encoded = postcard::to_stdvec(&frame).unwrap();
+        assert_eq!(postcard::from_bytes::<ToStep>(&encoded).unwrap(), frame);
+    }
+
+    for frame in [
+        FromStep::X11Open { channel: 7 },
+        FromStep::X11Data {
+            channel: 7,
+            data: vec![0x01, 0x00, 0x0b, 0x00],
+        },
+        FromStep::X11Close { channel: 7 },
+    ] {
+        let encoded = postcard::to_stdvec(&frame).unwrap();
+        assert_eq!(postcard::from_bytes::<FromStep>(&encoded).unwrap(), frame);
+    }
+
+    // Existing v1 grant bytes remain bit-identical.
+    let grant = postcard::from_bytes::<FromStep>(GRANT_V1).unwrap();
+    assert_eq!(postcard::to_stdvec(&grant).unwrap(), GRANT_V1);
+}

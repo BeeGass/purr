@@ -501,7 +501,7 @@ fn the_accounting_catalog_uses_live_data_and_rejects_write_methods() {
         let answer = server.call("GET", &format!("/slurmdb/v0.0.44/{path}"), "");
         assert_eq!(answer.status, code, "{path}: {answer:?}");
     }
-    for method in ["POST", "DELETE", "PATCH"] {
+    for method in ["POST", "PUT", "PATCH"] {
         let answer = server.call(method, "/slurmdb/v0.0.44/account/lab", "");
         assert_eq!(answer.status, 405, "{method}: {answer:?}");
     }
@@ -975,14 +975,17 @@ fn extended_job_updates_catalog_and_openapi_work_over_http() {
         let path = format!("/slurmdb/v0.0.{version}/config");
         assert_eq!(text(&server.ok("GET", &path, ""), "clusters.0.name"), "e2e");
     }
-    for path in [
-        "clusters",
-        "cluster/e2e",
-        "users",
-        &format!("user/{user}"),
-        "config",
-    ] {
+    for path in ["clusters", "cluster/e2e", "tres", "config"] {
         for method in ["POST", "DELETE", "PATCH"] {
+            let answer = server.call(method, &format!("/slurmdb/v0.0.44/{path}"), "");
+            assert_eq!(answer.status, 405, "{method} {path}: {answer:?}");
+        }
+    }
+    for (path, methods) in [
+        ("users", &["DELETE", "PUT", "PATCH"][..]),
+        (&format!("user/{user}"), &["POST", "PUT", "PATCH"][..]),
+    ] {
+        for method in methods {
             let answer = server.call(method, &format!("/slurmdb/v0.0.44/{path}"), "");
             assert_eq!(answer.status, 405, "{method} {path}: {answer:?}");
         }

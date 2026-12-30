@@ -8,7 +8,7 @@ use crate::args::{self, Args};
 const CMD: &str = "slurmrestd";
 
 const OPTIONS: &str = "auth=a parsers=d file=f group=g help:h plugins=s threads=t user=u \
-verbose:v version:V max-connections= generate-openapi-spec: tls-cert= tls-key=";
+verbose:v version:V max-connections= generate-openapi-spec: tls-cert= tls-key= tls-client-ca=";
 
 const HELP: &str = "\
 Usage: slurmrestd [OPTIONS] [[HOST]:PORT | http://[HOST]:PORT | https://[HOST]:PORT | unix:PATH]...
@@ -20,7 +20,8 @@ standard input, as inetd and systemd's socket activation hand it over.
                            and rest_auth/jwt (tokens); both by default
       --max-connections=N  served at a time (default 512)
       --tls-cert=FILE      PEM certificate chain for https:// listeners (or SLURMRESTD_TLS_CERT)
-      --tls-key=FILE       PKCS#8 PEM private key for https:// listeners (or SLURMRESTD_TLS_KEY)
+      --tls-key=FILE       PKCS#8/PKCS#1 PEM private key for https:// listeners (or SLURMRESTD_TLS_KEY)
+      --tls-client-ca=FILE PEM CA bundle requiring mutual TLS client certs (or SLURMRESTD_TLS_CLIENT_CA)
       --generate-openapi-spec
                            print the description of the paths and leave
   -h, --help               this text
@@ -62,6 +63,8 @@ pub(super) struct Options {
     pub(super) tls_cert: Option<PathBuf>,
     /// PKCS#8 PEM private key for native TLS 1.3 listeners.
     pub(super) tls_key: Option<PathBuf>,
+    /// Optional PEM CA bundle requiring mutual TLS client certificates.
+    pub(super) tls_client_ca: Option<PathBuf>,
 }
 
 fn fail(what: impl std::fmt::Display) -> Stop {
@@ -169,9 +172,19 @@ pub(super) fn parse(
         .map(str::to_owned)
         .or_else(|| env("SLURMRESTD_TLS_KEY"))
         .map(PathBuf::from);
+    let tls_client_ca = args
+        .get("tls-client-ca")
+        .map(str::to_owned)
+        .or_else(|| env("SLURMRESTD_TLS_CLIENT_CA"))
+        .map(PathBuf::from);
     if tls_cert.is_some() != tls_key.is_some() {
         return Err(fail(
             "both --tls-cert and --tls-key (or SLURMRESTD_TLS_CERT and SLURMRESTD_TLS_KEY) must be set together",
+        ));
+    }
+    if tls_client_ca.is_some() && tls_cert.is_none() {
+        return Err(fail(
+            "--tls-client-ca (or SLURMRESTD_TLS_CLIENT_CA) requires --tls-cert and --tls-key",
         ));
     }
     if listen.iter().any(|l| matches!(l, Listen::Https(_))) && tls_cert.is_none() {
@@ -186,6 +199,7 @@ pub(super) fn parse(
         spec: args.has("generate-openapi-spec"),
         tls_cert,
         tls_key,
+        tls_client_ca,
     })
 }
 
@@ -268,6 +282,13 @@ mod tests {
         assert!(read("https://127.0.0.1:8443", &[]).is_err());
         assert!(read("--tls-cert=/c.pem https://127.0.0.1:8443", &[]).is_err());
         assert!(read("--tls-key=/k.pem :8080", &[]).is_err());
+        assert!(read("--tls-client-ca=/ca.pem :8080", &[]).is_err());
         assert!(read("--tls-cert=/c.pem --tls-key=/k.pem https://bad", &[]).is_err());
+        let mtls = read(
+            "--tls-cert=/c.pem --tls-key=/k.pem --tls-client-ca=/ca.pem https://127.0.0.1:8443",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(mtls.tls_client_ca, Some(PathBuf::from("/ca.pem")));
     }
 }

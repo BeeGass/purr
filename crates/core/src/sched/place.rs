@@ -448,6 +448,9 @@ impl Scheduler {
         let n = &self.nodes[idx.idx()];
         low.resize(n.capacity.len(), 0);
         n.sky().window_min(at, shape.stay.until(at), low);
+        if n.has_subnode_kept() && !shape.exclusive {
+            low[node::CORES] = n.min_cores_withheld(shape.holder(), at, shape.stay.until(at));
+        }
         let own = low[node::CORES];
         Some((at, vec![(idx, n.demand(shape, shape.tasks, low, own))]))
     }

@@ -194,7 +194,7 @@ impl Ledger {
 
     /// What an allocation is billed: each resource by its weight, in units of 2^-32, the sum
     /// over its nodes; without weights its processors. Zero if nothing is billed.
-    pub(super) fn billing(&self, alloc: &Alloc, weights: &[(String, u64)]) -> u64 {
+    pub(crate) fn billing(&self, alloc: &Alloc, weights: &[(String, u64)]) -> u64 {
         let Some(max_tres) = self.bills else {
             return 0;
         };

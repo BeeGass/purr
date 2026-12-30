@@ -6,6 +6,7 @@ mod adopt;
 mod callers;
 mod controller;
 pub(crate) mod epoch;
+pub(crate) mod file_bcast;
 mod launch;
 mod placement;
 mod probes;

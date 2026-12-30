@@ -323,6 +323,7 @@ impl Fake {
             }]),
             Query::Crontab(_) => Answer::Crontab(None),
             Query::Triggers(_) => Answer::Triggers(Vec::new()),
+            Query::Ecosystem => Answer::Ecosystem(Box::default()),
         }
     }
 

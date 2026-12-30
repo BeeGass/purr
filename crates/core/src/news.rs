@@ -246,7 +246,9 @@ impl What {
                 };
                 (*job, step, *at)
             }
-            Event::Changed { job, .. } => (*job, Step::Changed, None),
+            Event::Changed { job, .. } | Event::JobResized { job, .. } => {
+                (*job, Step::Changed, None)
+            }
             Event::Artifact(item) => (item.run.job, Step::Changed, None),
             Event::Suspended { job, at, .. } => (*job, Step::Suspended, Some(*at)),
             Event::Resumed { job, at } => (*job, Step::Resumed, Some(*at)),
@@ -299,7 +301,9 @@ impl What {
             | Event::Trigger(_)
             | Event::SuspendUpdated { .. }
             | Event::EpochFence { .. }
-            | Event::DynamicNode(_) => return None,
+            | Event::DynamicNode(_)
+            | Event::Ecosystem(_)
+            | Event::PartitionConfigUpdated { .. } => return None,
         };
         let known = st.jobs.get(job)?;
         let attempt = match event {

@@ -201,6 +201,10 @@ fn answer(j: &mut Json, a: &Answer) -> &'static str {
             j.raw("has_script", bundle.script.is_some());
             "bundle"
         }
+        Answer::Ecosystem(eco) => {
+            j.raw("wckeys", eco.wckeys.len());
+            "ecosystem"
+        }
     }
 }
 

@@ -11,6 +11,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use purr_core::step::{FileSpec, FromStep, Knock, ToStep};
+use purr_net::lz4;
 
 use crate::ctl::Target;
 use crate::reach;
@@ -21,6 +22,50 @@ pub(crate) const BLOCK: usize = 256 << 10;
 pub(crate) const BLOCKS: (usize, usize) = (4 << 10, 1 << 20);
 /// Libraries under these directories are not sent, as `BcastExclude` has it by default.
 pub(crate) const EXCLUDE: &str = "/lib,/usr/lib,/lib64,/usr/lib64";
+
+/// Byte and block accounting for one or more file broadcast transfers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TransferStats {
+    pub(crate) raw_bytes: u64,
+    pub(crate) wire_bytes: u64,
+    pub(crate) lz4_blocks: u64,
+    pub(crate) raw_blocks: u64,
+}
+
+impl TransferStats {
+    pub(crate) const fn merge(&mut self, other: Self) {
+        self.raw_bytes = self.raw_bytes.saturating_add(other.raw_bytes);
+        self.wire_bytes = self.wire_bytes.saturating_add(other.wire_bytes);
+        self.lz4_blocks = self.lz4_blocks.saturating_add(other.lz4_blocks);
+        self.raw_blocks = self.raw_blocks.saturating_add(other.raw_blocks);
+    }
+
+    pub(crate) fn ratio(self) -> f64 {
+        if self.wire_bytes == 0 {
+            1.0
+        } else {
+            self.raw_bytes as f64 / self.wire_bytes as f64
+        }
+    }
+}
+
+/// Encodes one file chunk as [`ToStep::StdinLz4`] when LZ4 shrinks it strictly below
+/// `chunk.len()`, otherwise falls back to [`ToStep::Stdin`].
+pub(crate) fn compress_chunk(chunk: &[u8]) -> (ToStep, bool) {
+    if let Ok(raw_len) = u32::try_from(chunk.len()) {
+        let compressed = lz4::compress_block(chunk);
+        if compressed.len() < chunk.len() {
+            return (
+                ToStep::StdinLz4 {
+                    raw_len,
+                    data: compressed,
+                },
+                true,
+            );
+        }
+    }
+    (ToStep::Stdin(chunk.to_vec()), false)
+}
 
 /// An error as the C library words it.
 pub(crate) fn words(error: &io::Error) -> String {
@@ -36,12 +81,24 @@ pub(crate) struct Sender<'a> {
     pub(crate) block: usize,
     /// How long a node may take to take more, or to answer.
     pub(crate) patience: Duration,
+    /// Compress blocks with LZ4 when doing so reduces wire size.
+    pub(crate) compress: bool,
 }
 
 impl Sender<'_> {
     /// Sends the content of `source` to a node, to be written as `spec` says.
     pub(crate) fn send(&self, node: &str, spec: &FileSpec, source: &Path) -> Result<(), String> {
-        self.transfer(
+        self.send_with_stats(node, spec, source).map(|_| ())
+    }
+
+    /// Sends the content of `source` to a node and returns wire-transfer statistics.
+    pub(crate) fn send_with_stats(
+        &self,
+        node: &str,
+        spec: &FileSpec,
+        source: &Path,
+    ) -> Result<TransferStats, String> {
+        self.transfer_with_stats(
             node,
             spec.size,
             source,
@@ -56,6 +113,17 @@ impl Sender<'_> {
         source: &Path,
         knock: &Knock,
     ) -> Result<(), String> {
+        self.transfer_with_stats(node, size, source, knock)
+            .map(|_| ())
+    }
+
+    pub(crate) fn transfer_with_stats(
+        &self,
+        node: &str,
+        size: u64,
+        source: &Path,
+        knock: &Knock,
+    ) -> Result<TransferStats, String> {
         let failed = |e: io::Error| words(&e);
         let mut file = File::open(source).map_err(failed)?;
         let mut conn = reach::connect(self.home, node).map_err(failed)?;
@@ -66,6 +134,7 @@ impl Sender<'_> {
             .map_err(failed)?;
         conn.send(knock).map_err(failed)?;
         // A node that refuses says why, and may close before all has been sent.
+        let mut stats = TransferStats::default();
         let sent = (|| {
             let mut block = vec![0; self.block.clamp(BLOCKS.0, BLOCKS.1)];
             let mut left = size;
@@ -75,13 +144,33 @@ impl Sender<'_> {
                 if n == 0 {
                     break;
                 }
-                conn.send(&ToStep::Stdin(block[..n].to_vec()))?;
+                let chunk = &block[..n];
+                if self.compress {
+                    let (msg, used_lz4) = compress_chunk(chunk);
+                    let wire_len = match &msg {
+                        ToStep::StdinLz4 { data, .. } | ToStep::Stdin(data) => data.len(),
+                        _ => chunk.len(),
+                    };
+                    conn.send(&msg)?;
+                    stats.raw_bytes = stats.raw_bytes.saturating_add(n as u64);
+                    stats.wire_bytes = stats.wire_bytes.saturating_add(wire_len as u64);
+                    if used_lz4 {
+                        stats.lz4_blocks = stats.lz4_blocks.saturating_add(1);
+                    } else {
+                        stats.raw_blocks = stats.raw_blocks.saturating_add(1);
+                    }
+                } else {
+                    conn.send(&ToStep::Stdin(chunk.to_vec()))?;
+                    stats.raw_bytes = stats.raw_bytes.saturating_add(n as u64);
+                    stats.wire_bytes = stats.wire_bytes.saturating_add(n as u64);
+                    stats.raw_blocks = stats.raw_blocks.saturating_add(1);
+                }
                 left -= n as u64;
             }
             conn.send(&ToStep::StdinEnd)
         })();
         match conn.recv::<FromStep>() {
-            Ok(Some(FromStep::Ended { .. })) => Ok(()),
+            Ok(Some(FromStep::Ended { .. })) => Ok(stats),
             Ok(Some(FromStep::Refused(why))) => Err(why),
             // It closed without an answer: what we could not send says why.
             Ok(_) => Err(sent

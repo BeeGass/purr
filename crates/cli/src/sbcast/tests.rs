@@ -67,3 +67,52 @@ fn what_is_missing_is_said_as_slurm_says_it() {
     );
     assert_eq!(size("k"), None);
 }
+
+#[test]
+fn compress_treewidth_and_bcast_exclude_options_are_parsed() {
+    let plain = parse(words("a b"), in_job).unwrap();
+    assert!(!plain.compress);
+    assert_eq!(
+        plain.treewidth,
+        Treewidth::Width(bcast_tree::DEFAULT_TREEWIDTH)
+    );
+
+    assert!(parse(words("-C a b"), in_job).unwrap().compress);
+    assert!(parse(words("--compress a b"), in_job).unwrap().compress);
+    assert!(parse(words("--compress=lz4 a b"), in_job).unwrap().compress);
+    assert!(
+        !parse(words("--compress=none a b"), in_job)
+            .unwrap()
+            .compress
+    );
+    assert!(parse(words("--compress=bogus a b"), in_job).is_err());
+
+    assert_eq!(
+        parse(words("--treewidth=2 a b"), in_job).unwrap().treewidth,
+        Treewidth::Width(2)
+    );
+    assert_eq!(
+        parse(words("-F 4 a b"), in_job).unwrap().treewidth,
+        Treewidth::Width(4)
+    );
+    assert_eq!(
+        parse(words("--treewidth=off a b"), in_job)
+            .unwrap()
+            .treewidth,
+        Treewidth::Off
+    );
+    assert!(parse(words("--treewidth=0 a b"), in_job).is_err());
+    assert!(parse(words("--treewidth=abc a b"), in_job).is_err());
+
+    let env = |name: &str| match name {
+        "SLURM_JOB_ID" => Some("12".into()),
+        "SLURM_COMPRESS" => Some("lz4".into()),
+        "SLURM_TREEWIDTH" => Some("3".into()),
+        "SLURM_BCAST_EXCLUDE" => Some("/opt/skip".into()),
+        _ => None,
+    };
+    let from_env = parse(words("a b"), env).unwrap();
+    assert!(from_env.compress);
+    assert_eq!(from_env.treewidth, Treewidth::Width(3));
+    assert_eq!(from_env.exclude, "/opt/skip");
+}

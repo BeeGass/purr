@@ -132,6 +132,13 @@ pub enum JobChange {
     Deadline(Option<Time>),
     /// An explicit core or thread reservation on a pending job.
     Specialization(crate::specialization::Request),
+    /// `NumNodes` / `Nodes`: resize a pending or running job (`u32::MAX` denotes `ALL`).
+    NumNodes {
+        /// Requested minimum node count (`0` for shrink-to-zero/cancel, `u32::MAX` for `ALL`).
+        min: u32,
+        /// Optional requested maximum node count.
+        max: Option<u32>,
+    },
 }
 
 /// What `scontrol update NodeName=... State=...` asks for.
@@ -281,6 +288,13 @@ pub enum Request {
     SetTrigger(Box<crate::trigger::TriggerInput>),
     /// Clear one or more event triggers.
     ClearTrigger(crate::trigger::TriggerClear),
+    /// Change mutable configuration fields of a partition live (Format 7).
+    UpdatePartitionConfig {
+        /// Partition name.
+        name: String,
+        /// Mutable configuration overrides to apply.
+        config: Box<crate::cluster::PartitionOverride>,
+    },
 }
 
 /// What `scontrol create reservation` and `scontrol update ReservationName=...` say.
@@ -359,6 +373,14 @@ pub struct ReserveSpec {
         skip_serializing_if = "crate::format::before_6"
     )]
     pub purge_comp: Option<Option<Span>>,
+    /// `CoreCnt`: total reserved core count (single element) or per-node counts aligned with
+    /// `nodes` (Format 7).
+    #[serde(
+        default,
+        deserialize_with = "crate::format::since_7",
+        skip_serializing_if = "crate::format::before_7"
+    )]
+    pub core_cnt: Option<Vec<u32>>,
 }
 
 /// Machine-readable part of an error. The text is what Slurm prints for the same mistake.

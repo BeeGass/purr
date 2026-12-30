@@ -127,6 +127,7 @@ impl Core {
             }
         }
 
+        let all_node_names: Vec<String> = cfg.nodes.iter().map(|n| n.name.clone()).collect();
         self.parts = vec![None; self.st.part_names.len()];
         for p in &cfg.partitions {
             if let Some(i) = self.st.part(&p.name) {
@@ -135,6 +136,9 @@ impl Core {
                 // The cluster's default and limit hold where a partition has none.
                 p.def_mem = p.def_mem.or(cfg.params.def_mem);
                 p.max_mem = p.max_mem.or(cfg.params.max_mem);
+                if let Some(ov) = self.st.part_overrides.get(&p.name) {
+                    ov.apply_to(&mut p, &all_node_names);
+                }
                 self.parts[i.idx()] = Some(p);
             }
         }
@@ -380,7 +384,11 @@ impl Core {
                 }
                 let until = self.expected_end(job);
                 let throttle = self.throttle(job);
-                self.sched.hold(job.id, &held, self.now, until, throttle);
+                let holder = self
+                    .sched
+                    .holder_of(job.spec.res.reservation.as_deref(), self.now);
+                self.sched
+                    .hold_in_reservation(job.id, &held, holder, self.now, until, throttle);
                 self.book(job);
                 if self.lends(job) {
                     self.sched.lend(job.id);

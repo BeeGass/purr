@@ -848,6 +848,12 @@ impl HaClusterRuntime {
     }
 }
 
+/// Optional callback invoked after a replicated WAL entry or snapshot batch is accepted.
+///
+/// Invoked outside the HA state mutex and before returning `AppendAck` so callers can durably
+/// persist replicated store chunks prior to acknowledging quorum replication.
+pub type StoreSyncSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
 struct SharedNode {
     id: String,
     listen_addr: String,
@@ -855,6 +861,7 @@ struct SharedNode {
     mac_key: Vec<u8>,
     read_wait: Duration,
     promotion_policy: HaPromotionPolicy,
+    wal_sink: Option<StoreSyncSink>,
     shutdown: AtomicBool,
     active_conns: AtomicUsize,
     epoch_mirror: AtomicU64,
@@ -1250,74 +1257,101 @@ impl SharedNode {
     }
 
     fn handle_peer_rpc(&self, rpc: HaRpc) -> HaRpc {
-        let Ok(mut rt) = self.lock_state() else {
-            return HaRpc::AppendAck {
-                epoch: self.epoch_mirror.load(Ordering::Acquire),
-                follower: self.id.clone(),
-                matched_seq: 0,
-                success: false,
+        let mut sync_payloads = Vec::new();
+        let out = {
+            let Ok(mut rt) = self.lock_state() else {
+                return HaRpc::AppendAck {
+                    epoch: self.epoch_mirror.load(Ordering::Acquire),
+                    follower: self.id.clone(),
+                    matched_seq: 0,
+                    success: false,
+                };
             };
-        };
-        let out = match rpc {
-            HaRpc::AppendEntries {
-                epoch,
-                term_index: _,
-                seq,
-                leader_commit,
-                payload,
-            } => {
-                if payload.is_empty() {
-                    if epoch < rt.epoch() {
+            let prev_last = rt.last_log_seq();
+            let reply = match rpc {
+                HaRpc::AppendEntries {
+                    epoch,
+                    term_index: _,
+                    seq,
+                    leader_commit,
+                    payload,
+                } => {
+                    if payload.is_empty() {
+                        if epoch < rt.epoch() {
+                            HaRpc::AppendAck {
+                                epoch: rt.epoch(),
+                                follower: self.id.clone(),
+                                matched_seq: rt.last_log_seq(),
+                                success: false,
+                            }
+                        } else {
+                            if epoch > rt.epoch() {
+                                rt.step_down_to(epoch, None);
+                            }
+                            rt.last_contact_ms = now_epoch_ms();
+                            rt.advance_committed(leader_commit);
+                            HaRpc::AppendAck {
+                                epoch: rt.epoch(),
+                                follower: self.id.clone(),
+                                matched_seq: rt.last_log_seq(),
+                                success: true,
+                            }
+                        }
+                    } else if payload.starts_with(&HA_WAL_MAGIC) {
+                        let ack = rt.handle_append_wal(epoch, leader_commit, &payload);
+                        if self.wal_sink.is_some()
+                            && rt.last_log_seq() > prev_last
+                            && let Ok(env) = HaWalEnvelope::decode(&payload)
+                        {
+                            sync_payloads.push(env.payload);
+                        }
+                        ack
+                    } else if let Some((leader_id, leader_addr)) = decode_leader_beacon(&payload) {
+                        rt.handle_leader_beacon(epoch, leader_commit, &leader_id, &leader_addr)
+                    } else if let Some((cand_id, _cand_addr)) = decode_vote_request(&payload) {
+                        rt.handle_vote_request(epoch, &cand_id, seq)
+                    } else {
                         HaRpc::AppendAck {
                             epoch: rt.epoch(),
                             follower: self.id.clone(),
                             matched_seq: rt.last_log_seq(),
                             success: false,
                         }
-                    } else {
-                        if epoch > rt.epoch() {
-                            rt.step_down_to(epoch, None);
-                        }
-                        rt.last_contact_ms = now_epoch_ms();
-                        rt.advance_committed(leader_commit);
-                        HaRpc::AppendAck {
-                            epoch: rt.epoch(),
-                            follower: self.id.clone(),
-                            matched_seq: rt.last_log_seq(),
-                            success: true,
-                        }
-                    }
-                } else if payload.starts_with(&HA_WAL_MAGIC) {
-                    rt.handle_append_wal(epoch, leader_commit, &payload)
-                } else if let Some((leader_id, leader_addr)) = decode_leader_beacon(&payload) {
-                    rt.handle_leader_beacon(epoch, leader_commit, &leader_id, &leader_addr)
-                } else if let Some((cand_id, _cand_addr)) = decode_vote_request(&payload) {
-                    rt.handle_vote_request(epoch, &cand_id, seq)
-                } else {
-                    HaRpc::AppendAck {
-                        epoch: rt.epoch(),
-                        follower: self.id.clone(),
-                        matched_seq: rt.last_log_seq(),
-                        success: false,
                     }
                 }
-            }
-            HaRpc::InstallSnapshot {
-                epoch,
-                snapshot_seq,
-                offset,
-                done,
-                data,
-            } => rt.handle_install_snapshot(epoch, snapshot_seq, offset, done, &data),
-            HaRpc::AppendAck { epoch, .. } => HaRpc::AppendAck {
-                epoch: rt.epoch().max(epoch),
-                follower: self.id.clone(),
-                matched_seq: rt.last_log_seq(),
-                success: true,
-            },
+                HaRpc::InstallSnapshot {
+                    epoch,
+                    snapshot_seq,
+                    offset,
+                    done,
+                    data,
+                } => {
+                    let ack = rt.handle_install_snapshot(epoch, snapshot_seq, offset, done, &data);
+                    if done && self.wal_sink.is_some() && rt.last_log_seq() > prev_last {
+                        for entry in &rt.log {
+                            if entry.seq > prev_last {
+                                sync_payloads.push(entry.payload.clone());
+                            }
+                        }
+                    }
+                    ack
+                }
+                HaRpc::AppendAck { epoch, .. } => HaRpc::AppendAck {
+                    epoch: rt.epoch().max(epoch),
+                    follower: self.id.clone(),
+                    matched_seq: rt.last_log_seq(),
+                    success: true,
+                },
+            };
+            self.sync_mirrors(&rt);
+            self.notify.notify_all();
+            reply
         };
-        self.sync_mirrors(&rt);
-        self.notify.notify_all();
+        if let Some(sink) = &self.wal_sink {
+            for payload in &sync_payloads {
+                sink(payload);
+            }
+        }
         out
     }
 
@@ -1459,6 +1493,21 @@ impl HaReplicaNode {
         config: HaNodeConfig,
         listener: TcpListener,
     ) -> io::Result<HaSocketHandle> {
+        Self::start_with_listener_and_sink(config, listener, None)
+    }
+
+    /// Start the HA accept and watchdog threads with an already-bound `listener` and optional
+    /// [`StoreSyncSink`] callback for applying accepted WAL replication payloads.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`io::Error`] if querying the listener's local address or spawning background
+    /// threads fails.
+    pub fn start_with_listener_and_sink(
+        config: HaNodeConfig,
+        listener: TcpListener,
+        wal_sink: Option<StoreSyncSink>,
+    ) -> io::Result<HaSocketHandle> {
         let socket_addr = listener.local_addr()?;
         let listen_addr = socket_addr.to_string();
         let tick_ms = (config.heartbeat_ms / 2).clamp(10, 50);
@@ -1477,6 +1526,7 @@ impl HaReplicaNode {
             mac_key: config.mac_key,
             read_wait: Duration::from_millis(config.read_wait_ms),
             promotion_policy: config.promotion_policy,
+            wal_sink,
             shutdown: AtomicBool::new(false),
             active_conns: AtomicUsize::new(0),
             epoch_mirror: AtomicU64::new(initial_epoch),
@@ -1608,6 +1658,18 @@ impl HaSocketHandle {
             .lock_state()
             .ok()
             .and_then(|rt| rt.leader_addr())
+    }
+
+    /// Submit a local replicated write directly through this node's quorum commit pipeline.
+    #[must_use]
+    pub fn commit_internal(&self, payload: Vec<u8>) -> ClientHaResponse {
+        self.shared.handle_write_commit(payload)
+    }
+
+    /// Attempt lease-expiry promotion locally at `now_ms`.
+    #[must_use]
+    pub fn trigger_promote(&self, now_ms: u64) -> ClientHaResponse {
+        self.shared.attempt_promote(now_ms, true)
     }
 
     /// Shut down the listener and join background threads (idempotent).

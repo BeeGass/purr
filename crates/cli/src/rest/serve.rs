@@ -23,6 +23,7 @@ use super::auth::{self, Peer, Proof, Way, Who};
 use super::options::{Auth, Listen, Options};
 use super::reply::Failure;
 use super::route::{self, Call, Found, Route};
+use super::yaml::{self, Format};
 use super::{events, openapi};
 use crate::ctl::CtlError;
 use crate::json::{Closing, Json, Remark};
@@ -199,7 +200,7 @@ impl Server {
         if !self.enter(from) {
             if !stream.is_pending_tls() {
                 let why = Failure::new(503, "Too many connections", "try again later", "http");
-                let response = document_of(&why);
+                let response = document_of(&why, Format::Json);
                 // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort 503 response before dropping refused connection
                 let _ = response.write(
                     &mut Timed::new(&mut stream, Duration::from_secs(1)),
@@ -256,7 +257,7 @@ impl Server {
                     let out = reader.get_mut();
                     out.within(ANSWER);
                     // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort error response before closing malformed request
-                    let _ = document_of(&why).write(out, false, false);
+                    let _ = document_of(&why, Format::Json).write(out, false, false);
                 }
                 return Next::Close;
             }
@@ -293,8 +294,8 @@ impl Request<'_> {
         }
     }
 
-    fn refuse(&self, out: &mut Timed<'_>, why: &Failure) -> Next {
-        self.send(out, &document_of(why), false)
+    fn refuse(&self, out: &mut Timed<'_>, why: &Failure, format: Format) -> Next {
+        self.send(out, &document_of(why, format), false)
     }
 
     /// Who the request is from, checked at once where the check is a token.
@@ -317,9 +318,24 @@ impl Request<'_> {
 
 impl Server {
     fn respond(&self, reader: &mut BufReader<Timed<'_>>, request: &Request<'_>) -> Next {
-        let Some((segments, params)) = http::target(&request.head.target) else {
-            return request.refuse(reader.get_mut(), &Failure::bad("the path cannot be read"));
+        let Some((segments, raw_params)) = http::target(&request.head.target) else {
+            return request.refuse(
+                reader.get_mut(),
+                &Failure::bad("the path cannot be read"),
+                Format::Json,
+            );
         };
+        let query_format = raw_params
+            .iter()
+            .rev()
+            .find(|p| p.0 == "format")
+            .map(|p| p.1.as_str());
+        let format = match yaml::negotiate(request.head.field("accept"), query_format) {
+            Ok(format) => format,
+            Err(why) => return request.refuse(reader.get_mut(), &why, Format::Json),
+        };
+        let params: Vec<(String, String)> =
+            raw_params.into_iter().filter(|p| p.0 != "format").collect();
         let method = if request.head_only {
             "GET"
         } else {
@@ -338,8 +354,12 @@ impl Server {
             }
             ["openapi" | "openapi.json"] | ["openapi", "v3"] if method == "GET" => {
                 return match request.way(self) {
-                    Ok(_) => request.send(reader.get_mut(), &json(200, openapi::document()), false),
-                    Err(why) => request.refuse(reader.get_mut(), &why),
+                    Ok(_) => request.send(
+                        reader.get_mut(),
+                        &formatted(200, openapi::document(), format),
+                        false,
+                    ),
+                    Err(why) => request.refuse(reader.get_mut(), &why, format),
                 };
             }
             // A stream has no head alone to give.
@@ -356,7 +376,7 @@ impl Server {
                         });
                         Next::Close
                     }
-                    Err(why) => request.refuse(reader.get_mut(), &why),
+                    Err(why) => request.refuse(reader.get_mut(), &why, format),
                 };
             }
             _ => {} // exhaustive-ok: URL path segment slice; non-special paths fall through to router
@@ -365,7 +385,7 @@ impl Server {
             Found::Route(route, args) => (route, args),
             Found::OtherMethods(methods) => {
                 let why = Failure::new(405, "Method Not Allowed", "see Allow", "http");
-                let mut response = document_of(&why);
+                let mut response = document_of(&why, format);
                 response.fields.push(("Allow", methods.join(", ")));
                 return request.send(reader.get_mut(), &response, false);
             }
@@ -374,22 +394,24 @@ impl Server {
                 return request.refuse(
                     reader.get_mut(),
                     &Failure::new(404, "Not Found", why, "http"),
+                    format,
                 );
             }
         };
         let way = match request.way(self) {
             Ok(way) => way,
-            Err(why) => return request.refuse(reader.get_mut(), &why),
+            Err(why) => return request.refuse(reader.get_mut(), &why, format),
         };
         let (body, _room) = match self.body(reader, request) {
             Ok(body) => body,
-            Err(why) => return request.refuse(reader.get_mut(), &why),
+            Err(why) => return request.refuse(reader.get_mut(), &why, format),
         };
         let mut call = Call {
             way,
             args,
             params,
             body,
+            content_type: request.head.field("content-type").map(str::to_owned),
             warnings: Vec::new(),
             cluster: String::new(),
         };
@@ -397,7 +419,7 @@ impl Server {
             Peer::Net(address) => address.to_string(),
             Peer::Local(_) => String::new(),
         };
-        let response = answer(route, &mut call, &from);
+        let response = answer(route, &mut call, &from, format);
         request.send(reader.get_mut(), &response, true)
     }
 
@@ -453,15 +475,24 @@ fn json(status: u16, text: String) -> Response {
     Response::new(status, "application/json", text)
 }
 
+fn formatted(status: u16, json_text: String, format: Format) -> Response {
+    if format == Format::Yaml
+        && let Ok(yaml_text) = yaml::json_to_yaml(&json_text)
+    {
+        return Response::new(status, Format::Yaml.content_type(), yaml_text);
+    }
+    json(status, json_text)
+}
+
 /// The document that says what failed, where nothing more is known about the request.
-fn document_of(why: &Failure) -> Response {
+fn document_of(why: &Failure, format: Format) -> Response {
     let text = Json::document(|j| {
         j.close(&Closing {
             errors: &why.errors,
             ..Closing::default()
         });
     });
-    json(why.status, text)
+    formatted(why.status, text, format)
 }
 
 /// Whether the controller answers this server.
@@ -478,7 +509,7 @@ fn answers() -> bool {
 }
 
 /// Carries out a request and writes the document.
-fn answer(route: &Route, call: &mut Call, from: &str) -> Response {
+fn answer(route: &Route, call: &mut Call, from: &str, format: Format) -> Response {
     let who = call.way.who();
     let kind = if route.db {
         "openapi/slurmdbd"
@@ -503,10 +534,10 @@ fn answer(route: &Route, call: &mut Call, from: &str) -> Response {
         Err(why) => failure = Some(why),
     });
     match failure {
-        None => json(200, text),
+        None => formatted(200, text, format),
         Some(why) => {
             let text = Json::document(|j| close(j, &who, call, &why.errors));
-            json(why.status, text)
+            formatted(why.status, text, format)
         }
     }
 }
@@ -552,10 +583,16 @@ fn run(options: &Options) -> Result<(), String> {
     // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort RLIMIT_NOFILE raise
     let _ = more_descriptors();
     let tls = match (&options.tls_cert, &options.tls_key) {
-        (Some(cert), Some(key)) => Some(Arc::new(
-            Tls13ServerConfig::from_pem_files(cert, key)
-                .map_err(|e| format!("cannot load TLS certificate/key: {e}"))?,
-        )),
+        (Some(cert), Some(key)) => {
+            let mut cfg = Tls13ServerConfig::from_pem_files(cert, key)
+                .map_err(|e| format!("cannot load TLS certificate/key: {e}"))?;
+            if let Some(client_ca) = &options.tls_client_ca {
+                cfg = cfg
+                    .with_client_ca_pem_file(client_ca)
+                    .map_err(|e| format!("cannot load TLS client CA: {e}"))?;
+            }
+            Some(Arc::new(cfg))
+        }
         _ => None, // exhaustive-ok: options::parse ensures tls_cert and tls_key are set together
     };
     let server = Arc::new(Server::new(options));

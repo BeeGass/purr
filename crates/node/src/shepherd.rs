@@ -27,6 +27,7 @@ mod timers;
 mod transfer;
 mod usage;
 mod watch;
+mod x11_mux;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
@@ -76,6 +77,10 @@ enum Source {
     /// The socket of a task that has not spoken to the server yet.
     PmiTask(u32, u32),
     Transfer(u32),
+    /// The X11 proxy listener of a step.
+    X11Listen(u32),
+    /// An accepted X11 proxy client connection `(serial, channel)`.
+    X11Conn(u32, u32),
 }
 
 /// Processes on their way out: signalled at first, killed once the grace time is over.
@@ -158,6 +163,7 @@ struct Shepherd {
     gpus: Gpus,
     gpu_lease: Option<crate::gpu_mode::Lease>,
     measured: Measured,
+    rapl_start: Option<crate::energy::RaplSnapshot>,
     phases: phases::Phases,
     /// The niceness of the tasks, for a guest without `cpu.idle`.
     niceness: Option<i32>,
@@ -363,6 +369,7 @@ impl Shepherd {
             gpus: Gpus::default(),
             gpu_lease: None,
             measured: Measured::default(),
+            rapl_start: None,
             phases: phases::Phases::for_job(
                 order.params.trace_phases,
                 info.spec.audit_inputs(),
@@ -425,9 +432,80 @@ impl Shepherd {
                 self.dispatch(*event);
             }
             self.collect();
-            self.check();
+            self.check_with_energy();
         }
         self.finish();
+    }
+
+    pub(super) fn energy_cpu_share(&self) -> (u32, u32) {
+        let alloc_cpus = self
+            .info
+            .alloc
+            .nodes
+            .get(self.rank)
+            .map_or(1, |n| n.cpus)
+            .max(1);
+        let detected: usize = self.order.topology.cores.iter().map(Vec::len).sum();
+        let node_cpus = u32::try_from(detected)
+            .ok()
+            .filter(|&n| n > 0)
+            .unwrap_or(alloc_cpus);
+        if self.info.spec.res.exclusive {
+            (node_cpus, node_cpus)
+        } else {
+            (alloc_cpus, node_cpus)
+        }
+    }
+
+    fn check_with_energy(&mut self) {
+        let records_before = self.records.len();
+        let mut exiting_rapl: Vec<(u32, purr_core::job::StepId, crate::energy::RaplSnapshot)> =
+            self.steps
+                .iter_mut()
+                .filter(|(_, s)| !s.recorded && !s.waiting && !s.holder && s.all_exited())
+                .filter_map(|(&serial, s)| Some((serial, s.plan.id, s.rapl_start.take()?)))
+                .collect();
+        self.check();
+        if self.records.len() > records_before && !exiting_rapl.is_empty() {
+            let (alloc_cpus, node_cpus) = self.energy_cpu_share();
+            let end_snap = crate::energy::RaplSnapshot::capture();
+            if let Some(added) = self.records.get_mut(records_before..) {
+                match end_snap {
+                    Some(end_snap) => {
+                        for record in added {
+                            if let Some(at) =
+                                exiting_rapl.iter().position(|(_, id, _)| *id == record.id)
+                            {
+                                let (_, _, start_snap) = exiting_rapl.swap_remove(at);
+                                let step_cpus = if record.cpus > 0 {
+                                    record.cpus
+                                } else {
+                                    alloc_cpus
+                                };
+                                if let Some(delta) =
+                                    start_snap.delta_energy(&end_snap, step_cpus, node_cpus)
+                                {
+                                    let detail = record.usage.measurements.get_or_insert_default();
+                                    detail.energy =
+                                        Some(detail.energy.unwrap_or_default().plus(delta));
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        // Drop snapshots of steps recorded on this tick so they cannot be restored.
+                        exiting_rapl.retain(|(_, id, _)| !added.iter().any(|r| r.id == *id));
+                    }
+                }
+            }
+        }
+        for (serial, _, snap) in exiting_rapl {
+            if let Some(step) = self.steps.get_mut(&serial)
+                && !step.recorded
+            {
+                step.rapl_start = Some(snap);
+            }
+        }
     }
 
     fn dispatch(&mut self, event: Ready) {
@@ -449,6 +527,8 @@ impl Shepherd {
             Source::Feed(s) => self.feed_ready(s),
             Source::Pmi(s) => self.pmi_ready(s, event),
             Source::PmiTask(s, t) => self.pmi_task_ready(s, t),
+            Source::X11Listen(s) => self.x11_accept(s),
+            Source::X11Conn(s, ch) => self.x11_conn_ready(s, ch, event),
         }
     }
 

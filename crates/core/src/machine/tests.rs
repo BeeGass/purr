@@ -55,9 +55,9 @@ use crate::spec::{
     TaskRange,
 };
 
-const USER: u32 = 1000;
+pub(super) const USER: u32 = 1000;
 const OTHER: u32 = 1001;
-const ROOT: u32 = 0;
+pub(super) const ROOT: u32 = 0;
 
 fn cred(uid: u32) -> Cred {
     Cred {
@@ -67,7 +67,7 @@ fn cred(uid: u32) -> Cred {
     }
 }
 
-fn config(nodes: u32) -> ClusterConfig {
+pub(super) fn config(nodes: u32) -> ClusterConfig {
     let names: Vec<String> = (0..nodes).map(|i| format!("n{i}")).collect();
     ClusterConfig {
         name: "test".into(),
@@ -81,8 +81,8 @@ fn config(nodes: u32) -> ClusterConfig {
 }
 
 /// The controller with a record of everything it said.
-struct World {
-    core: Core,
+pub(super) struct World {
+    pub(super) core: Core,
     now: i64,
     /// Everything since the last look.
     effects: Vec<Effect>,
@@ -104,7 +104,7 @@ fn hardware() -> Hardware {
 }
 
 impl World {
-    fn with(cfg: ClusterConfig) -> Self {
+    pub(super) fn with(cfg: ClusterConfig) -> Self {
         let mut w = Self {
             core: Core::new(cfg, State::default(), Time(0)),
             now: 0,
@@ -172,6 +172,7 @@ impl World {
         assert_eq!(st.crontabs, live.crontabs);
         assert_eq!(st.triggers, live.triggers);
         assert_eq!(st.node_spans, live.node_spans);
+        assert_eq!(st.part_overrides, live.part_overrides);
     }
 
     fn wait(&mut self, secs: i64) {
@@ -231,7 +232,7 @@ impl World {
         });
     }
 
-    fn ask(&mut self, uid: u32, request: Request) -> Reply {
+    pub(super) fn ask(&mut self, uid: u32, request: Request) -> Reply {
         self.ask_on(1, uid, request)
     }
 
@@ -255,7 +256,7 @@ impl World {
             .expect("every request is answered")
     }
 
-    fn submit(&mut self, spec: JobSpec) -> JobId {
+    pub(super) fn submit(&mut self, spec: JobSpec) -> JobId {
         self.submit_as(USER, spec)
     }
 
@@ -273,11 +274,11 @@ impl World {
         }
     }
 
-    fn job(&self, id: JobId) -> &Job {
+    pub(super) fn job(&self, id: JobId) -> &Job {
         self.core.state().jobs.get(id).expect("job exists")
     }
 
-    fn state(&self, id: JobId) -> (JobState, Reason) {
+    pub(super) fn state(&self, id: JobId) -> (JobState, Reason) {
         (self.job(id).state, self.job(id).reason)
     }
 
@@ -305,7 +306,7 @@ impl World {
     }
 
     /// Effects since the last call, without log lines.
-    fn said(&mut self) -> Vec<Effect> {
+    pub(super) fn said(&mut self) -> Vec<Effect> {
         let all = std::mem::take(&mut self.effects);
         all.into_iter()
             .filter(|e| !matches!(e, Effect::Log(_)))
@@ -396,7 +397,7 @@ fn cancel(job: JobId) -> Request {
 
 const OK: Reply = Reply::Failed(Vec::new());
 
-fn failed(reply: &Reply) -> Option<ErrorCode> {
+pub(super) fn failed(reply: &Reply) -> Option<ErrorCode> {
     match reply {
         Reply::Failed(list) => list.first().map(|(_, e)| e.code),
         Reply::Refused(e) => Some(e.code),

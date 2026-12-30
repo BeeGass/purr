@@ -132,7 +132,8 @@ fn fetch_crontab(ctl: &mut Controller, target: Option<u32>) -> Result<Option<Vec
         | Answer::Accounting(_)
         | Answer::Bundle(_)
         | Answer::ConfigFile(..)
-        | Answer::Triggers(_) => Err(CtlError::Unexpected),
+        | Answer::Triggers(_)
+        | Answer::Ecosystem(_) => Err(CtlError::Unexpected),
     }
 }
 

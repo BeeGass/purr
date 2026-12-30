@@ -119,5 +119,6 @@ pub(super) fn extras(
         } else {
             None
         },
+        x11: None,
     })
 }

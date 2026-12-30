@@ -15,6 +15,7 @@ use crate::text;
 mod assoc_mgr;
 mod control;
 pub mod ecosystem;
+mod part_update;
 mod processes;
 mod query;
 #[cfg(target_os = "linux")]

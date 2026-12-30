@@ -528,6 +528,16 @@ pub(crate) fn changes(list: &[JobChange]) -> Value {
                 "outcome",
                 Value::object(entries.iter().map(|(k, v)| (k, v.into()))),
             ),
+            JobChange::NumNodes { min, max } => {
+                let s = if *min == u32::MAX {
+                    "ALL".to_owned()
+                } else if let Some(m) = max {
+                    format!("{min}-{m}")
+                } else {
+                    min.to_string()
+                };
+                ("num_nodes", s.into())
+            }
         }
     };
     Value::object(list.iter().map(one))
@@ -555,6 +565,7 @@ fn field(change: &JobChange) -> &'static str {
         JobChange::Licenses(_) => "licenses",
         JobChange::Switches(_) => "switches",
         JobChange::Outcome(_) => "outcome",
+        JobChange::NumNodes { .. } => "num_nodes",
     }
 }
 

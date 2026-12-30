@@ -173,6 +173,7 @@ impl Shepherd {
             || extras.rank_slot.is_some()
             || extras.debug_pin.is_some()
             || extras.program.is_some()
+            || extras.x11.is_some()
             || extras.held
             || plan.tasks.pty.is_some()
             || pmi::asked(plan).is_some()
@@ -298,12 +299,16 @@ pub(super) struct Step {
     used: Usage,
     /// Present only for steps observed on a GPU.
     pub(super) measured: Option<Box<Measured>>,
+    /// RAPL package energy snapshot captured when this step was created.
+    pub(super) rapl_start: Option<crate::energy::RaplSnapshot>,
     sampled_kb: u64,
     exit: Exit,
     /// Output is not read until the client has caught up.
     paused: bool,
     /// What connects the tasks of an MPI step.
     pmi: Option<Box<pmi::Pmi>>,
+    /// Per-step X11 proxy socket multiplexer, when enabled on this node.
+    pub(super) x11: Option<Box<super::x11_mux::StepX11Mux>>,
     /// Who reads along from elsewhere.
     pub(super) audience: Audience,
 }
@@ -339,10 +344,12 @@ impl Step {
             next_epilog: None,
             used: Usage::default(),
             measured: None,
+            rapl_start: crate::energy::RaplSnapshot::capture(),
             sampled_kb: 0,
             exit: Exit::default(),
             paused: false,
             pmi: None,
+            x11: None,
             audience: Audience::default(),
         }
     }

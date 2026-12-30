@@ -228,6 +228,14 @@ impl Shepherd {
         let io = procfs::io_bytes(std::process::id());
         usage.read_bytes = io.0.saturating_sub(self.io_before.0);
         usage.write_bytes = io.1.saturating_sub(self.io_before.1);
+        if let Some(start_snap) = self.rapl_start.take()
+            && let Some(end_snap) = crate::energy::RaplSnapshot::capture()
+        {
+            let (alloc_cpus, node_cpus) = self.energy_cpu_share();
+            if let Some(delta) = start_snap.delta_energy(&end_snap, alloc_cpus, node_cpus) {
+                self.measured.add_energy(delta);
+            }
+        }
         self.measured.save(&mut usage);
         // With it goes what a throwaway job wrote, before its cgroup, which it is charged to.
         self.view = None;
@@ -259,6 +267,14 @@ impl Shepherd {
                 self.site_hooks(purr_core::plugin::Hook::JobEnd, None, Some(self.exit))
         {
             log(&why);
+            failed = true;
+        }
+        if self.ready
+            && let Err(why) = self.spank_end_job()
+        {
+            log(&why);
+            self.note
+                .get_or_insert_with(|| super::shorten(why.to_string()));
             failed = true;
         }
         // Kept in the spool: the daemon may be away just now.

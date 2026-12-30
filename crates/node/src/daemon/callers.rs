@@ -116,6 +116,7 @@ impl Daemon {
         match knock {
             Knock::Attach(run)
             | Knock::AttachWith(run, _)
+            | Knock::X11Attach(run, _, _)
             | Knock::Ready(run)
             | Knock::Processes(run)
             | Knock::Notify(run, _)
@@ -123,11 +124,13 @@ impl Daemon {
             Knock::Join(part)
             | Knock::JoinWith(part, _)
             | Knock::HcaJoin(part, _)
-            | Knock::OciJoin(part, _, _) => Some(part.run),
+            | Knock::OciJoin(part, _, _)
+            | Knock::X11Join(part, _, _) => Some(part.run),
             Knock::Step(request)
             | Knock::StepWith(request, _)
             | Knock::HcaStep(request, _)
-            | Knock::OciStep(request, _, _) => self.latest_run(request.job),
+            | Knock::OciStep(request, _, _)
+            | Knock::X11Step(request, _, _) => self.latest_run(request.job),
             Knock::RankSlots(run, _) => self.latest_run(run.job),
             Knock::RankShell(_, _, slot)
             | Knock::JoinRankShell(_, _, slot)

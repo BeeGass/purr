@@ -82,7 +82,12 @@ impl Core {
         };
         self.cfg.params.accounting.enforce != Enforce::default()
             || self.st.accounts.in_use()
-            || self.cfg.partitions.iter().any(asks)
+            || self
+                .cfg
+                .partitions
+                .iter()
+                .chain(self.parts.iter().flatten())
+                .any(asks)
     }
 
     /// Forgets the profiles of an earlier scheduler and counts the jobs that are not over.
@@ -94,13 +99,13 @@ impl Core {
         self.timers.retain(|(_, t)| *t != Timer::Usage);
         self.acct.wakes.clear();
         (self.acct.ends, self.acct.armed, self.acct.moved) = (None, None, true);
+        self.acct.totals = self.partition_totals();
         if !self.acct.on {
             self.acct.factors.clear();
             return;
         }
         let max_tres = self.cfg.params.accounting.flags.max_tres;
         self.sched.ledger_mut().bill(&self.st.gres_names, max_tres);
-        self.acct.totals = self.partition_totals();
         self.recalculate();
         let open: Vec<Arc<Job>> = (self.st.jobs.iter())
             .filter(|j| j.end.is_none())

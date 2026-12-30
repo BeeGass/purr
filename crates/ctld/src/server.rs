@@ -503,6 +503,7 @@ impl Server {
         }
         server.plan_reset();
         server.configure_plugins(settings.slurm_user);
+        server.bootstrap_ecosystem();
         // What the state machine noted while it took in the configuration.
         server.commit(Vec::new(), Vec::new());
         server.release();
@@ -639,6 +640,7 @@ impl Server {
         }
         self.advance_mail();
         self.settle();
+        self.tick_ecosystem();
         if !self.batches.is_empty() {
             self.release_batches(self.store.durable());
         }
@@ -683,6 +685,7 @@ impl Server {
             self.fresh.front().map(|(since, _)| *since + QUIET),
             self.hooks.deadline(),
             self.mail_deadline().map(until),
+            self.ecosystem_deadline().map(until),
             self.cancels.deadline(),
             self.plugins.deadline(),
             if self.stopping.is_none() {
@@ -715,14 +718,25 @@ impl Server {
     }
 
     /// Stores the events of a batch and queues what has to wait for them.
-    fn commit(&mut self, asked: Asked, mut answers: Answers) {
-        let out = self.core.take();
+    pub(crate) fn commit(&mut self, asked: Asked, mut answers: Answers) {
+        let mut out = self.core.take();
         if let Some(e) = out.fatal {
             self.log.line(format_args!(
                 "internal error, stopping before it is stored: {e}"
             ));
             std::process::abort();
         }
+        self.observe_ecosystem(&out.events);
+        let eco_out = self.core.take();
+        if let Some(e) = eco_out.fatal {
+            self.log.line(format_args!(
+                "internal error, stopping before it is stored: {e}"
+            ));
+            std::process::abort();
+        }
+        out.events.extend(eco_out.events);
+        out.news.extend(eco_out.news);
+        out.effects.extend(eco_out.effects);
         let mut ended = Vec::new();
         let mut has_won_scope = false;
         for event in &out.events {
@@ -1171,6 +1185,7 @@ impl Server {
         self.layout = Layout::of(&self.core);
         self.sites = sites::Exchange::new(&self.core, now());
         self.plan_reset();
+        self.bootstrap_ecosystem();
         self.name_nodes();
         self.log.line("configuration read again");
         Ok(())

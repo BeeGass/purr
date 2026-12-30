@@ -6,8 +6,13 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
+pub mod daemon_bridge;
 pub mod runtime;
 pub mod service;
+pub use daemon_bridge::{
+    BridgeError, DaemonHaBridge, DaemonHaConfig, STORE_SYNC_MAGIC, StoreSyncFrame,
+    apply_store_sync_frame, is_ha_enabled, is_replicable_store_file,
+};
 pub use purr_store::ha::{EpochCursor, HaWalEnvelope, HaWalError, QuorumTracker};
 pub use service::{
     ClientHaRequest, ClientHaResponse, CommittedEntry, HaClusterRuntime, HaNodeConfig,

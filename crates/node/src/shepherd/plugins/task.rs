@@ -17,6 +17,21 @@ use crate::cgroup::Group;
 use crate::shepherd::step::c_string;
 
 impl Shepherd {
+    /// Runs `TaskInit` and `TaskPostFork` SPANK phases before launching a task when native
+    /// `task_hooks` executes.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if an active `plugstack.conf` fails validation or a required
+    /// plugin aborts or fails.
+    pub(super) fn spank_task_hook_env(
+        &self,
+        step: &Step,
+        rank: u32,
+        env: &mut Env,
+    ) -> io::Result<()> {
+        self.spank_task_start(step, rank, env)
+    }
+
     pub(super) fn ask_as_task(
         &self,
         step: &Step,

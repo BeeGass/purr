@@ -139,7 +139,9 @@ fn element_level_node_patterns_still_require_glob_consent() {
 fn what_cannot_be_done_is_refused_by_name() {
     for (line, said) in [
         ("burstbuffer=x", "BurstBuffer is not supported by purr"),
-        ("corecnt=4", "CoreCnt is not supported by purr"),
+        ("corecnt=0", "Invalid core count 0"),
+        ("corecnt=2,0", "Invalid core count 2,0"),
+        ("corecnt=abc", "Invalid core count abc"),
         ("tres=cpu=4", "TRES is not supported by purr"),
         ("skip", "Skip is not supported by purr"),
         ("users=-", "Invalid user: -"),
@@ -358,4 +360,39 @@ fn metadata_access_and_lifecycle_fields_round_trip() {
         false,
     );
     assert_eq!(bad_part, Err(Unmade::Refused(ErrorCode::InvalidPartition)));
+}
+
+#[test]
+fn core_cnt_parses_single_and_csv_and_displays_sum() {
+    let view = cluster();
+    let single = request(
+        "reservation=sub start=now duration=1h corecnt=2 accounts=ml",
+        None,
+    )
+    .unwrap();
+    assert_eq!(single.core_cnt, Some(vec![2]));
+    assert_eq!(complete(&single, false), Ok(()));
+
+    let csv = request(
+        "reservation=sub start=now duration=1h nodes=n1,n2 corecnt=2,3 users=root",
+        None,
+    )
+    .unwrap();
+    assert_eq!(csv.core_cnt, Some(vec![2, 3]));
+    assert_eq!(complete(&csv, false), Ok(()));
+
+    let res = Reservation {
+        name: "sub".into(),
+        period: Period {
+            from: at(0),
+            until: at(3600),
+            every: None,
+        },
+        nodes: vec!["n1".into(), "n2".into()],
+        core_cnt: vec![2, 3],
+        accounts: vec!["ml".into()],
+        ..Reservation::default()
+    };
+    let lines = record(&res, &view);
+    assert!(lines[1].contains("CoreCnt=5"), "{}", lines[1]);
 }

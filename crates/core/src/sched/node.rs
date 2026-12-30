@@ -145,7 +145,12 @@ pub(super) struct Node {
     pub(super) released_owners: u32,
     company: Company,
     /// When the node is kept for a reservation, and for which.
-    pub(super) kept: Vec<(u16, Period)>,
+    /// The third value is reserved units under `SelectBy` (`0` means whole node).
+    pub(super) kept: Vec<(u16, Period, u32)>,
+    /// Running jobs attributed to a reservation on this node: `(job, holder, units, until)`.
+    pub(super) holder_jobs: Vec<(crate::ids::JobId, u16, u32, Time)>,
+    /// Planned reservation jobs in the current scheduling pass: `(holder, units, from, until)`.
+    pub(super) holder_plans: Vec<(u16, u32, Time, Time)>,
     /// Rarely set optional metadata, absent altogether on ordinary nodes.
     pub(super) extras: Option<Box<NodeExtras>>,
 }
@@ -232,6 +237,8 @@ impl Node {
             company: Company::nobody(capacity.len()),
             capacity,
             kept: Vec::new(),
+            holder_jobs: Vec::new(),
+            holder_plans: Vec::new(),
             extras,
         }
     }
@@ -254,30 +261,216 @@ impl Node {
         !self.usable && !self.expected
     }
 
+    /// How many `SelectBy` core units correspond to one physical core.
+    pub(super) fn core_units(&self) -> u32 {
+        u32::from(self.configured.threads)
+            .checked_div(self.threads)
+            .unwrap_or(1)
+            .max(1)
+    }
+
+    pub(super) fn is_full_kept(&self, units: u32) -> bool {
+        units == 0 || units >= self.capacity[CORES]
+    }
+
+    pub(super) fn has_subnode_kept(&self) -> bool {
+        self.kept.iter().any(|k| !self.is_full_kept(k.2))
+    }
+
+    pub(super) fn add_holder_job(
+        &mut self,
+        job: crate::ids::JobId,
+        holder: u16,
+        units: u32,
+        until: Time,
+    ) {
+        self.holder_jobs.retain(|(id, ..)| *id != job);
+        self.holder_jobs.push((job, holder, units, until));
+    }
+
+    pub(super) fn remove_holder_job(&mut self, job: crate::ids::JobId) {
+        self.holder_jobs.retain(|(id, ..)| *id != job);
+    }
+
+    pub(super) fn adjust_holder_job(&mut self, job: crate::ids::JobId, until: Time) {
+        if let Some(entry) = self.holder_jobs.iter_mut().find(|(id, ..)| *id == job) {
+            entry.3 = until;
+        }
+    }
+
+    pub(super) fn add_holder_plan(&mut self, holder: u16, units: u32, from: Time, until: Time) {
+        self.holder_plans.push((holder, units, from, until));
+    }
+
+    /// Cores owed to non-matching active sub-node reservations at `at`.
+    fn withheld_at(&self, holder: Option<u16>, at: Time, include_usage: bool) -> u32 {
+        let mut owed = 0_u32;
+        for &(h, period, units) in &self.kept {
+            if self.is_full_kept(units) || Some(h) == holder || !period.is_on(at) {
+                continue;
+            }
+            let used = if include_usage {
+                let running = self
+                    .holder_jobs
+                    .iter()
+                    .filter(|(_, job_h, _, until)| *job_h == h && *until > at)
+                    .fold(0_u32, |acc, (_, _, u, _)| acc.saturating_add(*u));
+                let planned = if self.planned {
+                    self.holder_plans
+                        .iter()
+                        .filter(|(plan_h, _, from, until)| {
+                            *plan_h == h && *from <= at && *until > at
+                        })
+                        .fold(0_u32, |acc, (_, u, _, _)| acc.saturating_add(*u))
+                } else {
+                    0
+                };
+                running.saturating_add(planned)
+            } else {
+                0
+            };
+            owed = owed.saturating_add(units.saturating_sub(used));
+        }
+        owed
+    }
+
+    /// Earliest instant strictly after `after` where sub-node reservation occupancy may change.
+    fn next_subnode_change(&self, holder: Option<u16>, after: Time) -> Option<Time> {
+        let resv_turns = self
+            .kept
+            .iter()
+            .filter(|k| !self.is_full_kept(k.2) && Some(k.0) != holder)
+            .filter_map(|k| k.1.turn(after));
+        let job_ends = self
+            .holder_jobs
+            .iter()
+            .map(|(_, _, _, until)| *until)
+            .filter(|t| *t > after);
+        let plan_turns = self
+            .holder_plans
+            .iter()
+            .filter(|_| self.planned)
+            .flat_map(|(_, _, from, until)| [*from, *until])
+            .filter(|t| *t > after);
+        resv_turns.chain(job_ends).chain(plan_turns).min()
+    }
+
+    /// Minimum core units available to `holder` over `[from, until)` accounting simultaneously
+    /// at each instant for running/planned occupancy and cores owed to non-matching sub-node
+    /// reservations (avoiding double-counting cores already used by reservation jobs).
+    pub(super) fn min_cores_withheld(&self, holder: Option<u16>, from: Time, until: Time) -> u32 {
+        if until <= from {
+            return self.sky().current()[CORES];
+        }
+        let mut at = from;
+        let mut best = u32::MAX;
+        let mut scratch = vec![0; self.capacity.len()];
+        for _ in 0..200 {
+            let next = self
+                .next_subnode_change(holder, at)
+                .into_iter()
+                .chain(self.sky().next_change(at))
+                .min()
+                .filter(|t| *t < until)
+                .unwrap_or(until);
+            self.sky().window_min(at, next, &mut scratch);
+            let avail = scratch[CORES].saturating_sub(self.withheld_at(holder, at, true));
+            best = best.min(avail);
+            if best == 0 || next >= until {
+                break;
+            }
+            at = next;
+        }
+        if best == u32::MAX { 0 } else { best }
+    }
+
+    /// Peak core units reserved by non-matching sub-node reservations ignoring active usage.
+    pub(super) fn max_withheld_raw(&self, holder: Option<u16>, from: Time, until: Time) -> u32 {
+        self.max_withheld_inner(holder, from, until, false)
+    }
+
+    fn max_withheld_inner(
+        &self,
+        holder: Option<u16>,
+        from: Time,
+        until: Time,
+        include_usage: bool,
+    ) -> u32 {
+        if !self.has_subnode_kept() || until <= from {
+            return 0;
+        }
+        let mut at = from;
+        let mut peak = 0_u32;
+        for _ in 0..200 {
+            peak = peak.max(self.withheld_at(holder, at, include_usage));
+            let Some(next) = self.next_subnode_change(holder, at).filter(|t| *t < until) else {
+                break;
+            };
+            at = next;
+        }
+        peak
+    }
+
     /// Until when it is there for jobs without a reservation that start now.
+    /// Sub-node reservations leave unreserved cores open and are checked in `room()`/`absence()`.
     pub(super) fn open_until(&self, now: Time) -> Time {
         if self.is_away() {
             return openings::NEVER;
         }
-        let next = self.kept.iter().filter_map(|k| k.1.next(now));
+        let next = self
+            .kept
+            .iter()
+            .filter(|k| self.is_full_kept(k.2))
+            .filter_map(|k| k.1.next(now));
         next.map(|(from, _)| from).min().unwrap_or(Time::FAR)
     }
 
-    /// The earliest start, not before `at`, from which on reservations leave the node to a
-    /// shape for as long as it stays.
+    /// The earliest start, not before `at`, from which on full-node reservations leave the node
+    /// to a shape for as long as it stays.
     fn opening(&self, holder: Option<u16>, stay: Stay, at: Time) -> Option<Time> {
         // A run in a reservation of licences alone may be on a node that nothing keeps, but it
         // is bound to its time all the same.
-        if self.kept.is_empty() && stay.within.is_none() {
+        let has_full = self.kept.iter().any(|k| self.is_full_kept(k.2));
+        if !has_full && stay.within.is_none() {
             return Some(at);
         }
-        let others = self.kept.iter().filter(|k| Some(k.0) != holder);
+        let others = self
+            .kept
+            .iter()
+            .filter(|k| self.is_full_kept(k.2) && Some(k.0) != holder);
         stay.opening(others.map(|k| &k.1), at)
     }
 
     /// True if reservations leave the node to such a shape if it starts now.
     pub(super) fn is_open(&self, holder: Option<u16>, stay: Stay, now: Time) -> bool {
         self.opening(holder, stay, now) == Some(now)
+    }
+
+    /// True if the node could serve `shape` starting at `now` ignoring running jobs, respecting
+    /// both full-node and sub-node `CoreCnt=` reservations.
+    pub(super) fn is_open_for(&self, shape: &Shape, stay: Stay, now: Time) -> bool {
+        if !self.is_open(shape.holder(), stay, now) {
+            return false;
+        }
+        if self.has_subnode_kept() {
+            let withheld = self.max_withheld_raw(shape.holder(), now, stay.until(now));
+            if withheld > 0 {
+                if shape.exclusive {
+                    return false;
+                }
+                let tasks = if shape.is_single_node() {
+                    shape.tasks
+                } else {
+                    1
+                };
+                let mut cap = self.capacity.clone();
+                cap[CORES] = cap[CORES].saturating_sub(withheld);
+                if !self.fits(shape, tasks, &cap) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// The earliest start, not before `from`, at which so many tasks fit for as long as the
@@ -296,15 +489,33 @@ impl Node {
         let fits = |free: &[u32]| self.fits(shape, tasks, free);
         let until = |at| shape.stay.until(at);
         let holder = shape.holder();
+        let subnode = self.has_subnode_kept();
         let mut at = from;
-        loop {
+        for _ in 0..200 {
             at = self.sky().earliest_until(at, until, low, fits)?;
             let open = self.opening(holder, shape.stay, at)?;
-            if open == at {
-                return Some(at);
+            if open != at {
+                at = open;
+                continue;
             }
-            at = open;
+            if subnode {
+                let end = shape.stay.until(at);
+                let raw_withheld = self.max_withheld_raw(holder, at, end);
+                if raw_withheld > 0 {
+                    if shape.exclusive {
+                        at = self.next_subnode_change(holder, at)?;
+                        continue;
+                    }
+                    low[CORES] = self.min_cores_withheld(holder, at, end);
+                    if !self.fits(shape, tasks, low) {
+                        at = self.next_subnode_change(holder, at)?;
+                        continue;
+                    }
+                }
+            }
+            return Some(at);
         }
+        None
     }
 
     /// Writes to `low` what a job of this shape may use in each dimension. Returns how many of
@@ -330,12 +541,126 @@ impl Node {
         }
         low.resize(self.capacity.len(), 0);
         self.sky().window_min(from, until, low);
+        if self.has_subnode_kept() {
+            let raw_withheld = self.max_withheld_raw(shape.holder(), from, until);
+            if raw_withheld > 0 {
+                if shape.exclusive {
+                    return None;
+                }
+                low[CORES] = self.min_cores_withheld(shape.holder(), from, until);
+            }
+        }
         match view {
             View::Owner(..) => {}
             View::Beside(..) | View::Soon(..) => self.make_way(shape, view, low),
             View::Guest(_) => return Some(self.room_for_guest(shape, low)),
         }
         Some(low[CORES])
+    }
+
+    /// Attempts to allocate resources on this node matching `template`'s per-node footprint
+    /// for live job expansion, checking reservations, skyline occupancy, and device availability.
+    pub(super) fn expand_alloc(
+        &self,
+        node: crate::ids::NodeIdx,
+        template: &NodeAlloc,
+        now: Time,
+        until: Time,
+        holder: Option<u16>,
+        exclusive: bool,
+    ) -> Option<NodeAlloc> {
+        if !self.usable || (exclusive && self.released_owners > 0) {
+            return None;
+        }
+        let stay = Stay {
+            limit: (until - now).max(Span(1)),
+            ..Stay::default()
+        };
+        if !self.is_open(holder, stay, now) {
+            return None;
+        }
+        let mut low = vec![0; self.capacity.len()];
+        self.sky().window_min(now, until, &mut low);
+        if self.has_subnode_kept() {
+            let raw_withheld = self.max_withheld_raw(holder, now, until);
+            if raw_withheld > 0 {
+                if exclusive {
+                    return None;
+                }
+                low[CORES] = self.min_cores_withheld(holder, now, until);
+            }
+        }
+        let cores_needed = if exclusive {
+            self.capacity[CORES]
+        } else {
+            template.cpus.div_ceil(self.threads.max(1)).max(1)
+        };
+        if low[CORES] < cores_needed || (self.free_cores.len() as u32) < cores_needed {
+            return None;
+        }
+        let mem_needed = if exclusive {
+            self.capacity[MEM]
+        } else {
+            u32::try_from(template.mem_mb).unwrap_or(u32::MAX)
+        };
+        if low[MEM] < mem_needed || self.capacity[MEM] < mem_needed {
+            return None;
+        }
+        let mut counts = Vec::new();
+        for c in &template.counts {
+            let mut left = c.units;
+            for (i, dim) in self.matching_counts(c.kind, None) {
+                if left == 0 {
+                    break;
+                }
+                let take = left.min(low[dim]);
+                if take > 0 {
+                    left -= take;
+                    low[dim] -= take;
+                    counts.push(CountAlloc {
+                        kind: c.kind,
+                        item: i as u16,
+                        units: take,
+                    });
+                }
+            }
+            if left > 0 {
+                return None;
+            }
+        }
+        let mut devices = Vec::new();
+        let first_dev = 2 + self.counts.len();
+        for d in &template.devices {
+            let mut found = None;
+            for (i, dev) in self.devices.iter().enumerate() {
+                let dim = first_dev + i;
+                if dev.kind == d.kind && low[dim] >= d.units {
+                    found = Some((i, dim));
+                    break;
+                }
+            }
+            let (i, dim) = found?;
+            low[dim] -= d.units;
+            devices.push(DeviceAlloc {
+                kind: d.kind,
+                device: i as u16,
+                units: d.units,
+            });
+        }
+        let cores = self.pick_cores(cores_needed, &devices, false);
+        if cores.len() != cores_needed as usize {
+            return None;
+        }
+        Some(NodeAlloc {
+            node,
+            cpus: cores_needed.saturating_mul(self.threads),
+            application: None,
+            cores,
+            mem_mb: u64::from(mem_needed),
+            tasks: template.tasks,
+            devices,
+            counts,
+        })
     }
 
     /// What is free now for a job that is no guest, plans aside.
@@ -461,6 +786,7 @@ impl Node {
     /// Forgets this pass's plans.
     pub(super) fn reset_plan(&mut self, now: Time) {
         self.planned = false;
+        self.holder_plans.clear();
         self.base.advance(now);
     }
 

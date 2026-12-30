@@ -159,7 +159,10 @@ impl Core {
             | Event::Trigger(_)
             | Event::SuspendUpdated { .. }
             | Event::EpochFence { .. }
-            | Event::DynamicNode(_) => return,
+            | Event::DynamicNode(_)
+            | Event::Ecosystem(_)
+            | Event::JobResized { .. }
+            | Event::PartitionConfigUpdated { .. } => return,
         };
         if let Some(job) = self.job(id) {
             self.watch_mail(&job);

@@ -138,7 +138,10 @@ pub(in crate::world) fn handed_out(
         | Event::Trigger(_)
         | Event::SuspendUpdated { .. }
         | Event::EpochFence { .. }
-        | Event::DynamicNode(_) => return Ok(()),
+        | Event::DynamicNode(_)
+        | Event::Ecosystem(_)
+        | Event::JobResized { .. }
+        | Event::PartitionConfigUpdated { .. } => return Ok(()),
     };
     let Some(job) = replay.jobs.get(id) else {
         return Err(format!("job {id} holds licences but does not exist"));

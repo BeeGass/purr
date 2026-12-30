@@ -1,0 +1,1237 @@
+//! Daemon-level HA bridge wiring `HaSettings` to live TCP replication and store WAL syncing.
+//!
+//! When single-controller defaults are active (one controller, no read replicas, and no witness),
+//! [`is_ha_enabled`] returns `false` and [`DaemonHaBridge::start_if_enabled`] spawns zero threads
+//! and binds zero sockets. When HA is configured, [`DaemonHaBridge`] starts [`HaReplicaNode`] and
+//! optionally replicates durable controller store files (`key`, `snap-*.bin`, `wal-*.log`,
+//! `history-*.log`, `history-*.idx`, `nodes-*.log`) over authenticated `PHAR` frames.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use purr_conf::HaSettings;
+
+use crate::ha::HaRole;
+use crate::ha::service::{
+    ClientHaResponse, HaNodeConfig, HaPromotionPolicy, HaReplicaNode, HaSocketHandle, PeerEndpoint,
+    StoreSyncSink,
+};
+
+/// Magic prefix tagging store-file replication payloads inside [`purr_store::ha::HaWalEnvelope`].
+pub const STORE_SYNC_MAGIC: [u8; 4] = *b"PHSF";
+
+/// Fixed binary header size for a [`StoreSyncFrame`]:
+/// `magic(4) + flags(1) + name_len(2) + offset(8) + file_len(8) + data_len(4)`.
+pub const STORE_SYNC_HEADER: usize = 27;
+
+/// Chunk size (64 KiB) used when scanning and replicating controller store files.
+pub const STORE_SYNC_CHUNK_BYTES: usize = 64 << 10;
+
+/// Maximum serialized byte payload accepted inside a single [`StoreSyncFrame`] (2 MiB).
+pub const MAX_STORE_CHUNK_BYTES: usize = 2 << 20;
+
+/// Maximum allowed store file name length in bytes.
+pub const MAX_STORE_NAME_BYTES: usize = 128;
+
+/// Default interval in milliseconds between primary store scans when WAL syncing is active.
+pub const DEFAULT_WAL_SYNC_INTERVAL_MS: u64 = 25;
+
+/// Positional write into a WAL or append-only history file with `sync_data`.
+pub const FLAG_POSITIONAL: u8 = 0;
+/// Single-frame atomic replace (`create_new` temp + `sync_all` + `rename` + `sync_dir`).
+pub const FLAG_ATOMIC_SINGLE: u8 = 1;
+/// Intermediate chunk written into a hidden staging file before atomic rename.
+pub const FLAG_ATOMIC_PART: u8 = 2;
+/// Final chunk written into the staging file followed by `sync_all`, `rename`, and `sync_dir`.
+pub const FLAG_ATOMIC_COMMIT: u8 = 3;
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+/// Errors emitted while validating, starting, or applying [`DaemonHaBridge`] operations.
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum BridgeError {
+    /// Failed to bind or start the underlying HA TCP service or background thread.
+    Io(io::Error),
+    /// A [`StoreSyncFrame`] failed magic, bounds, filename, or encoding checks.
+    InvalidFrame(String),
+    /// Refused to overwrite a symlink or disallowed store path.
+    UnsafePath(PathBuf),
+}
+
+impl fmt::Display for BridgeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "HA daemon bridge I/O error: {err}"),
+            Self::InvalidFrame(msg) => write!(f, "invalid HA store sync frame: {msg}"),
+            Self::UnsafePath(path) => {
+                write!(f, "unsafe HA store sync path refused: {}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for BridgeError {}
+
+impl From<io::Error> for BridgeError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Return `true` when `settings` enables multi-controller HA, read replicas, or a witness.
+#[must_use]
+pub fn is_ha_enabled(settings: &HaSettings) -> bool {
+    settings.controllers.len() > 1
+        || !settings.read_replicas.is_empty()
+        || settings.witness.is_some()
+}
+
+/// Typed configuration for booting one daemon's [`DaemonHaBridge`].
+// EXHAUSTIVE-CLOSED-DOMAIN: daemon HA bridge bootstrap parameters
+// GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=T16.1.1 reason=orthogonal HA startup role and replication toggles (initial_leader, accept_store_sync, replicate_store)
+#[derive(Clone, Debug)]
+pub struct DaemonHaConfig {
+    /// Logical identifier of this controller node.
+    pub node_id: String,
+    /// Local TCP bind address for `PHAR`/`PHAC` HA traffic (e.g., `127.0.0.1:0`).
+    pub bind_addr: String,
+    /// Peer controller and witness endpoints (excluding self).
+    pub peers: Vec<PeerEndpoint>,
+    /// Configured read-replica endpoints advertised for causal reads.
+    pub read_replicas: Vec<String>,
+    /// Shared secret authenticating peer `PHAR` frames.
+    pub mac_key: Vec<u8>,
+    /// Leader lease duration in milliseconds.
+    pub lease_ms: u64,
+    /// Leader heartbeat interval in milliseconds.
+    pub heartbeat_ms: u64,
+    /// Bounded wait in milliseconds for causal `ReadQuery { min_seq }` catch-up.
+    pub read_wait_ms: u64,
+    /// Start immediately as epoch-1 Primary when `true`.
+    pub initial_leader: bool,
+    /// Standby election promotion policy.
+    pub promotion_policy: HaPromotionPolicy,
+    /// Total voting members (`0` defaults to `peers.len() + 1`).
+    pub total_voters: usize,
+    /// Optional controller store directory (`StateSaveLocation`) for durable file replication.
+    pub state_dir: Option<PathBuf>,
+    /// Enable incoming `PHSF` store-file sync sink on startup (typically `true` on standbys).
+    pub accept_store_sync: bool,
+    /// Enable background primary store scanner replicating changes into `peers`.
+    pub replicate_store: bool,
+    /// Poll interval in milliseconds for primary store scanning (`10..=500`).
+    pub wal_sync_interval_ms: u64,
+}
+
+impl DaemonHaConfig {
+    /// Derive a [`DaemonHaConfig`] from validated [`HaSettings`], returning `None` when HA is
+    /// disabled (single controller, no read replicas, no witness).
+    #[must_use]
+    pub fn from_ha_settings(
+        settings: &HaSettings,
+        local_id: &str,
+        bind_addr: String,
+        mac_key: Vec<u8>,
+        initial_leader: bool,
+        promotion_policy: HaPromotionPolicy,
+        state_dir: Option<PathBuf>,
+    ) -> Option<Self> {
+        if !is_ha_enabled(settings) {
+            return None;
+        }
+        let mut peers = Vec::new();
+        for ctl in &settings.controllers {
+            let addr = ctl.connect_addr();
+            if ctl.host.eq_ignore_ascii_case(local_id) || addr == bind_addr {
+                continue;
+            }
+            peers.push(PeerEndpoint {
+                id: ctl.host.clone(),
+                addr,
+            });
+        }
+        if let Some(witness) = &settings.witness
+            && !peers.iter().any(|p| p.addr == *witness)
+            && *witness != bind_addr
+        {
+            peers.push(PeerEndpoint {
+                id: "witness".to_owned(),
+                addr: witness.clone(),
+            });
+        }
+        let total_voters = settings
+            .controllers
+            .len()
+            .saturating_add(usize::from(settings.witness.is_some()));
+        let read_wait_ms = settings.heartbeat_ms.saturating_mul(2).clamp(100, 1_000);
+        let has_store = state_dir.is_some() && !peers.is_empty();
+        Some(Self {
+            node_id: local_id.to_owned(),
+            bind_addr,
+            peers,
+            read_replicas: settings.read_replicas.clone(),
+            mac_key,
+            lease_ms: settings.lease_ms,
+            heartbeat_ms: settings.heartbeat_ms,
+            read_wait_ms,
+            initial_leader,
+            promotion_policy,
+            total_voters,
+            state_dir,
+            accept_store_sync: !initial_leader && has_store,
+            replicate_store: initial_leader && has_store,
+            wal_sync_interval_ms: DEFAULT_WAL_SYNC_INTERVAL_MS,
+        })
+    }
+}
+
+/// One replicated chunk or atomic replacement of a controller store file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreSyncFrame {
+    /// Mode flag (`FLAG_POSITIONAL`, `FLAG_ATOMIC_SINGLE`, `FLAG_ATOMIC_PART`, or `FLAG_ATOMIC_COMMIT`).
+    pub flags: u8,
+    /// Validated store filename relative to `state_dir`.
+    pub file_name: String,
+    /// Byte offset inside the target file.
+    pub offset: u64,
+    /// Observed total length of the source file on the primary.
+    pub file_len: u64,
+    /// Raw bytes for this chunk.
+    pub data: Vec<u8>,
+}
+
+impl StoreSyncFrame {
+    /// Serialize this frame with [`STORE_SYNC_MAGIC`] header.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::InvalidFrame`] if `file_name` is disallowed/oversized, `flags` is
+    /// unknown, or `data` exceeds [`MAX_STORE_CHUNK_BYTES`].
+    pub fn encode(&self) -> Result<Vec<u8>, BridgeError> {
+        if !is_replicable_store_file(&self.file_name) {
+            return Err(BridgeError::InvalidFrame(format!(
+                "disallowed store filename '{}'",
+                self.file_name
+            )));
+        }
+        if self.flags > FLAG_ATOMIC_COMMIT {
+            return Err(BridgeError::InvalidFrame(format!(
+                "unknown store sync flag {}",
+                self.flags
+            )));
+        }
+        if self.data.len() > MAX_STORE_CHUNK_BYTES {
+            return Err(BridgeError::InvalidFrame(format!(
+                "store sync chunk too large ({} bytes)",
+                self.data.len()
+            )));
+        }
+        let name_bytes = self.file_name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len())
+            .map_err(|_| BridgeError::InvalidFrame("store filename too long".to_owned()))?;
+        let data_len = u32::try_from(self.data.len())
+            .map_err(|_| BridgeError::InvalidFrame("store sync data too large".to_owned()))?;
+        let total = STORE_SYNC_HEADER
+            .saturating_add(name_bytes.len())
+            .saturating_add(self.data.len());
+        let mut out = Vec::with_capacity(
+            total.min(STORE_SYNC_HEADER + MAX_STORE_NAME_BYTES + MAX_STORE_CHUNK_BYTES),
+        );
+        out.extend_from_slice(&STORE_SYNC_MAGIC);
+        out.push(self.flags);
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&self.offset.to_le_bytes());
+        out.extend_from_slice(&self.file_len.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&self.data);
+        Ok(out)
+    }
+
+    /// Decode and validate a [`StoreSyncFrame`] payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::InvalidFrame`] if magic, header length, flags, filename, UTF-8, or
+    /// payload length are invalid.
+    pub fn decode(bytes: &[u8]) -> Result<Self, BridgeError> {
+        if bytes.len() < STORE_SYNC_HEADER {
+            return Err(BridgeError::InvalidFrame("truncated header".to_owned()));
+        }
+        if bytes[..4] != STORE_SYNC_MAGIC {
+            return Err(BridgeError::InvalidFrame("bad magic".to_owned()));
+        }
+        let flags = bytes[4];
+        if flags > FLAG_ATOMIC_COMMIT {
+            return Err(BridgeError::InvalidFrame(format!(
+                "unknown store sync flag {flags}"
+            )));
+        }
+        let name_len_raw: [u8; 2] = bytes[5..7]
+            .try_into()
+            .map_err(|_| BridgeError::InvalidFrame("truncated name_len".to_owned()))?;
+        let offset_raw: [u8; 8] = bytes[7..15]
+            .try_into()
+            .map_err(|_| BridgeError::InvalidFrame("truncated offset".to_owned()))?;
+        let file_len_raw: [u8; 8] = bytes[15..23]
+            .try_into()
+            .map_err(|_| BridgeError::InvalidFrame("truncated file_len".to_owned()))?;
+        let data_len_raw: [u8; 4] = bytes[23..27]
+            .try_into()
+            .map_err(|_| BridgeError::InvalidFrame("truncated data_len".to_owned()))?;
+        let name_len = usize::from(u16::from_le_bytes(name_len_raw));
+        let offset = u64::from_le_bytes(offset_raw);
+        let file_len = u64::from_le_bytes(file_len_raw);
+        let data_len = u32::from_le_bytes(data_len_raw) as usize;
+        if name_len == 0 || name_len > MAX_STORE_NAME_BYTES {
+            return Err(BridgeError::InvalidFrame(format!(
+                "invalid name length {name_len}"
+            )));
+        }
+        if data_len > MAX_STORE_CHUNK_BYTES {
+            return Err(BridgeError::InvalidFrame(format!(
+                "chunk too large ({data_len} bytes)"
+            )));
+        }
+        let name_end = STORE_SYNC_HEADER
+            .checked_add(name_len)
+            .ok_or_else(|| BridgeError::InvalidFrame("name length overflow".to_owned()))?;
+        let data_end = name_end
+            .checked_add(data_len)
+            .ok_or_else(|| BridgeError::InvalidFrame("data length overflow".to_owned()))?;
+        if bytes.len() != data_end {
+            return Err(BridgeError::InvalidFrame(
+                "frame length mismatch".to_owned(),
+            ));
+        }
+        let file_name = std::str::from_utf8(&bytes[STORE_SYNC_HEADER..name_end])
+            .map_err(|_| BridgeError::InvalidFrame("non-UTF-8 filename".to_owned()))?
+            .to_owned();
+        if !is_replicable_store_file(&file_name) {
+            return Err(BridgeError::InvalidFrame(format!(
+                "disallowed store filename '{file_name}'"
+            )));
+        }
+        Ok(Self {
+            flags,
+            file_name,
+            offset,
+            file_len,
+            data: bytes[name_end..data_end].to_vec(),
+        })
+    }
+}
+
+/// Validate that `name` is an allowed single-segment controller store file (never `lock`).
+#[must_use]
+pub fn is_replicable_store_file(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > MAX_STORE_NAME_BYTES
+        || name.starts_with('.')
+        || name.contains(['/', '\\', '\0'])
+        || name.contains("..")
+    {
+        return false;
+    }
+    if name == "key" {
+        return true;
+    }
+    let numbered = |prefix: &str, suffix: &str| {
+        name.strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    };
+    numbered("wal-", ".log")
+        || numbered("snap-", ".bin")
+        || numbered("history-", ".log")
+        || numbered("history-", ".idx")
+        || numbered("nodes-", ".log")
+}
+
+/// Apply one encoded [`StoreSyncFrame`] into `state_dir`, ignoring non-`PHSF` payloads.
+///
+/// Returns `Ok(true)` if a `PHSF` frame was applied, or `Ok(false)` if `payload` does not start
+/// with [`STORE_SYNC_MAGIC`].
+///
+/// # Errors
+///
+/// Returns [`BridgeError`] if `payload` is malformed, targets a symlink or unsafe path, or any
+/// directory/file write or fsync fails.
+pub fn apply_store_sync_frame(state_dir: &Path, payload: &[u8]) -> Result<bool, BridgeError> {
+    if !payload.starts_with(&STORE_SYNC_MAGIC) {
+        return Ok(false);
+    }
+    let frame = StoreSyncFrame::decode(payload)?;
+    ensure_store_dir(state_dir)?;
+    let target = state_dir.join(&frame.file_name);
+    refuse_symlink(&target)?;
+    match frame.flags {
+        FLAG_POSITIONAL => {
+            write_positional(&target, frame.offset, frame.file_len, &frame.data)?;
+        }
+        FLAG_ATOMIC_SINGLE => {
+            let tmp = staging_path(state_dir, &frame.file_name);
+            remove_if_exists(&tmp)?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            file.write_all(&frame.data)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, &target)?;
+            sync_dir(state_dir)?;
+        }
+        FLAG_ATOMIC_PART => {
+            let tmp = staging_path(state_dir, &frame.file_name);
+            refuse_symlink(&tmp)?;
+            if frame.offset == 0 {
+                remove_if_exists(&tmp)?;
+            }
+            write_positional(&tmp, frame.offset, frame.file_len, &frame.data)?;
+        }
+        FLAG_ATOMIC_COMMIT => {
+            let tmp = staging_path(state_dir, &frame.file_name);
+            refuse_symlink(&tmp)?;
+            if frame.offset == 0 {
+                remove_if_exists(&tmp)?;
+            }
+            let file = write_positional_keep_open(&tmp, frame.offset, frame.file_len, &frame.data)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, &target)?;
+            sync_dir(state_dir)?;
+        }
+        _ => {
+            return Err(BridgeError::InvalidFrame(format!(
+                "unknown store sync flag {}",
+                frame.flags
+            )));
+        }
+    }
+    Ok(true)
+}
+
+fn staging_path(state_dir: &Path, file_name: &str) -> PathBuf {
+    state_dir.join(format!(".{file_name}.ha-tmp"))
+}
+
+fn ensure_store_dir(dir: &Path) -> Result<(), BridgeError> {
+    if !dir.exists() {
+        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    Ok(())
+}
+
+fn refuse_symlink(path: &Path) -> Result<(), BridgeError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(BridgeError::UnsafePath(path.to_owned())),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(BridgeError::Io(err)),
+    }
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), BridgeError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(BridgeError::Io(err)),
+    }
+}
+
+fn write_positional(
+    target: &Path,
+    offset: u64,
+    file_len: u64,
+    data: &[u8],
+) -> Result<(), BridgeError> {
+    let file = write_positional_keep_open(target, offset, file_len, data)?;
+    file.sync_data()?;
+    Ok(())
+}
+
+fn write_positional_keep_open(
+    target: &Path,
+    offset: u64,
+    file_len: u64,
+    data: &[u8],
+) -> Result<File, BridgeError> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(target)?;
+    if !data.is_empty() {
+        file.write_all_at(data, offset)?;
+    }
+    let current_len = file.metadata()?.len();
+    if current_len < file_len {
+        file.set_len(file_len)?;
+    }
+    Ok(file)
+}
+
+fn sync_dir(dir: &Path) -> Result<(), BridgeError> {
+    let handle = File::open(dir)?;
+    handle.sync_all()?;
+    Ok(())
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = FNV_OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+fn all_zeros(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| b == 0)
+}
+
+fn is_atomic_store_file(name: &str) -> bool {
+    name == "key"
+        || name.starts_with("snap-")
+        || Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("idx"))
+}
+
+fn store_file_priority(name: &str) -> u8 {
+    if name == "key" {
+        0
+    } else if name.starts_with("snap-") {
+        1
+    } else if name.starts_with("wal-") {
+        2
+    } else if name.starts_with("history-") {
+        3
+    } else {
+        4
+    }
+}
+
+struct ReplicatorState {
+    stop: AtomicBool,
+    wake: Mutex<bool>,
+    cond: Condvar,
+}
+
+impl ReplicatorState {
+    const fn new() -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            wake: Mutex::new(false),
+            cond: Condvar::new(),
+        }
+    }
+
+    fn signal_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        let mut guard = self
+            .wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = true;
+        self.cond.notify_all();
+    }
+
+    fn wait_interval(&self, interval: Duration) {
+        let mut guard = self
+            .wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*guard && !self.stop.load(Ordering::Acquire) {
+            let (_guard, _timeout) = self
+                .cond
+                .wait_timeout(guard, interval)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return;
+        }
+        *guard = false;
+    }
+}
+
+/// Live handle owning a daemon's [`HaSocketHandle`] and optional WAL store replicator thread.
+pub struct DaemonHaBridge {
+    node: Arc<HaSocketHandle>,
+    accept_sync: Arc<AtomicBool>,
+    read_replicas: Vec<String>,
+    replicator_state: Arc<ReplicatorState>,
+    replicator: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl DaemonHaBridge {
+    /// Start a live [`DaemonHaBridge`] according to `config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError`] if binding the TCP listener, starting [`HaReplicaNode`], or
+    /// spawning the optional WAL store replicator thread fails.
+    pub fn start(config: DaemonHaConfig) -> Result<Self, BridgeError> {
+        let listener = TcpListener::bind(&config.bind_addr)?;
+        Self::start_with_listener(config, listener)
+    }
+
+    /// Start a live [`DaemonHaBridge`] using an already-bound `listener`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError`] if starting [`HaReplicaNode`] or spawning the optional WAL store
+    /// replicator thread fails.
+    pub fn start_with_listener(
+        config: DaemonHaConfig,
+        listener: TcpListener,
+    ) -> Result<Self, BridgeError> {
+        let accept_sync = Arc::new(AtomicBool::new(config.accept_store_sync));
+        let wal_sink: Option<StoreSyncSink> = if config.accept_store_sync
+            && let Some(dir) = config.state_dir.clone()
+        {
+            let flag = Arc::clone(&accept_sync);
+            Some(Arc::new(move |payload: &[u8]| {
+                if !flag.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Err(err) = apply_store_sync_frame(&dir, payload) {
+                    eprintln!("purr: ha: store sync apply failed: {err}");
+                }
+            }))
+        } else {
+            None
+        };
+
+        let ha_cfg = HaNodeConfig {
+            id: config.node_id,
+            bind_addr: config.bind_addr,
+            peers: config.peers,
+            mac_key: config.mac_key,
+            lease_ms: config.lease_ms,
+            heartbeat_ms: config.heartbeat_ms,
+            read_wait_ms: config.read_wait_ms,
+            initial_leader: config.initial_leader,
+            promotion_policy: config.promotion_policy,
+            total_voters: config.total_voters,
+        };
+        let node = Arc::new(HaReplicaNode::start_with_listener_and_sink(
+            ha_cfg, listener, wal_sink,
+        )?);
+        let bridge = Self {
+            node,
+            accept_sync,
+            read_replicas: config.read_replicas,
+            replicator_state: Arc::new(ReplicatorState::new()),
+            replicator: Mutex::new(None),
+        };
+        if config.replicate_store
+            && let Some(dir) = config.state_dir
+        {
+            bridge.enable_wal_replicator(dir, config.wal_sync_interval_ms)?;
+        }
+        Ok(bridge)
+    }
+
+    /// Start a bridge only when `config` is `Some`; returns `Ok(None)` with zero overhead when
+    /// single-controller defaults apply.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError`] if `config` is `Some` and startup fails.
+    pub fn start_if_enabled(config: Option<DaemonHaConfig>) -> Result<Option<Self>, BridgeError> {
+        match config {
+            Some(cfg) => Self::start(cfg).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Bound TCP address (`ip:port`) serving `PHAR` and `PHAC` traffic.
+    #[must_use]
+    pub fn listen_addr(&self) -> &str {
+        self.node.listen_addr()
+    }
+
+    /// Bound [`SocketAddr`] of the HA listener.
+    #[must_use]
+    pub fn socket_addr(&self) -> SocketAddr {
+        self.node.socket_addr()
+    }
+
+    /// Configured read-replica endpoints.
+    #[must_use]
+    pub fn read_replicas(&self) -> &[String] {
+        &self.read_replicas
+    }
+
+    /// Current HA role of this daemon node.
+    #[must_use]
+    pub fn role(&self) -> HaRole {
+        self.node.role()
+    }
+
+    /// Current leader election epoch.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.node.epoch()
+    }
+
+    /// Highest replicated sequence applied locally.
+    #[must_use]
+    pub fn applied_seq(&self) -> u64 {
+        self.node.applied_seq()
+    }
+
+    /// Highest replicated sequence known committed.
+    #[must_use]
+    pub fn committed_seq(&self) -> u64 {
+        self.node.committed_seq()
+    }
+
+    /// Known leader TCP socket address, if learned.
+    #[must_use]
+    pub fn leader_addr(&self) -> Option<String> {
+        self.node.leader_addr()
+    }
+
+    /// Disable the incoming `PHSF` store-file sync sink so late replication frames cannot
+    /// overwrite a promoted controller's active store.
+    pub fn disable_store_sync_sink(&self) {
+        self.accept_sync.store(false, Ordering::Release);
+    }
+
+    /// Submit a payload directly through this node's replicated quorum commit pipeline.
+    #[must_use]
+    pub fn commit_payload(&self, payload: Vec<u8>) -> ClientHaResponse {
+        self.node.commit_internal(payload)
+    }
+
+    /// Spawn the background store scanner that replicates `state_dir` files over `PHAR` while
+    /// this node holds leadership.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::Io`] if spawning the replicator thread fails.
+    pub fn enable_wal_replicator(
+        &self,
+        state_dir: PathBuf,
+        interval_ms: u64,
+    ) -> Result<(), BridgeError> {
+        let Ok(mut slot) = self.replicator.lock() else {
+            return Err(BridgeError::Io(io::Error::other(
+                "HA replicator mutex poisoned",
+            )));
+        };
+        if slot.is_some() {
+            return Ok(());
+        }
+        let interval = Duration::from_millis(interval_ms.clamp(10, 500));
+        let node = Arc::clone(&self.node);
+        let state = Arc::clone(&self.replicator_state);
+        let handle = thread::Builder::new()
+            .name(format!("purr-ha-wal-{}", node.node_id()))
+            .spawn(move || run_wal_replicator(node, state_dir, interval, state))?;
+        *slot = Some(handle);
+        Ok(())
+    }
+
+    /// Stop the store replicator and underlying [`HaReplicaNode`] cleanly (idempotent).
+    pub fn stop(&self) {
+        self.disable_store_sync_sink();
+        self.replicator_state.signal_stop();
+        let handle = match self.replicator.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poison) => poison.into_inner().take(),
+        };
+        if let Some(join) = handle
+            && join.join().is_err()
+        {
+            // Continue shutting down the underlying HA socket handle.
+        }
+        self.node.stop();
+    }
+}
+
+impl Drop for DaemonHaBridge {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run_wal_replicator(
+    node: Arc<HaSocketHandle>,
+    state_dir: PathBuf,
+    interval: Duration,
+    state: Arc<ReplicatorState>,
+) {
+    let mut sent_chunks: BTreeMap<(String, u64), (u64, u64)> = BTreeMap::new();
+    let mut sent_lengths: BTreeMap<String, u64> = BTreeMap::new();
+    let mut sent_atomic: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut buf = vec![0_u8; STORE_SYNC_CHUNK_BYTES];
+    let max_backoff = interval.max(Duration::from_millis(250));
+    let mut delay = interval;
+
+    loop {
+        if state.stop.load(Ordering::Acquire) {
+            break;
+        }
+        if node.role() == HaRole::Leader {
+            let ok = scan_and_replicate_once(
+                &node,
+                &state_dir,
+                &mut buf,
+                &mut sent_chunks,
+                &mut sent_lengths,
+                &mut sent_atomic,
+                &state.stop,
+            );
+            delay = if ok {
+                interval
+            } else {
+                delay.saturating_mul(2).min(max_backoff)
+            };
+        } else {
+            delay = interval;
+        }
+        state.wait_interval(delay);
+    }
+}
+
+fn scan_and_replicate_once(
+    node: &HaSocketHandle,
+    state_dir: &Path,
+    buf: &mut [u8],
+    sent_chunks: &mut BTreeMap<(String, u64), (u64, u64)>,
+    sent_lengths: &mut BTreeMap<String, u64>,
+    sent_atomic: &mut BTreeMap<String, (u64, u64)>,
+    stop: &AtomicBool,
+) -> bool {
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return true;
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !is_replicable_store_file(&name) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_file()
+        {
+            files.push((store_file_priority(&name), name, path, meta.len()));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    for (_prio, name, path, file_len) in files {
+        if stop.load(Ordering::Acquire) || node.role() != HaRole::Leader {
+            return true;
+        }
+        let ok = if is_atomic_store_file(&name) {
+            replicate_atomic_file(node, &name, &path, file_len, sent_atomic, stop)
+        } else {
+            replicate_positional_file(
+                node,
+                &name,
+                &path,
+                file_len,
+                buf,
+                sent_chunks,
+                sent_lengths,
+                stop,
+            )
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn replicate_atomic_file(
+    node: &HaSocketHandle,
+    name: &str,
+    path: &Path,
+    file_len: u64,
+    sent_atomic: &mut BTreeMap<String, (u64, u64)>,
+    stop: &AtomicBool,
+) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return true;
+    };
+    let actual_len = bytes.len() as u64;
+    let hash = fnv1a_64(&bytes);
+    if sent_atomic.get(name) == Some(&(actual_len, hash)) {
+        return true;
+    }
+    if bytes.len() <= STORE_SYNC_CHUNK_BYTES {
+        let frame = StoreSyncFrame {
+            flags: FLAG_ATOMIC_SINGLE,
+            file_name: name.to_owned(),
+            offset: 0,
+            file_len: file_len.max(actual_len),
+            data: bytes,
+        };
+        if commit_store_frame(node, &frame) {
+            sent_atomic.insert(name.to_owned(), (actual_len, hash));
+            return true;
+        }
+        return false;
+    }
+    let mut offset = 0_usize;
+    while offset < bytes.len() {
+        if stop.load(Ordering::Acquire) || node.role() != HaRole::Leader {
+            return true;
+        }
+        let end = offset
+            .saturating_add(STORE_SYNC_CHUNK_BYTES)
+            .min(bytes.len());
+        let flags = if end == bytes.len() {
+            FLAG_ATOMIC_COMMIT
+        } else {
+            FLAG_ATOMIC_PART
+        };
+        let frame = StoreSyncFrame {
+            flags,
+            file_name: name.to_owned(),
+            offset: offset as u64,
+            file_len: actual_len,
+            data: bytes[offset..end].to_vec(),
+        };
+        if !commit_store_frame(node, &frame) {
+            return false;
+        }
+        offset = end;
+    }
+    sent_atomic.insert(name.to_owned(), (actual_len, hash));
+    true
+}
+
+fn replicate_positional_file(
+    node: &HaSocketHandle,
+    name: &str,
+    path: &Path,
+    file_len: u64,
+    buf: &mut [u8],
+    sent_chunks: &mut BTreeMap<(String, u64), (u64, u64)>,
+    sent_lengths: &mut BTreeMap<String, u64>,
+    stop: &AtomicBool,
+) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return true;
+    };
+    let mut offset = 0_u64;
+    let mut sent_any = false;
+    loop {
+        if stop.load(Ordering::Acquire) || node.role() != HaRole::Leader {
+            return true;
+        }
+        let Ok(n) = file.read(buf) else {
+            return true;
+        };
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        let key = (name.to_owned(), offset);
+        let prev = sent_chunks.get(&key).copied();
+        let chunk_len = n as u64;
+        if prev.is_none() && all_zeros(chunk) {
+            offset = offset.saturating_add(chunk_len);
+            continue;
+        }
+        let hash = fnv1a_64(chunk);
+        if prev == Some((chunk_len, hash)) {
+            offset = offset.saturating_add(chunk_len);
+            continue;
+        }
+        let frame = StoreSyncFrame {
+            flags: FLAG_POSITIONAL,
+            file_name: name.to_owned(),
+            offset,
+            file_len,
+            data: chunk.to_vec(),
+        };
+        if !commit_store_frame(node, &frame) {
+            return false;
+        }
+        sent_chunks.insert(key, (chunk_len, hash));
+        sent_any = true;
+        offset = offset.saturating_add(chunk_len);
+    }
+    if !sent_any && sent_lengths.get(name).copied() != Some(file_len) {
+        let frame = StoreSyncFrame {
+            flags: FLAG_POSITIONAL,
+            file_name: name.to_owned(),
+            offset: 0,
+            file_len,
+            data: Vec::new(),
+        };
+        if !commit_store_frame(node, &frame) {
+            return false;
+        }
+    }
+    sent_lengths.insert(name.to_owned(), file_len);
+    true
+}
+
+fn commit_store_frame(node: &HaSocketHandle, frame: &StoreSyncFrame) -> bool {
+    let Ok(payload) = frame.encode() else {
+        return false;
+    };
+    matches!(
+        node.commit_internal(payload),
+        ClientHaResponse::WriteAck { .. }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use purr_conf::ControllerEndpoint;
+    use tempfile::tempdir;
+
+    #[test]
+    fn purr_daemon_ha_boot_and_bridge_disabled_for_single_controller() {
+        let single = HaSettings {
+            controllers: vec![ControllerEndpoint {
+                host: "ctl1".into(),
+                addr: Some("127.0.0.1".into()),
+                port: 6817,
+            }],
+            ..HaSettings::default()
+        };
+        assert!(!is_ha_enabled(&single));
+        assert!(
+            DaemonHaConfig::from_ha_settings(
+                &single,
+                "ctl1",
+                "127.0.0.1:6817".into(),
+                b"secret".to_vec(),
+                true,
+                HaPromotionPolicy::FollowerOnly,
+                None,
+            )
+            .is_none()
+        );
+        let started = DaemonHaBridge::start_if_enabled(None);
+        assert!(matches!(started, Ok(None)));
+
+        let multi = HaSettings {
+            controllers: vec![
+                ControllerEndpoint {
+                    host: "ctl1".into(),
+                    addr: Some("127.0.0.1".into()),
+                    port: 16817,
+                },
+                ControllerEndpoint {
+                    host: "ctl2".into(),
+                    addr: Some("127.0.0.1".into()),
+                    port: 16818,
+                },
+            ],
+            read_replicas: vec!["127.0.0.1:16820".into()],
+            witness: Some("127.0.0.1:16830".into()),
+            lease_ms: 2_000,
+            heartbeat_ms: 200,
+        };
+        assert!(is_ha_enabled(&multi));
+        let cfg = DaemonHaConfig::from_ha_settings(
+            &multi,
+            "ctl1",
+            "127.0.0.1:16817".into(),
+            b"secret".to_vec(),
+            true,
+            HaPromotionPolicy::FollowerOnly,
+            None,
+        );
+        assert!(cfg.is_some());
+        if let Some(cfg) = cfg {
+            assert_eq!(cfg.total_voters, 3);
+            assert_eq!(cfg.peers.len(), 2);
+            assert_eq!(cfg.peers[0].id, "ctl2");
+            assert_eq!(cfg.peers[1].id, "witness");
+            assert_eq!(cfg.read_replicas, vec!["127.0.0.1:16820"]);
+        }
+    }
+
+    #[test]
+    fn store_sync_frame_validation_round_trip_and_symlink_rejection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(is_replicable_store_file("key"));
+        assert!(is_replicable_store_file("wal-000000000001.log"));
+        assert!(is_replicable_store_file("snap-000000000010.bin"));
+        assert!(is_replicable_store_file("history-000000000001.log"));
+        assert!(is_replicable_store_file("history-000000000001.idx"));
+        assert!(is_replicable_store_file("nodes-000000000001.log"));
+
+        for bad in [
+            "",
+            "lock",
+            "../wal-000000000001.log",
+            "sub/wal-000000000001.log",
+            ".hidden",
+            "wal-abc.log",
+            "notes.txt",
+        ] {
+            assert!(!is_replicable_store_file(bad), "should reject {bad}");
+        }
+
+        let frame = StoreSyncFrame {
+            flags: FLAG_POSITIONAL,
+            file_name: "wal-000000000001.log".into(),
+            offset: 24,
+            file_len: 1024,
+            data: b"committed-wal-record".to_vec(),
+        };
+        let encoded = frame.encode()?;
+        assert_eq!(StoreSyncFrame::decode(&encoded)?, frame);
+
+        let dir = tempdir()?;
+        assert!(apply_store_sync_frame(dir.path(), &encoded)?);
+        let written = fs::read(dir.path().join("wal-000000000001.log"))?;
+        assert_eq!(written.len(), 1024);
+        assert_eq!(&written[24..44], b"committed-wal-record");
+        assert!(!apply_store_sync_frame(dir.path(), b"OTHER_PAYLOAD")?);
+
+        // Symlink destination must be refused.
+        let outside = dir.path().join("outside");
+        fs::write(&outside, b"untouched")?;
+        std::os::unix::fs::symlink(&outside, dir.path().join("key"))?;
+        let key_frame = StoreSyncFrame {
+            flags: FLAG_ATOMIC_SINGLE,
+            file_name: "key".into(),
+            offset: 0,
+            file_len: 4,
+            data: b"evil".to_vec(),
+        }
+        .encode()?;
+        assert!(matches!(
+            apply_store_sync_frame(dir.path(), &key_frame),
+            Err(BridgeError::UnsafePath(_))
+        ));
+        assert_eq!(fs::read(&outside)?, b"untouched");
+        Ok(())
+    }
+
+    #[test]
+    fn purr_daemon_ha_boot_and_bridge_replicates_preallocated_wal_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let primary_dir = tempdir()?;
+        let standby_dir = tempdir()?;
+        let key = b"daemon-bridge-test-mac-key-0001".to_vec();
+
+        // Pre-populate primary with key + 1 MiB zero-filled WAL file (matching purr-store).
+        fs::write(primary_dir.path().join("key"), b"0123456789abcdef")?;
+        let mut wal = vec![0_u8; 1 << 20];
+        wal[..24].copy_from_slice(b"PURW_HEADER_BYTES_000001");
+        fs::write(primary_dir.path().join("wal-000000000001.log"), &wal)?;
+
+        let l1 = TcpListener::bind("127.0.0.1:0")?;
+        let l2 = TcpListener::bind("127.0.0.1:0")?;
+        let a1 = l1.local_addr()?.to_string();
+        let a2 = l2.local_addr()?.to_string();
+
+        let standby = DaemonHaBridge::start_with_listener(
+            DaemonHaConfig {
+                node_id: "ctl2".into(),
+                bind_addr: a2.clone(),
+                peers: vec![PeerEndpoint {
+                    id: "ctl1".into(),
+                    addr: a1.clone(),
+                }],
+                read_replicas: Vec::new(),
+                mac_key: key.clone(),
+                lease_ms: 5_000,
+                heartbeat_ms: 100,
+                read_wait_ms: 200,
+                initial_leader: false,
+                promotion_policy: HaPromotionPolicy::FollowerOnly,
+                total_voters: 2,
+                state_dir: Some(standby_dir.path().to_path_buf()),
+                accept_store_sync: true,
+                replicate_store: false,
+                wal_sync_interval_ms: 20,
+            },
+            l2,
+        )?;
+        let primary = DaemonHaBridge::start_with_listener(
+            DaemonHaConfig {
+                node_id: "ctl1".into(),
+                bind_addr: a1,
+                peers: vec![PeerEndpoint {
+                    id: "ctl2".into(),
+                    addr: a2,
+                }],
+                read_replicas: Vec::new(),
+                mac_key: key,
+                lease_ms: 5_000,
+                heartbeat_ms: 100,
+                read_wait_ms: 200,
+                initial_leader: true,
+                promotion_policy: HaPromotionPolicy::FollowerOnly,
+                total_voters: 2,
+                state_dir: Some(primary_dir.path().to_path_buf()),
+                accept_store_sync: false,
+                replicate_store: true,
+                wal_sync_interval_ms: 20,
+            },
+            l1,
+        )?;
+
+        // Overwrite inside the pre-allocated 1 MiB region (file length does not change).
+        let wait_for = |pred: &dyn Fn() -> bool| -> bool {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if pred() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            false
+        };
+        assert!(wait_for(&|| {
+            fs::read(standby_dir.path().join("key")).ok().as_deref() == Some(b"0123456789abcdef")
+                && fs::read(standby_dir.path().join("wal-000000000001.log")).is_ok_and(|bytes| {
+                    bytes.len() == (1 << 20) && &bytes[..24] == b"PURW_HEADER_BYTES_000001"
+                })
+        }));
+
+        let pf = OpenOptions::new()
+            .write(true)
+            .open(primary_dir.path().join("wal-000000000001.log"))?;
+        pf.write_all_at(b"JOB_COMMIT_FRAME_42", 24)?;
+        pf.sync_data()?;
+        assert!(wait_for(&|| {
+            fs::read(standby_dir.path().join("wal-000000000001.log"))
+                .is_ok_and(|bytes| &bytes[24..43] == b"JOB_COMMIT_FRAME_42")
+        }));
+
+        // Once sink is disabled upon promotion, further frames never overwrite standby store.
+        standby.disable_store_sync_sink();
+        pf.write_all_at(b"LATE_FRAME_IGNORED!", 43)?;
+        pf.sync_data()?;
+        thread::sleep(Duration::from_millis(120));
+        let final_bytes = fs::read(standby_dir.path().join("wal-000000000001.log"))?;
+        assert_ne!(&final_bytes[43..62], b"LATE_FRAME_IGNORED!");
+
+        primary.stop();
+        standby.stop();
+        Ok(())
+    }
+}

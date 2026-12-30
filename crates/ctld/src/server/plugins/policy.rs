@@ -64,7 +64,10 @@ fn describe(
                 exclusive = true;
                 16
             }
-            JobChange::Reservation(_) | JobChange::Licenses(_) | JobChange::Switches(_) => 16,
+            JobChange::Reservation(_)
+            | JobChange::Licenses(_)
+            | JobChange::Switches(_)
+            | JobChange::NumNodes { .. } => 16,
             JobChange::Begin(_) | JobChange::Deadline(_) | JobChange::Dependency(_) => 32,
             JobChange::Requeue(_) | JobChange::Throttle(_) => 64,
             JobChange::Name(_) | JobChange::Comment(_) | JobChange::Outcome(_) => 128,

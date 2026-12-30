@@ -109,6 +109,21 @@ impl Transfer {
         loop {
             match client.end.take::<ToStep>() {
                 Ok(Some(ToStep::Stdin(data))) if self.input.is_some() => self.queue.extend(data),
+                Ok(Some(ToStep::StdinLz4 { raw_len, data })) if self.input.is_some() => {
+                    match crate::daemon::file_bcast::decode_lz4_chunk(raw_len, &data) {
+                        Ok(decoded) => self.queue.extend(decoded),
+                        Err(e) => {
+                            let why = format!("malformed LZ4 block: {e}");
+                            log(format!("a file's sender sent a {why}"));
+                            client.end.queue(&FromStep::Refused(why));
+                            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort flush of Refused reply before dropping malformed sender
+                            let _ = client.end.flush();
+                            watcher.remove(client.token, &client.end);
+                            self.client = None;
+                            return self.drop_input(watcher);
+                        }
+                    }
+                }
                 Ok(Some(ToStep::StdinEnd)) => self.complete = true,
                 Ok(Some(_)) => {}
                 Ok(None) => break,

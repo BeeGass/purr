@@ -235,7 +235,8 @@ fn answer(controller: &mut Controller, options: &Options) -> Result<(String, i32
             | Answer::Bundle(_)
             | Answer::ConfigFile(_, _, _)
             | Answer::Crontab(_)
-            | Answer::Triggers(_) => return Err(CtlError::Unexpected),
+            | Answer::Triggers(_)
+            | Answer::Ecosystem(_) => return Err(CtlError::Unexpected),
         }
     } else {
         None

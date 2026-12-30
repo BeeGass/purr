@@ -194,6 +194,72 @@ pub struct Reservation {
         skip_serializing_if = "crate::format::before_6"
     )]
     pub purge_comp: Option<Span>,
+    /// Optional per-node reserved physical core counts (`CoreCnt=`), aligned with `nodes`.
+    /// Empty means whole-node reservation (Format 7).
+    #[serde(
+        default,
+        deserialize_with = "crate::format::since_7",
+        skip_serializing_if = "crate::format::before_7"
+    )]
+    pub core_cnt: Vec<u32>,
+}
+
+/// Splits a single reservation name or comma-separated fallback list (`a,b`).
+/// Rejects empty strings and empty segments such as `"a,,b"` or `",a"`.
+#[must_use]
+pub fn parse_list(spec: &str) -> Option<Vec<&str>> {
+    if spec.is_empty() {
+        return None;
+    }
+    if !spec.contains(',') {
+        let name = spec.trim();
+        return (!name.is_empty()).then(|| vec![name]);
+    }
+    let mut out = Vec::new();
+    for raw in spec.split(',') {
+        let name = raw.trim();
+        if name.is_empty() {
+            return None;
+        }
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// True if `spec` names `name`, either directly or inside a comma-separated list.
+#[must_use]
+pub fn matches_name(spec: Option<&str>, name: &str) -> bool {
+    spec.and_then(parse_list)
+        .is_some_and(|list| list.contains(&name))
+}
+
+impl Reservation {
+    /// Physical cores reserved on `node` when `CoreCnt=` is active, or `None` for a
+    /// whole-node reservation.
+    #[must_use]
+    pub fn reserved_cores_on(&self, node: &str) -> Option<u32> {
+        let [_, ..] = self.core_cnt.as_slice() else {
+            return None;
+        };
+        let pos = self.nodes.iter().position(|n| n == node)?;
+        self.core_cnt.get(pos).copied()
+    }
+
+    /// Total reserved physical cores across all nodes when `CoreCnt=` is active.
+    #[must_use]
+    pub fn total_core_cnt(&self) -> Option<u32> {
+        let [_, ..] = self.core_cnt.as_slice() else {
+            return None;
+        };
+        Some(
+            self.core_cnt
+                .iter()
+                .copied()
+                .fold(0_u32, u32::saturating_add),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -288,5 +354,60 @@ mod tests {
                 prop_assert_eq!(p.turn(Time(at)).map(|t| t.0), turn);
             }
         }
+    }
+
+    #[test]
+    fn parse_list_and_core_cnt_helpers() {
+        assert_eq!(parse_list("r1"), Some(vec!["r1"]));
+        assert_eq!(parse_list("a,b,a"), Some(vec!["a", "b"]));
+        assert_eq!(parse_list(" a , b "), Some(vec!["a", "b"]));
+        assert_eq!(parse_list(""), None);
+        assert_eq!(parse_list("a,,b"), None);
+        assert_eq!(parse_list(",a"), None);
+        assert_eq!(parse_list("a,"), None);
+        assert!(matches_name(Some("a,b"), "b"));
+        assert!(!matches_name(Some("a,b"), "c"));
+        assert!(!matches_name(None, "a"));
+
+        let resv = Reservation {
+            name: "sub".into(),
+            nodes: vec!["n0".into(), "n1".into()],
+            core_cnt: vec![2, 3],
+            ..Reservation::default()
+        };
+        assert_eq!(resv.reserved_cores_on("n0"), Some(2));
+        assert_eq!(resv.reserved_cores_on("n1"), Some(3));
+        assert_eq!(resv.reserved_cores_on("n2"), None);
+        assert_eq!(resv.total_core_cnt(), Some(5));
+
+        let whole = Reservation {
+            name: "whole".into(),
+            nodes: vec!["n0".into()],
+            ..Reservation::default()
+        };
+        assert_eq!(whole.reserved_cores_on("n0"), None);
+        assert_eq!(whole.total_core_cnt(), None);
+    }
+
+    #[test]
+    fn core_cnt_format_7_round_trip_and_format_6_compat() {
+        let resv = Reservation {
+            name: "sub".into(),
+            nodes: vec!["n0".into()],
+            core_cnt: vec![2],
+            ..Reservation::default()
+        };
+        let v7 = postcard::to_stdvec(&resv).ok().unwrap_or_default();
+        assert_ne!(v7, [] as [u8; 0]);
+        let decoded: Reservation = postcard::from_bytes(&v7).ok().unwrap_or_default();
+        assert_eq!(decoded.core_cnt, vec![2]);
+
+        let v6 = crate::format::reply_as(6, || postcard::to_stdvec(&resv))
+            .ok()
+            .unwrap_or_default();
+        let decoded_v6: Reservation = crate::format::read_as(6, || postcard::from_bytes(&v6))
+            .ok()
+            .unwrap_or_default();
+        assert_eq!(decoded_v6.core_cnt, [] as [u32; 0]);
     }
 }

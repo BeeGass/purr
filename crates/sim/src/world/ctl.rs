@@ -213,7 +213,8 @@ impl World<'_> {
             | Request::SetCrontab(_)
             | Request::RemoveCrontab(_)
             | Request::SetTrigger(_)
-            | Request::ClearTrigger(_) => None,
+            | Request::ClearTrigger(_)
+            | Request::UpdatePartitionConfig { .. } => None,
         };
         match &reply {
             Reply::Submitted { known: true, .. } => {
@@ -383,7 +384,10 @@ impl World<'_> {
                 | Event::Trigger(_)
                 | Event::SuspendUpdated { .. }
                 | Event::EpochFence { .. }
-                | Event::DynamicNode(_) => None,
+                | Event::DynamicNode(_)
+                | Event::Ecosystem(_)
+                | Event::JobResized { .. }
+                | Event::PartitionConfigUpdated { .. } => None,
             };
             let prior = match event {
                 Event::Relicensed { job, .. } if reload => {
@@ -433,7 +437,10 @@ impl World<'_> {
                 | Event::Trigger(_)
                 | Event::SuspendUpdated { .. }
                 | Event::EpochFence { .. }
-                | Event::DynamicNode(_) => None,
+                | Event::DynamicNode(_)
+                | Event::Ecosystem(_)
+                | Event::JobResized { .. }
+                | Event::PartitionConfigUpdated { .. } => None,
             };
             if let Err(e) = ctl.replay.apply(event) {
                 return self.fail(e.to_string());
@@ -517,7 +524,10 @@ impl World<'_> {
                 | Event::Trigger(_)
                 | Event::SuspendUpdated { .. }
                 | Event::EpochFence { .. }
-                | Event::DynamicNode(_) => Ok(()),
+                | Event::DynamicNode(_)
+                | Event::Ecosystem(_)
+                | Event::JobResized { .. }
+                | Event::PartitionConfigUpdated { .. } => Ok(()),
             };
             let checked = placed
                 .and_then(|()| {
@@ -650,7 +660,10 @@ impl World<'_> {
             | Event::Trigger(_)
             | Event::SuspendUpdated { .. }
             | Event::EpochFence { .. }
-            | Event::DynamicNode(_) => return,
+            | Event::DynamicNode(_)
+            | Event::Ecosystem(_)
+            | Event::JobResized { .. }
+            | Event::PartitionConfigUpdated { .. } => return,
         };
         self.count(what);
     }

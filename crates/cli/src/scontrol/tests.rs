@@ -294,6 +294,36 @@ fn update_values_become_changes() {
     );
     assert_eq!(made("QOS=high"), Ok(JobChange::Qos("high".into())));
     assert_eq!(
+        made("NumNodes=2"),
+        Ok(JobChange::NumNodes {
+            min: 2,
+            max: Some(2),
+        })
+    );
+    assert_eq!(
+        made("Nodes=1-3"),
+        Ok(JobChange::NumNodes {
+            min: 1,
+            max: Some(3),
+        })
+    );
+    assert_eq!(
+        made("NumNodes=0"),
+        Ok(JobChange::NumNodes {
+            min: 0,
+            max: Some(0),
+        })
+    );
+    assert_eq!(
+        made("NumNodes=ALL"),
+        Ok(JobChange::NumNodes {
+            min: u32::MAX,
+            max: Some(u32::MAX),
+        })
+    );
+    assert!(made("NumNodes=3-2").is_err());
+    assert!(made("NumNodes=abc").is_err());
+    assert_eq!(
         made("Account=sci"),
         Ok(JobChange::Account {
             name: "sci".into(),

@@ -355,7 +355,10 @@ pub(in crate::world) fn decision(core: &Core, state: &State, event: &Event) -> R
         | Event::Trigger(_)
         | Event::SuspendUpdated { .. }
         | Event::EpochFence { .. }
-        | Event::DynamicNode(_) => Ok(()),
+        | Event::DynamicNode(_)
+        | Event::Ecosystem(_)
+        | Event::JobResized { .. }
+        | Event::PartitionConfigUpdated { .. } => Ok(()),
     }
 }
 

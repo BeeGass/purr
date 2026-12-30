@@ -92,7 +92,10 @@ impl World<'_> {
             | Event::Trigger(_)
             | Event::SuspendUpdated { .. }
             | Event::EpochFence { .. }
-            | Event::DynamicNode(_) => return,
+            | Event::DynamicNode(_)
+            | Event::Ecosystem(_)
+            | Event::JobResized { .. }
+            | Event::PartitionConfigUpdated { .. } => return,
         };
         let reported = self.facts.reported.get(&run.job);
         let stands = !self.facts.undone.contains(run);

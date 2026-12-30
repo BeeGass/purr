@@ -62,7 +62,8 @@ pub(super) struct Saved {
 impl Saved {
     pub(super) fn encode(&self) -> Result<Vec<u8>, String> {
         let mut bytes = HEAD.to_vec();
-        let body = postcard::to_stdvec(self).map_err(|e| e.to_string())?;
+        let body = purr_core::format::reply_as(5, || postcard::to_stdvec(self))
+            .map_err(|e| e.to_string())?;
         bytes.extend(digest_v5(&body).as_bytes());
         bytes.extend(body);
         if bytes.len() as u64 > MOST {

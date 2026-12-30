@@ -38,6 +38,8 @@ pub(crate) enum Key {
     BcastExclude,
     Begin,
     Bell,
+    BurstBuffer,
+    BurstBufferFile,
     Chdir,
     Clusters,
     Comment,
@@ -163,6 +165,7 @@ pub(crate) enum Key {
     Version,
     Wait,
     WaitTime,
+    Wckey,
     Wrap,
     /// `--prolog` and `--epilog`: only `none` can be honoured.
     Hook(&'static str),
@@ -182,8 +185,8 @@ const TABLE: &[(Opt<Key>, u8)] = &[
     (value("acctg-freq", None, Note("acctg-freq")), ALL),
     (value("array", Some('a'), Key::Array), B),
     (value("batch", None, Note("batch")), B),
-    (value("bb", None, Refuse("bb")), ALL),
-    (value("bbf", None, Refuse("bbf")), ALL),
+    (value("bb", None, Key::BurstBuffer), ALL),
+    (value("bbf", None, Key::BurstBufferFile), ALL),
     (maybe("bcast", None, Key::Bcast), R),
     (flag("glob", None, Key::BroadcastGlob).own(), R),
     (value("bcast-exclude", None, Key::BcastExclude), R),
@@ -326,7 +329,7 @@ const TABLE: &[(Opt<Key>, u8)] = &[
     (value("wait", Some('W'), Key::WaitTime), R),
     (value("wait-all-nodes", None, Note("wait-all-nodes")), B | A),
     (flag("wait-for-children", None, Note("wait-for-children")), R),
-    (value("wckey", None, Note("wckey")), ALL),
+    (value("wckey", None, Key::Wckey), ALL),
     (value("wrap", None, Key::Wrap), B),
     (maybe("x11", None, Refuse("x11")), R | A),
     // Only purr has these.
@@ -455,6 +458,7 @@ pub(crate) fn read_env(cmd: Cmd, var: impl Fn(&str) -> Option<String>) -> Vec<Gi
         // Slurm's order: `SLURM_CLUSTERS` wins over the command's own variable.
         Cmd::Sbatch | Cmd::Batch | Cmd::AgentRun => &[
             ("SLURM_", "HINT"),
+            ("SLURM_", "WCKEY"),
             ("SBATCH_", SBATCH_ENV),
             ("SLURM_", "CLUSTERS"),
         ],

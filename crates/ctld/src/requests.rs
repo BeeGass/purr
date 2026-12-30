@@ -78,7 +78,9 @@ fn kind_of(request: &Request) -> &'static str {
         Request::Update { .. } => "update job",
         Request::UpdateNode { .. } => "update node",
         Request::Reboot(..) => "reboot",
-        Request::UpdatePartition { .. } => "update partition",
+        Request::UpdatePartition { .. } | Request::UpdatePartitionConfig { .. } => {
+            "update partition"
+        }
         Request::Watch(_) => "watch",
         Request::Reattach(_) => "reattach",
         Request::Relinquish { .. } => "relinquish",
@@ -458,7 +460,8 @@ impl Server {
                             answers,
                         );
                     }
-                    match self.check_submission(&caller, c.spec, Some(c.script), c.env) {
+                    let script = (c.spec.kind == JobKind::Batch).then_some(c.script);
+                    match self.check_submission(&caller, c.spec, script, c.env) {
                         Ok((job, size)) => {
                             bytes += size;
                             jobs.push_back((job, size));
@@ -620,6 +623,8 @@ impl Server {
     }
 
     pub(crate) fn request(&mut self, id: u64, caller: Caller, request: Request) {
+        let is_submit = matches!(&request, Request::Submit(_) | Request::Group(_));
+        let before_next = self.core.state().next_job;
         let kind = kind_of(&request);
         let input = Input::Request {
             conn: ConnId(id),
@@ -627,6 +632,12 @@ impl Server {
             request,
         };
         self.handle(input, kind);
+        if is_submit {
+            let after_next = self.core.state().next_job;
+            if after_next > before_next {
+                self.commit_ecosystem_for_new_jobs(before_next..after_next);
+            }
+        }
     }
 
     /// Checks a change before the state machine sees it.
@@ -773,6 +784,7 @@ impl Server {
         }
         // Plugins see the scope that the job is going to be in.
         spec.scope = spec.scope.or_else(|| caller.scope.clone());
+        self.validate_ecosystem_submit(caller, &spec)?;
         let bytes = size + script.as_ref().map_or(0, Vec::len) + env.len();
         Ok((Submission { spec, script, env }, bytes))
     }
@@ -811,6 +823,7 @@ impl Server {
             opened,
         )
         .map_err(|why| ApiError::new(ErrorCode::Invalid, why))?;
+        self.validate_ecosystem_submit(caller, &spec)?;
         let mut encoded = Vec::new();
         if !purr_net::encode_within(&spec, &mut encoded, MAX_SPEC) {
             return Err(ApiError::new(
@@ -897,7 +910,8 @@ impl Server {
                 | Query::Bundle(_)
                 | Query::ExportConfig
                 | Query::Crontab(_)
-                | Query::Triggers(_) => {}
+                | Query::Triggers(_)
+                | Query::Ecosystem => {}
             }
         }
         // Reuse only an already encoded, byte-identical local projection.
@@ -1111,6 +1125,12 @@ impl Server {
             Query::Triggers(filter) => (
                 ServerMsg::Answer(Answer::Triggers(self.core.filter_triggers(caller, &filter))),
                 "query triggers",
+            ),
+            Query::Ecosystem => (
+                ServerMsg::Answer(Answer::Ecosystem(Box::new(query::ecosystem(
+                    &self.core, now,
+                )))),
+                "query ecosystem",
             ),
             Query::Ping => {
                 let pong = Answer::Pong {

@@ -4,7 +4,13 @@
 //! (`-P` / `-p`) and aligned table formats across `WCKeyUtilizationByUser`,
 //! `UserUtilizationByWCKey`, and `SizesByWckey`.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use purr_core::acct::wckey::{WckeyBook, WckeyUsage};
+use purr_core::ids::JobId;
+use purr_core::job::Job;
+use purr_core::view::EcosystemView;
 
 use super::Unit;
 use crate::sacctmgr::table;
@@ -56,7 +62,75 @@ pub fn render_wckey_report(
     header: bool,
     parsable: Option<bool>,
 ) -> String {
-    let by_key = book.report_by_key();
+    render_by_key(&book.report_by_key(), cluster, kind, unit, header, parsable)
+}
+
+/// Merge durable [`EcosystemView`] WCKey rollups with job history records whose ids are not
+/// already present in `eco.accrued_wckey_jobs`.
+#[must_use]
+pub fn merge_job_wckeys(eco: &EcosystemView, history: &[Arc<Job>]) -> BTreeMap<String, WckeyUsage> {
+    let mut by_key: BTreeMap<String, WckeyUsage> = BTreeMap::new();
+    for row in &eco.wckeys {
+        let entry = by_key.entry(row.name.to_ascii_lowercase()).or_default();
+        entry.jobs = entry.jobs.saturating_add(row.jobs);
+        entry.cpu_secs = entry.cpu_secs.saturating_add(row.cpu_secs);
+    }
+    let accrued: BTreeSet<JobId> = eco.accrued_wckey_jobs.iter().copied().collect();
+    for job in history {
+        if accrued.contains(&job.id) {
+            continue;
+        }
+        let Some(raw) = &job.spec.wckey else {
+            continue;
+        };
+        let key = raw.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        let cpu_secs = job.alloc.as_ref().map_or(0_u128, |alloc| {
+            let cpus: u128 = alloc.nodes.iter().map(|n| u128::from(n.cpus)).sum();
+            if cpus == 0 {
+                return 0;
+            }
+            let elapsed_ms = job.elapsed(job.end.unwrap_or(job.submit)).0.max(0) as u128;
+            let cpu_ms = elapsed_ms.saturating_mul(cpus);
+            if cpu_ms == 0 {
+                1
+            } else {
+                cpu_ms.div_ceil(1000)
+            }
+        });
+        let entry = by_key.entry(key).or_default();
+        entry.jobs = entry.jobs.saturating_add(1);
+        entry.cpu_secs = entry.cpu_secs.saturating_add(cpu_secs);
+    }
+    by_key
+}
+
+/// Render a live `wckey` report combining durable [`EcosystemView`] rows with non-accrued job
+/// history records.
+#[must_use]
+pub fn render_live_wckey_report(
+    eco: &EcosystemView,
+    history: &[Arc<Job>],
+    cluster: &str,
+    kind: WckeyReportKind,
+    unit: Unit,
+    header: bool,
+    parsable: Option<bool>,
+) -> String {
+    let by_key = merge_job_wckeys(eco, history);
+    render_by_key(&by_key, cluster, kind, unit, header, parsable)
+}
+
+fn render_by_key(
+    by_key: &BTreeMap<String, WckeyUsage>,
+    cluster: &str,
+    kind: WckeyReportKind,
+    unit: Unit,
+    header: bool,
+    parsable: Option<bool>,
+) -> String {
     let total_secs: u64 = by_key
         .values()
         .fold(0_u64, |acc, u| acc.saturating_add(secs_u64(*u)));
@@ -69,13 +143,13 @@ pub fn render_wckey_report(
                 ("Used", 10),
             ];
             let rows: Vec<Vec<String>> = by_key
-                .into_iter()
+                .iter()
                 .map(|(wckey, usage)| {
                     vec![
                         cluster.to_owned(),
-                        wckey,
+                        wckey.clone(),
                         String::new(),
-                        unit.show(secs_u64(usage), total_secs),
+                        unit.show(secs_u64(*usage), total_secs),
                     ]
                 })
                 .collect();
@@ -84,13 +158,13 @@ pub fn render_wckey_report(
         WckeyReportKind::SizesByWckey => {
             let headers = [("Cluster", 10), ("WCKey", 15), ("Jobs", 8), ("Used", 10)];
             let rows: Vec<Vec<String>> = by_key
-                .into_iter()
+                .iter()
                 .map(|(wckey, usage)| {
                     vec![
                         cluster.to_owned(),
-                        wckey,
+                        wckey.clone(),
                         usage.jobs.to_string(),
-                        unit.show(secs_u64(usage), total_secs),
+                        unit.show(secs_u64(*usage), total_secs),
                     ]
                 })
                 .collect();

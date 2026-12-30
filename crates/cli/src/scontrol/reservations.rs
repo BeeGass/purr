@@ -27,6 +27,7 @@ enum Key {
     Groups,
     Nodes,
     Count,
+    CoreCnt,
     Partition,
     Flags,
     Licenses,
@@ -56,7 +57,7 @@ const KEYS: &[(&str, Key)] = &[
     ("allowedpartitions", Key::AllowedPartitions),
     ("burstbuffer", Key::Refused("BurstBuffer")),
     ("comment", Key::Comment),
-    ("corecnt", Key::Refused("CoreCnt")),
+    ("corecnt", Key::CoreCnt),
     ("features", Key::Features),
     ("licenses", Key::Licenses),
     ("maxstartdelay", Key::Refused("MaxStartDelay")),
@@ -137,6 +138,7 @@ struct Asked {
     /// `ALL`, or names.
     nodes: Edit<String>,
     count: Option<u32>,
+    core_cnt: Option<Vec<u32>>,
     partition: Option<String>,
     flags: Vec<(Op, String)>,
     licenses: Option<Vec<(String, u32)>>,
@@ -287,6 +289,20 @@ fn read(words: &[String], now: Time) -> Result<Asked, String> {
                 let count = count.and_then(|n| n.checked_mul(unit));
                 asked.count = Some(count.ok_or_else(|| format!("Invalid node count {value}"))?);
             }
+            Key::CoreCnt => {
+                let mut counts = Vec::new();
+                for part in value.split(',') {
+                    let parsed = part.trim().parse::<u32>().ok().filter(|n| *n > 0);
+                    let Some(n) = parsed else {
+                        return Err(format!("Invalid core count {value}"));
+                    };
+                    counts.push(n);
+                }
+                if counts.is_empty() {
+                    return Err(format!("Invalid core count {value}"));
+                }
+                asked.core_cnt = Some(counts);
+            }
             Key::Partition => asked.partition = Some(value.to_owned()),
             Key::Licenses => {
                 let read = license::parse(value).filter(|read| !read.any);
@@ -369,6 +385,7 @@ fn spec(
         allowed_partitions: asked.allowed_partitions.apply(&old.allowed_partitions),
         qos: asked.qos.map(|q| (!q.is_empty()).then_some(q)),
         features: asked.features.apply(&old.features),
+        core_cnt: asked.core_cnt,
         ..ReserveSpec::default()
     };
     let every = |name: &str| {
@@ -564,7 +581,7 @@ fn both(spec: &ReserveSpec, current: Option<&Reservation>) -> bool {
 /// What Slurm asks of a new reservation before it sends it. `licenses_only` says that the flags
 /// allow one without nodes.
 fn complete(spec: &ReserveSpec, licenses_only: bool) -> Result<(), &'static str> {
-    let nodes = spec.nodes.is_some() || spec.count.is_some();
+    let nodes = spec.nodes.is_some() || spec.count.is_some() || spec.core_cnt.is_some();
     let licenses = spec.licenses.as_ref().is_some_and(|l| !l.is_empty());
     let none = |list: &Option<Vec<u32>>| list.as_ref().is_none_or(Vec::is_empty);
     let none_str = |list: &Option<Vec<String>>| list.as_ref().is_none_or(Vec::is_empty);
@@ -650,6 +667,16 @@ fn user(uid: u32) -> Option<String> {
 fn size(reservation: &Reservation, cluster: &ClusterView) -> (u32, u32) {
     let nodes = cluster.nodes.iter().map(|n| &n.config);
     let held = nodes.filter(|n| reservation.nodes.contains(&n.name));
+    if let Some(core_cnt) = reservation.total_core_cnt() {
+        let threads = cluster
+            .nodes
+            .iter()
+            .filter(|n| reservation.nodes.contains(&n.config.name))
+            .map(|n| u32::from(n.config.threads_per_core.max(1)))
+            .next()
+            .unwrap_or(1);
+        return (core_cnt.saturating_mul(threads), core_cnt);
+    }
     held.fold((0, 0), |(cpus, cores), n| {
         (cpus + n.cpus(), cores + n.cores())
     })

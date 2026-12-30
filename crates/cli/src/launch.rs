@@ -586,6 +586,8 @@ impl Settings {
             labels: self.labels.clone(),
             throwaway: self.throwaway,
             scope: self.scope.clone(),
+            wckey: self.wckey.clone(),
+            burst_buffer: self.burst_buffer.clone(),
             ..JobSpec::default()
         })
     }

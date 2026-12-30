@@ -158,7 +158,8 @@ pub(crate) fn restrict(query: &mut Query, caller: &Caller, operator: bool) {
         | Query::Bundle(_)
         | Query::ExportConfig
         | Query::Crontab(_)
-        | Query::Triggers(_) => &mut [],
+        | Query::Triggers(_)
+        | Query::Ecosystem => &mut [],
     };
     for asked in uids.iter_mut().filter(|asked| **asked == ME) {
         *asked = uid;
@@ -211,7 +212,8 @@ pub(crate) fn restrict(query: &mut Query, caller: &Caller, operator: bool) {
         | Query::Stats
         | Query::Ping
         | Query::Crontab(_)
-        | Query::Triggers(_) => {}
+        | Query::Triggers(_)
+        | Query::Ecosystem => {}
     }
 }
 

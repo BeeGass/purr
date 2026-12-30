@@ -9,12 +9,16 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use purr_core::acct::{Admin, Assoc, QosFlags, Shares};
+use purr_core::acct::op::{Entity, Filter, ListOp, Op, Settings};
+use purr_core::acct::{Admin, Assoc, Outcome, PreemptMode, Preempted, QosFlags, Shares};
+use purr_core::msg::{ErrorCode, Reply, Request};
 use purr_core::view::accounting::AccountsView;
 use purr_core::view::{Answer, ClusterView, Query};
+use purr_net::json::Value;
 
 use super::reply::{Failure, during};
 use super::route::Call;
+use super::values::{self, Number};
 use crate::ctl::CtlError;
 use crate::json::Json;
 use crate::{sacctmgr, text};
@@ -53,6 +57,7 @@ pub(super) const USER: &[&str] = &[
 ];
 pub(super) const TRES: &[&str] = &["name", "type", "id"];
 pub(super) const SHARES: &[&str] = &["accounts", "users"];
+pub(super) const WCKEY: &[&str] = &["name", "user", "cluster", "id"];
 
 fn view(
     call: &mut Call,
@@ -611,6 +616,726 @@ pub(super) fn config(call: &mut Call, j: &mut Json) -> Result<(), Failure> {
     write_qos(j, &view, &access, call);
     write_associations(j, &view, &access, call, false);
     Ok(())
+}
+
+/// Verify the caller has cluster operator/administrator rights before mutating accounting state.
+fn require_operator(call: &mut Call, source: &'static str) -> Result<Box<AccountsView>, Failure> {
+    let request = call.way.ctl().and_then(|ctl| ctl.ask(Query::Accounts));
+    let Answer::Accounts(view) = request.map_err(during(source))? else {
+        return Err(Failure::lost(&CtlError::Unexpected, source));
+    };
+    call.cluster.clone_from(&view.cluster);
+    if !view.operator {
+        return Err(Failure::new(
+            403,
+            ErrorCode::AccessDenied.text(),
+            "Your user doesn't have privilege to perform this action",
+            source,
+        ));
+    }
+    Ok(view)
+}
+
+fn commit_account_op(call: &mut Call, op: Op, source: &'static str) -> Result<Outcome, Failure> {
+    let req = Request::Account {
+        op: Box::new(op),
+        commit: true,
+    };
+    match call
+        .way
+        .ctl()
+        .and_then(|ctl| ctl.request(req))
+        .map_err(during(source))?
+    {
+        Reply::Accounted(Ok(outcome)) => Ok(outcome),
+        Reply::Accounted(Err(why)) => Err(Failure::new(
+            400,
+            ErrorCode::AccountingPolicy.text(),
+            why,
+            source,
+        )),
+        Reply::Refused(why) => Err(Failure::refused(&why, source)),
+        Reply::Submitted { .. }
+        | Reply::Estimate { .. }
+        | Reply::Reserved(_)
+        | Reply::Failed(_)
+        | Reply::Event(_)
+        | Reply::Undone { .. }
+        | Reply::Service(_)
+        | Reply::Sweep(_)
+        | Reply::Dispatch(_)
+        | Reply::Federation(_)
+        | Reply::Artifact(_, _)
+        | Reply::TriggerSet(_) => Err(Failure::lost(&CtlError::Unexpected, source)),
+    }
+}
+
+fn reject_wildcards(name: &str, field: &str) -> Result<(), Failure> {
+    if name.contains(['*', '?', '[', ']']) {
+        return Err(Failure::bad(format!(
+            "{field} must be literal without wildcards"
+        )));
+    }
+    Ok(())
+}
+
+fn normalized_name(raw: &str, field: &str) -> Result<String, Failure> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Failure::bad(format!("{field} must not be empty")));
+    }
+    reject_wildcards(trimmed, field)?;
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+fn body_items(
+    members: &[(String, Value)],
+    array_key: &str,
+    required_single_key: &str,
+) -> Result<Vec<Vec<(String, Value)>>, Failure> {
+    if let Some((_, val)) = members.iter().find(|(k, _)| k == array_key) {
+        let Some(items) = val.as_array() else {
+            return Err(Failure::bad(format!("{array_key} must be an array")));
+        };
+        if items.is_empty() {
+            return Err(Failure::bad(format!("{array_key} must not be empty")));
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(obj) = item.as_object() else {
+                return Err(Failure::bad(format!(
+                    "each entry in {array_key} must be an object"
+                )));
+            };
+            out.push(values::once(obj.to_vec()));
+        }
+        return Ok(out);
+    }
+    if members.iter().any(|(k, _)| k == required_single_key) {
+        return Ok(vec![members.to_vec()]);
+    }
+    Err(Failure::bad(format!(
+        "request body must contain '{array_key}' array or '{required_single_key}'"
+    )))
+}
+
+fn member_str<'a>(members: &'a [(String, Value)], key: &str) -> Result<Option<&'a str>, Failure> {
+    match members.iter().find(|(k, _)| k == key) {
+        Some((_, val)) => values::text(val, key),
+        None => Ok(None),
+    }
+}
+
+fn parse_admin_level(value: &Value) -> Result<Option<Admin>, Failure> {
+    let list = values::list(value, "administrator_level")?;
+    let Some(first) = list.first() else {
+        return Ok(None);
+    };
+    match first.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok(Some(Admin::None)),
+        "operator" => Ok(Some(Admin::Operator)),
+        "administrator" | "admin" => Ok(Some(Admin::Administrator)),
+        other => Err(Failure::bad(format!(
+            "unknown administrator_level '{other}'"
+        ))),
+    }
+}
+
+fn parse_qos_flag_bits(value: &Value) -> Result<u32, Failure> {
+    let mut mask = 0_u32;
+    for raw in values::list(value, "flags")? {
+        let canon = raw.replace('_', "");
+        let found = QosFlags::NAMED
+            .iter()
+            .find(|(_, label)| label.eq_ignore_ascii_case(&canon));
+        let Some((flag, _)) = found else {
+            return Err(Failure::bad(format!("unknown QOS flag '{raw}'")));
+        };
+        mask |= flag.0;
+    }
+    Ok(mask)
+}
+
+fn parse_preempt_mode(value: &Value) -> Result<PreemptMode, Failure> {
+    let mut mode = PreemptMode::default();
+    for raw in values::list(value, "preempt.mode")? {
+        for token in raw.split(',') {
+            match token.trim().to_ascii_lowercase().as_str() {
+                "" | "cluster" | "off" => mode.action = Preempted::Cluster,
+                "cancel" => mode.action = Preempted::Cancel,
+                "requeue" => mode.action = Preempted::Requeue,
+                "suspend" => mode.action = Preempted::Suspend,
+                "gang" => mode.gang = true,
+                "within" => mode.within = true,
+                other => return Err(Failure::bad(format!("unknown preempt mode '{other}'"))),
+            }
+        }
+    }
+    Ok(mode)
+}
+
+fn parse_assoc_settings(
+    members: &[(String, Value)],
+    settings: &mut Settings,
+) -> Result<(), Failure> {
+    for (key, value) in members {
+        match key.as_str() {
+            "parent_account" | "parent" => {
+                if let Some(parent) = values::text(value, key)? {
+                    settings.parent = Some(normalized_name(parent, key)?);
+                }
+            }
+            "shares_raw" | "shares" | "fairshare" => match values::number(value, key)? {
+                Number::Unset => {}
+                Number::Infinite => {
+                    return Err(Failure::bad(format!("{key} must be finite")));
+                }
+                Number::Is(n) if n >= 0 => {
+                    let count =
+                        u32::try_from(n).map_err(|_| Failure::bad(format!("{key} exceeds u32")))?;
+                    settings.shares = Some(Some(Shares::Count(count)));
+                }
+                Number::Is(_) => {
+                    return Err(Failure::bad(format!("{key} must be non-negative")));
+                }
+            },
+            "priority" => match values::number(value, key)? {
+                Number::Unset => {}
+                Number::Infinite => return Err(Failure::bad("priority must be finite")),
+                Number::Is(n) if n >= 0 => {
+                    let prio =
+                        u32::try_from(n).map_err(|_| Failure::bad("priority exceeds u32"))?;
+                    settings.priority = Some(Some(prio));
+                }
+                Number::Is(_) => return Err(Failure::bad("priority must be non-negative")),
+            },
+            "qos" => {
+                let mut names = Vec::new();
+                for q in values::list(value, key)? {
+                    names.push(normalized_name(q, "qos")?);
+                }
+                if !names.is_empty() {
+                    settings.qos.push((ListOp::Set, names));
+                }
+            }
+            "default_qos" => {
+                if let Some(q) = values::text(value, key)? {
+                    settings.default_qos = Some(Some(normalized_name(q, key)?));
+                }
+            }
+            "default" => {
+                if let Some(obj) = value.as_object()
+                    && let Some(q) = member_str(obj, "qos")?
+                {
+                    settings.default_qos = Some(Some(normalized_name(q, "default.qos")?));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// `POST /slurmdb/v0.0.{40..46}/accounts`
+pub(super) fn add_accounts(call: &mut Call, _j: &mut Json) -> Result<(), Failure> {
+    const SOURCE: &str = "slurmdb_accounts_add";
+    let view = require_operator(call, SOURCE)?;
+    let root = call.object()?;
+    let items = body_items(&root, "accounts", "name")?;
+
+    for item in items {
+        let raw_name = member_str(&item, "name")?
+            .ok_or_else(|| Failure::bad("account entry missing 'name'"))?;
+        let name = normalized_name(raw_name, "name")?;
+        let mut settings = Settings::default();
+        if let Some(desc) = member_str(&item, "description")? {
+            settings.description = Some(desc.to_owned());
+        }
+        if let Some(org) = member_str(&item, "organization")? {
+            settings.organization = Some(org.to_owned());
+        }
+        if let Some((_, flags_val)) = item.iter().find(|(k, _)| k == "flags") {
+            let mut users_are_coords = false;
+            for raw in values::list(flags_val, "flags")? {
+                if raw.replace('_', "").eq_ignore_ascii_case("UsersAreCoords") {
+                    users_are_coords = true;
+                } else {
+                    return Err(Failure::bad(format!("unknown account flag '{raw}'")));
+                }
+            }
+            settings.users_are_coords = Some(users_are_coords);
+        }
+        parse_assoc_settings(&item, &mut settings)?;
+
+        let exists = view.accounts.account_assoc(&name).is_some();
+        let op = if exists {
+            Op::Modify {
+                entity: Entity::Account,
+                filter: Filter {
+                    names: vec![name],
+                    ..Filter::default()
+                },
+                settings: Box::new(settings),
+            }
+        } else {
+            Op::AddAccounts {
+                names: vec![name],
+                settings,
+            }
+        };
+        let outcome = commit_account_op(call, op, SOURCE)?;
+        for note in outcome.notes {
+            call.warn(note, SOURCE);
+        }
+    }
+    Ok(())
+}
+
+/// `DELETE /slurmdb/v0.0.{40..46}/account/{account_name}`
+pub(super) fn delete_account(call: &mut Call, _j: &mut Json) -> Result<(), Failure> {
+    const SOURCE: &str = "slurmdb_accounts_remove";
+    let _view = require_operator(call, SOURCE)?;
+    let raw = call.args.first().map_or("", String::as_str);
+    let name = normalized_name(raw, "account_name")?;
+    let outcome = commit_account_op(
+        call,
+        Op::Remove {
+            entity: Entity::Account,
+            filter: Filter {
+                names: vec![name],
+                ..Filter::default()
+            },
+        },
+        SOURCE,
+    )?;
+    if outcome.is_empty() {
+        return Err(missing(SOURCE));
+    }
+    Ok(())
+}
+
+/// `POST /slurmdb/v0.0.{40..46}/users`
+pub(super) fn add_users(call: &mut Call, _j: &mut Json) -> Result<(), Failure> {
+    const SOURCE: &str = "slurmdb_users_add";
+    let _view = require_operator(call, SOURCE)?;
+    let root = call.object()?;
+    let items = body_items(&root, "users", "name")?;
+
+    for item in items {
+        let raw_name =
+            member_str(&item, "name")?.ok_or_else(|| Failure::bad("user entry missing 'name'"))?;
+        let name = normalized_name(raw_name, "name")?;
+        let mut settings = Settings::default();
+        let mut accounts = Vec::new();
+        let mut partitions = Vec::new();
+
+        for (key, value) in &item {
+            match key.as_str() {
+                "default_account" => {
+                    if let Some(acct) = values::text(value, key)? {
+                        settings.default_account = Some(normalized_name(acct, key)?);
+                    }
+                }
+                "default" => {
+                    if let Some(obj) = value.as_object()
+                        && let Some(acct) = member_str(obj, "account")?
+                    {
+                        settings.default_account = Some(normalized_name(acct, "default.account")?);
+                    }
+                }
+                "account" | "accounts" => {
+                    for acct in values::list(value, key)? {
+                        accounts.push(normalized_name(acct, key)?);
+                    }
+                }
+                "partition" | "partitions" => {
+                    for part in values::list(value, key)? {
+                        partitions.push(normalized_name(part, key)?);
+                    }
+                }
+                "administrator_level" | "admin_level" => {
+                    settings.admin = parse_admin_level(value)?;
+                }
+                "associations" => {
+                    let Some(arr) = value.as_array() else {
+                        return Err(Failure::bad("associations must be an array"));
+                    };
+                    for entry in arr {
+                        let Some(obj) = entry.as_object() else {
+                            return Err(Failure::bad("each association must be an object"));
+                        };
+                        if let Some(acct) = member_str(obj, "account")? {
+                            accounts.push(normalized_name(acct, "associations.account")?);
+                        }
+                        if let Some(part) = member_str(obj, "partition")? {
+                            partitions.push(normalized_name(part, "associations.partition")?);
+                        }
+                        parse_assoc_settings(obj, &mut settings)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        parse_assoc_settings(&item, &mut settings)?;
+        if accounts.is_empty()
+            && let Some(default_acct) = &settings.default_account
+        {
+            accounts.push(default_acct.clone());
+        }
+
+        let outcome = commit_account_op(
+            call,
+            Op::AddUsers {
+                names: vec![name],
+                accounts,
+                partitions,
+                settings,
+            },
+            SOURCE,
+        )?;
+        if outcome.is_empty() && outcome.notes.iter().any(|n| n.starts_with("No account")) {
+            return Err(Failure::new(
+                400,
+                ErrorCode::InvalidAccount.text(),
+                outcome.notes.join("; "),
+                SOURCE,
+            ));
+        }
+        for note in outcome.notes {
+            call.warn(note, SOURCE);
+        }
+    }
+    Ok(())
+}
+
+/// `DELETE /slurmdb/v0.0.{40..46}/user/{user_name}`
+pub(super) fn delete_user(call: &mut Call, _j: &mut Json) -> Result<(), Failure> {
+    const SOURCE: &str = "slurmdb_users_remove";
+    let _view = require_operator(call, SOURCE)?;
+    let raw = call.args.first().map_or("", String::as_str);
+    let name = normalized_name(raw, "user_name")?;
+    let outcome = commit_account_op(
+        call,
+        Op::Remove {
+            entity: Entity::User,
+            filter: Filter {
+                names: vec![name],
+                ..Filter::default()
+            },
+        },
+        SOURCE,
+    )?;
+    if outcome.is_empty() {
+        return Err(missing(SOURCE));
+    }
+    Ok(())
+}
+
+/// `POST /slurmdb/v0.0.{40..46}/associations`
+pub(super) fn add_associations(call: &mut Call, _j: &mut Json) -> Result<(), Failure> {
+    const SOURCE: &str = "slurmdb_associations_set";
+    let view = require_operator(call, SOURCE)?;
+    let root = call.object()?;
+    let items = body_items(&root, "associations", "account")?;
+
+    for item in items {
+        let raw_account = member_str(&item, "account")?
+            .ok_or_else(|| Failure::bad("association entry missing 'account'"))?;
+        let account = normalized_name(raw_account, "account")?;
+        let user = member_str(&item, "user")?
+            .map(|u| normalized_name(u, "user"))
+            .transpose()?;
+        let partition = member_str(&item, "partition")?
+            .map(|p| normalized_name(p, "partition"))
+            .transpose()?;
+        let mut settings = Settings::default();
+        parse_assoc_settings(&item, &mut settings)?;
+
+        let op = if let Some(user_name) = user {
+            let exists = view
+                .accounts
+                .find(&account, &user_name, partition.as_deref().unwrap_or(""))
+                .is_some();
+            let partitions = partition.into_iter().collect::<Vec<_>>();
+            if exists {
+                Op::Modify {
+                    entity: Entity::User,
+                    filter: Filter {
+                        names: vec![user_name],
+                        accounts: vec![account],
+                        partitions,
+                        ..Filter::default()
+                    },
+                    settings: Box::new(settings),
+                }
+            } else {
+                Op::AddUsers {
+                    names: vec![user_name],
+                    accounts: vec![account],
+                    partitions,
+                    settings,
+                }
+            }
+        } else if view.accounts.account_assoc(&account).is_some() {
+            Op::Modify {
+                entity: Entity::Account,
+                filter: Filter {
+                    names: vec![account],
+                    ..Filter::default()
+                },
+                settings: Box::new(settings),
+            }
+        } else {
+            Op::AddAccounts {
+                names: vec![account],
+                settings,
+            }
+        };
+        let outcome = commit_account_op(call, op, SOURCE)?;
+        for note in outcome.notes {
+            call.warn(note, SOURCE);
+        }
+    }
+    Ok(())
+}
+
+/// `DELETE /slurmdb/v0.0.{40..46}/associations` and `/association`
+pub(super) fn delete_associations(call: &mut Call, _j: &mut Json) -> Result<(), Failure> {
+    const SOURCE: &str = "slurmdb_associations_remove";
+    let view = require_operator(call, SOURCE)?;
+
+    let (account, user, partition, cluster) = if !call.params.is_empty() {
+        for (k, _) in &call.params {
+            if !ASSOC.contains(&k.as_str()) {
+                return Err(Failure::bad(format!("unknown accounting filter {k}")));
+            }
+        }
+        (
+            call.param("account")
+                .map(|v| normalized_name(v, "account"))
+                .transpose()?,
+            call.param("user")
+                .map(|v| normalized_name(v, "user"))
+                .transpose()?,
+            call.param("partition")
+                .map(|v| normalized_name(v, "partition"))
+                .transpose()?,
+            call.param("cluster").map(str::to_owned),
+        )
+    } else if !call.body.is_empty() {
+        let root = call.object()?;
+        let items = body_items(&root, "associations", "account")?;
+        if items.len() != 1 {
+            return Err(Failure::bad(
+                "DELETE association expects a single association target",
+            ));
+        }
+        let item = &items[0];
+        (
+            member_str(item, "account")?
+                .map(|v| normalized_name(v, "account"))
+                .transpose()?,
+            member_str(item, "user")?
+                .map(|v| normalized_name(v, "user"))
+                .transpose()?,
+            member_str(item, "partition")?
+                .map(|v| normalized_name(v, "partition"))
+                .transpose()?,
+            member_str(item, "cluster")?.map(str::to_owned),
+        )
+    } else {
+        return Err(Failure::bad("association delete requires account or user"));
+    };
+
+    if let Some(target_cluster) = cluster
+        && !target_cluster.eq_ignore_ascii_case(&view.cluster)
+    {
+        return Err(Failure::bad(format!(
+            "unknown cluster '{target_cluster}' (this cluster is '{}')",
+            view.cluster
+        )));
+    }
+
+    let op = if let Some(user_name) = user {
+        Op::Remove {
+            entity: Entity::User,
+            filter: Filter {
+                names: vec![user_name],
+                accounts: account.into_iter().collect(),
+                partitions: partition.into_iter().collect(),
+                ..Filter::default()
+            },
+        }
+    } else if let Some(account_name) = account {
+        Op::Remove {
+            entity: Entity::Account,
+            filter: Filter {
+                names: vec![account_name],
+                ..Filter::default()
+            },
+        }
+    } else {
+        return Err(Failure::bad("association delete requires account or user"));
+    };
+
+    let outcome = commit_account_op(call, op, SOURCE)?;
+    if outcome.is_empty() {
+        return Err(missing(SOURCE));
+    }
+    Ok(())
+}
+
+/// `POST /slurmdb/v0.0.{40..46}/qos`
+pub(super) fn add_qos(call: &mut Call, _j: &mut Json) -> Result<(), Failure> {
+    const SOURCE: &str = "slurmdb_qos_add";
+    let view = require_operator(call, SOURCE)?;
+    let root = call.object()?;
+    let items = body_items(&root, "qos", "name")?;
+
+    for item in items {
+        let raw_name =
+            member_str(&item, "name")?.ok_or_else(|| Failure::bad("qos entry missing 'name'"))?;
+        let name = normalized_name(raw_name, "name")?;
+        let mut settings = Settings::default();
+        for (key, value) in &item {
+            match key.as_str() {
+                "description" => {
+                    if let Some(desc) = values::text(value, key)? {
+                        settings.description = Some(desc.to_owned());
+                    }
+                }
+                "priority" => match values::number(value, key)? {
+                    Number::Unset => {}
+                    Number::Infinite => return Err(Failure::bad("priority must be finite")),
+                    Number::Is(n) if n >= 0 => {
+                        let prio =
+                            u32::try_from(n).map_err(|_| Failure::bad("priority exceeds u32"))?;
+                        settings.priority = Some(Some(prio));
+                    }
+                    Number::Is(_) => return Err(Failure::bad("priority must be non-negative")),
+                },
+                "flags" => {
+                    let bits = parse_qos_flag_bits(value)?;
+                    settings.flags.push((ListOp::Set, bits));
+                }
+                "preempt_mode" => {
+                    settings.preempt_mode = Some(Some(parse_preempt_mode(value)?));
+                }
+                "preempt" => {
+                    if let Some(obj) = value.as_object() {
+                        if let Some((_, mode_val)) = obj.iter().find(|(k, _)| k == "mode") {
+                            settings.preempt_mode = Some(Some(parse_preempt_mode(mode_val)?));
+                        }
+                        if let Some((_, list_val)) = obj.iter().find(|(k, _)| k == "list") {
+                            let mut names = Vec::new();
+                            for q in values::list(list_val, "preempt.list")? {
+                                names.push(normalized_name(q, "preempt.list")?);
+                            }
+                            if !names.is_empty() {
+                                settings.preempt.push((ListOp::Set, names));
+                            }
+                        }
+                        if let Some((_, exempt_val)) = obj.iter().find(|(k, _)| k == "exempt_time")
+                        {
+                            match values::number(exempt_val, "preempt.exempt_time")? {
+                                Number::Unset => {}
+                                Number::Infinite => {
+                                    return Err(Failure::bad("preempt.exempt_time must be finite"));
+                                }
+                                Number::Is(n) if n >= 0 => {
+                                    let secs = u32::try_from(n).map_err(|_| {
+                                        Failure::bad("preempt.exempt_time exceeds u32")
+                                    })?;
+                                    settings.preempt_exempt_secs = Some(Some(secs));
+                                }
+                                Number::Is(_) => {
+                                    return Err(Failure::bad(
+                                        "preempt.exempt_time must be non-negative",
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let op = if view.accounts.qos_id(&name).is_some() {
+            Op::Modify {
+                entity: Entity::Qos,
+                filter: Filter {
+                    names: vec![name],
+                    ..Filter::default()
+                },
+                settings: Box::new(settings),
+            }
+        } else {
+            Op::AddQos {
+                names: vec![name],
+                settings,
+            }
+        };
+        let outcome = commit_account_op(call, op, SOURCE)?;
+        for note in outcome.notes {
+            call.warn(note, SOURCE);
+        }
+    }
+    Ok(())
+}
+
+/// `DELETE /slurmdb/v0.0.{40..46}/qos/{qos}`
+pub(super) fn delete_qos(call: &mut Call, _j: &mut Json) -> Result<(), Failure> {
+    const SOURCE: &str = "slurmdb_qos_remove";
+    let _view = require_operator(call, SOURCE)?;
+    let raw = call.args.first().map_or("", String::as_str);
+    let name = normalized_name(raw, "qos")?;
+    let outcome = commit_account_op(
+        call,
+        Op::Remove {
+            entity: Entity::Qos,
+            filter: Filter {
+                names: vec![name],
+                ..Filter::default()
+            },
+        },
+        SOURCE,
+    )?;
+    if outcome.is_empty() {
+        return Err(missing(SOURCE));
+    }
+    Ok(())
+}
+
+/// `GET /slurmdb/v0.0.{40..46}/wckeys`
+pub(super) fn wckeys(call: &mut Call, j: &mut Json) -> Result<(), Failure> {
+    let _view = view(call, "slurmdb_wckeys_get", WCKEY)?;
+    j.arr("wckeys", |_| {});
+    Ok(())
+}
+
+/// `POST /slurmdb/v0.0.{40..46}/wckeys`
+pub(super) fn post_wckeys(call: &mut Call, _j: &mut Json) -> Result<(), Failure> {
+    const SOURCE: &str = "slurmdb_wckeys_add";
+    let _view = require_operator(call, SOURCE)?;
+    Err(Failure::new(
+        501,
+        "Not Implemented",
+        "purr keeps no wckeys",
+        SOURCE,
+    ))
+}
+
+/// `DELETE /slurmdb/v0.0.{40..46}/wckeys`
+pub(super) fn delete_wckeys(call: &mut Call, _j: &mut Json) -> Result<(), Failure> {
+    const SOURCE: &str = "slurmdb_wckeys_remove";
+    let _view = require_operator(call, SOURCE)?;
+    Err(Failure::new(
+        501,
+        "Not Implemented",
+        "purr keeps no wckeys",
+        SOURCE,
+    ))
 }
 
 #[cfg(test)]

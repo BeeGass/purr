@@ -518,10 +518,7 @@ impl Scheduler {
                 .collect();
             require_all(&mut needs, &shared);
         }
-        let holder = reservation.and_then(|name| {
-            let at = self.holders.iter().position(|h| h.name == name)?;
-            u16::try_from(at).ok()
-        });
+        let holder = self.holder_of(reservation, now);
         let mut pool = self.pool.clone();
         pool.stretch_overdue(now);
         pool.free(job, now);

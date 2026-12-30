@@ -19,6 +19,7 @@ mod route;
 mod serve;
 mod submit;
 mod values;
+mod yaml;
 
 /// Runs the server and returns its exit status.
 #[must_use]
