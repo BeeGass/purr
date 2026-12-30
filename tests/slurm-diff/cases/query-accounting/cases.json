@@ -1,0 +1,50 @@
+[
+  {
+    "id": "sinfo-node-state",
+    "argv": ["sinfo", "-Nh", "-o", "%N %T"],
+    "expected": "exact_match"
+  },
+  {
+    "id": "squeue-empty-header",
+    "argv": ["squeue", "-h"],
+    "expected": "exact_match"
+  },
+  {
+    "id": "squeue-nonexistent-job",
+    "argv": ["squeue", "-j", "9999999"],
+    "check_exit_only": true,
+    "expected": "exact_match"
+  },
+  {
+    "id": "sacct-nonexistent-job",
+    "argv": ["sacct", "-X", "-n", "-j", "9999999"],
+    "check_exit_only": true,
+    "expected": "deliberate_diff",
+    "rationale_ref": "docs/compatibility.md#accounts-and-fair-share"
+  },
+  {
+    "id": "scontrol-show-partition",
+    "argv": ["scontrol", "show", "partition", "benchq"],
+    "check_exit_only": true,
+    "expected": "exact_match"
+  },
+  {
+    "id": "scontrol-show-node",
+    "argv": ["scontrol", "show", "node", "bench1"],
+    "check_exit_only": true,
+    "expected": "exact_match"
+  },
+  {
+    "id": "sinfo-version-flag",
+    "argv": ["sinfo", "--version"],
+    "expected": "deliberate_diff",
+    "rationale_ref": "docs/compatibility.md#output"
+  },
+  {
+    "id": "sacctmgr-show-cluster-exit",
+    "argv": ["sacctmgr", "-n", "-P", "show", "cluster"],
+    "check_exit_only": true,
+    "expected": "deliberate_diff",
+    "rationale_ref": "docs/compatibility.md#accounts-and-fair-share"
+  }
+]

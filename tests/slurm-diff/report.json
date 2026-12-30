@@ -1,0 +1,378 @@
+{
+  "purr_binary": "/cache/cargo/target/release/purr",
+  "elapsed_s": 2.838,
+  "counts": {
+    "exact_match": 12,
+    "deliberate_diff": 4
+  },
+  "cases": [
+    {
+      "id": "sinfo-node-state",
+      "corpus": "query-accounting",
+      "argv": [
+        "sinfo",
+        "-Nh",
+        "-o",
+        "%N %T"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "bench1 idle\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "bench1 idle\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "squeue-empty-header",
+      "corpus": "query-accounting",
+      "argv": [
+        "squeue",
+        "-h"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "squeue-nonexistent-job",
+      "corpus": "query-accounting",
+      "argv": [
+        "squeue",
+        "-j",
+        "9999999"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "slurm_load_jobs error: Invalid job id specified\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "slurm_load_jobs error: Invalid job id specified\n"
+      }
+    },
+    {
+      "id": "sacct-nonexistent-job",
+      "corpus": "query-accounting",
+      "argv": [
+        "sacct",
+        "-X",
+        "-n",
+        "-j",
+        "9999999"
+      ],
+      "status": "deliberate_diff",
+      "expected": "deliberate_diff",
+      "rationale_ref": "docs/compatibility.md#accounts-and-fair-share",
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "Slurm accounting storage is disabled\n"
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "scontrol-show-partition",
+      "corpus": "query-accounting",
+      "argv": [
+        "scontrol",
+        "show",
+        "partition",
+        "benchq"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "PartitionName=benchq\n   AllowGroups=ALL AllowAccounts=ALL AllowQos=ALL\n   AllocNodes=ALL Default=YES QoS=N/A\n   DefaultTime=01:00:00 DisableRootJobs=NO ExclusiveUser=NO ExclusiveTopo=NO GraceTime=0 Hidden=NO\n   MaxNodes=UNLIMITED MaxTime=3-00:00:00 MinNodes=0 LLN=NO MaxCPUsPerNode=UNLIMITED MaxCPUsPerSocket=UNLIMITED\n   NodeSets=ALL\n   Nodes=bench1\n   PriorityJobFactor=1 PriorityTier=1 RootOnly=NO ReqResv=NO OverSubscribe=NO\n   OverTimeLimit=NONE PreemptMode=OFF\n   State=UP TotalCPUs=4 TotalNodes=1 SelectTypeParameters=NONE\n   JobDefaults=(null)\n   DefMemPerCPU=1536 MaxMemPerNode=UNLIMITED\n   TRES=cpu=4,mem=4G,node=1,billing=4\n\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "PartitionName=benchq\n   AllowGroups=ALL AllowAccounts=ALL AllowQos=ALL\n   AllocNodes=ALL Default=YES QoS=N/A\n   DefaultTime=01:00:00 DisableRootJobs=NO ExclusiveUser=NO ExclusiveTopo=NO GraceTime=0 Hidden=NO\n   MaxNodes=UNLIMITED MaxTime=3-00:00:00 MinNodes=0 LLN=NO MaxCPUsPerNode=UNLIMITED MaxCPUsPerSocket=UNLIMITED\n   Nodes=bench1\n   PriorityJobFactor=1 PriorityTier=1 RootOnly=NO ReqResv=NO OverSubscribe=NO\n   OverTimeLimit=NONE PreemptMode=OFF\n   State=UP TotalCPUs=4 TotalNodes=1 SelectTypeParameters=NONE\n   JobDefaults=(null)\n   DefMemPerCPU=1536 MaxMemPerNode=UNLIMITED\n   TRES=cpu=4,mem=4G,node=1,billing=4\n\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "scontrol-show-node",
+      "corpus": "query-accounting",
+      "argv": [
+        "scontrol",
+        "show",
+        "node",
+        "bench1"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "NodeName=bench1 Arch=x86_64 CoresPerSocket=1 \n   CPUAlloc=0 CPUEfctv=4 CPUTot=4 CPULoad=15.48\n   AvailableFeatures=(null)\n   ActiveFeatures=(null)\n   Gres=(null)\n   NodeAddr=127.0.0.1 NodeHostName=Manifold Version=25.11.2\n   OS=Linux 7.0.0-48-generic #48-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 13:12:37 UTC 2026 \n   RealMemory=4096 AllocMem=0 FreeMem=3637 Sockets=4 Boards=1\n   State=IDLE ThreadsPerCore=1 TmpDisk=0 Weight=1 Owner=N/A MCS_label=N/A\n   Partitions=benchq \n   BootTime=2026-12-23T22:02:21 SlurmdStartTime=2026-12-29T21:15:19\n   LastBusyTime=2026-12-29T21:15:19 ResumeAfterTime=None\n   CfgTRES=cpu=4,mem=4G,billing=4\n   AllocTRES=\n   CurrentWatts=0 AveWatts=0\n\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "NodeName=bench1 Arch=x86_64 CoresPerSocket=4 \n   CPUAlloc=0 CPUEfctv=4 CPUTot=4 CPULoad=6.25\n   AvailableFeatures=(null)\n   ActiveFeatures=(null)\n   Gres=(null)\n   NodeAddr=127.0.0.1 NodeHostName=bench1 Version=0.1.0\n   OS=Linux 7.0.0-48-generic \n   RealMemory=4096 AllocMem=0 FreeMem=20803 Sockets=1 Boards=1\n   State=IDLE ThreadsPerCore=1 TmpDisk=0 Weight=1 Owner=N/A MCS_label=N/A\n   Partitions=benchq \n   BootTime=2026-12-23T22:02:21 SlurmdStartTime=2026-12-29T21:15:19\n   LastBusyTime=Unknown ResumeAfterTime=None\n   CfgTRES=cpu=4,mem=4G,billing=4\n   AllocTRES=\n   CurrentWatts=0 AveWatts=0\n   NotEnforced=memory,cores,cpu_time,devices\n\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "sinfo-version-flag",
+      "corpus": "query-accounting",
+      "argv": [
+        "sinfo",
+        "--version"
+      ],
+      "status": "deliberate_diff",
+      "expected": "deliberate_diff",
+      "rationale_ref": "docs/compatibility.md#output",
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "slurm-wlm 25.11.2\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "purr 0.1.0\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "sacctmgr-show-cluster-exit",
+      "corpus": "query-accounting",
+      "argv": [
+        "sacctmgr",
+        "-n",
+        "-P",
+        "show",
+        "cluster"
+      ],
+      "status": "deliberate_diff",
+      "expected": "deliberate_diff",
+      "rationale_ref": "docs/compatibility.md#accounts-and-fair-share",
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "You are not running a supported accounting_storage plugin\nOnly 'accounting_storage/slurmdbd' is supported.\n"
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "purrbench||0|0|1||||||||normal|\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "srun-true",
+      "corpus": "submit-control",
+      "argv": [
+        "srun",
+        "true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "srun-false-exit-code",
+      "corpus": "submit-control",
+      "argv": [
+        "srun",
+        "false"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "srun: error: bench1: task 0: Exited with exit code 1\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "srun: error: bench1: task 0: Exited with exit code 1\n"
+      }
+    },
+    {
+      "id": "sbatch-wrap-true",
+      "corpus": "submit-control",
+      "argv": [
+        "sbatch",
+        "--wrap=/bin/true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "Submitted batch job 3\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "Submitted batch job 3\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "sbatch-parsable-wrap",
+      "corpus": "submit-control",
+      "argv": [
+        "sbatch",
+        "--parsable",
+        "--wrap=/bin/true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "4\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "4\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "sbatch-too-many-cpus",
+      "corpus": "submit-control",
+      "argv": [
+        "sbatch",
+        "-c",
+        "99999",
+        "--wrap=/bin/true"
+      ],
+      "status": "deliberate_diff",
+      "expected": "deliberate_diff",
+      "rationale_ref": "docs/compatibility.md#scheduling",
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "Submitted batch job 5\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "sbatch: error: Batch job submission failed: Requested node configuration is not available\nsbatch: error: 99999 CPUs per task requested, the largest node has 4\n"
+      }
+    },
+    {
+      "id": "scancel-nonexistent",
+      "corpus": "submit-control",
+      "argv": [
+        "scancel",
+        "9999999"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "scontrol-ping",
+      "corpus": "submit-control",
+      "argv": [
+        "scontrol",
+        "ping"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "Slurmctld(primary) at Manifold is UP\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "Slurmctld(primary) at Manifold is UP\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "salloc-true",
+      "corpus": "submit-control",
+      "argv": [
+        "salloc",
+        "true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": "salloc: Pending job allocation 6\nsalloc: job 6 queued and waiting for resources\nsalloc: job 6 has been allocated resources\nsalloc: Granted job allocation 6\nsalloc: Nodes bench1 are ready for job\nsalloc: Relinquishing job allocation 6\n"
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": "salloc: Granted job allocation 5\nsalloc: Nodes bench1 are ready for job\nsalloc: Relinquishing job allocation 5\n"
+      }
+    }
+  ]
+}

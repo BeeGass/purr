@@ -1,0 +1,67 @@
+# Extended simulation sweeps run nightly so PR CI stays fast while rare
+# crash, recovery, and adversarial seeds are continuously explored.
+name: Nightly Assurance
+
+on:
+  schedule:
+    - cron: "37 4 * * *"
+  workflow_dispatch:
+    inputs:
+      fault_seeds:
+        description: "Number of purr-sim fault seeds"
+        required: false
+        default: "1000000"
+      fuzz_seeds:
+        description: "Number of purr-sim fuzz seeds"
+        required: false
+        default: "50000"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  deep-simulation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build purr-sim (release)
+        run: cargo build --release --locked -p purr-sim
+      - name: Run extended fault and fuzz sweeps
+        id: sweep
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nightly-sim"
+          BASE_SEED="$(date -u +%Y%m%d)000"
+          FAULTS="${{ github.event.inputs.fault_seeds || '1000000' }}"
+          FUZZ="${{ github.event.inputs.fuzz_seeds || '50000' }}"
+          status=0
+          target/release/purr-sim faults --from "$BASE_SEED" --seeds "$FAULTS" \
+            2>&1 | tee "$RUNNER_TEMP/nightly-sim/faults.log" || status=$?
+          if (( status == 0 )); then
+            target/release/purr-sim fuzz --from "$BASE_SEED" --seeds "$FUZZ" \
+              2>&1 | tee "$RUNNER_TEMP/nightly-sim/fuzz.log" || status=$?
+          fi
+          {
+            echo "base_seed=$BASE_SEED"
+            echo "fault_seeds=$FAULTS"
+            echo "fuzz_seeds=$FUZZ"
+            echo "status=$status"
+          } > "$RUNNER_TEMP/nightly-sim/summary.txt"
+          exit "$status"
+      - name: Upload simulation logs and reproducible seeds
+        if: failure() || always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-sim-${{ github.run_id }}
+          path: ${{ runner.temp }}/nightly-sim/
+          retention-days: 30
