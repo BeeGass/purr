@@ -39,6 +39,7 @@ def normalize_text(text: str, *, tmp_root: str, normalize_job_ids: bool = False)
     out = re.sub(r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\b", "<TS>", out)
     if normalize_job_ids:
         out = re.sub(r"\bSubmitted batch job \d+\b", "Submitted batch job <JOBID>", out)
+        out = re.sub(r"\b\d+(?=_\[\d+-\d+\])", "<JOBID>", out)
         out = re.sub(r"\b\d+(?:\.\d+)?\b", "<NUM>", out)
     return out.strip()
 

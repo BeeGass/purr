@@ -1,11 +1,1127 @@
 {
   "purr_binary": "/cache/cargo/target/release/purr",
-  "elapsed_s": 2.838,
+  "elapsed_s": 3.505,
   "counts": {
-    "exact_match": 12,
+    "exact_match": 60,
     "deliberate_diff": 4
   },
   "cases": [
+    {
+      "id": "srun-exit-42",
+      "corpus": "expanded",
+      "argv": [
+        "srun",
+        "sh",
+        "-c",
+        "exit 42"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 42,
+        "stdout": "",
+        "stderr": "srun: error: bench1: task 0: Exited with exit code 42\n"
+      },
+      "purr": {
+        "returncode": 42,
+        "stdout": "",
+        "stderr": "srun: error: bench1: task 0: Exited with exit code 42\n"
+      }
+    },
+    {
+      "id": "srun-echo-hello",
+      "corpus": "expanded",
+      "argv": [
+        "srun",
+        "echo",
+        "hello"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "hello\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "hello\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "srun-ntasks-1",
+      "corpus": "expanded",
+      "argv": [
+        "srun",
+        "-n",
+        "1",
+        "true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "srun-cpus-per-task-1",
+      "corpus": "expanded",
+      "argv": [
+        "srun",
+        "-c",
+        "1",
+        "true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": "srun: job 4 queued and waiting for resources\nsrun: job 4 has been allocated resources\n"
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "srun-job-name",
+      "corpus": "expanded",
+      "argv": [
+        "srun",
+        "-J",
+        "diffjob",
+        "true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "srun-time-1m",
+      "corpus": "expanded",
+      "argv": [
+        "srun",
+        "-t",
+        "00:01:00",
+        "true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "srun-mem-100m",
+      "corpus": "expanded",
+      "argv": [
+        "srun",
+        "--mem=100M",
+        "true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "srun-chdir-tmp",
+      "corpus": "expanded",
+      "argv": [
+        "srun",
+        "-D",
+        "/tmp",
+        "pwd"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "/tmp\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "/tmp\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "srun-nonexistent-cmd",
+      "corpus": "expanded",
+      "argv": [
+        "srun",
+        "/no/such/purr_diff_cmd"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 2,
+        "stdout": "",
+        "stderr": "srun: error: bench1: task 0: Exited with exit code 2\n[2026-12-29T23:38:27.054] error: execve(): /no/such/purr_diff_cmd: No such file or directory\n"
+      },
+      "purr": {
+        "returncode": 2,
+        "stdout": "",
+        "stderr": "srun: warning: /no/such/purr_diff_cmd does not exist here; the job cannot run it\nslurmstepd: error: execve(): /no/such/purr_diff_cmd: No such file or directory\nsrun: error: bench1: task 0: Exited with exit code 2\nsrun: error: bench1: cannot execute /no/such/purr_diff_cmd: No such file or directory\n"
+      }
+    },
+    {
+      "id": "srun-unknown-flag",
+      "corpus": "expanded",
+      "argv": [
+        "srun",
+        "--no-such-purr-flag"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 255,
+        "stdout": "",
+        "stderr": "/usr/bin/srun: unrecognized option '--no-such-purr-flag'\nTry \"srun --help\" for more information\n"
+      },
+      "purr": {
+        "returncode": 255,
+        "stdout": "",
+        "stderr": "srun: unrecognized option '--no-such-purr-flag'\nTry \"srun --help\" for more information\n"
+      }
+    },
+    {
+      "id": "srun-partition-benchq",
+      "corpus": "expanded",
+      "argv": [
+        "srun",
+        "-p",
+        "benchq",
+        "true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "srun-partition-missing",
+      "corpus": "expanded",
+      "argv": [
+        "srun",
+        "-p",
+        "nosuchpart",
+        "true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "srun: error: invalid partition specified: nosuchpart\nsrun: error: Unable to allocate resources: Invalid partition name specified\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "srun: error: Unable to allocate resources: Invalid partition name specified\nsrun: error: nosuchpart\n"
+      }
+    },
+    {
+      "id": "srun-nodes-1",
+      "corpus": "expanded",
+      "argv": [
+        "srun",
+        "-N",
+        "1",
+        "true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "srun-nodes-999",
+      "corpus": "expanded",
+      "argv": [
+        "srun",
+        "-I1",
+        "-N",
+        "999",
+        "true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "srun: error: Unable to allocate resources: Requested partition configuration not available now\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "srun: error: Unable to allocate resources: Requested node configuration is not available\nsrun: error: 999 task(s) on 999 node(s) do not fit into this partition even when it is empty\n"
+      }
+    },
+    {
+      "id": "sbatch-wrap-echo",
+      "corpus": "expanded",
+      "argv": [
+        "sbatch",
+        "--wrap=echo hi"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "Submitted batch job 13\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "Submitted batch job 12\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "sbatch-hold-wrap",
+      "corpus": "expanded",
+      "argv": [
+        "sbatch",
+        "-H",
+        "--wrap=/bin/true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "Submitted batch job 14\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "Submitted batch job 13\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "sbatch-array-wrap",
+      "corpus": "expanded",
+      "argv": [
+        "sbatch",
+        "-a",
+        "0-2",
+        "-H",
+        "--wrap=/bin/true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "Submitted batch job 15\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "Submitted batch job 14\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "sbatch-nice-10",
+      "corpus": "expanded",
+      "argv": [
+        "sbatch",
+        "--nice=10",
+        "-H",
+        "--wrap=/bin/true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "Submitted batch job 16\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "Submitted batch job 17\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "sbatch-time-bad",
+      "corpus": "expanded",
+      "argv": [
+        "sbatch",
+        "-t",
+        "notatime",
+        "--wrap=/bin/true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 255,
+        "stdout": "",
+        "stderr": "sbatch: error: Invalid --time specification\n"
+      },
+      "purr": {
+        "returncode": 255,
+        "stdout": "",
+        "stderr": "sbatch: error: Invalid --time specification\n"
+      }
+    },
+    {
+      "id": "sbatch-mem-bad",
+      "corpus": "expanded",
+      "argv": [
+        "sbatch",
+        "--mem=abc",
+        "--wrap=/bin/true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 255,
+        "stdout": "",
+        "stderr": "sbatch: error: Invalid --mem specification\n"
+      },
+      "purr": {
+        "returncode": 255,
+        "stdout": "",
+        "stderr": "sbatch: error: Invalid --mem specification\n"
+      }
+    },
+    {
+      "id": "sbatch-array-bad",
+      "corpus": "expanded",
+      "argv": [
+        "sbatch",
+        "-a",
+        "9-2",
+        "--wrap=/bin/true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "sbatch: error: Batch job submission failed: Invalid job array specification\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "sbatch: error: Batch job submission failed: Invalid job array specification\nsbatch: error: Invalid job array specification: 9-2\n"
+      }
+    },
+    {
+      "id": "sbatch-partition-missing",
+      "corpus": "expanded",
+      "argv": [
+        "sbatch",
+        "-p",
+        "nosuchpart",
+        "--wrap=/bin/true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "sbatch: error: invalid partition specified: nosuchpart\nsbatch: error: Batch job submission failed: Invalid partition name specified\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "sbatch: error: Batch job submission failed: Invalid partition name specified\nsbatch: error: nosuchpart\n"
+      }
+    },
+    {
+      "id": "sbatch-missing-script",
+      "corpus": "expanded",
+      "argv": [
+        "sbatch",
+        "/no/such/script.sh"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "sbatch: error: Unable to open file /no/such/script.sh\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "sbatch: error: Unable to open file /no/such/script.sh\n"
+      }
+    },
+    {
+      "id": "sbatch-no-args",
+      "corpus": "expanded",
+      "argv": [
+        "sbatch"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "sbatch: error: Batch script is empty!\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "sbatch: error: Batch script is empty!\n"
+      }
+    },
+    {
+      "id": "sbatch-dep-bad",
+      "corpus": "expanded",
+      "argv": [
+        "sbatch",
+        "-d",
+        "notadep:1",
+        "--wrap=/bin/true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "sbatch: error: Batch job submission failed: Job dependency problem\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "sbatch: error: Batch job submission failed: Job dependency problem\nsbatch: error: Job dependency problem: unknown type \"notadep\"\n"
+      }
+    },
+    {
+      "id": "sbatch-test-only",
+      "corpus": "expanded",
+      "argv": [
+        "sbatch",
+        "--test-only",
+        "--wrap=/bin/true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": "sbatch: Job 18 to start at 2026-12-30T00:38:27 a using 1 processors on nodes bench1 in partition benchq\n"
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": "sbatch: Job 0 to start at 2026-12-29T23:38:27 a using 1 processors on nodes bench1 in partition benchq\n"
+      }
+    },
+    {
+      "id": "sbatch-unknown-flag",
+      "corpus": "expanded",
+      "argv": [
+        "sbatch",
+        "--no-such-purr-flag"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 255,
+        "stdout": "",
+        "stderr": "/usr/bin/sbatch: unrecognized option '--no-such-purr-flag'\nTry \"sbatch --help\" for more information\n"
+      },
+      "purr": {
+        "returncode": 255,
+        "stdout": "",
+        "stderr": "sbatch: unrecognized option '--no-such-purr-flag'\nTry \"sbatch --help\" for more information\n"
+      }
+    },
+    {
+      "id": "sbatch-parsable-cluster",
+      "corpus": "expanded",
+      "argv": [
+        "sbatch",
+        "--parsable",
+        "-H",
+        "--comment=diff",
+        "--wrap=/bin/true"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "19\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "18\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "salloc-exit-7",
+      "corpus": "expanded",
+      "argv": [
+        "salloc",
+        "sh",
+        "-c",
+        "exit 7"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 7,
+        "stdout": "",
+        "stderr": "salloc: Pending job allocation 20\nsalloc: job 20 queued and waiting for resources\nsalloc: job 20 has been allocated resources\nsalloc: Granted job allocation 20\nsalloc: Nodes bench1 are ready for job\nsalloc: Relinquishing job allocation 20\n"
+      },
+      "purr": {
+        "returncode": 7,
+        "stdout": "",
+        "stderr": "salloc: Granted job allocation 19\nsalloc: Nodes bench1 are ready for job\nsalloc: Relinquishing job allocation 19\n"
+      }
+    },
+    {
+      "id": "salloc-unknown-flag",
+      "corpus": "expanded",
+      "argv": [
+        "salloc",
+        "--no-such-purr-flag"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 255,
+        "stdout": "",
+        "stderr": "/usr/bin/salloc: unrecognized option '--no-such-purr-flag'\nTry \"salloc --help\" for more information\n"
+      },
+      "purr": {
+        "returncode": 255,
+        "stdout": "",
+        "stderr": "salloc: unrecognized option '--no-such-purr-flag'\nTry \"salloc --help\" for more information\n"
+      }
+    },
+    {
+      "id": "scancel-no-args",
+      "corpus": "expanded",
+      "argv": [
+        "scancel"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "scancel: error: No job identification provided\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "scancel: error: No job identification provided\n"
+      }
+    },
+    {
+      "id": "scancel-bad-signal",
+      "corpus": "expanded",
+      "argv": [
+        "scancel",
+        "-s",
+        "NOSIG",
+        "1"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "Unknown job signal: NOSIG\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "scancel: error: Unknown job signal: NOSIG\n"
+      }
+    },
+    {
+      "id": "scancel-bad-jobid",
+      "corpus": "expanded",
+      "argv": [
+        "scancel",
+        "notajob"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "scancel: error: Invalid job id notajob\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "scancel: error: Invalid job id notajob\n"
+      }
+    },
+    {
+      "id": "scancel-unknown-flag",
+      "corpus": "expanded",
+      "argv": [
+        "scancel",
+        "--no-such-purr-flag"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "/usr/bin/scancel: unrecognized option '--no-such-purr-flag'\nTry \"scancel --help\" for more information\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "scancel: unrecognized option '--no-such-purr-flag'\nTry \"scancel --help\" for more information\n"
+      }
+    },
+    {
+      "id": "scontrol-show-config",
+      "corpus": "expanded",
+      "argv": [
+        "scontrol",
+        "show",
+        "config"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "Configuration data as of 2026-12-29T23:38:27\nAccountingStorageBackupHost = (null)\nAccountingStorageEnforce = none\nAccountingStorageHost   = localhost\nAccountingStorageExternalHost = (null)\nAccountingStorageParameters = (null)\nAccountingStoragePort   = 0\nAccountingStorageTRES   = cpu,mem,energy,node,billing,fs/disk,vmem,pages\nAccountingStorageType   = (null)\nAccountingStoreFlags    = (null)\nAcctGatherEnergyType    = (null)\nAcctGatherFilesystemType = (null)\nAcctGatherInterconnectType = (null)\nAcctGatherNodeFreq      = 0 sec\nAcctGatherProfileType   = (null)\nAllowSpecResourcesUsage = no\nAuthAltTypes            = (null)\nAuthAltParameters       = (null)\nAuthInfo                = (null)\nAuthType                = auth/munge\nBatchStartTimeout       = 10 sec\nBcastExclude            = /lib,/usr/lib,/lib64,/usr/lib64\nBcastParameters         = (null)\nBOOT_TIME               = 2026-12-29T23:38:26\nBurstBufferType         = (null)\nCertgenParameters       = (null)\nCertgenType             = (null)\nCertmgrParameters       = (null)\nCertmgrType             = (null)\nCliFilterParameters     = (null)\nCliFilterPlugins        = (null)\nClusterName             = purrbench\nCommunicationParameters = (null)\nCompleteWait            = 0 sec\nCpuFreqDef              = Unknown\nCpuFreqGovernors        = OnDemand,Performance,UserSpace\nCredType                = cred/munge\nDataParserParameters    = (null)\nDebugFlags              = (null)\nDefMemPerNode           = UNLIMITED\nDependencyParameters    = (null)\nDisableRootJobs         = no\nEioTimeout              = 60\nEnforcePartLimits       = NO\nEpilog[0]               = /usr/bin/true\nEpilogMsgTime           = 2000 usec\nFairShareDampeningFactor = 1\nFederationParameters    = (null)\nFirstJobId              = 1\nGresTypes               = (null)\nGpuFreqDef              = (null)\nGroupUpdateForce        = 1\nGroupUpdateTime         = 600 sec\nHASH_VAL                = Match\nHashPlugin              = hash/k12\nHealthCheckInterval     = 0 sec\nHealthCheckNodeState    = ANY\nHealthCheckProgram      = (null)\nHttpParserType          = http_parser/libhttp_parser\nInactiveLimit           = 0 sec\nInteractiveStepOptions  = --interactive --preserve-env --pty $SHELL\nJobAcctGatherFrequency  = 30\nJobAcctGatherType       = (null)\nJobAcctGatherParams     = (null)\nJobCompHost             = localhost\nJobCompLoc              = (null)\nJobCompParams           = (null)\nJobCompPass             = (null)\nJobCompPort             = 0\nJobCompType             = (null)\nJobCompUser             = root\nJobDefaults             = (null)\nJobFileAppend           = 0\nJobRequeue              = 1\nJobSubmitPlugins        = (null)\nKillOnBadExit           = 0\nKillWait                = 30 sec\nLaunchParameters        = (null)\nLicenses                = (null)\nLogTimeFormat           = iso8601_ms\nMailDomain              = (null)\nMailProg                = /bin/mail\nMaxArraySize            = 1001\nMaxBatchRequeue         = 5\nMaxDBDMsgs              = 0\nMaxJobCount             = 50000\nMaxJobId                = 67043328\nMaxMemPerNode           = UNLIMITED\nMaxNodeCount            = 1\nMaxStepCount            = 40000\nMaxTasksPerNode         = 512\nMCSPlugin               = (null)\nMCSParameters           = (null)\nMessageTimeout          = 10 sec\nMetricsType             = (null)\nMinJobAge               = 300 sec\nMpiDefault              = (null)\nMpiParams               = (null)\nMULTIPLE_SLURMD         = yes\nNamespaceType           = (null)\nNEXT_JOB_ID             = 21\nNodeFeaturesPlugins     = (null)\nOverTimeLimit           = 0 min\nPluginDir               = /usr/lib/x86_64-linux-gnu/slurm-wlm\nPlugStackConfig         = (null)\nPreemptMode             = OFF\nPreemptParameters       = (null)\nPreemptType             = (null)\nPreemptExemptTime       = 00:00:00\nPrEpParameters          = (null)\nPrEpPlugins             = prep/script\nPriorityParameters      = (null)\nPrioritySiteFactorParameters = (null)\nPrioritySiteFactorPlugin = (null)\nPriorityDecayHalfLife   = 7-00:00:00\nPriorityCalcPeriod      = 00:05:00\nPriorityFavorSmall      = no\nPriorityFlags           = \nPriorityMaxAge          = 7-00:00:00\nPriorityType            = priority/multifactor\nPriorityUsageResetPeriod = NONE\nPriorityWeightAge       = 0\nPriorityWeightAssoc     = 0\nPriorityWeightFairShare = 0\nPriorityWeightJobSize   = 0\nPriorityWeightPartition = 0\nPriorityWeightQOS       = 0\nPriorityWeightTRES      = (null)\nPrivateData             = none\nProctrackType           = proctrack/linuxproc\nPrologEpilogTimeout     = 65534\nPrologFlags             = (null)\nPropagatePrioProcess    = 0\nPropagateResourceLimits = ALL\nPropagateResourceLimitsExcept = (null)\nRebootProgram           = (null)\nReconfigFlags           = (null)\nRequeueExit             = (null)\nRequeueExitHold         = (null)\nResumeFailProgram       = (null)\nResumeProgram           = (null)\nResumeRate              = 300 nodes/min\nResumeTimeout           = 60 sec\nResvEpilog              = (null)\nResvOverRun             = 0 min\nResvProlog              = (null)\nReturnToService         = 2\nSchedulerParameters     = bf_interval=1,batch_sched_delay=0\nSchedulerTimeSlice      = 30 sec\nSchedulerType           = sched/backfill\nScronParameters         = (null)\nSelectType              = select/cons_tres\nSelectTypeParameters    = CR_CORE_MEMORY\nSlurmUser               = beegass(1000)\nSlurmctldAddr           = (null)\nSlurmctldDebug          = info\nSlurmctldHost[0]        = Manifold(127.0.0.1)\nSlurmctldLogFile        = /cache/tmp/purr-slurm-diff.aiob9l1o/slurm-private/log/slurmctld.log\nSlurmctldPort           = 58885\nSlurmctldSyslogDebug    = (null)\nSlurmctldPrimaryOffProg = (null)\nSlurmctldPrimaryOnProg  = (null)\nSlurmctldTimeout        = 120 sec\nSlurmctldParameters     = (null)\nSlurmdDebug             = info\nSlurmdLogFile           = /cache/tmp/purr-slurm-diff.aiob9l1o/slurm-private/log/slurmd.%n.log\nSlurmdParameters        = config_overrides\nSlurmdPidFile           = /cache/tmp/purr-slurm-diff.aiob9l1o/slurm-private/run/slurmd.%n.pid\nSlurmdPort              = 35133\nSlurmdSpoolDir          = /cache/tmp/purr-slurm-diff.aiob9l1o/ps/spool/%n\nSlurmdSyslogDebug       = (null)\nSlurmdTimeout           = 300 sec\nSlurmdUser              = beegass(1000)\nSlurmSchedLogFile       = (null)\nSlurmSchedLogLevel      = 0\nSlurmctldPidFile        = /cache/tmp/purr-slurm-diff.aiob9l1o/slurm-private/run/slurmctld.pid\nSLURM_CONF              = /cache/tmp/purr-slurm-diff.aiob9l1o/slurm-private/etc/slurm.conf\nSLURM_VERSION           = 25.11.2\nSrunEpilog              = (null)\nSrunPortRange           = 0-0\nSrunProlog              = (null)\nStateSaveLocation       = /cache/tmp/purr-slurm-diff.aiob9l1o/slurm-private/state\nSuspendExcNodes         = (null)\nSuspendExcParts         = (null)\nSuspendExcStates        = (null)\nSuspendProgram          = (null)\nSuspendRate             = 60 nodes/min\nSuspendTime             = INFINITE\nSuspendTimeout          = 30 sec\nSwitchParameters        = (null)\nSwitchType              = (null)\nTaskEpilog              = (null)\nTaskPlugin              = (null)\nTaskPluginParam         = (null type)\nTaskProlog              = (null)\nTCPTimeout              = 2 sec\nTLSParameters           = (null)\nTLSType                 = tls/none\nTmpFS                   = /tmp\nTopologyParam           = (null)\nTopologyPlugin          = topology/flat\nTrackWCKey              = no\nTreeWidth               = 16\nUsePam                  = no\nUnkillableStepProgram   = (null)\nUnkillableStepTimeout   = 60 sec\nUrlParserType           = url_parser/libhttp_parser\nVSizeFactor             = 0 percent\nWaitTime                = 0 sec\nX11Parameters           = (null)\n\nMPI Plugins Configuration:\nPMIxCliTmpDirBase       = (null)\nPMIxCollFence           = (null)\nPMIxDebug               = 0\nPMIxDirectConn          = yes\nPMIxDirectConnEarly     = no\nPMIxDirectConnUCX       = no\nPMIxDirectSameArch      = no\nPMIxEnv                 = (null)\nPMIxFenceBarrier        = no\nPMIxNetDevicesUCX       = (null)\nPMIxShareServerTopology = no\nPMIxTimeout             = 300\nPMIxTlsUCX              = (null)\n\nSlurmctld(primary) at Manifold is UP\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "Configuration data as of 2026-12-29T23:38:27\nAccountingStorageType   = accounting_storage/purr\nBOOT_TIME               = 2026-12-29T23:38:26\nClusterName             = purrbench\nDefMemPerNode           = UNLIMITED\nEnforcePartLimits       = NO\nEpilogSlurmctld[0]      = (null)\nFirstJobId              = 1\nGresTypes               = (null)\nJobAcctGatherFrequency  = 30\nJobAcctGatherType       = jobacct_gather/linux\nJobRequeue              = 1\nKillWait                = 30 sec\nMaxArraySize            = 1001\nMaxBatchRequeue         = 5\nMaxJobCount             = 50000\nMaxMemPerNode           = UNLIMITED\nMinJobAge               = 300 sec\nOverTimeLimit           = 0 min\nPreemptType             = preempt/none\nPreemptMode             = OFF\nPreemptExemptTime       = 00:00:00\nPriorityFavorSmall      = no\nPriorityMaxAge          = 7-00:00:00\nPriorityType            = priority/basic\nPriorityWeightAge       = 0\nPriorityWeightJobSize   = 0\nPriorityWeightPartition = 0\nPrologSlurmctld[0]      = (null)\nRequeueExit             = (null)\nRequeueExitHold         = (null)\nReturnToService         = 2\nSchedulerParameters     = bf_max_job_test=100,max_switch_wait=300\nAllowSpecResourcesUsage = no\nSchedulerType           = sched/backfill\nSelectType              = select/cons_tres\nSelectTypeParameters    = CR_CORE_MEMORY\nSlurmctldHost[0]        = Manifold\nSlurmdTimeout           = 300 sec\nSLURM_CONF              = /cache/tmp/purr-slurm-diff.aiob9l1o/purr-private/etc/slurm.conf\nSLURM_VERSION           = 0.1.0\nTaskEpilog              = (null)\nTaskProlog              = (null)\nTmpFS                   = /tmp\nUnkillableStepTimeout   = 60 sec\n\nCgroup Support Configuration:\nAllowedRAMSpace         = 100.0%\nAllowedSwapSpace        = 0.0%\nConstrainCores          = no\nConstrainDevices        = no\nConstrainRAMSpace       = no\nConstrainSwapSpace      = no\n\nSlurmctld(primary) at Manifold is UP\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "scontrol-show-job-missing",
+      "corpus": "expanded",
+      "argv": [
+        "scontrol",
+        "show",
+        "job",
+        "9999999"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "slurm_load_jobs error: Invalid job id specified\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "slurm_load_jobs error: Invalid job id specified\n"
+      }
+    },
+    {
+      "id": "scontrol-show-node-missing",
+      "corpus": "expanded",
+      "argv": [
+        "scontrol",
+        "show",
+        "node",
+        "nosuchnode"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "Node nosuchnode not found\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "Node nosuchnode not found\n"
+      }
+    },
+    {
+      "id": "scontrol-show-part-missing",
+      "corpus": "expanded",
+      "argv": [
+        "scontrol",
+        "show",
+        "partition",
+        "nosuchpart"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "Partition nosuchpart not found\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "Partition nosuchpart not found\n"
+      }
+    },
+    {
+      "id": "scontrol-show-reservation",
+      "corpus": "expanded",
+      "argv": [
+        "scontrol",
+        "show",
+        "reservation"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "No reservations in the system\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "No reservations in the system\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "scontrol-hold-missing",
+      "corpus": "expanded",
+      "argv": [
+        "scontrol",
+        "hold",
+        "9999999"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "Invalid job id specified for job 9999999\nslurm_suspend error:Invalid job id specified\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "Invalid job id specified for job 9999999\n"
+      }
+    },
+    {
+      "id": "scontrol-release-missing",
+      "corpus": "expanded",
+      "argv": [
+        "scontrol",
+        "release",
+        "9999999"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "Invalid job id specified for job 9999999\nslurm_suspend error:Invalid job id specified\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "Invalid job id specified for job 9999999\n"
+      }
+    },
+    {
+      "id": "scontrol-bad-subcmd",
+      "corpus": "expanded",
+      "argv": [
+        "scontrol",
+        "nosuchcmd"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "invalid keyword: nosuchcmd\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "invalid keyword: nosuchcmd\n"
+      }
+    },
+    {
+      "id": "sinfo-header-format",
+      "corpus": "expanded",
+      "argv": [
+        "sinfo",
+        "-o",
+        "%P %a %D %T"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "PARTITION AVAIL NODES STATE\nbenchq* up 1 idle\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "PARTITION AVAIL NODES STATE\nbenchq* up 1 idle\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "sinfo-partition-missing",
+      "corpus": "expanded",
+      "argv": [
+        "sinfo",
+        "-p",
+        "nosuchpart"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "PARTITION AVAIL  TIMELIMIT  NODES  STATE NODELIST\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "PARTITION AVAIL  TIMELIMIT  NODES  STATE NODELIST\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "sinfo-unknown-flag",
+      "corpus": "expanded",
+      "argv": [
+        "sinfo",
+        "--no-such-purr-flag"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "/usr/bin/sinfo: unrecognized option '--no-such-purr-flag'\nTry \"sinfo --help\" for more information\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "sinfo: unrecognized option '--no-such-purr-flag'\nTry \"sinfo --help\" for more information\n"
+      }
+    },
+    {
+      "id": "squeue-format-empty",
+      "corpus": "expanded",
+      "argv": [
+        "squeue",
+        "-h",
+        "-o",
+        "%i %t"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "19 PD\n16 PD\n15_[0-2] PD\n14 PD\n",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "18 PD\n17 PD\n14_[0-2] PD\n13 PD\n",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "squeue-partition-missing",
+      "corpus": "expanded",
+      "argv": [
+        "squeue",
+        "-p",
+        "nosuchpart",
+        "-h"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      },
+      "purr": {
+        "returncode": 0,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    {
+      "id": "squeue-unknown-flag",
+      "corpus": "expanded",
+      "argv": [
+        "squeue",
+        "--no-such-purr-flag"
+      ],
+      "status": "exact_match",
+      "expected": "exact_match",
+      "rationale_ref": null,
+      "owner": null,
+      "slurm": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "/usr/bin/squeue: unrecognized option '--no-such-purr-flag'\nTry \"squeue --help\" for more information\n"
+      },
+      "purr": {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "squeue: unrecognized option '--no-such-purr-flag'\nTry \"squeue --help\" for more information\n"
+      }
+    },
     {
       "id": "sinfo-node-state",
       "corpus": "query-accounting",
@@ -43,12 +1159,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "",
+        "stdout": "                19    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                16    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n          15_[0-2]    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                14    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "",
+        "stdout": "                18    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                17    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n          14_[0-2]    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n                13    benchq     wrap  beegass PD       0:00      1 (JobHeldUser)\n",
         "stderr": ""
       }
     },
@@ -139,12 +1255,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "NodeName=bench1 Arch=x86_64 CoresPerSocket=1 \n   CPUAlloc=0 CPUEfctv=4 CPUTot=4 CPULoad=15.48\n   AvailableFeatures=(null)\n   ActiveFeatures=(null)\n   Gres=(null)\n   NodeAddr=127.0.0.1 NodeHostName=Manifold Version=25.11.2\n   OS=Linux 7.0.0-48-generic #48-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 13:12:37 UTC 2026 \n   RealMemory=4096 AllocMem=0 FreeMem=3637 Sockets=4 Boards=1\n   State=IDLE ThreadsPerCore=1 TmpDisk=0 Weight=1 Owner=N/A MCS_label=N/A\n   Partitions=benchq \n   BootTime=2026-12-23T22:02:21 SlurmdStartTime=2026-12-29T21:15:19\n   LastBusyTime=2026-12-29T21:15:19 ResumeAfterTime=None\n   CfgTRES=cpu=4,mem=4G,billing=4\n   AllocTRES=\n   CurrentWatts=0 AveWatts=0\n\n",
+        "stdout": "NodeName=bench1 Arch=x86_64 CoresPerSocket=1 \n   CPUAlloc=0 CPUEfctv=4 CPUTot=4 CPULoad=11.31\n   AvailableFeatures=(null)\n   ActiveFeatures=(null)\n   Gres=(null)\n   NodeAddr=127.0.0.1 NodeHostName=Manifold Version=25.11.2\n   OS=Linux 7.0.0-48-generic #48-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 13:12:37 UTC 2026 \n   RealMemory=4096 AllocMem=0 FreeMem=4210 Sockets=4 Boards=1\n   State=IDLE ThreadsPerCore=1 TmpDisk=0 Weight=1 Owner=N/A MCS_label=N/A\n   Partitions=benchq \n   BootTime=2026-12-23T22:02:21 SlurmdStartTime=2026-12-29T23:38:26\n   LastBusyTime=2026-12-29T23:38:27 ResumeAfterTime=None\n   CfgTRES=cpu=4,mem=4G,billing=4\n   AllocTRES=\n   CurrentWatts=0 AveWatts=0\n\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "NodeName=bench1 Arch=x86_64 CoresPerSocket=4 \n   CPUAlloc=0 CPUEfctv=4 CPUTot=4 CPULoad=6.25\n   AvailableFeatures=(null)\n   ActiveFeatures=(null)\n   Gres=(null)\n   NodeAddr=127.0.0.1 NodeHostName=bench1 Version=0.1.0\n   OS=Linux 7.0.0-48-generic \n   RealMemory=4096 AllocMem=0 FreeMem=20803 Sockets=1 Boards=1\n   State=IDLE ThreadsPerCore=1 TmpDisk=0 Weight=1 Owner=N/A MCS_label=N/A\n   Partitions=benchq \n   BootTime=2026-12-23T22:02:21 SlurmdStartTime=2026-12-29T21:15:19\n   LastBusyTime=Unknown ResumeAfterTime=None\n   CfgTRES=cpu=4,mem=4G,billing=4\n   AllocTRES=\n   CurrentWatts=0 AveWatts=0\n   NotEnforced=memory,cores,cpu_time,devices\n\n",
+        "stdout": "NodeName=bench1 Arch=x86_64 CoresPerSocket=4 \n   CPUAlloc=0 CPUEfctv=4 CPUTot=4 CPULoad=6.27\n   AvailableFeatures=(null)\n   ActiveFeatures=(null)\n   Gres=(null)\n   NodeAddr=127.0.0.1 NodeHostName=bench1 Version=0.1.0\n   OS=Linux 7.0.0-48-generic \n   RealMemory=4096 AllocMem=0 FreeMem=18339 Sockets=1 Boards=1\n   State=IDLE ThreadsPerCore=1 TmpDisk=0 Weight=1 Owner=N/A MCS_label=N/A\n   Partitions=benchq \n   BootTime=2026-12-23T22:02:21 SlurmdStartTime=2026-12-29T23:38:26\n   LastBusyTime=Unknown ResumeAfterTime=None\n   CfgTRES=cpu=4,mem=4G,billing=4\n   AllocTRES=\n   CurrentWatts=0 AveWatts=0\n   NotEnforced=memory,cores,cpu_time,devices\n\n",
         "stderr": ""
       }
     },
@@ -252,12 +1368,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "Submitted batch job 3\n",
+        "stdout": "Submitted batch job 23\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "Submitted batch job 3\n",
+        "stdout": "Submitted batch job 22\n",
         "stderr": ""
       }
     },
@@ -275,12 +1391,12 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "4\n",
+        "stdout": "24\n",
         "stderr": ""
       },
       "purr": {
         "returncode": 0,
-        "stdout": "4\n",
+        "stdout": "23\n",
         "stderr": ""
       }
     },
@@ -299,7 +1415,7 @@
       "owner": null,
       "slurm": {
         "returncode": 0,
-        "stdout": "Submitted batch job 5\n",
+        "stdout": "Submitted batch job 25\n",
         "stderr": ""
       },
       "purr": {
@@ -366,12 +1482,12 @@
       "slurm": {
         "returncode": 0,
         "stdout": "",
-        "stderr": "salloc: Pending job allocation 6\nsalloc: job 6 queued and waiting for resources\nsalloc: job 6 has been allocated resources\nsalloc: Granted job allocation 6\nsalloc: Nodes bench1 are ready for job\nsalloc: Relinquishing job allocation 6\n"
+        "stderr": "salloc: Pending job allocation 26\nsalloc: job 26 queued and waiting for resources\nsalloc: job 26 has been allocated resources\nsalloc: Granted job allocation 26\nsalloc: Nodes bench1 are ready for job\nsalloc: Relinquishing job allocation 26\n"
       },
       "purr": {
         "returncode": 0,
         "stdout": "",
-        "stderr": "salloc: Granted job allocation 5\nsalloc: Nodes bench1 are ready for job\nsalloc: Relinquishing job allocation 5\n"
+        "stderr": "salloc: Granted job allocation 24\nsalloc: Nodes bench1 are ready for job\nsalloc: Relinquishing job allocation 24\n"
       }
     }
   ]

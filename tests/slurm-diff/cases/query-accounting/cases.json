@@ -7,6 +7,7 @@
   {
     "id": "squeue-empty-header",
     "argv": ["squeue", "-h"],
+    "normalize_job_ids": true,
     "expected": "exact_match"
   },
   {
