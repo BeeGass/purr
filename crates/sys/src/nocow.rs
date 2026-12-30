@@ -17,23 +17,69 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 const FS_NOCOW_FL: libc::c_uint = 0x0080_0000;
 
+/// Linux `_IOC_READ` direction bits (`arch/powerpc` uses `2 << 29`, generic uses `2 << 30`).
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "powerpc", target_arch = "powerpc64")
+))]
+const IOC_READ_BITS: libc::c_ulong = 2 << 29;
+
+/// Linux `_IOC_READ` direction bits (`<asm-generic/ioctl.h>`).
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "powerpc", target_arch = "powerpc64"))
+))]
+const IOC_READ_BITS: libc::c_ulong = 2 << 30;
+
+/// Linux `_IOC_WRITE` direction bits (`arch/powerpc` uses `4 << 29`, generic uses `1 << 30`).
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "powerpc", target_arch = "powerpc64")
+))]
+const IOC_WRITE_BITS: libc::c_ulong = 4 << 29;
+
+/// Linux `_IOC_WRITE` direction bits (`<asm-generic/ioctl.h>`).
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "powerpc", target_arch = "powerpc64"))
+))]
+const IOC_WRITE_BITS: libc::c_ulong = 1 << 30;
+
 /// Linux `_IOR('f', 1, long)` (`FS_IOC_GETFLAGS`), computed from `sizeof(c_long)`.
 #[cfg(target_os = "linux")]
 const FS_IOC_GETFLAGS: libc::c_ulong =
-    (2 << 30) | ((size_of::<libc::c_long>() as libc::c_ulong) << 16) | (0x66 << 8) | 1;
+    IOC_READ_BITS | ((size_of::<libc::c_long>() as libc::c_ulong) << 16) | (0x66 << 8) | 1;
 
 /// Linux `_IOW('f', 2, long)` (`FS_IOC_SETFLAGS`), computed from `sizeof(c_long)`.
 #[cfg(target_os = "linux")]
 const FS_IOC_SETFLAGS: libc::c_ulong =
-    (1 << 30) | ((size_of::<libc::c_long>() as libc::c_ulong) << 16) | (0x66 << 8) | 2;
+    IOC_WRITE_BITS | ((size_of::<libc::c_long>() as libc::c_ulong) << 16) | (0x66 << 8) | 2;
 
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    not(any(target_arch = "powerpc", target_arch = "powerpc64"))
+))]
 const _: () = {
     assert!(FS_IOC_GETFLAGS == 0x8008_6601);
     assert!(FS_IOC_SETFLAGS == 0x4008_6602);
 };
 
-#[cfg(all(target_os = "linux", target_pointer_width = "32"))]
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    any(target_arch = "powerpc", target_arch = "powerpc64")
+))]
+const _: () = {
+    assert!(FS_IOC_GETFLAGS == 0x4008_6601);
+    assert!(FS_IOC_SETFLAGS == 0x8008_6602);
+};
+
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "32",
+    not(any(target_arch = "powerpc", target_arch = "powerpc64"))
+))]
 const _: () = {
     assert!(FS_IOC_GETFLAGS == 0x8004_6601);
     assert!(FS_IOC_SETFLAGS == 0x4004_6602);

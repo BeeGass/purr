@@ -70,14 +70,14 @@ dependencies = [
 
 [[package]]
 name = "purr-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "purr-lua"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "purr-core",
  "purr-plugin",
@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "purr-plugin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "purr-core",
  "purr-sys",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "purr-sys"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "rustix",

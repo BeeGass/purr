@@ -1,19 +1,35 @@
 # Installs purr on Windows: purr itself in the Windows Subsystem for Linux (WSL 2), where jobs run,
 # and purr.exe, sbatch.exe, squeue.exe and so on, which call it from any Windows shell.
 #
-#   powershell -ExecutionPolicy Bypass -File install.ps1 [-Service] [-Distro Ubuntu]
+#   powershell -ExecutionPolicy Bypass -File install.ps1 [-Service] [-Distro Ubuntu] [-Uninstall]
 #
 # With -Service the Linux side runs a cluster of one machine from now on. Without it only the
-# program is there, for example to submit jobs to a cluster elsewhere.
+# program is there, for example to submit jobs to a cluster elsewhere. -Uninstall removes the
+# Windows shims and User Path entry cleanly.
 param(
-    [string]$Version = "0.1.0",
+    [string]$Version = "0.2.0",
     [string]$Distro = "",
-    [switch]$Service
+    [switch]$Service,
+    [switch]$Uninstall
 )
 $ErrorActionPreference = "Stop"
 $repository = "https://github.com/BeeGass/purr"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $there = Join-Path $env:LOCALAPPDATA "Programs\purr"
+
+if ($Uninstall) {
+    if (Test-Path $there) {
+        Get-ChildItem -Path $there -Filter "*.exe" -ErrorAction SilentlyContinue | Remove-Item -Force
+        Remove-Item -Path $there -Force -ErrorAction SilentlyContinue
+    }
+    $curPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    if ($curPath) {
+        $filtered = (($curPath -split ";") | Where-Object { $_ -and ($_ -ne $there) }) -join ";"
+        [Environment]::SetEnvironmentVariable("Path", $filtered, "User")
+    }
+    Write-Host "Removed purr Windows shims from $there."
+    exit 0
+}
 $linux = @()
 if ($Distro) { $linux += @("--distribution", $Distro) }
 
@@ -52,3 +68,4 @@ if (($path -split ";") -notcontains $there) {
 }
 if ($Distro) { [Environment]::SetEnvironmentVariable("PURR_DISTRO", $Distro, "User") }
 & (Join-Path $there "purr.exe") version
+Write-Host "Tip: enable PowerShell tab-completion with: purr completions powershell >> `$PROFILE"

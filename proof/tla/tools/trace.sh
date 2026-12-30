@@ -44,7 +44,7 @@ follow() {
         -metadir "$dir/states" -config Trace.cfg Trace.tla) >>"$log" 2>&1
     if grep -q 'Model checking completed. No error has been found' "$log"; then
         echo accepted
-    elif grep -qE 'Error: (Deadlock reached|Invariant [A-Za-z]+ is violated)' "$log"; then
+    elif grep -qE 'Error: (Deadlock reached|Invariant [A-Za-z0-9_]+ is violated)' "$log"; then
         echo rejected
     else
         echo error

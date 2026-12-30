@@ -569,3 +569,19 @@ fn a_cancelled_guest_does_not_come_back_when_requeueing_is_switched_on() {
     w.report(0, guest, NodeEnd::Yielded, 0, 15);
     assert_eq!(w.state(guest).0, JobState::Cancelled, "{:?}", w.job(guest));
 }
+
+#[test]
+fn undoing_a_yielding_two_node_guest_records_attempt_preempted_and_requeues() {
+    let (mut w, guest, nodes) = leaving_two_nodes();
+    w.report(nodes[1], guest, NodeEnd::Yielded, 0, 15);
+    assert_eq!(w.ask(USER, cancel(guest)), OK);
+    assert!(matches!(
+        w.ask(USER, Request::Undo(vec![JobSel::job(guest)])),
+        Reply::Undone { ref back, ref failed } if back.len() == 1 && failed.is_empty()
+    ));
+    w.said();
+    w.report(nodes[0], guest, NodeEnd::Yielded, 0, 15);
+    assert_eq!(w.records(), [(guest, 0, JobState::Preempted)]);
+    assert_eq!(w.job(guest).attempt, 1);
+    assert_eq!(w.state(guest), (JobState::Pending, Reason::Resources));
+}

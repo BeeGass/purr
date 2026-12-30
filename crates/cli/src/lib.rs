@@ -50,6 +50,7 @@ pub mod rest;
 // What only purr has.
 pub mod agent;
 pub mod artifact;
+pub mod completions;
 pub mod events;
 pub mod federation;
 pub mod fit;

@@ -1,0 +1,27 @@
+# Ensures pull requests into `main` are harness-free promotions of commits that landed on `dev`.
+# Feature and fix pull requests must target `dev` first.
+name: Main Promotion Policy
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dev-ancestry:
+    runs-on: ubuntu-slim
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Verify PR promotes a commit from dev with zero harness files
+        run: |
+          git fetch --no-tags origin dev:refs/remotes/origin/dev
+          python3 -B scripts/check_main_promotion.py --self-test
+          python3 -B scripts/check_main_promotion.py --head HEAD --dev refs/remotes/origin/dev

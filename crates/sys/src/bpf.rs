@@ -52,7 +52,11 @@ struct AttachAttr {
 fn program(denied: &[(u32, u32)], only: Option<(u32, &[u32])>) -> Vec<Insn> {
     let insn = |code, dst: u8, src: u8, off, imm| Insn {
         code,
-        regs: dst | src << 4,
+        regs: if cfg!(target_endian = "big") {
+            src | dst << 4
+        } else {
+            dst | src << 4
+        },
         off,
         imm,
     };

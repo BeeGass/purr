@@ -1,7 +1,7 @@
 # Draws the figures of the documentation. Kept out of the workspace: nobody who builds purr needs it.
 [package]
 name = "purr-plots"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT"

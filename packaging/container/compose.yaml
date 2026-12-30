@@ -1,0 +1,65 @@
+# Spin up a 3-service multi-node Purr cluster (controller + 2 compute nodes) locally:
+#   docker compose -f packaging/container/compose.yaml up -d
+#   docker compose -f packaging/container/compose.yaml exec ctld sinfo
+#   docker compose -f packaging/container/compose.yaml exec ctld srun -N2 hostname
+name: purr-cluster
+
+services:
+  keygen:
+    image: ghcr.io/beegass/purr:0.2.0
+    entrypoint: ["/bin/sh", "-euc"]
+    command:
+      - |
+        if [ ! -f /etc/purr/cluster.key ]; then
+          purr keygen /etc/purr/cluster.key
+        fi
+        cat <<'EOF' > /etc/purr/slurm.conf
+        ClusterName=compose
+        SlurmctldHost=ctld
+        SlurmctldPort=6817
+        SlurmdPort=6818
+        SelectType=select/cons_tres
+        SelectTypeParameters=CR_Core_Memory
+        ReturnToService=2
+        NodeName=node1 NodeAddr=node1 CPUs=2 RealMemory=1024
+        NodeName=node2 NodeAddr=node2 CPUs=2 RealMemory=1024
+        PartitionName=main Nodes=node[1-2] Default=YES MaxTime=INFINITE State=UP
+        EOF
+        cat <<'EOF' > /etc/purr/purr.conf
+        KeyFile=/etc/purr/cluster.key
+        EOF
+    volumes:
+      - purr-etc:/etc/purr
+
+  ctld:
+    image: ghcr.io/beegass/purr:0.2.0
+    hostname: ctld
+    depends_on:
+      keygen:
+        condition: service_completed_successfully
+    entrypoint: ["/usr/local/bin/purr-daemon", "ctld", "--config=/etc/purr/slurm.conf", "--state-dir=/var/lib/purr"]
+    volumes:
+      - purr-etc:/etc/purr:ro
+      - purr-state:/var/lib/purr
+
+  node1:
+    image: ghcr.io/beegass/purr:0.2.0
+    hostname: node1
+    depends_on:
+      - ctld
+    entrypoint: ["/usr/local/bin/purr-daemon", "noded", "--name=node1", "--config=/etc/purr/slurm.conf", "--spool-dir=/var/spool/purr"]
+    volumes:
+      - purr-etc:/etc/purr:ro
+
+  node2:
+    image: ghcr.io/beegass/purr:0.2.0
+    hostname: node2
+    depends_on:
+      - ctld
+    entrypoint: ["/usr/local/bin/purr-daemon", "noded", "--name=node2", "--config=/etc/purr/slurm.conf", "--spool-dir=/var/spool/purr"]
+    volumes:
+      - purr-etc:/etc/purr:ro
+
+volumes:
+  purr-etc:
+  purr-state:
