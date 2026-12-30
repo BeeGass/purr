@@ -1,0 +1,5 @@
+{"scenario":"burst","system":"purr","profile":"format7","metric":"conditions","time":"2026-12-30T00:04:11-05:00","cpus_allowed":"2-5,8-11,18-21,24-27","cpu_count":16,"host_loadavg":"16.81 11.85 11.06","host_mem_available_mb":14438,"host_swap_used_mb":23338,"adapter":"purr","version":"0.1.0","scheduler_parameters":"","extra_conf":"","nodes":1,"node_cpus":8,"node_mem_mb":20480}
+{"scenario":"burst","system":"purr","profile":"format7","metric":"burst_separate_idle","jobs":1000,"completed":1000,"makespan_s":0.489597,"jobs_per_s":2042.5,"submit_s":0.260952,"submitters":8}
+{"scenario":"burst","system":"purr","profile":"format7","metric":"burst_array_idle","jobs":1000,"completed":1000,"makespan_s":0.329744,"jobs_per_s":3032.7,"submit_s":0.002505,"submitters":8}
+{"scenario":"burst","system":"purr","profile":"format7","metric":"burst_separate_drain","jobs":1000,"completed":1000,"makespan_s":0.334186,"jobs_per_s":2992.3,"submit_s":0.16714,"submitters":8}
+{"scenario":"burst","system":"purr","profile":"format7","metric":"burst_array_drain","jobs":1000,"completed":1000,"makespan_s":0.445638,"jobs_per_s":2244,"submit_s":0.002578,"submitters":8}

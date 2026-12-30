@@ -42,17 +42,10 @@ impl From<WireError> for io::Error {
 
 /// Appends a message to `out` as one frame.
 pub fn encode<T: Serialize + ?Sized>(msg: &T, out: &mut Vec<u8>) {
-    let start = out.len();
-    out.extend_from_slice(&[0; HEADER]);
-    // Writing to memory cannot fail, and none of our types refuse to be serialised.
-    let done = postcard::to_extend(msg, std::mem::take(out));
-    debug_assert!(done.is_ok(), "message cannot be encoded");
-    *out = done.unwrap_or_default();
-    let payload_len = out.len().saturating_sub(start + HEADER);
-    debug_assert!(payload_len <= MAX_FRAME, "encoded frame exceeds MAX_FRAME");
-    // Fail closed if length ever exceeds u32: receiver rejects u32::MAX as WireError::TooLong.
-    let len = u32::try_from(payload_len).unwrap_or(u32::MAX);
-    out[start..start + HEADER].copy_from_slice(&len.to_le_bytes());
+    // Reuse the single `Bounded` serializer flavor so large enums like `Answer`
+    // are not monomorphized separately for `ExtendFlavor` and `Bounded`.
+    let done = encode_within(msg, out, usize::MAX);
+    debug_assert!(done, "message cannot be encoded");
 }
 
 /// [`encode`], unless the message is longer than `most` bytes: then nothing is appended and

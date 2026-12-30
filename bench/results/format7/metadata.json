@@ -1,0 +1,12 @@
+{
+  "format_version": 7,
+  "opt_level": "z",
+  "wire_flavor": "single Bounded",
+  "git_head": "acb2fb02cc381c683709f0fa6d42d9e81d94794d",
+  "purr_bytes": 8913248,
+  "purr_sha256": "55a1559dfee56cdd4bd0639361e0afdeb0b527db2260fe174f8890bf15a63858",
+  "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+  "slurm": "slurm-wlm 25.11.2",
+  "kernel": "7.0.0-48-generic",
+  "machine": "x86_64"
+}

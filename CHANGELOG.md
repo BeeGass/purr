@@ -5,6 +5,32 @@ how something behaves; what it stores stays readable for every later version.
 
 ## Unreleased
 
+- Format-7 store evolution (`docs/design/format-7.md`, `VERSION = 7` with
+  `since_7`/`before_7` append-only compatibility and authentic `fixture-v6`
+  recovery test): reads Formats 1–6 verbatim (`fixture-v1..v6` verified).
+- Configurable `ShepherdGraceFloor` (`0..=60s`, default `5s` preserved) in
+  `NodeParams`, `purr-conf`, and `purr-node`'s shepherd shutdown path.
+- Zero-I/O `CRON_TZ` support for `scrontab` with POSIX/IANA DST spring-forward
+  gap skipping and fall-back single-fire semantics.
+- Added Format-7 HA and dynamic-node foundation modules: dynamic node lifecycle
+  model (`purr_core::dynamic_nodes`, `State::dynamic_nodes`,
+  `Event::DynamicNode`), replicated WAL frame envelope/quorum/truncation floor
+  (`purr_store::ha`), leader election/witness arbiter/lease state machine
+  (`purr_ctld::ha`), and durable node-daemon epoch fence (`LeaderFence` checked
+  at `CtlMsg::Welcome`).
+- Unified framed `postcard` encoding in `purr-net` onto the single `Bounded`
+  flavor and set release `opt-level = "z"`, shrinking the stripped `purr`
+  binary from `16.36 MB` to `8.91 MB` (`-45.5%`), empty PSS from `9.7 MB` to
+  `7.9 MB` (`0.1` wakeups/s), 10k-job queue PSS from `34.1 MB` to `31.1 MB`,
+  `srun true` p50 from `4.85–5.24 ms` to `2.38 ms` (`11.2x` faster than Slurm
+  25.11.2 tuned), and 1,000-job burst from `1.98–2.11 s` to `0.330–0.490 s`
+  (`8.3x–13.8x` faster than Slurm 25.11.2 tuned). Results stored under
+  `bench/results/format7/`.
+- Wired `Hospitality.lean` and `Reservations.lean` into `proof/Conform/Main.lean`
+  (with `chosen.reverse` matching Rust's oldest-to-newest eviction pruning) and
+  added live Rust conformance tests `lean_hospitality` and `lean_reservations`.
+- Expanded `tests/slurm-diff/` against Slurm 25.11.2 from `16` to `64` cases
+  (`60` exact matches, `4` deliberate diffs, `0` unclassified diffs).
 - Fixed node tunnel startup race (`NodeOptions::ready`) where a node could
   register before binding its tunnel port and cause `UnexpectedEof` during
   cancellation forwarding (`cancel_tree`), plus returning an explicit refusal

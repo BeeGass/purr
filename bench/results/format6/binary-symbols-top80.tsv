@@ -1,0 +1,122 @@
+kind	name	bytes
+summary	total_text_symbols	14746542
+crate	purr_cli	2910592
+crate	purr_core	2865564
+crate	core	2097262
+crate	purr_node	1379939
+crate	alloc	1174618
+crate	postcard	635498
+crate	&mut postcard	604370
+crate	purr_ctld	600272
+crate	purr_conf	459167
+crate	std	428576
+crate	purr_net	360381
+crate	purr_store	158911
+crate	purr_sim	141173
+crate	hashbrown	132263
+crate	purr_sys	127127
+crate	purr	113621
+crate	toml	109812
+crate	(unscoped)	65533
+crate	gimli	39000
+crate	regex_lite	35195
+crate	purr_plugin	31165
+crate	snow	30293
+crate	toml_parser	28843
+crate	curve25519_dalek	20814
+crate	rustc_demangle	16889
+crate	&alloc	15647
+crate	sha2	13211
+crate	blake2	12523
+crate	addr2line	11500
+crate	str>	10599
+crate	rustix	10226
+crate	miniz_oxide	9895
+crate	poly1305	9793
+crate	tempfile	7498
+crate	toml_datetime	6378
+crate	&purr_core	5983
+crate	cipher	4772
+crate	&curve25519_dalek	4328
+crate	[purr_core	3691
+crate	[purr_cli	3310
+symbol	<purr_core::machine::Core>::request	84527
+symbol	<purr_core::state::State as serde_core::ser::Serialize>::serialize::<&mut postcard::ser::serializer::Serializer<postcard::ser::flavors::ExtendFlavor<alloc::vec::Vec<u8>>>>	83196
+symbol	<purr_core::machine::Core>::rebuild	74685
+symbol	<purr_core::view::Answer as serde_core::ser::Serialize>::serialize::<&mut postcard::ser::serializer::Serializer<postcard::ser::flavors::ExtendFlavor<alloc::vec::Vec<u8>>>>	67272
+symbol	<purr_core::view::Answer as serde_core::ser::Serialize>::serialize::<&mut postcard::ser::serializer::Serializer<postcard::ser::flavors::ExtendFlavor<alloc::vec::Vec<u8>>>>	64725
+symbol	purr_ctld::report::report	60991
+symbol	<<purr_core::view::Answer as serde_core::de::Deserialize>::deserialize::__Visitor as serde_core::de::Visitor>::visit_enum::<&mut postcard::de::deserializer::Deserializer<postcard::de::flavors::Slice>>	56573
+symbol	<<purr_core::view::Answer as serde_core::de::Deserialize>::deserialize::__Visitor as serde_core::de::Visitor>::visit_enum::<&mut postcard::de::deserializer::Deserializer<postcard::de::flavors::Slice>>	56444
+symbol	<purr_ctld::server::Server>::turn	46183
+symbol	<purr_ctld::server::Server>::decode	42829
+symbol	<purr_node::daemon::Daemon>::serve	42689
+symbol	<purr_node::tenants::Tenants>::judge	41267
+symbol	<purr_ctld::server::Server>::answer	40891
+symbol	<purr_core::view::Answer as serde_core::ser::Serialize>::serialize::<&mut postcard::ser::serializer::Serializer<purr_net::wire::Bounded>>	40783
+symbol	<purr_core::machine::Core>::settle_inner	39822
+symbol	purr_ctld::reader::answer	37547
+symbol	<toml::de::deserializer::value::ValueDeserializer as serde_core::de::Deserializer>::deserialize_any::<<purr_conf::unified::Document as serde_core::de::Deserialize>::deserialize::__Visitor>	35381
+symbol	purr_cli::sinfo::document::json::{closure#1}::{closure#0}	34975
+symbol	<purr_core::machine::Core>::accounts_view	33145
+symbol	<purr_core::machine::Core as core::clone::Clone>::clone	32976
+symbol	<purr_core::machine::Core>::node_msg	32199
+symbol	purr_cli::jobjson::job	31760
+symbol	<purr_core::step::FromStep as serde_core::ser::Serialize>::serialize::<&mut postcard::ser::serializer::Serializer<postcard::ser::flavors::ExtendFlavor<alloc::vec::Vec<u8>>>>	31237
+symbol	purr_cli::squeue::run	30626
+symbol	<purr_core::msg::Launch as serde_core::ser::Serialize>::serialize::<&mut postcard::ser::serializer::Serializer<postcard::ser::flavors::alloc_vec::AllocVec>>	30543
+symbol	<purr_core::machine::Core>::configure	30535
+symbol	purr_cli::scontrol::show::job	29949
+symbol	<purr_cli::scontrol::assoc_mgr::Look>::quality	29214
+symbol	<<purr_core::event::Event as serde_core::de::Deserialize>::deserialize::__Visitor as serde_core::de::Visitor>::visit_enum::<&mut postcard::de::deserializer::Deserializer<postcard::de::flavors::Slice>>	29058
+symbol	<purr_core::state::State>::apply	29054
+symbol	<<purr_core::acct::db::Stored as serde_core::de::Deserialize>::deserialize::__Visitor as serde_core::de::Visitor>::visit_seq::<postcard::de::deserializer::SeqAccess<postcard::de::flavors::Slice>>	28181
+symbol	<purr_node::mpi::helper::Helper>::hear_shepherd	28169
+symbol	<purr_core::machine::Core>::fire	28047
+symbol	<<purr_core::acct::db::Stored as serde_core::de::Deserialize>::deserialize::__Visitor as serde_core::de::Visitor>::visit_seq::<postcard::de::deserializer::SeqAccess<postcard::de::flavors::Slice>>	27891
+symbol	<purr_conf::load::Builder>::setting	27241
+symbol	<purr_core::event::Event as serde_core::ser::Serialize>::serialize::<&mut postcard::ser::serializer::Serializer<postcard::ser::flavors::ExtendFlavor<alloc::vec::Vec<u8>>>>	27139
+symbol	<purr_node::shepherd::Shepherd>::start_tasks	26670
+symbol	<purr_node::shepherd::Shepherd>::check	26347
+symbol	purr_cli::sstat::run	26146
+symbol	purr_core::jobenv::job_env	26007
+symbol	<purr_store::writer::Writer>::run	25950
+symbol	purr_node::hardware::topology	25756
+symbol	<&mut postcard::de::deserializer::Deserializer<postcard::de::flavors::Slice> as serde_core::de::Deserializer>::deserialize_seq::<<alloc::vec::Vec<_> as serde_core::de::Deserialize>::deserialize::VecVi	25579
+symbol	<&mut postcard::de::deserializer::Deserializer<postcard::de::flavors::Slice> as serde_core::de::Deserializer>::deserialize_seq::<<alloc::vec::Vec<_> as serde_core::de::Deserialize>::deserialize::VecVi	25490
+symbol	purr_cli::sacctmgr::list::run	25112
+symbol	<purr_core::sched::Scheduler as core::clone::Clone>::clone	25102
+symbol	purr_conf::describe::describe	24691
+symbol	purr_cli::rest::submit::submit	24650
+symbol	<purr_node::shepherd::Shepherd>::finish	24432
+symbol	<<purr_core::msg::client::Request as serde_core::de::Deserialize>::deserialize::__Visitor as serde_core::de::Visitor>::visit_enum::<&mut postcard::de::deserializer::Deserializer<postcard::de::flavors:	24180
+symbol	<purr_node::shepherd::Shepherd>::start_task	24146
+symbol	purr_cli::sacct::options::parse	23778
+symbol	<&mut postcard::ser::serializer::Serializer<postcard::ser::flavors::ExtendFlavor<alloc::vec::Vec<u8>>> as serde_core::ser::Serializer>::serialize_newtype_variant::<purr_core::msg::client::Request>	23455
+symbol	<purr_node::daemon::Daemon>::obey	23404
+symbol	purr_ctld::server::plugins::question	23380
+symbol	<purr_core::spec::JobSpec as serde_core::ser::Serialize>::serialize::<&mut postcard::ser::serializer::Serializer<postcard::ser::flavors::alloc_vec::AllocVec>>	23279
+symbol	purr_cli::sbatch::prepare	22959
+symbol	<purr_core::machine::Core>::for_each::<purr_core::msg::client::ApiError, <purr_core::machine::Core>::request::{closure#5}>	22933
+symbol	<core::slice::iter::Iter<purr_core::view::NodeView> as core::iter::traits::iterator::Iterator>::try_for_each::<<&mut postcard::ser::serializer::Serializer<purr_net::wire::Bounded> as serde_core::ser::	22867
+symbol	<purr_cli::srun::session::Session>::turn	22732
+symbol	<core::slice::iter::Iter<purr_core::view::NodeView> as core::iter::traits::iterator::Iterator>::try_fold::<(), core::iter::traits::iterator::Iterator::try_for_each::call<&purr_core::view::NodeView, co	22563
+symbol	<purr_cli::scancel::Scancel>::run	22015
+symbol	purr::daemons::roles::run::{closure#9}	21972
+symbol	<purr_ctld::server::Server>::changed	21382
+symbol	purr_cli::sinfo::options::parse	21366
+symbol	purr_cli::top::draw::screen	21265
+symbol	<purr_core::acct::ops::Editor>::remove	21252
+symbol	<&mut postcard::ser::serializer::Serializer<postcard::ser::flavors::ExtendFlavor<alloc::vec::Vec<u8>>> as serde_core::ser::Serializer>::collect_seq::<&alloc::vec::Vec<purr_core::view::NodeView>>	21246
+symbol	core::ptr::drop_glue::<purr_core::machine::Core>	21237
+symbol	<purr_node::meter::kernel::Kernel>::sample	21215
+symbol	purr_conf::topology::apply	21180
+symbol	<<purr_net::ServerMsg as serde_core::de::Deserialize>::deserialize::__Visitor as serde_core::de::Visitor>::visit_enum::<&mut postcard::de::deserializer::Deserializer<postcard::de::flavors::Slice>>	21057
+symbol	<purr_node::shepherd::Shepherd>::daemon_ready	21035
+symbol	core::ptr::drop_glue::<purr_core::machine::Core>	20997
+symbol	purr_cli::sreport::reports::render	20976
+symbol	purr_cli::events::run	20909
+symbol	<postcard::de::deserializer::SeqAccess<postcard::de::flavors::Slice> as serde_core::de::SeqAccess>::next_element::<<<purr_core::state::State as serde_core::de::Deserialize>::deserialize::__Visitor as 	20862
+symbol	purr_sim::whatif::compare	20783
+symbol	purr_conf::nodes::with_defaults::<purr_conf::nodes::read::{closure#0}>	20655
+symbol	<purr_core::machine::Core>::profile	20372
