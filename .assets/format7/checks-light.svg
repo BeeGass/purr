@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 104" width="880" height="104" role="img" aria-labelledby="t d" font-family="system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title id="t">How it is checked</title>
+<desc id="d">4,942 Lean theorems, axioms audited. 588 TLA+ checks, expected verdicts. 2,362 workspace tests, passed, 29 ignored. 208 CLI cases, 185 matches. 92 MPI checks, three distributions.</desc>
+<text x="0.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#1f2328">4,942</text>
+<text x="0.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#1f2328">Lean theorems</text>
+<text x="0.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">axioms audited</text>
+<path d="M158.0 8.0L158.0 96.0" stroke="#e4e8ec" stroke-width="1" fill="none"/>
+<text x="176.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#1f2328">588</text>
+<text x="176.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#1f2328">TLA+ checks</text>
+<text x="176.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">expected verdicts</text>
+<path d="M334.0 8.0L334.0 96.0" stroke="#e4e8ec" stroke-width="1" fill="none"/>
+<text x="352.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#1f2328">2,362</text>
+<text x="352.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#1f2328">workspace tests</text>
+<text x="352.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">passed, 29 ignored</text>
+<path d="M510.0 8.0L510.0 96.0" stroke="#e4e8ec" stroke-width="1" fill="none"/>
+<text x="528.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#1f2328">208</text>
+<text x="528.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#1f2328">CLI cases</text>
+<text x="528.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">185 matches</text>
+<path d="M686.0 8.0L686.0 96.0" stroke="#e4e8ec" stroke-width="1" fill="none"/>
+<text x="704.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#1f2328">92</text>
+<text x="704.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#1f2328">MPI checks</text>
+<text x="704.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">three distributions</text>
+</svg>

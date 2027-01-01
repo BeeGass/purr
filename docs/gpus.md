@@ -4,9 +4,13 @@ A cluster that is fully allocated is often far from busy. A notebook holds a GPU
 five minutes an hour; an evaluation asked for the whole card and uses a tenth of its memory. purr
 measures that, lets other jobs use it, and gives it back when it is wanted.
 
+The original [0.1.0 timeline](performance.md#gpus-in-010) shows the handoff
+between an owner and a guest. The [Format 7 tests](performance.md#gpus)
+measure CUDA completion times and guest eviction on an RTX PRO 6000.
+
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/gpu-dark.svg">
-  <img src="assets/gpu-light.svg" alt="A reserved GPU, second by second: its owner computes a third of the time, and a guest nearly all of the rest">
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/gpu-dark.svg">
+  <img src="../.assets/gpu-light.svg" alt="A reserved GPU, second by second: its owner computes a third of the time, and a guest nearly all of the rest">
 </picture>
 
 **Nothing here happens unless you ask for it.** What a job was given stays its own, unless the
@@ -60,9 +64,14 @@ the job. Utilization and memory are attributed by process even on a
 shared card. A busy figure unavailable from the driver contributes no
 observation time. Step attribution requires the process's step cgroup.
 
-Use [the accounting columns](commands.md#resource-counters-in-sacct) to
-check energy coverage. The value covers observed GPU intervals only. It
-excludes host CPU, memory, network and storage energy. No device power is
+On Linux with readable [RAPL package counters](../crates/node/src/energy.rs),
+the shepherd also takes start and end readings and apportions the package
+delta by allocated CPU count. The [job](../crates/node/src/shepherd/end.rs)
+and [step](../crates/node/src/shepherd.rs) paths add it to the same energy record
+that [`sacct`](../crates/cli/src/sacct/measurements.rs) reads. Even columns
+named `GPUEnergyMJ` and `GPUEnergyObservedUS` can include that contribution.
+Check which meters are active before using the
+[accounting columns](commands.md#resource-counters-in-sacct). No device power is
 imputed from a reservation or an operator's budget. The board counter
 includes background device consumption. Short activity between samples
 can be missed. Driver resets, MIG slices, unobservable processes and cards
@@ -146,8 +155,8 @@ pools and a matching `--gpu-sharing` request.
 
 Shards divide a card among jobs as in Slurm: with `Gres=gpu:1,shard:96` a job that asks for
 `--gres=shard:24` holds a quarter. Slurm only counts shards. With `EnforceShards=yes` in
-`purr.conf`, a job that uses more GPU memory than its shards stand for is ended and told why, so
-that it does not take its neighbours down.
+`purr.conf`, purr ends a job when the meter reports that it exceeds its share.
+The check is sampled. Leave headroom for allocations between readings.
 
 ## Fill what is idle
 

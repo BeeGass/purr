@@ -24,6 +24,7 @@ mod feed;
 pub mod ha;
 pub use ha::runtime as ha_runtime;
 mod hooks;
+pub mod import_slurm;
 mod log;
 mod periods;
 mod plugins;

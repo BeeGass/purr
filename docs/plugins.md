@@ -1,6 +1,8 @@
 # Plugins
 
-A plugin is a program that reads one line of JSON and writes one line back. Put site rules in
+A purr command or controller plugin reads one line of JSON and writes one line back.
+For `plugstack.conf`, follow the separate [SPANK executable protocol](design/slurm-bridge-adr.md#spank-hooks).
+Those hooks read `key=value` lines at five phases of a job. Put site rules in
 the controller. A command can help a user choose good options, but another client can skip it.
 
 For an approval rule that needs only numbers, see [isolated policies](policy.md).

@@ -28,23 +28,41 @@ const FIGURES: [(&str, Figure); 7] = [
     ("checks", figures::checks),
 ];
 
+const FORMAT7: [(&str, Figure); 5] = [
+    ("latency", figures::format7::latency),
+    ("cluster", figures::format7::cluster),
+    ("gpu", figures::format7::gpu),
+    ("durability", figures::format7::durability),
+    ("checks", figures::checks),
+];
+
 fn draw_all() -> Result<(), Problem> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (results_dir, assets_dir, skip_missing) = match args.as_slice() {
-        [] => ("bench/results", "docs/assets", false),
-        [results, assets] => (results.as_str(), assets.as_str(), true),
-        _ => {
-            return Err(Problem(
-                "usage: purr-plots [RESULTS_DIR ASSETS_DIR]".to_owned(),
-            ));
+    match args.as_slice() {
+        [] => {
+            draw("bench/results", ".assets", &FIGURES, false)?;
+            draw("bench/results/format7", ".assets/format7", &FORMAT7, false)
         }
-    };
+        [results, assets] => draw(results, assets, &FIGURES, true),
+        [flag, results, assets] if flag == "--format7" => draw(results, assets, &FORMAT7, false),
+        _ => Err(Problem(
+            "usage: purr-plots [[--format7] RESULTS_DIR ASSETS_DIR]".to_owned(),
+        )),
+    }
+}
+
+fn draw(
+    results_dir: &str,
+    assets_dir: &str,
+    figures: &[(&str, Figure)],
+    skip_missing: bool,
+) -> Result<(), Problem> {
     let results = Results::new(results_dir.into());
     let assets = Path::new(assets_dir);
     std::fs::create_dir_all(assets).map_err(|e| Problem(format!("{}: {e}", assets.display())))?;
-    for (name, draw) in FIGURES {
+    for &(name, render) in figures {
         for theme in [&LIGHT, &DARK] {
-            let svg = match draw(&results, theme) {
+            let svg = match render(&results, theme) {
                 Ok(svg) => svg,
                 Err(_) if skip_missing => continue,
                 Err(err) => return Err(err),

@@ -1,7 +1,7 @@
 # Architecture
 
 - [Intent](#intent) and [evidence](#what-the-evidence-says)
-- [Shape](#shape): the parts and how they fit together
+- [Shape](#shape) and [controller failover](format-7.md#what-survives-a-controller-failure)
 - [The core is a pure state machine](#the-core-is-a-pure-state-machine)
 - [Scheduling](#scheduling)
 - [Launching](#launching), measuring and limits
@@ -12,26 +12,22 @@
 
 ## Intent
 
-Slurm, much smaller, much faster where it matters, and correct by construction in the places
-where a scheduler must not be wrong. Three tools share the work:
-
-- **TLA+** for the distributed protocol: crashes, lost messages, requeues, durability.
-- **Lean 4** for the algorithms: the scheduler never oversubscribes a node, and
-  a job that is started early never delays the job at the head of the queue.
-- **Rust** for the implementation, tested against both models.
-
-It has to run anywhere from one workstation to several clusters of many nodes,
-without anything that is specific to one site.
+purr keeps the familiar Slurm commands and gives a workstation or a cluster
+one place to decide who runs next. A deterministic Rust core makes those
+decisions. The controller records them before it sends orders to nodes.
+[Lean proofs and TLA+ models](../correctness.md) cover scheduling rules and
+failure scenarios. Separate tests compare the Rust implementation with the models.
 
 ## What the evidence says
 
-From looking at how a shared GPU workstation with Slurm 25.11 is used, and from measuring Slurm
-itself:
+These observations from a shared GPU workstation running Slurm 25.11 shaped
+the original design. The [Format 7 comparison](../benchmarks/slurm-comparison.md)
+reports later measurements against Slurm 25.11.2.
 
 | Fact | Consequence for the design |
 |---|---|
 | Half of the jobs ran for less than ten seconds, and four in five for less than a minute | Per-job overhead and start latency matter more than cluster scale |
-| Six 1-CPU `true` jobs that fitted immediately each took 30 s, because backfill runs on a 30 s timer | Scheduling must be event driven; no polling interval anywhere |
+| Six 1-CPU `true` jobs that fitted immediately each took 30 s, because backfill runs on a 30 s timer | Run the scheduler when an event changes what can start |
 | Half of the jobs had to queue, and most of the time there was some room while they waited. Memory ran out before CPUs did | Backfill quality is worth real work, and memory is the scarce resource |
 | Three in four jobs came through `srun` | The interactive path is the hot path |
 | 5 daemons (slurmctld, slurmd, slurmdbd, mariadbd, munged), 150 threads, plus two helper processes per running job | One daemon, a handful of threads, one small helper per job |
@@ -61,44 +57,35 @@ possible. `CONTRIBUTING.md` has the rule that keeps it so.
 
 ## Shape
 
-```mermaid
-flowchart LR
-    commands["sbatch, srun, squeue, ...<br/>(links to one binary)"]
-    subgraph controller
-        io["io loop"] -- inputs --> core["core<br/>(pure state machine)"]
-        core <--> scheduler
-        core -- events --> log[("log on disk")]
-        log -- "effects, once their<br/>events are safe" --> io
-    end
-    subgraph node ["compute node"]
-        daemon["node daemon"] --> shepherd["shepherd<br/>(one for each job)"]
-        shepherd --> processes["the job's processes<br/>in a control group"]
-    end
-    commands -- "unix socket" --> io
-    io <-- "unix socket, or<br/>Noise over TCP" --> daemon
-```
+`purr daemon` runs the controller and node roles in one process on a single
+Linux machine. A cluster can run them separately as `purr ctld` and
+`purr noded`. The smaller [`purr-daemon`](../../crates/purr/src/bin/purr-daemon.rs)
+binary provides the same daemon roles. Keep `purr` for the user commands.
+Both native and Slurm submissions reach the same queue.
 
-The kernel says who is calling on a unix socket (`SO_PEERCRED`), so there is no munge. The same
-framing is used everywhere.
+![The controller commits each launch locally before the node starts a job shepherd. Readers use snapshots and an optional standby receives a background copy.](../../.assets/architecture.svg)
 
-`purr daemon` runs both roles in one process, which is the single-machine
-setup. `purr ctld` and `purr noded` run them apart for a cluster.
+The kernel supplies caller credentials on local Unix sockets. Node orders
+and reports travel over a local socket or a Noise tunnel between hosts.
+The [REST service](../rest.md) translates API calls into controller operations.
+The [standby](format-7.md#what-survives-a-controller-failure) can use a shared
+store or receive a background copy over a separate TCP connection.
 
 ### Crates
 
 | Crate | Contents | Unsafe |
 |---|---|---|
 | `core` | Types, messages, the state machine, the scheduler. No I/O, no clock, no threads | forbidden |
-| `conf` | `slurm.conf`, `gres.conf`, `cgroup.conf`, host lists, time/size grammars | forbidden |
+| `conf` | Slurm and purr configuration files, unified TOML, host lists, time and size grammars | forbidden |
 | `net` | Framing, unix sockets, the tunnel between hosts, descriptor passing, peer credentials | forbidden |
 | `store` | Write-ahead log, snapshots, blobs, job history | forbidden |
 | `sys` | The few raw system calls the rest needs | here only |
 | `node` | Node daemon, shepherd, cgroups, stdio, steps | forbidden |
-| `ctld` | Controller process around `core` and `store` | forbidden |
-| `cli` | The Slurm commands | forbidden |
+| `ctld` | Controller around `core` and `store`, query workers and optional replication | forbidden |
+| `cli` | Native commands, Slurm commands and the REST service | forbidden |
 | `plugin` | JSON protocol, program checks and single-request execution | forbidden |
 | `sim` | Deterministic simulator, and `purr replay` | forbidden |
-| `purr` | The binary | forbidden |
+| `purr` | The `purr` and `purr-daemon` binaries | forbidden |
 
 ## The core is a pure state machine
 
@@ -128,11 +115,16 @@ computing later placements, so the writer can work during the next pass.
 After the commit is durable the controller flushes the affected node
 sockets ahead of watcher replies, preserving order within each socket.
 
-Consequences, all checked in the TLA+ model:
+The [protocol model](../../proof/tla/README.md) assumes that the store honours
+successful syncs and that recovery can read the same durable data.
 
-- A job id that a user has seen survives a crash or power loss.
+- An acknowledged job survives a controller crash with its local store intact.
 - A node never runs an attempt the controller does not remember starting.
 - `srun` returning means the job's final state is already in accounting.
+
+For separate state directories, [replication](format-7.md#what-survives-a-controller-failure)
+can trail this local commit. A standby's recovery point depends on the data
+that reached it before the failure.
 
 ### Attempts
 
@@ -153,13 +145,17 @@ to the chunk directory. The first write while a snapshot remains live
 copies that directory and the affected chunk and job. The controller
 drops its own cached view before handling a new state-machine input.
 
-Reader threads encode large listings and reports, count jobs for statistics
-and assemble inventory from a per-turn capture. They count each active rank
-once, even for a wide job. GPU usage rows are filtered for each viewer
-before encoding. A cached listing requires the same protocol, access
-context and filter. Reuse across turns also requires the same clock
-millisecond, event position, layout and job directory, with no outstanding
-plans, missing nodes or reservations in either view.
+Reader threads encode large listings and reports, count each active rank
+once and filter GPU usage for the viewer. The [queue view](../../crates/ctld/src/queue_query.rs)
+uses compact rows and a shared string table for repeated names. A matching
+request can reuse the encoded reply without copying it.
+
+The [reader](../../crates/ctld/src/reader.rs) checks the protocol, viewer
+and filter. Reuse across turns also requires the same event position, job
+directory, layout and plans, with no absent nodes or reservations.
+Time-sensitive entries expire when the millisecond changes. Listings of
+pending jobs that have no time-dependent fields can be reused within the
+same second.
 
 The completion channel holds two frames. The controller can hold up to
 eight more behind the durable ticket and takes up to 32 new frames per turn.
@@ -190,8 +186,8 @@ leave when it is needed. [spare-capacity.md](spare-capacity.md) describes that p
   Slurm plans in whole nodes, so on a one-node cluster the first blocked job
   blocks everything that would outlive it. A resource-level skyline lets a job
   use what the blocked job will leave over.
-- **Event driven.** Time passing never makes a job startable; only events do. So
-  there is no scheduling interval.
+- **Event driven.** A submission, release or timer expiry can trigger another
+  pass as soon as a job becomes eligible.
 - **Incremental.** The skyline only shrinks during a pass. A shape that failed
   once fails for the rest of the pass, as does any job that needs at least as
   much for at least as long. A newly submitted job at the end of the queue
@@ -225,15 +221,17 @@ Proven in Lean for the model, and tested for equality between model and code:
 
 - Nothing is oversubscribed at any instant.
 - Within a pass, the plan for a job does not depend on the jobs behind it.
-- The first waiting job never starts later than it was first planned, as long as
-  running jobs respect their limits, no node leaves service, and nothing with a higher
-  priority arrives.
+- The first eligible job keeps its planned start under the
+  [assumptions of the proof](../../proof/README.md#no-starvation). These include
+  punctual completion of running jobs, stable capacity and no new job ahead of it.
 - Remembering which shapes failed changes no decision.
 - Continuing a pass at the same instant gives the same result as one pass over the longer
   queue.
 
-Spare partitions and reservations are not part of the model. What is promised about them is
-tested with random histories.
+Separate Lean models check [guest eviction](../../proof/PurrProofs/Hospitality.lean)
+and [reservation intervals](../../proof/PurrProofs/Reservations.lean). Tests
+exercise the interaction of those rules with the scheduler. The proof of the
+first job's planned start applies to the [main scheduling model](../../proof/README.md#what-the-model-covers).
 
 *Not* claimed, because it is false for this rule and for every backfill of this
 kind: that the plan of a job further back never moves to a later time. When a job
@@ -310,8 +308,8 @@ nobody reads.
 
 ## Between hosts
 
-Commands never use the network. They talk to the daemon on their own host over a
-unix socket, where the kernel says who is calling. Daemons on different hosts
+Local scheduling commands talk to the daemon on their own host over a
+Unix socket, where the kernel says who is calling. Daemons on different hosts
 talk through a **tunnel**: a Noise session (`NNpsk0`, X25519, ChaCha20-Poly1305,
 BLAKE2s) that carries one unix-socket connection each, together with the identity
 that the kernel reported on the other side. Descriptors cannot cross hosts, so
@@ -361,26 +359,24 @@ arrangement alone.
 
 ## Upgrades
 
-Daemons are replaced under running jobs, one host after the other, so two versions meet.
-They do not try to understand each other's messages. What never changes is how a connection
-begins: the protocol number, what the connection is for, and the name of a node. That is
-enough to handle the time in between:
+When daemons are replaced under running jobs one host at a time, the
+connection greeting identifies the protocol, role and node. In purr 0.2.0
+the [store uses format 7](format-7.md) and the greeting uses protocol 6.
 
-- A controller refuses a node of another version, but counts it as alive. Its jobs go on; it
-  gets no new ones until it has been upgraded.
-- A command of another version is told so.
+- A node with an incompatible protocol still counts as alive while it
+  keeps calling. Existing jobs continue. New jobs wait for the upgrade.
+- [Older local clients](../installation.md#older-local-clients) on protocols
+  1–5 can still submit ordinary batch jobs, list jobs and cancel them.
+  The controller refuses unsupported requests before they reach the core.
 - The client of an interactive job that was started before says only "I am still here", in
   a form that every version understands, and hears when the job is over.
 - Shepherds are never replaced. The daemon speaks a small, append-only protocol with them.
 
-A new version reads everything an older one has written: records only grow at the end, and
-each file names the version that wrote it.
-
-Format 2 added accounts, billing and usage. Format 3 adds placement requests, licences
-held by jobs and reservations, and changes to those licences. Recovery reads each
-segment at its recorded version. A new log or history segment uses the current format,
-including when a record from an older log has to be written to the history again.
-The history header determines how to decode its records even when the index has been rebuilt.
+Recovery reads each segment at its recorded version. A new log or history
+segment uses the current format, including when a record from an older log
+has to be written to history again. The history header determines how to
+decode its records even when the index has been rebuilt. Keep a
+[pre-upgrade backup](../operations.md#disks-and-backups) for rollback.
 
 An existing shepherd can answer a new client directly, without a controller greeting.
 Its step grant keeps the original field layout. Placement has already happened at that
@@ -389,10 +385,11 @@ that require newer syntax. Ordinary messages and stored jobs retain them.
 
 ## Following the cluster
 
-`purr events` hands out the events that mean something outside, as JSON lines with a
-position. A subscriber that comes back with the last position it saw misses nothing: the
-controller remembers the last 16,384 events since it started, and says so if that was not enough. Positions
-count the events of the log, so they stay valid when the controller restarts.
+[`purr events`](../commands.md#purr-events) streams JSON Lines with a position.
+The [journal](../../crates/store/src/journal.rs) retains the last 16,384
+externally visible events across restarts. Resume with `--since=POSITION`
+and check for a gap if the cursor has fallen outside the retained window.
+Positions can skip internal events. Deduplicate by cluster and position.
 
 ## Programs as users
 
@@ -415,6 +412,14 @@ describes this part. Nothing of it is visible to anybody who does not use it.
   pending job costs a few hundred bytes of memory.
 - `history-<n>.log`: finished jobs, with a small index in memory. This replaces
   slurmdbd and MariaDB. It is written before the log it came from is dropped.
+- `history-<n>.idx` indexes completed jobs on disk. `nodes-<n>.log` records
+  node and reservation history for reports.
+
+The [writer](../../crates/store/src/writer.rs) normally zero-fills the first
+1 MiB of a new WAL segment so the first commits overwrite allocated blocks.
+The [controller](../../crates/ctld/src/server.rs) requests `FS_NOCOW_FL` on
+the state directory for filesystems that support it. The local durability
+rule applies with or without this optimisation.
 
 ## Security
 

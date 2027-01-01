@@ -1,41 +1,80 @@
-# Format-7 Store and Protocol Evolution Specification
+# Format 7, upgrades and controller failover
 
-- **Status**: Draft specification (`T10.1`)
-- **Predecessor**: Format-6 (`VERSION = 6`, `PROTOCOL = 6`)
-- **Compatibility rule**: Append-only `postcard` encoding. Format-1 through Format-6 stores remain readable verbatim via `purr_core::format::read_as`. An older store is never overwritten in place with Format-7 frames without an upgrade snapshot.
+purr 0.2.0 writes **store format 7** and speaks **protocol 6**. The numbers
+answer different questions. The [store version](../../crates/core/src/format.rs)
+determines how to decode each file. The [protocol number](../../crates/core/src/msg.rs)
+in the greeting governs which messages a connection can exchange.
 
-## New Fields (all gated by `format::since_7` / `format::before_7`)
+## Upgrading a store
 
-Every new field sits at the **end** of its existing struct (or as a new enum variant at the **end** of its enum) and defaults to a zero-overhead Format-6-equivalent value when decoding versions `< 7`.
+1. Take a [consistent backup](../operations.md#disks-and-backups) of the whole
+   state directory. Keep the old binary and configuration with it. Protect the
+   backup as carefully as the live store, which includes job environments.
+2. Rehearse the upgrade on a private copy. Check pending jobs, scheduled entries,
+   triggers and accounting history after opening the store and again after a restart.
+3. Follow the [rolling upgrade instructions](../installation.md#upgrades).
+   Local clients on protocols 1–5 retain a [limited set of requests](../installation.md#older-local-clients).
+   Node, peer and direct step connections have separate compatibility rules.
 
-1. **HA Epoch Fencing (`T5.1.2`, `T5.1.3`)**
-   - `State` / WAL header envelope (optional HA mode only; single-node WAL unchanged):
-     - `epoch: u64` (default `0` in single-node mode; monotonically incremented on every election starting at `1` when HA is enabled).
-     - `term_index: u64` (sequence index within `epoch`).
-   - Node controller registration / durable node state:
-     - `observed_epoch: u64` (default `0`; `purr-node` refuses `Launch`/`End`/`Signal`/`Freeze`/`Limit` from any strictly lower epoch).
-   - New `Event` variant appended at end:
-     - `Event::EpochFence { epoch: u64, at: Time }`.
+**Rollback requires the old backup.** A format 6 controller cannot read new
+format 7 records. Restoring the backup returns the queue to that point in time.
+Account for submissions and running attempts since the backup before resuming work.
 
-2. **Configurable Shepherd Grace Floor (`T5.4.1`)**
-   - `Params` and `NodeParams` (end of struct, `since_7`):
-     - `shepherd_grace_floor: Option<Span>` (default `None` → retains the historical `5s` floor in `crates/node/src/shepherd.rs`).
-     - When `Some(floor)` is configured (e.g. `ShepherdGraceFloor=250ms` in `purr.conf`), `shepherd::end::grace()` uses `span(kill_wait).max(span(floor))` without bypassing SIGTERM → wait → SIGKILL group cleanup.
-   - `purr-node` validates `floor <= 60s` and refuses malformed durations at config load time.
+The [store reader](../../crates/store/src/format.rs) decodes each snapshot and
+log segment at its recorded version. New `postcard` fields and enum variants go
+at the end. When reading older records, `since_7` supplies defaults for the new
+fields. The writer starts a current-format segment when it needs to append to
+an older log. The [first fixture](../../crates/store/tests/store/fixture.rs)
+and [subsequent fixtures](../../crates/store/tests/store/fixture_accounts.rs)
+cover formats 1–6. The format 6 case checks a snapshot, later log entries and
+history, commits another job, then reopens the store and checks the job,
+crontab, trigger and history.
 
-3. **Timezone-Aware `scrontab` (`T6.3.2`)**
-   - `CrontabEntry` (end of struct, `since_7`):
-     - `tz: Option<String>` (default `None` → pure UTC semantics identical to Format-6).
-     - When `Some(zone)` (parsed from `CRON_TZ=<zone>`), DST spring-forward skipped wall times never fabricate duplicate launches, and fall-back repeated wall times fire at most once per logical occurrence using the stored watermark.
+## What the records carry
 
-4. **Dynamic Nodes Lifecycle (`T6.2.1`)**
-   - `NodeState` / `State` (end of struct, `since_7`):
-     - `dynamic_nodes: Vec<DynamicNodeRecord>` (default empty; preserves static `slurm.conf` nodes untouched).
-     - Supports `Join`, `Drain`, and safe `Evict` (refused while active runs remain) across controller restarts.
+| Record | Behaviour in format 7 |
+|---|---|
+| [Controller state](../../crates/core/src/state.rs) | `ha_epoch` and `ha_term_index` default to zero. Replaying an `EpochFence` event rejects a lower epoch. Live partition overrides persist across restart. |
+| [Dynamic nodes](../../crates/core/src/dynamic_nodes.rs) | Registration, activation, draining and active run counts are recorded separately from static nodes. Eviction requires a draining node with no active runs. |
+| [Jobs](../../crates/core/src/spec.rs) and [site resources](../../crates/core/src/machine/ecosystem.rs) | Jobs carry an optional workload key (`--wckey`) and burst buffer request (`--bb` or `--bbf`). The controller records workload accounting, buffer claims, power state and remote licences. |
+| [Reservations](../../crates/core/src/reserve.rs) | `CoreCnt=` reserves physical cores per node. An empty list preserves whole-node reservations. |
+| [Recurring jobs](../../crates/core/src/scron.rs) | `CRON_TZ=America/New_York`, for example, applies to subsequent `scrontab` entries. An empty `CRON_TZ=` restores UTC. The scheduler skips nonexistent local times and uses the earlier occurrence of a repeated time. |
+| [Node parameters](../../crates/core/src/cluster.rs) | `ShepherdGraceFloor` in `slurm.conf` accepts 0 to 60 seconds, including values such as `250ms`. The [shepherd](../../crates/node/src/shepherd/end.rs) waits for the greater of `KillWait` and this floor between termination and forced cleanup. The default floor is five seconds. |
 
-## Upgrade and Downgrade Rules
+## What survives a controller failure
 
-1. **Before bumping `VERSION` to `7` (`T10.2`):** Capture an authentic Format-6 store fixture under `crates/store/tests/store/fixture-v6/` using the unmodified `VERSION = 6` writer.
-2. **Bump (`T10.3`):** Set `purr_core::format::VERSION = 7`, add `since_7` / `before_7` helpers in `crates/core/src/format.rs`, and verify `fixture-v1` through `fixture-v6` all recover cleanly.
-3. **Wire compatibility:** Existing `v1`–`v6` local clients omit Format-7 fields via `before_7` and receive explicit version errors for new Format-7-only RPCs.
-4. **Downgrade safety:** Downgrading from Format-7 back to Format-6 is **not** automatic; sites must drain/back up prior to upgrade.
+A job ID from `sbatch` confirms a [local commit](architecture.md#durability-rule).
+With separate state directories, the optional [replication bridge](../../crates/ctld/src/ha/daemon_bridge.rs)
+copies changes to the standby in the background. The primary scans the key,
+snapshots, write-ahead log (WAL) and history files every 25 ms by default.
+That interval controls how often the scanner looks for work. The standby can
+lag by more than one interval, and a recent local acknowledgement can precede
+the copy reaching the standby.
+
+This is the separate-store case in the [daemon and CLI test](../../crates/purr/tests/daemon_cli_ha_e2e.rs).
+
+![The primary returns each job ID after a local sync. The test waits for replication, kills the primary and retrieves all three held jobs from the promoted standby.](../../.assets/failover.svg)
+
+The CLI uses a comma-separated list of run directories in `PURR_HA_RUN_DIRS`.
+The same test also exercises a shared store with five held jobs. Both cases
+check that a new submission after promotion gets a fresh ID. The
+[64-node daemon run](../../bench/results/format7/cluster-64node-vs-slurm.tsv)
+recorded a 180.3 ms takeover and 20 of 20 jobs retained on one host.
+[Measurement conditions](../benchmarks/slurm-comparison.md) matter when
+estimating recovery time or the risk of losing recent writes.
+
+### How a standby takes over
+
+The [Linux daemon](../../crates/purr/src/daemons/ha_boot.rs) enables automatic
+quorum election for a standby with at least three voters. A separate local
+watchdog can monitor the primary's Unix socket through
+`PURR_HA_STANDBY_PRIMARY_SOCKET`. It can promote after the socket stays
+unreachable for the configured grace period. The two-daemon test above uses
+this local watchdog. A read-only replica stays out of promotion.
+
+The [three-peer test](../../crates/purr/tests/live_ha_failover.rs) exercises
+a different interface. It writes 50 payloads through `HaClientPool`, checks
+that reads on both replicas have reached the requested sequence, and tests
+promotion after lease expiry. These checks establish the behaviour of the
+replication service. The ordinary CLI submission path still acknowledges
+the local store.

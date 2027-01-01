@@ -21,6 +21,7 @@
 | Read the configuration again | `scontrol reconfigure`, or `systemctl reload purr` |
 | Restart or upgrade a daemon | `systemctl restart purr`; jobs keep running |
 | Counters | `sdiag` |
+| Inspect current health and load | `purr doctor` and `purr top --dashboard` |
 | Log | `journalctl -u purr`, or `SlurmctldLogFile` if there is one |
 
 ## Having a machine for oneself
@@ -127,6 +128,15 @@ use three logical nodes on one host. They establish no throughput or
 tail-latency result for a physical cluster.
 
 ## Reservations
+
+Use `CoreCnt=2` to reserve two cores on a node while leaving the remaining
+capacity available to other jobs. A job can name alternatives in order with
+`sbatch --reservation=course,overflow lab.sh`. Check the
+[reservation rules](compatibility.md#reservations) for account access and time limits.
+
+Operators can change a live partition with a command such as
+`scontrol update PartitionName=main MaxTime=00:30:00`. Check the result with
+`scontrol show partition main`. These [overrides survive a controller restart](../crates/purr/tests/reservations_partitions_energy.rs).
 
 Nodes can be kept for some users, or for maintenance, for a while:
 
@@ -367,7 +377,8 @@ result as a hint.
 
 | What | What happens |
 |---|---|
-| **A daemon crashes or is killed** | systemd starts it again. Jobs and their sessions go on, and no accepted job is lost |
+| **A daemon crashes or is killed** | systemd restarts it. Job shepherds keep running and the controller recovers acknowledged jobs from its local store. |
+| **A standby takes over** | With separate stores, the last replicated state can lag the primary. See [the failover sequence](design/format-7.md#what-survives-a-controller-failure) before choosing a recovery plan. |
 | **A node restarts or loses its power** | Its jobs go back into the queue and begin anew, or end as `NODE_FAIL` if they must not (`--no-requeue`, `JobRequeue=0`, and sessions of `srun` and `salloc`) |
 | **A node is cut off** | It keeps its jobs until it has been silent for `SlurmdTimeout` and a little more; then it is `down*` and they are treated as above. What ran there runs on until the node is back and is told to end it, so for that time a job may run twice |
 | **It comes back** | `ReturnToService` decides, as in Slurm: with 0 somebody has to say `State=RESUME`, with 1 only if it had restarted before it was missed, with 2 never |

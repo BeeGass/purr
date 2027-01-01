@@ -71,6 +71,11 @@ and
 .I purr.conf
 and report unsupported or unsafe settings.
 .TP
+.B purr import\-slurm \-\-state\-dir=\fIDIR\fR \-\-sacct=\fIFILE\fR
+Import completed jobs and steps from a pipe-delimited sacct export with a header.
+Stop the Linux controller and back up its store first.
+Existing job IDs are skipped. Keep the original output files for purr logs.
+.TP
 .B purr keygen \fIFILE\fR
 Generate a 32-byte cluster or peer authentication key (mode 0600).
 .TP

@@ -4,7 +4,9 @@ purr is one binary. A single machine runs one service and needs no database, no 
 configuration file. More machines need a `slurm.conf` and a shared key.
 
 - [Get it](#get-it): packages for Linux, macOS and Windows, a container, or from source
+- [Check a host and prepare configuration](#check-a-host-and-prepare-configuration)
 - [One machine](#one-machine)
+- [Side-by-side trials and automated cutover](#side-by-side-trials-and-automated-cutover)
 - [Replacing Slurm](#replacing-slurm), and [going back](#going-back)
 - [Several machines](#several-machines)
 - [A laptop](#a-laptop)
@@ -12,49 +14,70 @@ configuration file. More machines need a `slurm.conf` and a shared key.
 - [Windows](#windows)
 - [Upgrades](#upgrades)
 
-**Jobs run on Linux:** x86-64 or ARM, with systemd and cgroup v2, as in Debian 12, Ubuntu 22.04,
-RHEL 9, Fedora, Arch and everything newer. For NVIDIA GPUs the driver is enough, CUDA is not needed.
+Jobs run on Linux. The service examples use systemd and cgroup v2. The NVIDIA
+meter uses the driver library and works without a CUDA toolkit.
 
 ## Get it
 
-From the [latest release](https://github.com/BeeGass/purr/releases/latest):
+Download the file for your architecture from [v0.2.0](https://github.com/BeeGass/purr/releases/tag/v0.2.0).
+The examples below use x86-64 filenames. Check the selected file against
+[`SHA256SUMS`](../packaging/checksums/SHA256SUMS) before installing.
 
-| System | Best Pinned Install |
+| System | Installation example |
 |---|---|
 | Debian, Ubuntu (`amd64`, `arm64`, `ppc64el`, `riscv64`) | `sudo apt install ./purr_0.2.0_amd64.deb` |
 | Fedora, RHEL, Rocky, Alma (`x86_64`, `aarch64`, `ppc64le`, `riscv64`) | `sudo dnf install ./purr-0.2.0-1.x86_64.rpm` (RPM spec: [`packaging/rpm/purr.spec`](../packaging/rpm/purr.spec)) |
 | openSUSE | `sudo zypper install --allow-unsigned-rpm ./purr-0.2.0-1.x86_64.rpm` |
-| Arch Linux (`x86_64`, `aarch64`, `riscv64`) | `sudo pacman -U purr-0.2.0-1-x86_64.pkg.tar.zst` (AUR PKGBUILDs: [`packaging/arch/PKGBUILD`](../packaging/arch/PKGBUILD), [`PKGBUILD.bin`](../packaging/arch/PKGBUILD.bin)) |
+| Arch Linux (`x86_64`, `aarch64`) | `sudo pacman -U purr-0.2.0-1-x86_64.pkg.tar.zst` ([source](../packaging/arch/PKGBUILD) and [binary](../packaging/arch/PKGBUILD.bin) PKGBUILDs) |
 | Alpine Linux (`x86_64`, `aarch64`, static `musl`) | `sudo apk add --allow-untrusted ./purr_0.2.0_x86_64.apk` (APKBUILD: [`packaging/alpine/APKBUILD`](../packaging/alpine/APKBUILD)) |
 | Nix / NixOS (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`, `x86_64-darwin`) | `nix profile install "github:BeeGass/purr?dir=packaging/nix"` ([`packaging/nix/flake.nix`](../packaging/nix/flake.nix)) |
 | Any other Linux (`glibc` or static `musl`) | Unpack `purr-0.2.0-linux-x86_64.tar.gz` (or `-musl.tar.gz`), or run [`install.sh`](../install.sh) |
 | macOS, as a client (Universal2, `arm64`, `x86_64`) | `brew tap beegass/purr https://github.com/BeeGass/purr && brew install beegass/purr/purr-bin` (prebuilt) or `brew install beegass/purr/purr` (from source), or `purr-0.2.0-macos.tar.gz` |
 | Windows, through WSL 2 (`x86_64`, `arm64`) | `scoop install https://raw.githubusercontent.com/BeeGass/purr/main/packaging/scoop/purr.json`, `winget install --manifest packaging/winget`, or unpack `purr-0.2.0-windows.zip` and run `install.ps1` |
 | Python 3 REST client SDK | `pip install ./purr_client-0.2.0-py3-none-any.whl` |
-| Single-host or multi-node container sandbox | `docker run -it --rm ghcr.io/beegass/purr:0.2.0`, or 3-node cluster `docker compose -f packaging/container/compose.yaml up -d` |
+| Container sandbox | `docker run -it --rm ghcr.io/beegass/purr:0.2.0`, or one controller and two compute nodes with `docker compose -f packaging/container/compose.yaml up -d` |
 
-There are files for `arm64`/`aarch64`, static `musl`, `ppc64le`, and `riscv64` as well. `SHA256SUMS`
-has the checksums, and `gh attestation verify FILE --repo BeeGass/purr` proves that a file was built
-from this repository. Linux packages also install `purr-daemon`, `/usr/lib/purr/libpmi{,2}.so`,
-`purr(1)`, and shell completions (`purr completions bash|zsh|fish|powershell`). Run `purr doctor`
-after installing to verify host readiness, or `purr init` to print a starter `slurm.conf` / `purr.conf`.
-
-The Linux packages install the program and the units, start nothing, and leave the commands of
-an installed Slurm alone until you say `purr links`.
+The Debian, RPM and Arch packages include `purr-daemon`, systemd units and
+`/usr/lib/purr/libpmi{,2}.so`. The [Alpine package](../packaging/linux/nfpm-apk.yaml)
+omits the units and PMI libraries. These packages include Bash, Zsh and Fish
+completions. Run `purr completions powershell` to print the PowerShell script.
+The packages leave Slurm command names alone until you run `purr links`.
 
 **From source:**
 
 ```bash
 cargo build --release -p purr                        # rustup fetches the right compiler
 sudo install -m 755 target/release/purr /usr/local/bin/purr
-sudo install -m 644 packaging/systemd/purr{,-node,-login}.service /etc/systemd/system/
+sudo install -m 644 packaging/systemd/purr{,-ctld,-node,-login}.service /etc/systemd/system/
 ```
+
+## Check a host and prepare configuration
+
+Run `purr doctor` to inspect command links, cgroups, systemd, configuration,
+GPU and PMI support and controller reachability. A missing controller produces
+a note. `purr doctor --strict` exits with status 1 on warnings. Check the
+controller result separately when testing reachability. Use `purr --json doctor` for a
+[versioned stream](command-json.md).
+
+`purr init` prints files for review. Use `--write` to save them to a directory.
+The following example prepares a four-node configuration without starting a service.
+
+```bash
+purr init --mode=cluster --controller=ctl1 --nodes='node[1-4]' --write=trial
+purr check --config trial/slurm.conf
+```
+
+Replace the sample CPU and memory values with the output of `purr hardware -C`
+on each node. [Distribute the shared key](#several-machines) before startup.
+For a single host, use `purr init --mode=single`. For a submit-only host, use
+`purr init --mode=client --cluster=lab --controller=ctl1:6817`.
 
 ## One machine
 
 ```bash
 sudo purr links /usr/local/bin        # sbatch, srun, squeue, ...
 sudo systemctl enable --now purr
+purr doctor
 sinfo
 ```
 
@@ -67,7 +90,44 @@ of the program in `ExecStart`; and `purr links ~/.local/bin` makes the commands.
 CPU time are limited then as well, but cores are only pinned and GPUs are not fenced off, because
 users are not given those controls. `scontrol show node` says what is not enforced.
 
+## Side-by-side trials and automated cutover
+
+This source tree includes [`install-coexist.sh`](../install-coexist.sh) and
+[`install-transition.sh`](../install-transition.sh). Run them from the repository
+root. The [v0.2.0 downloads](https://github.com/BeeGass/purr/releases/tag/v0.2.0)
+predate both scripts and the offline importer. For a standalone download, fetch the
+scripts from the same revision you reviewed.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/BeeGass/purr/main/install-coexist.sh -o install-coexist.sh
+curl -fsSL https://raw.githubusercontent.com/BeeGass/purr/main/install-transition.sh -o install-transition.sh
+```
+
+| Goal | Start here | Effect |
+|---|---|---|
+| Try the released CLI | [Private cluster](getting-started.md) | Uses a dedicated runtime directory, state directory and command path. |
+| Run both schedulers | `sh install-coexist.sh --user --cpus 8 --mem 16G --gpus 0 --dry-run` | Previews a per-user installation with separate links and a `purr-coexist` service. |
+| Move a controller | `sh install-transition.sh --dry-run` | Inspects the local Slurm installation and previews the switch. Review the [transfer checklist](migration-from-slurm.md#transfer-a-slurm-site) before proceeding. |
+
+With the coexistence installer, omit `--dry-run` to install. Plain `squeue`
+continues to use the system Slurm. Run `with-purr squeue` or
+`with-purr sbatch train.sh` for the trial. To opt in for one shell, source
+`~/.local/share/purr/activate` with the default user installation, then use
+`purr_deactivate` to switch back. A system installation uses `--system` and
+`/etc/purr/activate`. The CPU, memory and GPU limits constrain the capacity
+offered by purr. Slurm still makes independent placement decisions.
+
+Both scripts default to the latest published package. `--version` selects a
+release, and `--package` selects an existing local artifact. Downloads are
+checked against the release's `SHA256SUMS`. Verify a local package yourself.
+Use a Linux tarball for a per-user installation. The installer can leave
+history in export files only if the binary lacks `import-slurm`.
+
 ## Replacing Slurm
+
+These are the manual steps for the released packages. The
+[automated path](migration-from-slurm.md#transfer-a-slurm-site) has additional
+export and verification steps.
 
 1. **Choose where job ids start.** Old logs are named after job ids, so go on above the last one:
    set `FirstJobId=` in `slurm.conf` to more than what
@@ -104,8 +164,13 @@ cancel them, first.
 ```bash
 sudo purr off                                  # or: sudo purr off --drain, and wait
 sudo systemctl disable --now purr
-cd /usr/local/bin && sudo rm sbatch srun salloc sattach sbcast squeue scancel sinfo scontrol \
-    sacct sacctmgr sdiag sprio sreport sshare sstat slurmd slurmrestd
+for cmd in sbatch srun salloc sattach sbcast squeue scancel sinfo scontrol scrontab strigger \
+           sacct sacctmgr sdiag sprio sreport sshare sstat sdebug slurmd slurmrestd; do
+    link=/usr/local/bin/$cmd
+    if [[ -L "$link" && "$link" -ef "$(command -v purr)" ]]; then
+        sudo unlink "$link"
+    fi
+done
 sudo systemctl enable --now slurmctld slurmd slurmdbd
 ```
 
@@ -129,9 +194,10 @@ Slurm's files, so Slurm goes on where it stopped.
    | Compute node | `purr-node.service` |
    | Login node, or a workstation that only submits | `purr-login.service` |
 
-Two TCP ports are used: `SlurmctldPort` on the controller and `SlurmdPort` on the nodes. All hosts
-connect to the controller, and those where `srun` is used connect to the nodes. `srun` needs no
-port range. Everything between hosts is encrypted.
+Ordinary cluster traffic uses `SlurmctldPort` on the controller and `SlurmdPort`
+on the nodes. All hosts connect to the controller. Hosts running `srun` also
+connect to the nodes. These connections use Noise tunnels. Plan separately for
+[standby replication](design/format-7.md) and [REST listeners](rest.md).
 
 User and group ids have to be the same on all hosts, as with Slurm.
 
@@ -208,6 +274,11 @@ archive:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1 -Service
+```
+
+Open a new PowerShell window to pick up the updated user `PATH`, then try a job.
+
+```powershell
 sbatch --wrap "echo hello" --output C:\work\hello.txt
 squeue
 ```
@@ -230,12 +301,13 @@ Jobs keep running while daemons are replaced, and so do sessions of `srun`.
   The protocol 6 controller also accepts a [limited set of local requests](#older-local-clients)
   from earlier clients.
 
-A controller reads the state of any older version, but an older one cannot read what a newer one
-has written. To be able to go back, copy the state directory before an upgrade.
+Version 0.2.0 reads store formats 1–6 and writes format 7. Take a
+[consistent backup](operations.md#disks-and-backups) before the first start.
+See [Format 7](design/format-7.md) for rollback and standby replication.
 
 ### Older local clients
 
-This development controller accepts the local client greeting for
+The 0.2.0 controller accepts the local client greeting for
 protocols 1, 2, 3, 4 and 5. Its [compatibility checks](../crates/ctld/src/previous.rs)
 are limited to ordinary untied batch submissions, job and accounting
 history reads, script reads, cluster and configuration reads, ping,

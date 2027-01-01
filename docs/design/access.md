@@ -12,11 +12,12 @@ nodes of a job. Each is off until it is set up: without it no port is open and n
 | A local process of the REST server's Unix socket | The kernel, passed on by the server, which the controller believes from root and its own user only |
 | `purr adopt` at an ssh login | The kernel: only root is told anything or gets anything done |
 
-The controller decides everything. The REST server holds no key and keeps no state. One that
-takes tokens only, run as a user of its own, gives whoever takes it over nothing beyond what
-passes through it. One that serves local users without a token runs as root or as the
-controller's user, and the controller takes its word for who asks: whoever takes that one over
-can act as anybody. Where both are wanted, run one of each, as [the REST page](../rest.md) shows.
+The controller authorizes requests and holds the JWT signing key. An HTTPS server also
+needs its own TLS private key. Protect it separately from the JWT key. A REST server that
+takes only tokens can run under a dedicated service account. A local server that acts
+for all Unix socket users runs as root or as the controller's user. The controller trusts
+it to report the caller's identity, so keep that service off the network. Where both
+are wanted, run one of each, as [the REST page](../rest.md) shows.
 
 ## Tokens
 
@@ -113,12 +114,17 @@ coordinator. The [accounting paths](../rest.md#accounting) use those rights to s
 records, including the nested associations, parent names and QOS references. An
 inaccessible single record has the same answer as an absent one.
 
-### No TLS of its own
+### Transport and request identity
 
-Encrypting is left to a proxy in front. TLS is much code that is hard to get right, and sites
-that open such an interface have a proxy that does it already, with their certificates, their
-rate limits and their logs. `slurmrestd` asks for one too beyond a trusted network. The server
-says so when it listens on an address other than the loopback.
+An [HTTPS listener](../rest.md#https-and-client-certificates) uses TLS 1.3 and can
+require a client certificate with `--tls-client-ca`. That check takes place during
+the handshake. The controller then authenticates the user token and applies its
+ordinary permissions to the request. Even health checks on a listener requiring
+client certificates must complete the handshake.
+
+A bare TCP address or an `http://` listener serves plaintext. The server warns when
+such an address is reachable beyond loopback. Use HTTPS or a local reverse proxy
+with TLS termination for network clients.
 
 ## Logging in over ssh
 
@@ -153,13 +159,15 @@ with a node there. Failing that, `action_unknown` says: the newest, by default.
   refuses it if the job has ended by then; what the user's manager runs stays outside. The
   virtual machine test checks both.
 
-The variables of the job are not set in the session, as with Slurm, and X11 is not forwarded.
+An adopted SSH session does not inherit the job's environment or start X11 forwarding.
+Use [`srun --x11`](slurm-bridge-adr.md#x11-forwarding) to forward an application's display
+over a job step.
 
 ## Differences from Slurm
 
 - No token speaks for root and a token makes no token; Slurm allows both.
-- The documents of the REST interface are those of `--json`, in the shape of data parser
-  v0.0.44, under the paths of v0.0.41 to v0.0.46.
+- The REST interface uses the v0.0.44 document layout under paths v0.0.40 through v0.0.46.
+  Clients can request JSON or YAML.
 - `error_number` is -1: Slurm's numbers are not part of what it documents.
 - A local user can be served by a REST server that runs as root or `SlurmUser`; `slurmrestd`
   refuses to run as either by default.
