@@ -130,6 +130,12 @@ class PushScopeTests(unittest.TestCase):
             self.pr["base"]["ref"] = branch
             self.assertEqual(self.check(0), 5)
 
+    def test_github_can_report_run_name_in_both_title_fields(self):
+        self.run["name"] = self.run["display_title"]
+        self.assertEqual(self.check(0), 5)
+        self.run["name"] = self.run["display_title"] = f"CI PR #24 · {_MERGE}"
+        self.check()
+
     def test_reject_other_events_before_api_access(self):
         for obj, key, value in (
             (self.env, "GITHUB_EVENT_NAME", "pull_request"),
@@ -161,6 +167,7 @@ class PushScopeTests(unittest.TestCase):
             (self.pr["base"], "ref", "main"),
             (self.pr["base"], "repo", None),
             (self.run, "event", "push"),
+            (self.run, "name", "Unrelated workflow"),
             (self.run, "path", ".github/workflows/other.yml"),
             (self.run, "head_repository", {"full_name": "fork/purr"}),
             (self.run, "repository", {"full_name": "fork/purr"}),

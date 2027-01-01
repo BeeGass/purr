@@ -98,7 +98,7 @@ def _verify(env, event, get):
     _require(
         _passed(run)
         and run["event"] == "pull_request"
-        and run["name"] == "CI"
+        and run["name"] in ("CI", run["display_title"])
         and run["path"] == ".github/workflows/ci.yml"
         and run["repository"]["full_name"]
         == run["head_repository"]["full_name"]
