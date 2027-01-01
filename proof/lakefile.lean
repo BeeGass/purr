@@ -2,7 +2,7 @@ import Lake
 open Lake DSL
 
 package purrProofs where
-  version := v!"0.2.0"
+  version := v!"0.2.1"
   fixedToolchain := true
   leanOptions := #[
     ⟨`autoImplicit, false⟩

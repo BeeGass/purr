@@ -3,15 +3,50 @@
 Versions follow [semantic versioning](https://semver.org). Until 1.0, a minor version may change
 how something behaves; what it stores stays readable for every later version.
 
-## Unreleased
+## 0.2.1 (2026-12-31) — Slurm migration and history import
 
-- Added [side-by-side installation](docs/installation.md#side-by-side-trials-and-automated-cutover)
-  and [Slurm transition tools](docs/migration-from-slurm.md#transfer-a-slurm-site).
-  The Linux command `purr import-slurm` imports finished jobs and steps from
-  a headed `sacct -P` export into offline Format 7 history. Live account,
-  schedule and pending-job transfers run separately.
-- Published [paired Format 7 measurements](docs/performance.md#format-7-measurements)
-  and diagrams for scheduling, failover and Slurm data transfer.
+**Try purr alongside Slurm, or bring your job history with you when you switch.**
+This release adds two Linux installers and an offline accounting importer.
+Existing purr sites keep **store format 7 and protocol 6**.
+
+### Choose a migration path
+
+| Goal | What to use |
+|---|---|
+| Try one workload | [Side-by-side installation](docs/installation.md#side-by-side-trials-and-automated-cutover) gives purr its own queue and command directory. Use `with-purr sbatch train.sh` while `sbatch` still targets Slurm. |
+| Move a controller | The [transition guide](docs/migration-from-slurm.md#transfer-a-slurm-site) covers draining jobs, exporting accounting, restoring supported accounts and schedules, and mapping waiting jobs to their new IDs. |
+| Import history only | [`purr import-slurm`](docs/migration-from-slurm.md#rehearse-the-history-import) reads a headed `sacct -P` file. It keeps historical job IDs and batch and numbered steps. Repeating the import skips existing IDs. |
+
+### Upgrade and recovery
+
+For an existing purr deployment, [back up the state directory](docs/operations.md#disks-and-backups),
+upgrade the package, then check `purr version`, `purr doctor` and `purr queue`.
+There is no need to run either migration installer for a purr upgrade.
+
+For a Slurm migration, rehearse on a copy first. Stop the target controller
+before importing history. Keep the original output files accessible for
+`purr logs` and compare the restored accounts, reservations and jobs against
+the archive. Leave `--purge-slurm` off while you verify the cutover.
+
+### Documentation and measurements
+
+The [new plots](docs/performance.md#format-7-measurements) compare launch times,
+queue reads, GPU sharing and storage durability with Slurm 25.11.2. They use
+the previously recorded Format 7 runs. The [comparison](docs/benchmarks/slurm-comparison.md)
+identifies the builds and sample sizes, including the 64 node daemons on one host.
+New diagrams show [dispatch](docs/design/architecture.md#shape),
+[standby recovery](docs/design/format-7.md#what-survives-a-controller-failure)
+and [Slurm data transfer](docs/migration-from-slurm.md#transfer-a-slurm-site).
+
+### Reliability checks
+
+- The simulator now checks licence reservations in grant order and remembers
+  successful outcomes for consumers that were already queued before a producer
+  was requeued. These corrections affect the simulator's observations. The
+  scheduler's admission and dependency rules are unchanged.
+- Simulation jobs run in parallel with reproducible, non-overlapping seed ranges.
+  Failed ranges retain their command lines and logs. The release pipeline also
+  checks that each platform package and installer is present before publication.
 
 ## 0.2.0 (2026-12-30)
 

@@ -1,7 +1,7 @@
 # Builds everything that a release consists of across Linux (x86_64, aarch64, static musl,
 # Alpine .apk, ppc64le, riscv64), macOS (Universal2, arm64, x86_64), Windows (x86_64, arm64),
 # Python (wheel + sdist), and multi-arch containers, and tries packages across distributions.
-# When a tag such as v0.2.0 is pushed, it is attested and published as well.
+# Manual runs build and check the payload. Only version tag pushes can publish.
 name: Release
 
 on:
@@ -22,14 +22,18 @@ jobs:
       version: ${{ steps.read.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - id: read
-        name: Read the version, which the tag has to agree with
+        name: Check package versions, release notes and tag ancestry
         run: |
-          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
-          if [[ $GITHUB_REF == refs/tags/* && $GITHUB_REF_NAME != "v$version" ]]; then
-            echo "the tag is $GITHUB_REF_NAME, but Cargo.toml says $version" >&2
-            exit 1
+          args=()
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            git merge-base --is-ancestor HEAD origin/main
+            bash scripts/check_no_harness.sh --ref HEAD
+            args+=(--tag "$GITHUB_REF_NAME")
           fi
+          version=$(python3 -B scripts/release_notes.py "${args[@]}" --output "$RUNNER_TEMP/notes.md")
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   # Built where the C library is old (glibc 2.28), so binaries run on every distribution since 2018.
@@ -336,15 +340,9 @@ jobs:
           & $purr check --config=C:\slurm.conf
           if ($LASTEXITCODE -ne 0) { throw "the path did not arrive" }
 
-  publish:
+  prepare:
     needs: [version, linux, linux-musl, linux-cross, try, macos, windows, python-sdk, try-windows]
-    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-      packages: write
-      id-token: write
-      attestations: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -352,12 +350,14 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           path: built
-      - name: Collect
+      - name: Verify the complete payload and render release notes
         run: |
           mkdir dist
           cp built/*/purr[-_]* dist/
           cp install.sh install-transition.sh install-coexist.sh dist/
           chmod 755 dist/install.sh dist/install-transition.sh dist/install-coexist.sh
+          python3 -B scripts/release_notes.py --tag "v$VERSION" --run-id "$GITHUB_RUN_ID" --dist dist --output release.md
+          cat release.md >> "$GITHUB_STEP_SUMMARY"
           (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
           for each in x86_64:amd64 aarch64:arm64; do
             install -D -m 755 "built/linux-${each%:*}/bin/purr" "image/${each#*:}/purr"
@@ -366,6 +366,33 @@ jobs:
             install -D -m 755 "built/linux-${each%:*}/lib/libpmi2.so" "image/${each#*:}/lib/libpmi2.so"
           done
           cp packaging/container/start.sh image/
+          tar -cf payload.tar dist image release.md
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-payload
+          path: payload.tar
+          retention-days: 3
+
+  publish:
+    needs: [version, prepare]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-payload
+      - name: Verify the staged files before attestation and publication
+        run: |
+          tar -xf payload.tar
+          (cd dist && sha256sum --check SHA256SUMS)
+          python3 -B scripts/release_notes.py --tag "$GITHUB_REF_NAME" --run-id "$GITHUB_RUN_ID" --dist dist > expected.md
+          cmp release.md expected.md
       - uses: actions/attest-build-provenance@v4
         with:
           subject-checksums: dist/SHA256SUMS
@@ -393,7 +420,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          awk -v v="$VERSION" '/^## /{on = index($0, "## " v) == 1; next} on' CHANGELOG.md > notes.md
-          cat packaging/release-notes.md >> notes.md
-          sed -i "s/VERSION/$VERSION/g" notes.md
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "purr $VERSION" --notes-file notes.md dist/*
+          title=$(sed -n '1s/^# //p' release.md)
+          tail -n +3 release.md > notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$title" --notes-file notes.md dist/*
