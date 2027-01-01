@@ -14,6 +14,25 @@ else:
     import pin_release_manifests as pins
 
 
+class NixFlakeTests(unittest.TestCase):
+    def test_remote_flake_has_locked_github_inputs(self):
+        flake = Path(__file__).resolve().parents[1] / pins.FLAKE
+        source = flake.read_text(encoding="utf-8")
+        lock = json.loads(flake.with_suffix(".lock").read_text(encoding="utf-8"))
+        nodes = lock["nodes"]
+        inputs = nodes[lock["root"]]["inputs"]
+        self.assertEqual(set(inputs), {"nixpkgs", "intelMacPkgs"})
+        for name, key in inputs.items():
+            node = nodes[key]
+            original = node["original"]
+            url = f"github:{original['owner']}/{original['repo']}/{original['ref']}"
+            self.assertIn(f'inputs.{name}.url = "{url}"', source)
+            for field in ("type", "owner", "repo"):
+                self.assertEqual(node["locked"][field], original[field])
+            self.assertRegex(node["locked"]["rev"], r"^[0-9a-f]{40}$")
+            self.assertRegex(node["locked"]["narHash"], r"^sha256-[A-Za-z0-9+/]{43}=$")
+
+
 class ReleasePinsTests(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
