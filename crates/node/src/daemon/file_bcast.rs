@@ -75,6 +75,7 @@ pub(crate) fn decode_lz4_chunk(raw_len: u32, data: &[u8]) -> Result<Vec<u8>, Dec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use purr_net::lz4;
 
     #[test]
     fn decodes_valid_chunks_and_rejects_malformed_ones() {
@@ -83,6 +84,17 @@ mod tests {
         assert_eq!(
             decode_lz4_chunk(payload.len() as u32, &compressed),
             Ok(payload)
+        );
+
+        let pattern: Vec<u8> = [0xAA_u8, 0xBB, 0xCC]
+            .into_iter()
+            .cycle()
+            .take(16_384)
+            .collect();
+        let compressed_pat = lz4::compress_block(&pattern);
+        assert_eq!(
+            decode_lz4_chunk(pattern.len() as u32, &compressed_pat),
+            Ok(pattern)
         );
 
         assert_eq!(decode_lz4_chunk(0, &[]), Ok(Vec::new()));

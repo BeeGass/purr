@@ -14,7 +14,7 @@ use purr_core::spec::Cred;
 use purr_core::step::FromStep;
 use purr_sys::user;
 
-use super::pair::{Pair, Shake, Voucher, prepare};
+use super::pair::{Pair, PreparedConn, Shake, Voucher, prepare};
 use super::{Key, Order, to};
 use crate::conn::{Endpoint, Listener, Vouch};
 use crate::poll::{Poller, Ready, Waker};
@@ -318,14 +318,12 @@ impl Hub {
                 };
                 self.leave(stream, received, cred, seat, onward);
             }
-            Order::Connected(id, first, host, Ok(tcp)) => {
+            Order::Connected(id, first, host, Ok(conn)) => {
                 if self.away.remove(&host).is_some() {
                     (self.log)(format!("{host} can be reached again"));
                 }
                 if let Some(pair) = self.pairs.get_mut(&id) {
-                    pair.first = Some(first);
-                    let ready = prepare(&tcp, pair.silence).and_then(|()| pair.shake());
-                    pair.tcp = Some(tcp);
+                    let ready = pair.install_outbound(conn, first);
                     self.settle(id, ready);
                 }
             }
@@ -366,34 +364,42 @@ impl Hub {
         seat: u32,
         onward: Onward<'_>,
     ) {
+        if let Err(e) = unix.set_nonblocking(true) {
+            self.seats.free(seat);
+            return (self.log)(format!("{e}"));
+        }
         let guest = onward.key.is_some();
-        let key = onward.key.unwrap_or(&self.key);
-        let shake = key.shake(true, guest, onward.meant);
-        let shake = match unix.set_nonblocking(true).and(shake) {
-            Ok(shake) => shake,
-            Err(e) => {
-                self.seats.free(seat);
-                return (self.log)(format!("{e}"));
-            }
-        };
+        let key = onward.key.unwrap_or(&self.key).clone();
+        let meant = onward.meant.to_owned();
+        let silence = self.silence;
         let id = self.token();
-        let mut pair = Pair::new(vec![shake], self.silence);
+        let mut pair = Pair::new(Vec::new(), silence);
         pair.unix = Some(unix);
         pair.seat = Some(seat);
         pair.daemons = onward.meant == to::CONTROLLER;
         self.pairs.insert(id, pair);
         let (orders, waker, host) = (self.orders.clone(), self.waker.clone(), onward.host);
         let work = move || {
-            // A directory can take long to answer: not on the loop.
+            // Directory lookups, TCP connect, and initiator X25519 ephemeral generation run in
+            // parallel on worker threads so burst fan-out never serializes DH on the Hub loop.
             let voucher = if guest {
                 let name = user::by_uid(cred.uid).map(|u| u.name);
                 Voucher::Guest(name.unwrap_or_default())
             } else {
                 Voucher::Member(cred)
             };
-            let (first, tcp) = ((voucher, received), connect(&host));
+            let prepared = connect(&host).and_then(|tcp| {
+                prepare(&tcp, silence)?;
+                let mut shake = key.shake(true, guest, &meant)?;
+                let opening_packet = shake.opening_packet()?;
+                Ok(PreparedConn {
+                    tcp,
+                    shake,
+                    opening_packet,
+                })
+            });
             // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=hub receiver dropped during shutdown; worker thread exits cleanly
-            let _ = orders.send(Order::Connected(id, first, host, tcp));
+            let _ = orders.send(Order::Connected(id, (voucher, received), host, prepared));
             waker.wake();
         };
         if let Err(e) = std::thread::Builder::new().spawn(work) {

@@ -803,28 +803,23 @@ theorem reachesRoot_all_below (K N d i : Nat) (hK : 1 ≤ K)
     reachesRoot K d i = true :=
   reachesRoot_of_lt_maxNodes K d i hK (Nat.lt_of_lt_of_le hi hcap)
 
+/-- For `1 ≤ K`, a depth-`d` K-ary tree holds at least `d + 1` nodes (a chain). -/
+theorem depth_succ_le_maxNodes (K d : Nat) (hK : 1 ≤ K) :
+    d + 1 ≤ maxNodesAtDepth K d := by
+  induction d with
+  | zero => simp only [maxNodesAtDepth]; omega
+  | succ d ih =>
+    simp only [maxNodesAtDepth]
+    have hmul : 1 * maxNodesAtDepth K d ≤ K * maxNodesAtDepth K d :=
+      Nat.mul_le_mul_right (maxNodesAtDepth K d) hK
+    rw [Nat.one_mul] at hmul
+    omega
+
 /-- Linear hop fallback: every rank `i ≤ fuel` reaches root `0` in at most `fuel` hops. -/
 theorem reachesRoot_linear_bound (K fuel i : Nat) (hK : 1 ≤ K) (hle : i ≤ fuel) :
-    reachesRoot K fuel i = true := by
-  induction fuel generalizing i with
-  | zero =>
-    have hi0 : i = 0 := by omega
-    subst hi0
-    simp only [reachesRoot, beq_self_eq_true]
-  | succ f ih =>
-    unfold reachesRoot
-    by_cases hi0 : (i == 0) = true
-    · rw [ite_eq_left hi0]
-    · rw [ite_eq_right hi0]
-      have hiPos : 0 < i := by
-        have hne : i ≠ 0 := fun h => hi0 (by rw [h]; exact beq_self_eq_true 0)
-        omega
-      have hpar : parentOf K i = some ((i - 1) / K) := by
-        unfold parentOf
-        rw [ite_eq_left ⟨hK, hiPos⟩]
-      rw [hpar]
-      have hdiv : (i - 1) / K ≤ i - 1 := Nat.div_le_self (i - 1) K
-      exact ih ((i - 1) / K) (by omega)
+    reachesRoot K fuel i = true :=
+  reachesRoot_of_lt_maxNodes K fuel i hK
+    (Nat.lt_of_lt_of_le (Nat.lt_succ_of_le hle) (depth_succ_le_maxNodes K fuel hK))
 
 /-- `maxNodesAtDepth K` is strictly positive for all `K` and `d`. -/
 theorem maxNodesAtDepth_pos (K d : Nat) : 0 < maxNodesAtDepth K d := by

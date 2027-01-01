@@ -150,6 +150,22 @@ impl Measured {
 }
 
 impl Shepherd {
+    /// Adds energy deltas to job totals and accumulates per-step totals.
+    fn record_energy_deltas(
+        &mut self,
+        energy: Vec<(Option<StepId>, Energy)>,
+    ) -> BTreeMap<StepId, Energy> {
+        let mut per_step: BTreeMap<StepId, Energy> = BTreeMap::new();
+        for (id, delta) in energy {
+            self.measured.add_energy(delta);
+            if let Some(id) = id {
+                let total = per_step.entry(id).or_default();
+                *total = total.plus(delta);
+            }
+        }
+        per_step
+    }
+
     /// Job-wide counters are independent of any step. A step receives
     /// only measurements whose processes belonged to that step's cgroup.
     pub(super) fn account(
@@ -158,14 +174,7 @@ impl Shepherd {
         energy: Vec<(Option<StepId>, Energy)>,
     ) {
         let mut samples: BTreeMap<_, _> = steps.into_iter().collect();
-        let mut per_step: BTreeMap<_, Energy> = BTreeMap::new();
-        for (id, delta) in energy {
-            self.measured.add_energy(delta);
-            if let Some(id) = id {
-                let total = per_step.entry(id).or_default();
-                *total = total.plus(delta);
-            }
-        }
+        let mut per_step = self.record_energy_deltas(energy);
         let now = Instant::now();
         for step in self
             .steps
@@ -182,6 +191,21 @@ impl Shepherd {
             } else if let Some(m) = &mut step.measured {
                 m.last = None;
                 m.observed.clear();
+            }
+        }
+    }
+
+    /// Attributes conservation-bounded proportional shared/shard GPU energy into job
+    /// totals and into any matching running step.
+    pub(super) fn account_shared_energy(&mut self, energy: Vec<(Option<StepId>, Energy)>) {
+        let mut per_step = self.record_energy_deltas(energy);
+        for step in self
+            .steps
+            .values_mut()
+            .filter(|s| !s.recorded && !s.waiting)
+        {
+            if let Some(delta) = per_step.remove(&step.plan.id) {
+                step.measured.get_or_insert_default().add_energy(delta);
             }
         }
     }

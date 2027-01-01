@@ -369,7 +369,7 @@ fn persist<T: Serialize>(dir: &Path, name: &str, value: &T) -> io::Result<()> {
     #[cfg(test)]
     fault::check(fault::Point::PersistBeforeWrite, name)?;
     let path = dir.join(name);
-    let payload = postcard::to_stdvec(value).map_err(io::Error::other)?;
+    let payload = purr_net::to_vec(value).map_err(io::Error::from)?;
     let mut bytes = Sha256::digest(&payload).to_vec();
     bytes.extend_from_slice(&payload);
     spool::write(&path, &bytes)?;

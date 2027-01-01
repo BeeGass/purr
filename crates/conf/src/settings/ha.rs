@@ -530,6 +530,111 @@ pub fn parse_ha_directives(directives: &[(&str, &str)]) -> Result<HaSettings, Ha
     Ok(settings)
 }
 
+/// Maximum configuration file size read by [`parse_ha_settings_from_config`] (`1 MiB`).
+const MAX_HA_CONFIG_BYTES: u64 = 1 << 20;
+
+/// Parse HA settings from a `slurm.conf` or unified `.toml` configuration file.
+///
+/// Returns `None` if the file cannot be read, exceeds `1 MiB`, contains no controller entries,
+/// or fails HA validation.
+#[must_use]
+pub fn parse_ha_settings_from_config(path: &std::path::Path) -> Option<HaSettings> {
+    use std::io::Read as _;
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_HA_CONFIG_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() as u64 > MAX_HA_CONFIG_BYTES {
+        return None;
+    }
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+    {
+        crate::unified::parse_toml_ha_settings(&text)
+    } else {
+        parse_slurm_conf_ha_settings(&text)
+    }
+}
+
+/// Parse validated [`HaSettings`] from `slurm.conf` text (supporting `SlurmctldHost`,
+/// `ControlMachine`/`ControlAddr`, `BackupController`/`BackupAddr`, `SlurmctldPort`, and
+/// `SlurmctldParameters`, with `\#` escape and line-continuation handling).
+#[must_use]
+pub fn parse_slurm_conf_ha_settings(text: &str) -> Option<HaSettings> {
+    let mut owned: Vec<(String, String)> = Vec::new();
+    let mut control_machine: Option<String> = None;
+    let mut control_addr: Option<String> = None;
+    let mut backup_controller: Option<String> = None;
+    let mut backup_addr: Option<String> = None;
+    let mut logical = String::new();
+
+    for raw in text.lines() {
+        let stripped = crate::syntax::without_comment(raw);
+        let trimmed = stripped.trim_end();
+        if let Some(prefix) = trimmed.strip_suffix('\\') {
+            logical.push_str(prefix);
+            logical.push(' ');
+            continue;
+        }
+        logical.push_str(trimmed);
+        let line = std::mem::take(&mut logical);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(kv_pairs) = crate::syntax::pairs(line.trim()) else {
+            continue;
+        };
+        for (key, value) in kv_pairs {
+            match key.to_ascii_lowercase().as_str() {
+                "slurmctldhost" | "slurmctldport" | "slurmctldparameters" => {
+                    owned.push((key, value));
+                }
+                "controlmachine" => control_machine = Some(value),
+                "controladdr" | "slurmctldaddr" => control_addr = Some(value),
+                "backupcontroller" => backup_controller = Some(value),
+                "backupaddr" => backup_addr = Some(value),
+                _ => {}
+            }
+        }
+    }
+    if !logical.trim().is_empty()
+        && let Ok(kv_pairs) = crate::syntax::pairs(logical.trim())
+    {
+        for (key, value) in kv_pairs {
+            match key.to_ascii_lowercase().as_str() {
+                "slurmctldhost" | "slurmctldport" | "slurmctldparameters" => {
+                    owned.push((key, value));
+                }
+                "controlmachine" => control_machine = Some(value),
+                "controladdr" | "slurmctldaddr" => control_addr = Some(value),
+                "backupcontroller" => backup_controller = Some(value),
+                "backupaddr" => backup_addr = Some(value),
+                _ => {}
+            }
+        }
+    }
+    for (host, addr) in [
+        (control_machine, control_addr),
+        (backup_controller, backup_addr),
+    ] {
+        if let Some(host) = host {
+            let spec = match addr {
+                Some(addr) if !host.contains('(') => format!("{host}({addr})"),
+                _ => host,
+            };
+            owned.push(("SlurmctldHost".to_owned(), spec));
+        }
+    }
+    let refs: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    parse_ha_directives(&refs).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

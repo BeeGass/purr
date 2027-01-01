@@ -143,6 +143,41 @@ pub enum Knock {
     X11Step(Box<StepRequest>, Box<Extras>, X11StepSpec),
     /// Multi-node step join with multiplexed step-protocol X11 forwarding.
     X11Join(Box<StepPart>, Box<Extras>, X11StepSpec),
+    /// A file broadcast written on this node and relayed across a K-ary subtree.
+    FileRelay(Box<FileRelaySpec>),
+}
+
+/// A file broadcast delivered to this node and relayed onward to a K-ary subtree.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRelaySpec {
+    /// File metadata and destination path on every target node.
+    pub spec: FileSpec,
+    /// Maximum concurrent child relays fanned out by each node (clamped to `>= 1`).
+    pub treewidth: u16,
+    /// Remaining downstream target nodes in this node's subtree, excluding this node.
+    pub targets: Vec<String>,
+}
+
+/// Partitions `targets` into up to `treewidth.max(1)` disjoint `(child, subtree)` pairs.
+///
+/// The first `m = min(treewidth.max(1), targets.len())` entries become immediate children;
+/// remaining entries are distributed round-robin across those `m` subtrees so subtree
+/// sizes differ by at most one and hop depth stays bounded by `ceil(log_K(N))`.
+#[must_use]
+pub fn partition_relay_targets(targets: &[String], treewidth: u16) -> Vec<(String, Vec<String>)> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let width = usize::from(treewidth.max(1));
+    let roots = width.min(targets.len());
+    let mut groups: Vec<(String, Vec<String>)> = targets[..roots]
+        .iter()
+        .map(|name| (name.clone(), Vec::new()))
+        .collect();
+    for (idx, name) in targets[roots..].iter().enumerate() {
+        groups[idx % roots].1.push(name.clone());
+    }
+    groups
 }
 
 /// Accept a nonempty message on one line, without terminal controls.
@@ -282,11 +317,55 @@ pub struct StepPart {
     pub layout: Vec<StepNode>,
 }
 
+/// Serializes and deserializes `Vec<u8>` via `serialize_bytes` / `deserialize_byte_buf`
+/// so postcard copies whole slices instead of visiting one byte at a time.
+/// Wire bytes are bit-identical to default `Vec<u8>` (`varint(len) || raw bytes`).
+mod byte_vec {
+    use std::fmt;
+
+    use serde::de::{SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(bytes)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        struct BytesVisitor;
+
+        impl<'de> Visitor<'de> for BytesVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a byte buffer")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1 << 20));
+                while let Some(byte) = seq.next_element()? {
+                    out.push(byte);
+                }
+                Ok(out)
+            }
+        }
+
+        d.deserialize_byte_buf(BytesVisitor)
+    }
+}
+
 /// From a client to the shepherd, after the knock.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToStep {
     /// Data for the tasks' standard input. Not used if the descriptor was passed directly.
-    Stdin(Vec<u8>),
+    Stdin(#[serde(with = "byte_vec")] Vec<u8>),
     /// End of standard input.
     StdinEnd,
     /// Send a signal to every task.
@@ -296,7 +375,7 @@ pub enum ToStep {
     /// For the node's PMI server, see [`crate::mpi`].
     Mpi(mpi::Down),
     /// Data for the standard input of one task.
-    StdinFor(u32, Vec<u8>),
+    StdinFor(u32, #[serde(with = "byte_vec")] Vec<u8>),
     /// End of the standard input of one task.
     StdinEndFor(u32),
     /// Start the tasks of a step that waits with them, see [`Extras::held`].
@@ -306,6 +385,7 @@ pub enum ToStep {
         /// Multiplexed X11 connection identifier allocated by the shepherd.
         channel: u32,
         /// Raw X11 reply/event stream bytes.
+        #[serde(with = "byte_vec")]
         data: Vec<u8>,
     },
     /// Upstream X11 server closed or rejected `channel`.
@@ -318,6 +398,7 @@ pub enum ToStep {
         /// Exact uncompressed byte length expected after LZ4 block decompression.
         raw_len: u32,
         /// LZ4-compressed payload bytes.
+        #[serde(with = "byte_vec")]
         data: Vec<u8>,
     },
 }
@@ -436,4 +517,63 @@ pub struct RunUsage {
     pub cpu_us: u64,
     /// Anonymous and shared memory it holds now, in KB.
     pub mem_kb: u64,
+}
+
+#[cfg(test)]
+mod file_relay_tests {
+    use super::*;
+
+    #[test]
+    fn file_relay_round_trips_and_partitions_balanced_subtrees() {
+        #[derive(Serialize)]
+        struct Legacy<'a>(&'a [u8]);
+
+        let names: Vec<String> = (0..64).map(|i| format!("n{i}")).collect();
+        let groups = partition_relay_targets(&names, 8);
+        assert_eq!(groups.len(), 8);
+        for (idx, (root, children)) in groups.iter().enumerate() {
+            assert_eq!(root, &format!("n{idx}"));
+            assert_eq!(children.len(), 7);
+            let nested = partition_relay_targets(children, 8);
+            assert_eq!(nested.len(), 7);
+            assert!(nested.iter().all(|(_, grand)| grand.is_empty()));
+        }
+
+        let wide = partition_relay_targets(&names, 16);
+        assert_eq!(wide.len(), 16);
+        assert!(wide.iter().all(|(_, children)| children.len() == 3));
+
+        assert_eq!(partition_relay_targets(&[], 8), []);
+        let clamped = partition_relay_targets(&names[..3], 0);
+        assert_eq!(clamped.len(), 1);
+        assert_eq!(clamped[0].1, vec!["n1".to_owned(), "n2".to_owned()]);
+
+        let relay = Knock::FileRelay(Box::new(FileRelaySpec {
+            spec: FileSpec {
+                job: JobId(42),
+                path: "/tmp/out".into(),
+                mode: 0o644,
+                size: 1024,
+                times: None,
+                force: true,
+                make_dir: false,
+                remove: false,
+            },
+            treewidth: 8,
+            targets: vec!["n1".into(), "n2".into()],
+        }));
+        let bytes = postcard::to_stdvec(&relay).unwrap();
+        assert_eq!(postcard::from_bytes::<Knock>(&bytes).unwrap(), relay);
+
+        // Verify byte_vec wire format stays bit-identical to default Vec<u8>.
+        let payload = vec![0x11_u8, 0x22, 0x33, 0x44, 0x55];
+        let mut expected = vec![0_u8]; // ToStep::Stdin variant index
+        expected.extend(postcard::to_stdvec(&Legacy(&payload)).unwrap());
+        let encoded = postcard::to_stdvec(&ToStep::Stdin(payload.clone())).unwrap();
+        assert_eq!(encoded, expected);
+        assert_eq!(
+            postcard::from_bytes::<ToStep>(&encoded).unwrap(),
+            ToStep::Stdin(payload)
+        );
+    }
 }

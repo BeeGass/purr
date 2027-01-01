@@ -12,8 +12,10 @@ use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use purr_cli::read_route::ctl_failover::parse_ha_settings_from_config;
-use purr_conf::{DEFAULT_HA_HEARTBEAT_MS, DEFAULT_HA_LEASE_MS, HaSettings, Loaded};
+use purr_conf::{
+    DEFAULT_HA_HEARTBEAT_MS, DEFAULT_HA_LEASE_MS, HaSettings, Loaded, parse_ha_settings_from_config,
+};
+use purr_ctld::ha::daemon_bridge::{HaSyncMode, collect_ha_peers};
 use purr_ctld::ha::service::HaPromotionPolicy;
 use purr_ctld::ha::{DaemonHaBridge, DaemonHaConfig, HaRole, PeerEndpoint, is_ha_enabled};
 use purr_net::poll::{Poller, Waker};
@@ -27,11 +29,12 @@ const HA_KEY_FILE_VAR: &str = "PURR_HA_KEY_FILE";
 const HA_STANDBY_PRIMARY_SOCKET_VAR: &str = "PURR_HA_STANDBY_PRIMARY_SOCKET";
 const HA_FAILOVER_GRACE_MS_VAR: &str = "PURR_HA_FAILOVER_GRACE_MS";
 const HA_WAL_SYNC_MS_VAR: &str = "PURR_HA_WAL_SYNC_MS";
+const HA_SYNC_MODE_VAR: &str = "PURR_HA_SYNC_MODE";
 
-const DEFAULT_FAILOVER_GRACE_MS: u64 = 200;
+const DEFAULT_FAILOVER_GRACE_MS: u64 = 30;
 const MAX_FAILOVER_GRACE_MS: u64 = 60_000;
 const INITIAL_DISCOVERY_WAIT: Duration = Duration::from_secs(2);
-const WATCHDOG_POLL: Duration = Duration::from_millis(50);
+const WATCHDOG_POLL: Duration = Duration::from_millis(5);
 const MAX_KEY_FILE_BYTES: u64 = 4096;
 
 /// Requested daemon HA role at startup.
@@ -101,9 +104,6 @@ fn prepare_with_env(
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<HaBootPlan, String> {
     let role_override = parse_role_var(env(HA_ROLE_VAR))?;
-    let bind_env = non_empty(env(HA_BIND_ADDR_VAR));
-    let peers_env = parse_peers_var(env(HA_PEERS_VAR))?;
-    let replicas_env = parse_csv_var(env(HA_READ_REPLICAS_VAR));
     let primary_socket = non_empty(env(HA_STANDBY_PRIMARY_SOCKET_VAR)).map(PathBuf::from);
     let grace_ms = parse_u64_var(env(HA_FAILOVER_GRACE_MS_VAR), DEFAULT_FAILOVER_GRACE_MS)?
         .min(MAX_FAILOVER_GRACE_MS);
@@ -116,9 +116,9 @@ fn prepare_with_env(
     let settings_ha = ha_settings.is_some_and(is_ha_enabled);
     let env_ha = role_override.is_some()
         || primary_socket.is_some()
-        || bind_env.is_some()
-        || !peers_env.is_empty()
-        || !replicas_env.is_empty();
+        || non_empty(env(HA_BIND_ADDR_VAR)).is_some()
+        || !parse_peers_var(env(HA_PEERS_VAR))?.is_empty()
+        || !parse_csv_var(env(HA_READ_REPLICAS_VAR)).is_empty();
     if !settings_ha && !env_ha {
         return Ok(HaBootPlan::Disabled);
     }
@@ -129,18 +129,7 @@ fn prepare_with_env(
         ha_settings,
         node_name,
     );
-    let bridge_cfg = build_bridge_config(
-        ha_settings,
-        loaded,
-        node_name,
-        state_dir,
-        role,
-        bind_env,
-        peers_env,
-        replicas_env,
-        wal_sync_ms,
-        env,
-    )?;
+    let bridge_cfg = build_bridge_config(ha_settings, loaded, node_name, state_dir, role, env)?;
 
     let bridge = DaemonHaBridge::start_if_enabled(bridge_cfg).map_err(|e| e.to_string())?;
     if let Some(active_bridge) = &bridge {
@@ -299,22 +288,22 @@ fn resolve_role(
     HaStartRole::Primary
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal builder merges config, env overrides, and resolved daemon identity"
-)]
 fn build_bridge_config(
     ha_settings: Option<&HaSettings>,
     loaded: &Loaded,
     node_name: &str,
     state_dir: &Path,
     role: HaStartRole,
-    bind_env: Option<String>,
-    peers_env: Vec<PeerEndpoint>,
-    replicas_env: Vec<String>,
-    wal_sync_ms: u64,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Option<DaemonHaConfig>, String> {
+    let bind_env = non_empty(env(HA_BIND_ADDR_VAR));
+    let mut peers = parse_peers_var(env(HA_PEERS_VAR))?;
+    let mut read_replicas = parse_csv_var(env(HA_READ_REPLICAS_VAR));
+    let wal_sync_ms = parse_u64_var(
+        env(HA_WAL_SYNC_MS_VAR),
+        purr_ctld::ha::daemon_bridge::DEFAULT_WAL_SYNC_INTERVAL_MS,
+    )?
+    .clamp(10, 500);
     let explicit_bind = bind_env.is_some();
     let bind_addr = bind_env.or_else(|| {
         let settings = ha_settings?;
@@ -343,8 +332,6 @@ fn build_bridge_config(
     };
     let mac_key = read_ha_key_file(&key_path)?;
 
-    let mut peers = peers_env;
-    let mut read_replicas = replicas_env;
     let mut lease_ms = DEFAULT_HA_LEASE_MS;
     let mut heartbeat_ms = DEFAULT_HA_HEARTBEAT_MS;
     let mut total_voters = 0_usize;
@@ -353,29 +340,7 @@ fn build_bridge_config(
         lease_ms = settings.lease_ms;
         heartbeat_ms = settings.heartbeat_ms;
         if peers.is_empty() {
-            for ctl in &settings.controllers {
-                let addr = ctl.connect_addr();
-                if ctl.host.eq_ignore_ascii_case(node_name) || addr == bind_addr {
-                    continue;
-                }
-                peers.push(PeerEndpoint {
-                    id: ctl.host.clone(),
-                    addr,
-                });
-            }
-            if let Some(witness) = &settings.witness
-                && !peers.iter().any(|p| p.addr == *witness)
-                && *witness != bind_addr
-            {
-                peers.push(PeerEndpoint {
-                    id: "witness".to_owned(),
-                    addr: witness.clone(),
-                });
-            }
-            total_voters = settings
-                .controllers
-                .len()
-                .saturating_add(usize::from(settings.witness.is_some()));
+            (peers, total_voters) = collect_ha_peers(settings, node_name, &bind_addr);
         }
         for rep in &settings.read_replicas {
             if !read_replicas.iter().any(|existing| existing == rep) {
@@ -393,6 +358,7 @@ fn build_bridge_config(
     } else {
         HaPromotionPolicy::FollowerOnly
     };
+    let ha_sync_mode = parse_sync_mode_var(env(HA_SYNC_MODE_VAR))?;
     let has_peers = !peers.is_empty();
     let read_wait_ms = heartbeat_ms.saturating_mul(2).clamp(100, 1_000);
     Ok(Some(DaemonHaConfig {
@@ -411,6 +377,7 @@ fn build_bridge_config(
         accept_store_sync: !initial_leader && has_peers,
         replicate_store: initial_leader && has_peers,
         wal_sync_interval_ms: wal_sync_ms,
+        ha_sync_mode,
     }))
 }
 
@@ -486,6 +453,19 @@ fn parse_role_var(value: Option<String>) -> Result<Option<HaStartRole>, String> 
         "replica" | "read_replica" | "read-replica" => Ok(Some(HaStartRole::Replica)),
         _ => Err(format!(
             "invalid {HA_ROLE_VAR} value '{raw}' (expected primary, standby, or replica)"
+        )),
+    }
+}
+
+fn parse_sync_mode_var(value: Option<String>) -> Result<HaSyncMode, String> {
+    let Some(raw) = non_empty(value) else {
+        return Ok(HaSyncMode::AsyncPush);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "async" | "async_push" | "async-push" => Ok(HaSyncMode::AsyncPush),
+        "quorum" | "sync" => Ok(HaSyncMode::Quorum),
+        _ => Err(format!(
+            "invalid {HA_SYNC_MODE_VAR} value '{raw}' (expected async or quorum)"
         )),
     }
 }
@@ -596,6 +576,17 @@ mod tests {
             &env_missing_key,
         );
         assert!(err.is_err());
+
+        assert_eq!(parse_sync_mode_var(None)?, HaSyncMode::AsyncPush);
+        assert_eq!(
+            parse_sync_mode_var(Some("async".to_owned()))?,
+            HaSyncMode::AsyncPush
+        );
+        assert_eq!(
+            parse_sync_mode_var(Some("quorum".to_owned()))?,
+            HaSyncMode::Quorum
+        );
+        assert!(parse_sync_mode_var(Some("invalid".to_owned())).is_err());
         Ok(())
     }
 }

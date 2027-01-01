@@ -128,6 +128,7 @@ impl Shepherd {
                 Some(client @ ToShepherd::Client { .. }) => self.early.push((client, fds)),
                 Some(ToShepherd::GpuUse(cards)) => self.measure(&cards),
                 Some(ToShepherd::Measurements { steps, energy }) => self.account(steps, energy),
+                Some(ToShepherd::SharedEnergy(energy)) => self.account_shared_energy(energy),
                 Some(ToShepherd::Pause(on)) => {
                     self.paused = on && self.ending.is_none();
                     self.stop_or_go();

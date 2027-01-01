@@ -2,6 +2,8 @@
 //! is absent when its counters could not be read. A measured zero survives
 //! merging, independently of what other nodes could measure.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// CPU bandwidth counters of the measured cgroups, summed over nodes.
@@ -133,6 +135,46 @@ impl Energy {
             mj: after_mj.checked_sub(before_mj)?,
             observed_us: elapsed_us,
         })
+    }
+
+    /// Attributes a shared-device energy interval proportionally across
+    /// full-interval owners while discounting strangers (`None`) and
+    /// partial-interval owners (`full_interval == false`).
+    ///
+    /// Returns `None` if `elapsed_us` or the counter delta fails
+    /// [`Self::between`], or if the total observation weight is zero.
+    #[must_use]
+    pub fn attribute_shared<K: Ord + Copy>(
+        before_mj: u64,
+        after_mj: u64,
+        elapsed_us: u64,
+        observations: &[(Option<K>, u128, bool)],
+    ) -> Option<(Self, BTreeMap<K, u64>)> {
+        let interval = Self::between(before_mj, after_mj, elapsed_us)?;
+        let mut total_weight = 0_u128;
+        let mut run_weights: BTreeMap<K, u128> = BTreeMap::new();
+        for &(owner, weight, full_interval) in observations {
+            total_weight = total_weight.saturating_add(weight);
+            if let Some(key) = owner
+                && full_interval
+            {
+                let entry = run_weights.entry(key).or_default();
+                *entry = entry.saturating_add(weight);
+            }
+        }
+        if total_weight == 0 {
+            return None;
+        }
+        let mj_limit = u128::from(interval.mj);
+        let attributed = run_weights
+            .into_iter()
+            .map(|(key, run_weight)| {
+                let share = mj_limit.saturating_mul(run_weight) / total_weight;
+                let mj = u64::try_from(share.min(mj_limit)).unwrap_or(interval.mj);
+                (key, mj)
+            })
+            .collect();
+        Some((interval, attributed))
     }
 
     /// Combines disjoint intervals or different devices.

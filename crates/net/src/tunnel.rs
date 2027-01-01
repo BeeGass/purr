@@ -163,12 +163,12 @@ enum Order {
     /// End now.
     Stop,
     /// A connection attempt is over: whom it is for and what was read from them already,
-    /// the host, and the connection.
+    /// the host, and the connected TCP socket paired with its precomputed opening handshake.
     Connected(
         u64,
         (pair::Voucher, Vec<u8>),
         String,
-        io::Result<std::net::TcpStream>,
+        io::Result<pair::PreparedConn>,
     ),
     /// The name of a guest has been looked up.
     Admitted(u64, io::Result<Vouch>),

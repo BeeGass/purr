@@ -385,3 +385,26 @@ with live Rust Stage-1 BFS/property conformance tests in
   and live `purr-daemon` HA failover with `FS_NOCOW_FL` WAL segment rotation
   (`failover_causal_ryw_monotonic`, `promotion_preserves_committed_jobs`,
   `wal_rotation_preserves_all_committed_frames`).
+- [`PurrProofs/PipelinedTreeBcastOpt.lean`](PurrProofs/PipelinedTreeBcastOpt.lean) — encode-once
+  pre-compressed K-ary broadcast (`encodeOnce_compress_le_naive`, `encodeOnce_compress_lt_naive`,
+  `encodeOnce_every_node_decodes_exact`, `preparedChunks_never_expand`), recursive subtree
+  partition and single-delivery completeness (`partitionSubtrees_fanout_le`,
+  `partitionSubtrees_pairwise_disjoint`, `collectRelayedNodes_eq_targets`,
+  `collectRelayedNodes_single_delivery`), and atomic staging publication
+  (`no_partial_or_corrupt_publish`, `force_false_preserves_existing`,
+  `exact_size_verified_publishes`, `broadcast_end_to_end_stage_exact`).
+- [`PurrProofs/DAsyncWalAndEventHaOpt.lean`](PurrProofs/DAsyncWalAndEventHaOpt.lean) —
+  single-syscall `RWF_DSYNC` in-place WAL refinement (`pwriteDsync_refines_writeThenFdatasync`,
+  `pwriteDsync_batch_syscalls_halved`, `pwriteDsync_recovery_eq_clean_and_torn`), adaptive
+  burst coalescing (`qd1_zero_added_delay`,
+  `burst_coalesce_preserves_ticket_contiguity_and_durability`), and event-driven HA replication
+  with opt-in quorum ack fencing (`event_wake_zero_timer_wait`,
+  `quorum_acked_survives_primary_disk_loss`, `promoted_standby_rejects_late_sync`).
+- [`PurrProofs/SharedGpuAndFastBootOpt.lean`](PurrProofs/SharedGpuAndFastBootOpt.lean) —
+  conservation-bounded, stranger-discounted proportional GPU energy attribution
+  (`sum_runWeights_le_totalWeight`, `proportional_energy_conserved`, `stranger_discount_bound`,
+  `sole_owner_exact_delta`, `counter_reset_or_stale_gap_zero`, `mid_interval_arrival_unbilled`),
+  cold-boot exponential micro-backoff (`first_retry_saves_48ms`, `backoffAt_mono`,
+  `backoffAt_le_cap`, `backoff_overshoot_lt`), and warm-meter idle keepalive
+  (`warm_meter_back_to_back_single_spawn`, `warm_meter_saves_spawns`,
+  `idle_ge_keepalive_turns_off`).

@@ -139,6 +139,32 @@ impl fmt::Display for WriteRejected {
 
 impl std::error::Error for WriteRejected {}
 
+impl From<WriteRejected> for ClientHaResponse {
+    fn from(rejected: WriteRejected) -> Self {
+        match rejected {
+            WriteRejected::NotLeader { epoch, leader_addr } => {
+                Self::NotLeader { epoch, leader_addr }
+            }
+            WriteRejected::NoQuorum {
+                epoch,
+                acked,
+                needed,
+            } => Self::Error {
+                code: ERR_NO_QUORUM,
+                message: format!("no quorum at epoch {epoch}: {acked}/{needed}"),
+            },
+            WriteRejected::LeaseExpired { epoch } => Self::Error {
+                code: ERR_LEASE_EXPIRED,
+                message: format!("leader lease expired at epoch {epoch}"),
+            },
+            WriteRejected::TooLarge(n) => Self::Error {
+                code: ERR_TOO_LARGE,
+                message: format!("payload too large ({n} bytes)"),
+            },
+        }
+    }
+}
+
 /// Error returned when encoding or decoding client HA wire frames.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -854,6 +880,10 @@ impl HaClusterRuntime {
 /// persist replicated store chunks prior to acknowledging quorum replication.
 pub type StoreSyncSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
+/// Checked variant of [`StoreSyncSink`] returning `false` when durable disk persistence failed,
+/// causing [`HaReplicaNode`] to roll back the uncommitted entry and return `AppendAck(false)`.
+pub(crate) type CheckedStoreSyncSink = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
+
 struct SharedNode {
     id: String,
     listen_addr: String,
@@ -861,7 +891,8 @@ struct SharedNode {
     mac_key: Vec<u8>,
     read_wait: Duration,
     promotion_policy: HaPromotionPolicy,
-    wal_sink: Option<StoreSyncSink>,
+    wal_sink: Option<CheckedStoreSyncSink>,
+    wal_sink_lock: Mutex<()>,
     shutdown: AtomicBool,
     active_conns: AtomicUsize,
     epoch_mirror: AtomicU64,
@@ -889,6 +920,61 @@ impl SharedNode {
             .map_err(|_| io::Error::other("HA node state mutex poisoned"))
     }
 
+    fn step_down_if_higher(&self, new_epoch: u64) {
+        if let Ok(mut rt) = self.lock_state()
+            && new_epoch > rt.epoch()
+        {
+            rt.step_down_to(new_epoch, None);
+            self.sync_mirrors(&rt);
+            self.notify.notify_all();
+        }
+    }
+
+    fn broadcast_leader_beacon(
+        &self,
+        peers: &[PeerEndpoint],
+        epoch: u64,
+        seq: u64,
+        leader_commit: u64,
+        filter: impl Fn(&PeerEndpoint) -> bool,
+    ) -> (usize, Vec<String>, Option<u64>) {
+        let beacon = encode_leader_beacon(&self.id, &self.listen_addr);
+        let hb = HaRpc::AppendEntries {
+            epoch,
+            term_index: 0,
+            seq,
+            leader_commit,
+            payload: beacon,
+        };
+        let mut acks = 1_usize;
+        let mut lagging = Vec::new();
+        let mut highest_epoch = None;
+        for peer in peers {
+            if !filter(peer) {
+                continue;
+            }
+            if let Ok(HaRpc::AppendAck {
+                epoch: peer_epoch,
+                matched_seq,
+                ..
+            }) = send_peer_rpc(&peer.addr, &hb, &self.mac_key)
+            {
+                if peer_epoch > epoch {
+                    highest_epoch = highest_epoch.max(Some(peer_epoch));
+                    continue;
+                }
+                acks += 1;
+                if matched_seq < seq {
+                    lagging.push(peer.addr.clone());
+                }
+            }
+        }
+        if let Some(new_epoch) = highest_epoch {
+            self.step_down_if_higher(new_epoch);
+        }
+        (acks, lagging, highest_epoch)
+    }
+
     fn handle_write_commit(&self, payload: Vec<u8>) -> ClientHaResponse {
         let now = Instant::now();
         let (epoch, term_index, seq, leader_commit, env_bytes, peers) = {
@@ -907,31 +993,7 @@ impl SharedNode {
                     env_bytes,
                     self.peers.clone(),
                 ),
-                Err(WriteRejected::NotLeader { epoch, leader_addr }) => {
-                    return ClientHaResponse::NotLeader { epoch, leader_addr };
-                }
-                Err(WriteRejected::LeaseExpired { epoch }) => {
-                    return ClientHaResponse::Error {
-                        code: ERR_LEASE_EXPIRED,
-                        message: format!("leader lease expired at epoch {epoch}"),
-                    };
-                }
-                Err(WriteRejected::NoQuorum {
-                    epoch,
-                    acked,
-                    needed,
-                }) => {
-                    return ClientHaResponse::Error {
-                        code: ERR_NO_QUORUM,
-                        message: format!("no quorum at epoch {epoch}: {acked}/{needed}"),
-                    };
-                }
-                Err(WriteRejected::TooLarge(n)) => {
-                    return ClientHaResponse::Error {
-                        code: ERR_TOO_LARGE,
-                        message: format!("payload too large ({n} bytes)"),
-                    };
-                }
+                Err(rejected) => return ClientHaResponse::from(rejected),
             }
         };
 
@@ -965,11 +1027,7 @@ impl SharedNode {
         }
 
         if let Some(new_epoch) = higher_epoch {
-            if let Ok(mut rt) = self.lock_state() {
-                rt.step_down_to(new_epoch, None);
-                self.sync_mirrors(&rt);
-                self.notify.notify_all();
-            }
+            self.step_down_if_higher(new_epoch);
             return ClientHaResponse::NotLeader {
                 epoch: new_epoch,
                 leader_addr: None,
@@ -993,47 +1051,13 @@ impl SharedNode {
             Ok(()) => {
                 // Push immediate commit-watermark advance so causal reads on standbys succeed
                 // without waiting for the next heartbeat tick.
-                let beacon = encode_leader_beacon(&self.id, &self.listen_addr);
-                let commit_hb = HaRpc::AppendEntries {
-                    epoch,
-                    term_index: 0,
-                    seq,
-                    leader_commit: seq,
-                    payload: beacon,
-                };
-                for peer in &peers {
-                    if acked_peers.iter().any(|id| id == &peer.id)
-                        && let Ok(HaRpc::AppendAck { epoch: p_ep, .. }) =
-                            send_peer_rpc(&peer.addr, &commit_hb, &self.mac_key)
-                        && p_ep > epoch
-                        && let Ok(mut rt) = self.lock_state()
-                    {
-                        rt.step_down_to(p_ep, None);
-                        self.sync_mirrors(&rt);
-                        self.notify.notify_all();
-                    }
-                }
+                let (_acks, _lagging, _higher) =
+                    self.broadcast_leader_beacon(&peers, epoch, seq, seq, |peer| {
+                        acked_peers.iter().any(|id| id == &peer.id)
+                    });
                 ClientHaResponse::WriteAck { epoch, seq }
             }
-            Err(WriteRejected::NotLeader { epoch, leader_addr }) => {
-                ClientHaResponse::NotLeader { epoch, leader_addr }
-            }
-            Err(WriteRejected::NoQuorum {
-                epoch,
-                acked,
-                needed,
-            }) => ClientHaResponse::Error {
-                code: ERR_NO_QUORUM,
-                message: format!("no quorum at epoch {epoch}: {acked}/{needed}"),
-            },
-            Err(WriteRejected::LeaseExpired { epoch }) => ClientHaResponse::Error {
-                code: ERR_LEASE_EXPIRED,
-                message: format!("leader lease expired at epoch {epoch}"),
-            },
-            Err(WriteRejected::TooLarge(n)) => ClientHaResponse::Error {
-                code: ERR_TOO_LARGE,
-                message: format!("payload too large ({n} bytes)"),
-            },
+            Err(rejected) => ClientHaResponse::from(rejected),
         }
     }
 
@@ -1227,25 +1251,8 @@ impl SharedNode {
         };
 
         if promoted {
-            let beacon = encode_leader_beacon(&self.id, &self.listen_addr);
-            let hb = HaRpc::AppendEntries {
-                epoch,
-                term_index: 0,
-                seq: log_seq,
-                leader_commit: commit_seq,
-                payload: beacon,
-            };
-            for peer in &peers {
-                if let Ok(HaRpc::AppendAck { epoch: p_ep, .. }) =
-                    send_peer_rpc(&peer.addr, &hb, &self.mac_key)
-                    && p_ep > epoch
-                    && let Ok(mut rt) = self.lock_state()
-                {
-                    rt.step_down_to(p_ep, None);
-                    self.sync_mirrors(&rt);
-                    self.notify.notify_all();
-                }
-            }
+            let (_acks, _lagging, _higher) =
+                self.broadcast_leader_beacon(&peers, epoch, log_seq, commit_seq, |_| true);
         }
 
         ClientHaResponse::PromotionResult {
@@ -1257,8 +1264,19 @@ impl SharedNode {
     }
 
     fn handle_peer_rpc(&self, rpc: HaRpc) -> HaRpc {
+        let needs_sink_guard = self.wal_sink.is_some()
+            && match &rpc {
+                HaRpc::AppendEntries { payload, .. } => payload.starts_with(&HA_WAL_MAGIC),
+                HaRpc::InstallSnapshot { done, .. } => *done,
+                HaRpc::AppendAck { .. } => false,
+            };
+        let _sink_guard = needs_sink_guard.then(|| {
+            self.wal_sink_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
         let mut sync_payloads = Vec::new();
-        let out = {
+        let (mut out, rollback) = {
             let Ok(mut rt) = self.lock_state() else {
                 return HaRpc::AppendAck {
                     epoch: self.epoch_mirror.load(Ordering::Acquire),
@@ -1268,6 +1286,7 @@ impl SharedNode {
                 };
             };
             let prev_last = rt.last_log_seq();
+            let saved = (rt.cursor, rt.log.len(), rt.applied_seq, rt.committed_seq);
             let reply = match rpc {
                 HaRpc::AppendEntries {
                     epoch,
@@ -1345,11 +1364,27 @@ impl SharedNode {
             };
             self.sync_mirrors(&rt);
             self.notify.notify_all();
-            reply
+            (reply, (!sync_payloads.is_empty()).then_some(saved))
         };
-        if let Some(sink) = &self.wal_sink {
-            for payload in &sync_payloads {
-                sink(payload);
+        if let Some(sink) = &self.wal_sink
+            && !sync_payloads.is_empty()
+        {
+            let all_ok = sync_payloads.iter().all(|payload| sink(payload));
+            if !all_ok
+                && let Some((prev_cursor, prev_len, prev_applied, prev_committed)) = rollback
+                && let Ok(mut rt) = self.lock_state()
+            {
+                rt.cursor = prev_cursor;
+                rt.log.truncate(prev_len);
+                rt.applied_seq = prev_applied;
+                rt.committed_seq = prev_committed;
+                self.sync_mirrors(&rt);
+                out = HaRpc::AppendAck {
+                    epoch: rt.epoch(),
+                    follower: self.id.clone(),
+                    matched_seq: rt.last_log_seq(),
+                    success: false,
+                };
             }
         }
         out
@@ -1418,40 +1453,9 @@ impl SharedNode {
                 quorum,
                 peers,
             } => {
-                let beacon = encode_leader_beacon(&self.id, &self.listen_addr);
-                let msg = HaRpc::AppendEntries {
-                    epoch,
-                    term_index: 0,
-                    seq,
-                    leader_commit,
-                    payload: beacon,
-                };
-                let mut acks = 1_usize;
-                let mut higher_epoch = None;
-                let mut lagging = Vec::new();
-                for peer in &peers {
-                    if let Ok(HaRpc::AppendAck {
-                        epoch: peer_epoch,
-                        matched_seq,
-                        ..
-                    }) = send_peer_rpc(&peer.addr, &msg, &self.mac_key)
-                    {
-                        if peer_epoch > epoch {
-                            higher_epoch = Some(peer_epoch);
-                            break;
-                        }
-                        acks += 1;
-                        if matched_seq < seq {
-                            lagging.push(peer.addr.clone());
-                        }
-                    }
-                }
-                if let Some(new_epoch) = higher_epoch {
-                    if let Ok(mut rt) = self.lock_state() {
-                        rt.step_down_to(new_epoch, None);
-                        self.sync_mirrors(&rt);
-                        self.notify.notify_all();
-                    }
+                let (acks, lagging, higher_epoch) =
+                    self.broadcast_leader_beacon(&peers, epoch, seq, leader_commit, |_| true);
+                if higher_epoch.is_some() {
                     return;
                 }
                 if acks >= quorum
@@ -1508,6 +1512,20 @@ impl HaReplicaNode {
         listener: TcpListener,
         wal_sink: Option<StoreSyncSink>,
     ) -> io::Result<HaSocketHandle> {
+        let checked = wal_sink.map(|sink| -> CheckedStoreSyncSink {
+            Arc::new(move |payload: &[u8]| {
+                sink(payload);
+                true
+            })
+        });
+        Self::start_with_listener_and_checked_sink(config, listener, checked)
+    }
+
+    pub(crate) fn start_with_listener_and_checked_sink(
+        config: HaNodeConfig,
+        listener: TcpListener,
+        wal_sink: Option<CheckedStoreSyncSink>,
+    ) -> io::Result<HaSocketHandle> {
         let socket_addr = listener.local_addr()?;
         let listen_addr = socket_addr.to_string();
         let tick_ms = (config.heartbeat_ms / 2).clamp(10, 50);
@@ -1515,9 +1533,6 @@ impl HaReplicaNode {
         let initial_epoch = runtime.epoch();
         let initial_role = HaClusterRuntime::role_code(runtime.role());
         let initial_leader = config.initial_leader;
-        let peers = config.peers.clone();
-        let mac_key = config.mac_key.clone();
-        let id = config.id.clone();
 
         let shared = Arc::new(SharedNode {
             id: config.id,
@@ -1527,6 +1542,7 @@ impl HaReplicaNode {
             read_wait: Duration::from_millis(config.read_wait_ms),
             promotion_policy: config.promotion_policy,
             wal_sink,
+            wal_sink_lock: Mutex::new(()),
             shutdown: AtomicBool::new(false),
             active_conns: AtomicUsize::new(0),
             epoch_mirror: AtomicU64::new(initial_epoch),
@@ -1568,25 +1584,8 @@ impl HaReplicaNode {
 
         // Send initial leader beacon immediately so standbys learn the Primary address right away.
         if initial_leader {
-            let beacon = encode_leader_beacon(&id, &listen_addr);
-            let hb = HaRpc::AppendEntries {
-                epoch: initial_epoch,
-                term_index: 0,
-                seq: 0,
-                leader_commit: 0,
-                payload: beacon,
-            };
-            for peer in &peers {
-                if let Ok(HaRpc::AppendAck { epoch: p_ep, .. }) =
-                    send_peer_rpc(&peer.addr, &hb, &mac_key)
-                    && p_ep > initial_epoch
-                    && let Ok(mut rt) = shared.lock_state()
-                {
-                    rt.step_down_to(p_ep, None);
-                    shared.sync_mirrors(&rt);
-                    shared.notify.notify_all();
-                }
-            }
+            let (_acks, _lagging, _higher) =
+                shared.broadcast_leader_beacon(&shared.peers, initial_epoch, 0, 0, |_| true);
         }
 
         Ok(HaSocketHandle {
@@ -1755,24 +1754,16 @@ fn handle_connection(mut stream: TcpStream, shared: &SharedNode) {
             Ok(false) | Err(_) => return,
         }
         if magic == HA_RPC_MAGIC {
-            let mut len_bytes = [0_u8; 4];
-            if !matches!(
-                read_exact_or_idle(&mut stream, &mut len_bytes, &shared.shutdown),
-                Ok(true)
-            ) {
+            let Some((len_bytes, body_len)) = read_frame_len(&mut stream, &shared.shutdown) else {
                 return;
-            }
-            let body_len = u32::from_le_bytes(len_bytes) as usize;
+            };
             if body_len > MAX_HA_RPC_BYTES {
-                let err_resp = ClientHaResponse::Error {
-                    code: ERR_TOO_LARGE,
-                    message: format!("HA RPC frame too large ({body_len} bytes)"),
-                };
-                if encode_client_response(&err_resp, &mut client_buf).is_ok()
-                    && stream.write_all(&client_buf).is_err()
-                {
-                    return;
-                }
+                send_error_response(
+                    &mut stream,
+                    &mut client_buf,
+                    ERR_TOO_LARGE,
+                    format!("HA RPC frame too large ({body_len} bytes)"),
+                );
                 return;
             }
             let Some(total_len) = HA_RPC_HEADER.checked_add(body_len) else {
@@ -1792,18 +1783,12 @@ fn handle_connection(mut stream: TcpStream, shared: &SharedNode) {
             let rpc = match decode_frame(&mac_buf, &shared.mac_key) {
                 Ok(msg) => msg,
                 Err(err) => {
-                    let err_resp = ClientHaResponse::Error {
-                        code: ERR_UNAUTHORIZED,
-                        message: err.to_string(),
-                    };
-                    if encode_client_response(&err_resp, &mut client_buf).is_ok()
-                        && stream
-                            .write_all(&client_buf)
-                            .and_then(|()| stream.flush())
-                            .is_err()
-                    {
-                        return;
-                    }
+                    send_error_response(
+                        &mut stream,
+                        &mut client_buf,
+                        ERR_UNAUTHORIZED,
+                        err.to_string(),
+                    );
                     return;
                 }
             };
@@ -1815,27 +1800,16 @@ fn handle_connection(mut stream: TcpStream, shared: &SharedNode) {
                 return;
             }
         } else if magic == HA_CLIENT_MAGIC {
-            let mut len_bytes = [0_u8; 4];
-            if !matches!(
-                read_exact_or_idle(&mut stream, &mut len_bytes, &shared.shutdown),
-                Ok(true)
-            ) {
+            let Some((_len_bytes, body_len)) = read_frame_len(&mut stream, &shared.shutdown) else {
                 return;
-            }
-            let body_len = u32::from_le_bytes(len_bytes) as usize;
+            };
             if body_len > MAX_HA_CLIENT_BYTES {
-                let err_resp = ClientHaResponse::Error {
-                    code: ERR_TOO_LARGE,
-                    message: format!("client frame too large ({body_len} bytes)"),
-                };
-                if encode_client_response(&err_resp, &mut client_buf).is_ok()
-                    && stream
-                        .write_all(&client_buf)
-                        .and_then(|()| stream.flush())
-                        .is_err()
-                {
-                    return;
-                }
+                send_error_response(
+                    &mut stream,
+                    &mut client_buf,
+                    ERR_TOO_LARGE,
+                    format!("client frame too large ({body_len} bytes)"),
+                );
                 return;
             }
             client_buf.clear();
@@ -1874,6 +1848,26 @@ fn handle_connection(mut stream: TcpStream, shared: &SharedNode) {
         } else {
             return;
         }
+    }
+}
+
+fn read_frame_len(stream: &mut TcpStream, shutdown: &AtomicBool) -> Option<([u8; 4], usize)> {
+    let mut len_bytes = [0_u8; 4];
+    if !matches!(
+        read_exact_or_idle(stream, &mut len_bytes, shutdown),
+        Ok(true)
+    ) {
+        return None;
+    }
+    Some((len_bytes, u32::from_le_bytes(len_bytes) as usize))
+}
+
+fn send_error_response(stream: &mut TcpStream, buf: &mut Vec<u8>, code: u8, message: String) {
+    let err_resp = ClientHaResponse::Error { code, message };
+    if encode_client_response(&err_resp, buf).is_ok()
+        && stream.write_all(buf).and_then(|()| stream.flush()).is_err()
+    {
+        // Connection closed while writing error frame; caller exits loop.
     }
 }
 
@@ -2412,6 +2406,20 @@ fn now_epoch_ms() -> u64 {
 mod tests {
     use super::*;
 
+    fn read_client_frame(stream: &mut TcpStream, buf: &mut Vec<u8>) -> io::Result<()> {
+        let mut head = [0_u8; 8];
+        stream.read_exact(&mut head)?;
+        let len_bytes: [u8; 4] = head[4..8]
+            .try_into()
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        let body_len = u32::from_le_bytes(len_bytes) as usize;
+        buf.clear();
+        buf.reserve(8 + body_len.min(MAX_PREALLOC_BYTES));
+        buf.extend_from_slice(&head);
+        buf.resize(8 + body_len, 0);
+        stream.read_exact(&mut buf[8..])
+    }
+
     fn client_rpc(addr: SocketAddr, req: &ClientHaRequest) -> io::Result<ClientHaResponse> {
         let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(1))?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -2421,18 +2429,41 @@ mod tests {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         stream.write_all(&buf)?;
         stream.flush()?;
-
-        let mut head = [0_u8; 8];
-        stream.read_exact(&mut head)?;
-        let len_bytes: [u8; 4] = head[4..8]
-            .try_into()
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-        let body_len = u32::from_le_bytes(len_bytes) as usize;
-        buf.clear();
-        buf.extend_from_slice(&head);
-        buf.resize(8 + body_len, 0);
-        stream.read_exact(&mut buf[8..])?;
+        read_client_frame(&mut stream, &mut buf)?;
         decode_client_response(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    fn start_test_node(
+        id: &str,
+        listener: TcpListener,
+        peers: &[(&str, &str)],
+        mac_key: &[u8],
+        initial_leader: bool,
+        promotion_policy: HaPromotionPolicy,
+    ) -> io::Result<HaSocketHandle> {
+        let bind_addr = listener.local_addr()?.to_string();
+        let peers = peers
+            .iter()
+            .map(|(peer_id, addr)| PeerEndpoint {
+                id: (*peer_id).into(),
+                addr: (*addr).to_owned(),
+            })
+            .collect();
+        HaReplicaNode::start_with_listener(
+            HaNodeConfig {
+                id: id.into(),
+                bind_addr,
+                peers,
+                mac_key: mac_key.to_vec(),
+                lease_ms: 5_000,
+                heartbeat_ms: 100,
+                read_wait_ms: 150,
+                initial_leader,
+                promotion_policy,
+                total_voters: 3,
+            },
+            listener,
+        )
     }
 
     #[test]
@@ -2478,77 +2509,29 @@ mod tests {
         let a2 = l2.local_addr()?.to_string();
         let a3 = l3.local_addr()?.to_string();
 
-        let n1 = HaReplicaNode::start_with_listener(
-            HaNodeConfig {
-                id: "c1".into(),
-                bind_addr: a1.clone(),
-                peers: vec![
-                    PeerEndpoint {
-                        id: "c2".into(),
-                        addr: a2.clone(),
-                    },
-                    PeerEndpoint {
-                        id: "c3".into(),
-                        addr: a3.clone(),
-                    },
-                ],
-                mac_key: key.clone(),
-                lease_ms: 5_000,
-                heartbeat_ms: 100,
-                read_wait_ms: 150,
-                initial_leader: true,
-                promotion_policy: HaPromotionPolicy::FollowerOnly,
-                total_voters: 3,
-            },
+        let n1 = start_test_node(
+            "c1",
             l1,
+            &[("c2", &a2), ("c3", &a3)],
+            &key,
+            true,
+            HaPromotionPolicy::FollowerOnly,
         )?;
-        let n2 = HaReplicaNode::start_with_listener(
-            HaNodeConfig {
-                id: "c2".into(),
-                bind_addr: a2.clone(),
-                peers: vec![
-                    PeerEndpoint {
-                        id: "c1".into(),
-                        addr: a1.clone(),
-                    },
-                    PeerEndpoint {
-                        id: "c3".into(),
-                        addr: a3.clone(),
-                    },
-                ],
-                mac_key: key.clone(),
-                lease_ms: 5_000,
-                heartbeat_ms: 100,
-                read_wait_ms: 150,
-                initial_leader: false,
-                promotion_policy: HaPromotionPolicy::Manual,
-                total_voters: 3,
-            },
+        let n2 = start_test_node(
+            "c2",
             l2,
+            &[("c1", &a1), ("c3", &a3)],
+            &key,
+            false,
+            HaPromotionPolicy::Manual,
         )?;
-        let n3 = HaReplicaNode::start_with_listener(
-            HaNodeConfig {
-                id: "c3".into(),
-                bind_addr: a3.clone(),
-                peers: vec![
-                    PeerEndpoint {
-                        id: "c1".into(),
-                        addr: a1.clone(),
-                    },
-                    PeerEndpoint {
-                        id: "c2".into(),
-                        addr: a2.clone(),
-                    },
-                ],
-                mac_key: key.clone(),
-                lease_ms: 5_000,
-                heartbeat_ms: 100,
-                read_wait_ms: 150,
-                initial_leader: false,
-                promotion_policy: HaPromotionPolicy::FollowerOnly,
-                total_voters: 3,
-            },
+        let n3 = start_test_node(
+            "c3",
             l3,
+            &[("c1", &a1), ("c2", &a2)],
+            &key,
+            false,
+            HaPromotionPolicy::FollowerOnly,
         )?;
 
         // Write via Primary commits with quorum and replicates.
@@ -2611,14 +2594,8 @@ mod tests {
         let mut stream = TcpStream::connect(n2.socket_addr())?;
         stream.write_all(&bad_frame)?;
         stream.flush()?;
-        let mut head = [0_u8; 8];
-        stream.read_exact(&mut head)?;
-        let len_bytes: [u8; 4] = head[4..8].try_into()?;
-        let body_len = u32::from_le_bytes(len_bytes) as usize;
-        let mut resp_bytes = Vec::with_capacity(8 + body_len.min(MAX_PREALLOC_BYTES));
-        resp_bytes.extend_from_slice(&head);
-        resp_bytes.resize(8 + body_len, 0);
-        stream.read_exact(&mut resp_bytes[8..])?;
+        let mut resp_bytes = Vec::new();
+        read_client_frame(&mut stream, &mut resp_bytes)?;
         assert!(matches!(
             decode_client_response(&resp_bytes)?,
             ClientHaResponse::Error {

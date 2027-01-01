@@ -171,42 +171,21 @@ mod tests {
     fn multi_socket_sum_and_subdomain_deduplication() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        write_domain(
-            root,
-            "intel-rapl:0",
-            "package-0",
-            "1000000",
-            Some("262143328850"),
-        );
-        write_domain(
-            root,
-            "intel-rapl:1",
-            "package-1",
-            "2000000",
-            Some("262143328850"),
-        );
-        write_domain(
-            root,
-            "intel-rapl:0:0",
-            "core",
-            "500000",
-            Some("262143328850"),
-        );
-        write_domain(
-            root,
-            "intel-rapl:0:1",
-            "dram",
-            "250000",
-            Some("262143328850"),
-        );
-        write_domain(
-            root,
-            "intel-rapl-mmio:0",
-            "package-0",
-            "1000000",
-            Some("262143328850"),
-        );
-        write_domain(root, "intel-rapl:bad", "invalid", "100", None);
+        for (dir_name, name, energy, max_range) in [
+            ("intel-rapl:0", "package-0", "1000000", Some("262143328850")),
+            ("intel-rapl:1", "package-1", "2000000", Some("262143328850")),
+            ("intel-rapl:0:0", "core", "500000", Some("262143328850")),
+            ("intel-rapl:0:1", "dram", "250000", Some("262143328850")),
+            (
+                "intel-rapl-mmio:0",
+                "package-0",
+                "1000000",
+                Some("262143328850"),
+            ),
+            ("intel-rapl:bad", "invalid", "100", None),
+        ] {
+            write_domain(root, dir_name, name, energy, max_range);
+        }
 
         let before = RaplSnapshot::capture_from(root).unwrap();
         assert_eq!(before.domains.len(), 2);

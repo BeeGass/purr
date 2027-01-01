@@ -25,16 +25,78 @@ use crate::history::{Appender, Keys};
 use crate::node_history::{NodeAppender, NodeKeys};
 use crate::snapshot::{Cut, Task};
 
+/// Optional callback performing a positional durable write (e.g., Linux
+/// `pwritev2(..., RWF_DSYNC)`). Returning `Ok(true)` indicates the bytes are already
+/// durably synced on stable storage; returning `Ok(false)` requests fallback to
+/// `write_all_at` + `sync_data`.
+pub type DsyncWriteFn = fn(&File, &[u8], u64) -> io::Result<bool>;
+
+/// Optional quorum-replication fence executed after local WAL persistence and before
+/// advancing [`crate::Store::durable`]. Returning `false` fences publication so callers
+/// do not acknowledge unreplicated commits.
+pub type QuorumGateFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Room at the front of a batch for the frame head and the first and last ticket.
 pub(crate) const PREFIX: usize = HEAD + 16;
 
 /// Commits that are waiting are written together up to about this size.
 const GROUP: usize = 64 << 20;
 
+/// Maximum number of reusable batch byte buffers retained in [`BatchPool`].
+const BATCH_POOL_MAX: usize = 8;
+
+/// Maximum capacity of a single recycled buffer kept in [`BatchPool`].
+const BATCH_POOL_MAX_CAP: usize = 256 << 10;
+
+/// Maximum bounded micro-drain duration (`150 µs`, matching `maxCoalesceSpinUs` in
+/// `DAsyncWalAndEventHaOpt.lean`) used only when concurrent burst contention was observed
+/// (`absorbed > 0 || prev_batch_coalesced`). Sequential `QD=1` commits never trigger this
+/// window (`0 µs` added delay).
+const MAX_COALESCE_SPIN: Duration = Duration::from_micros(150);
+
 /// The log is filled with zeros this far ahead. To write over them changes nothing but the
 /// data, so a file system that writes in place has less to sync: on ext4 and XFS a commit
 /// takes less than half as long as when the file grows with each.
 const AHEAD: u64 = GROWTH;
+
+/// Bounded pool of reusable [`Batch`] byte buffers shared between [`crate::Store`] and
+/// [`Writer`] to eliminate heap allocation churn on steady-state and burst commits.
+#[derive(Debug, Default)]
+pub(crate) struct BatchPool {
+    free: Mutex<Vec<Vec<u8>>>,
+}
+
+impl BatchPool {
+    pub(crate) fn take(&self) -> Vec<u8> {
+        let reused = locked(&self.free).pop();
+        match reused {
+            Some(mut buf) => {
+                buf.clear();
+                buf.resize(PREFIX, 0);
+                buf
+            }
+            None => vec![0; PREFIX],
+        }
+    }
+
+    pub(crate) fn recycle(&self, mut buf: Vec<u8>) {
+        if buf.capacity() > BATCH_POOL_MAX_CAP || buf.capacity() < PREFIX {
+            return;
+        }
+        let mut pool = locked(&self.free);
+        if pool.len() >= BATCH_POOL_MAX {
+            return;
+        }
+        buf.clear();
+        buf.resize(PREFIX, 0);
+        pool.push(buf);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        locked(&self.free).len()
+    }
+}
 
 /// What one commit holds.
 #[derive(Debug)]
@@ -64,11 +126,21 @@ impl Default for Batch {
 }
 
 impl Batch {
+    pub(crate) fn with_buf(buf: Vec<u8>) -> Self {
+        Self {
+            buf,
+            blobs: Vec::new(),
+            history: Vec::new(),
+            node_history: Vec::new(),
+            bundles: Vec::new(),
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.buf.len() == PREFIX
     }
 
-    fn absorb(&mut self, next: Self) {
+    fn absorb(&mut self, next: Self) -> Vec<u8> {
         let shift = self.buf.len() - PREFIX;
         self.buf.extend_from_slice(&next.buf[PREFIX..]);
         let blobs = next.blobs.into_iter();
@@ -80,6 +152,7 @@ impl Batch {
         self.node_history
             .extend(node_history.map(|(r, keys)| (r.start + shift..r.end + shift, keys)));
         self.bundles.extend(next.bundles);
+        next.buf
     }
 }
 
@@ -150,6 +223,12 @@ impl Progress {
                 break;
             }
         }
+    }
+
+    pub(crate) fn record_sync(&self, elapsed: Duration) {
+        let micros = micros_u64(elapsed);
+        self.sync_us.fetch_add(micros, Ordering::Relaxed);
+        self.sync_max_us.fetch_max(micros, Ordering::Relaxed);
     }
 
     pub(crate) fn telemetry(&self) -> WriterTelemetry {
@@ -285,6 +364,9 @@ fn fill_range(file: &File, mut at: u64, end: u64) -> io::Result<u64> {
 pub(crate) struct Writer {
     pub dir: PathBuf,
     pub sync: bool,
+    pub dsync_write: Option<DsyncWriteFn>,
+    pub quorum_gate: Option<QuorumGateFn>,
+    pub pool: Arc<BatchPool>,
     pub log: Segment,
     /// Last ticket written.
     pub last: u64,
@@ -296,37 +378,102 @@ pub(crate) struct Writer {
     pub bundles: Bundles,
 }
 
+enum DrainOutcome {
+    Absorbed,
+    Empty,
+    Held,
+    Disconnected,
+}
+
+struct PendingBatch {
+    batch: Batch,
+    last: u64,
+    urgent: bool,
+    absorbed: usize,
+}
+
+impl PendingBatch {
+    fn try_absorb(
+        &mut self,
+        queue: &Receiver<Message>,
+        pool: &BatchPool,
+        held: &mut Option<Message>,
+    ) -> DrainOutcome {
+        match queue.try_recv() {
+            Ok(Message::Commit {
+                ticket,
+                batch: more,
+                urgent: more_urgent,
+            }) => {
+                let recycled = self.batch.absorb(*more);
+                pool.recycle(recycled);
+                self.last = ticket;
+                self.urgent = more_urgent;
+                self.absorbed = self.absorbed.saturating_add(1);
+                DrainOutcome::Absorbed
+            }
+            Ok(other @ Message::Snapshot(_)) => {
+                *held = Some(other);
+                DrainOutcome::Held
+            }
+            Err(TryRecvError::Empty) => DrainOutcome::Empty,
+            Err(TryRecvError::Disconnected) => DrainOutcome::Disconnected,
+        }
+    }
+}
+
 impl Writer {
     pub(crate) fn run(mut self, queue: &Receiver<Message>) {
         let mut held = None;
         let mut snapshot = None;
+        let mut prev_batch_coalesced = false;
         while let Some(message) = held.take().or_else(|| queue.recv().ok()) {
             match message {
                 Message::Commit {
-                    ticket: mut last,
+                    ticket: last,
                     batch,
-                    mut urgent,
+                    urgent,
                 } => {
-                    let mut batch = *batch;
-                    while !urgent && batch.buf.len() < GROUP {
-                        match queue.try_recv() {
-                            Ok(Message::Commit {
-                                ticket,
-                                batch: more,
-                                urgent: more_urgent,
-                            }) => {
-                                batch.absorb(*more);
-                                last = ticket;
-                                urgent = more_urgent;
-                            }
-                            Ok(other @ Message::Snapshot(_)) => {
-                                held = Some(other);
+                    let mut pending = PendingBatch {
+                        batch: *batch,
+                        last,
+                        urgent,
+                        absorbed: 0,
+                    };
+                    let mut disconnected = false;
+                    while !pending.urgent && pending.batch.buf.len() < GROUP {
+                        match pending.try_absorb(queue, &self.pool, &mut held) {
+                            DrainOutcome::Absorbed => {}
+                            DrainOutcome::Empty | DrainOutcome::Held => break,
+                            DrainOutcome::Disconnected => {
+                                disconnected = true;
                                 break;
                             }
-                            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                         }
                     }
-                    self.write(batch, last, urgent);
+                    let burst_active = self.sync && (pending.absorbed > 0 || prev_batch_coalesced);
+                    if !pending.urgent
+                        && pending.batch.buf.len() < GROUP
+                        && held.is_none()
+                        && !disconnected
+                        && burst_active
+                    {
+                        let deadline = Instant::now() + MAX_COALESCE_SPIN;
+                        while Instant::now() < deadline {
+                            thread::yield_now();
+                            match pending.try_absorb(queue, &self.pool, &mut held) {
+                                DrainOutcome::Absorbed => {
+                                    if pending.urgent || pending.batch.buf.len() >= GROUP {
+                                        break;
+                                    }
+                                }
+                                DrainOutcome::Empty => {}
+                                DrainOutcome::Held | DrainOutcome::Disconnected => break,
+                            }
+                        }
+                    }
+                    self.write(pending.batch, pending.last, pending.urgent);
+                    prev_batch_coalesced = pending.absorbed > 0;
                 }
                 Message::Snapshot(cut) => {
                     self.start_snapshot(*cut, &mut snapshot);
@@ -345,21 +492,34 @@ impl Writer {
         batch.buf[HEAD + 8..PREFIX].copy_from_slice(&last.to_le_bytes());
         seal(&mut batch.buf, self.log.salt);
         let log = &Arc::clone(&self.log.file);
-        let fill_us = patiently("write", &log.path, || self.log.append(&batch.buf, !urgent));
-        if fill_us > 0 {
-            self.progress.fill_us.fetch_add(fill_us, Ordering::Relaxed);
-            self.progress
-                .fill_max_us
-                .fetch_max(fill_us, Ordering::Relaxed);
-        }
-        if self.sync {
+        let end = self.log.len.checked_add(batch.buf.len() as u64);
+        let mut used_dsync = false;
+        if self.sync
+            && end.is_some_and(|e| e <= self.log.filled)
+            && let Some(dsync_fn) = self.dsync_write
+        {
             let start = Instant::now();
-            must(log.file.sync_data(), "sync", &log.path);
-            let micros = micros_u64(start.elapsed());
-            self.progress.sync_us.fetch_add(micros, Ordering::Relaxed);
-            self.progress
-                .sync_max_us
-                .fetch_max(micros, Ordering::Relaxed);
+            let ok = patiently("write", &log.path, || {
+                dsync_fn(&log.file, &batch.buf, self.log.len)
+            });
+            if ok {
+                self.progress.record_sync(start.elapsed());
+                used_dsync = true;
+            }
+        }
+        if !used_dsync {
+            let fill_us = patiently("write", &log.path, || self.log.append(&batch.buf, !urgent));
+            if fill_us > 0 {
+                self.progress.fill_us.fetch_add(fill_us, Ordering::Relaxed);
+                self.progress
+                    .fill_max_us
+                    .fetch_max(fill_us, Ordering::Relaxed);
+            }
+            if self.sync {
+                let start = Instant::now();
+                must(log.file.sync_data(), "sync", &log.path);
+                self.progress.record_sync(start.elapsed());
+            }
         }
         if !batch.blobs.is_empty() {
             let mut blobs = locked(&self.blobs);
@@ -369,7 +529,8 @@ impl Writer {
                 }
             }
         }
-        self.log.len += batch.buf.len() as u64;
+        let bytes = batch.buf.len() as u64;
+        self.log.len += bytes;
         self.last = last;
         // Before a snapshot can drop them from the log.
         for &id in &batch.bundles {
@@ -382,13 +543,20 @@ impl Writer {
         let node_records = batch.node_history.iter();
         let node_records = node_records.map(|(range, keys)| (&batch.buf[range.clone()], *keys));
         self.node_history.append(node_records, last);
+        self.pool.recycle(batch.buf);
         let progress = &self.progress;
         progress.batches.fetch_add(1, Ordering::Relaxed);
-        let bytes = batch.buf.len() as u64;
         progress.bytes.fetch_add(bytes, Ordering::Relaxed);
-        progress.record_flushed(last, urgent);
-        progress.durable.store(last, Ordering::Release);
-        (self.notify)();
+        let quorum_ok = self.quorum_gate.as_ref().is_none_or(|gate| gate());
+        if quorum_ok {
+            progress.record_flushed(last, urgent);
+            progress.durable.store(last, Ordering::Release);
+            (self.notify)();
+        } else {
+            note(format_args!(
+                "quorum replication timed out; fencing ticket {last}"
+            ));
+        }
     }
 
     /// Starts a snapshot thread and rotates to a new WAL segment when needed.
@@ -456,6 +624,9 @@ mod tests {
         Writer {
             dir: dir.into(),
             sync,
+            dsync_write: None,
+            quorum_gate: None,
+            pool: Arc::new(BatchPool::default()),
             log,
             last: 0,
             history,
@@ -467,8 +638,24 @@ mod tests {
         }
     }
 
-    #[test]
-    fn urgent_commit_flushes_without_absorbing_non_urgent_commits() {
+    fn count_wal_frames(path: &Path) -> io::Result<usize> {
+        use crate::format::{Frames, Next};
+        let mut frames = Frames::open(path, Kind::Log, 1).map_err(io::Error::other)?;
+        let mut count = 0_usize;
+        loop {
+            match frames.next()? {
+                Next::Frame(_) => count += 1,
+                Next::End => return Ok(count),
+                Next::Bad(offset) => {
+                    return Err(io::Error::other(format!("corrupt frame at {offset}")));
+                }
+            }
+        }
+    }
+
+    type CommitSnapshot = (u64, u64, u64, u64, u64);
+
+    fn run_commit_sequence(commits: &[(u64, &[u8], bool)]) -> (Arc<Progress>, Vec<CommitSnapshot>) {
         let dir = tempfile::tempdir().expect("tempdir");
         let progress = Arc::new(Progress::default());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -487,32 +674,32 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         let now = Instant::now();
-        let b1 = test_batch(b"urgent-1");
-        let b2 = test_batch(b"normal-2");
-        let b3 = test_batch(b"normal-3");
-        let b4 = test_batch(b"normal-4");
-        let b1_len = b1.buf.len() as u64;
-        let grouped_len = (b2.buf.len() + (b3.buf.len() - PREFIX) + (b4.buf.len() - PREFIX)) as u64;
-
-        for (ticket, batch, urgent) in [
-            (1, b1, true),
-            (2, b2, false),
-            (3, b3, false),
-            (4, b4, false),
-        ] {
+        for &(ticket, payload, urgent) in commits {
             progress.record_submitted(ticket, now);
             tx.send(Message::Commit {
                 ticket,
-                batch: Box::new(batch),
+                batch: Box::new(test_batch(payload)),
                 urgent,
             })
             .expect("enqueues commit");
         }
         drop(tx);
-
         writer.run(&rx);
-
         let snapshots = locked(&seen).clone();
+        (progress, snapshots)
+    }
+
+    #[test]
+    fn urgent_commit_flushes_without_absorbing_non_urgent_commits() {
+        let b1_len = (PREFIX + b"urgent-1".len()) as u64;
+        let grouped_len =
+            ((PREFIX + b"normal-2".len()) + b"normal-3".len() + b"normal-4".len()) as u64;
+        let (progress, snapshots) = run_commit_sequence(&[
+            (1, b"urgent-1", true),
+            (2, b"normal-2", false),
+            (3, b"normal-3", false),
+            (4, b"normal-4", false),
+        ]);
         assert_eq!(
             snapshots,
             vec![(1, 1, b1_len, 1, 3), (4, 2, b1_len + grouped_len, 1, 0),]
@@ -525,37 +712,17 @@ mod tests {
 
     #[test]
     fn non_urgent_batch_stops_absorbing_after_urgent_commit() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let progress = Arc::new(Progress::default());
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let seen_writer = Arc::clone(&seen);
-        let progress_writer = Arc::clone(&progress);
-        let writer = test_writer(dir.path(), false, Arc::clone(&progress), move || {
-            let t = progress_writer.telemetry();
-            locked(&seen_writer).push((
-                progress_writer.durable.load(Ordering::Acquire),
-                progress_writer.batches.load(Ordering::Relaxed),
-                t.urgent_commits,
-                t.pending_commits,
-            ));
-        });
-
-        let (tx, rx) = mpsc::channel();
-        let now = Instant::now();
-        for (ticket, urgent) in [(1, false), (2, true), (3, false), (4, false)] {
-            progress.record_submitted(ticket, now);
-            tx.send(Message::Commit {
-                ticket,
-                batch: Box::new(test_batch(b"payload")),
-                urgent,
-            })
-            .expect("enqueues commit");
-        }
-        drop(tx);
-
-        writer.run(&rx);
-
-        assert_eq!(*locked(&seen), vec![(2, 1, 1, 2), (4, 2, 1, 0)]);
+        let (_progress, snapshots) = run_commit_sequence(&[
+            (1, b"payload", false),
+            (2, b"payload", true),
+            (3, b"payload", false),
+            (4, b"payload", false),
+        ]);
+        let projected: Vec<_> = snapshots
+            .into_iter()
+            .map(|(durable, batches, _bytes, urgent, pending)| (durable, batches, urgent, pending))
+            .collect();
+        assert_eq!(projected, vec![(2, 1, 1, 2), (4, 2, 1, 0)]);
     }
 
     #[test]
@@ -638,19 +805,7 @@ mod tests {
         assert_eq!(writer.log.filled % GROWTH, 0);
         assert_eq!(writer.log.file.file.metadata()?.len(), writer.log.filled);
 
-        let mut frames =
-            Frames::open(&writer.log.file.path, Kind::Log, 1).map_err(io::Error::other)?;
-        let mut count = 0_usize;
-        loop {
-            match frames.next()? {
-                Next::Frame(_) => count += 1,
-                Next::End => break,
-                Next::Bad(offset) => {
-                    return Err(io::Error::other(format!("corrupt frame at {offset}")));
-                }
-            }
-        }
-        assert_eq!(count, 3);
+        assert_eq!(count_wal_frames(&writer.log.file.path)?, 3);
         Ok(())
     }
 
@@ -685,5 +840,66 @@ mod tests {
         assert_eq!(t_done.pending_commits, 0);
         assert_eq!(t_done.oldest_pending_age_us, 0);
         assert_eq!(t_done.urgent_commits, 1);
+    }
+
+    #[test]
+    fn dsync_write_fast_path_fallback_growth_and_pool_recycle() -> io::Result<()> {
+        use std::sync::atomic::AtomicUsize;
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static MODE: AtomicUsize = AtomicUsize::new(0);
+        fn fake_dsync(file: &File, data: &[u8], offset: u64) -> io::Result<bool> {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            if MODE.load(Ordering::SeqCst) == 0 {
+                file.write_all_at(data, offset)?;
+                file.sync_data()?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+
+        CALLS.store(0, Ordering::SeqCst);
+        MODE.store(0, Ordering::SeqCst);
+
+        let dir = tempfile::tempdir()?;
+        let progress = Arc::new(Progress::default());
+        let mut writer = test_writer(dir.path(), true, Arc::clone(&progress), || {});
+        writer.dsync_write = Some(fake_dsync);
+        let pool = Arc::clone(&writer.pool);
+
+        // Pre-allocated commit takes the single-syscall dsync path and recycles its buffer.
+        writer.write(test_batch(b"dsync-hit"), 1, false);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(progress.durable.load(Ordering::Acquire), 1);
+
+        // Returning Ok(false) cleanly falls back to append + sync_data.
+        MODE.store(1, Ordering::SeqCst);
+        writer.write(test_batch(b"dsync-fallback"), 2, false);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(progress.durable.load(Ordering::Acquire), 2);
+
+        // Crossing filled boundary bypasses dsync so i_size extension gets fdatasync.
+        MODE.store(0, Ordering::SeqCst);
+        let big = vec![b'g'; PREALLOC as usize];
+        writer.write(test_batch(&big), 3, false);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2, "growth must skip dsync");
+        assert!(writer.log.filled > PREALLOC);
+        assert_eq!(progress.durable.load(Ordering::Acquire), 3);
+
+        // Quorum gate returning false fences durable advancement.
+        writer.quorum_gate = Some(Arc::new(|| false));
+        writer.write(test_batch(b"fenced"), 4, false);
+        assert_eq!(progress.durable.load(Ordering::Acquire), 3);
+
+        // Once quorum gate succeeds, durable advances past the previously fenced commit.
+        writer.quorum_gate = Some(Arc::new(|| true));
+        writer.write(test_batch(b"quorum-ok"), 5, false);
+        assert_eq!(progress.durable.load(Ordering::Acquire), 5);
+
+        // Verify all 5 frames recover cleanly.
+        assert_eq!(count_wal_frames(&writer.log.file.path)?, 5);
+        Ok(())
     }
 }

@@ -154,7 +154,7 @@ impl Source {
 }
 
 /// Cuts a line at the first `#` that is neither quoted nor escaped.
-fn without_comment(line: &str) -> String {
+pub(crate) fn without_comment(line: &str) -> String {
     // GUARDRAIL-ALLOW(DA-RS-UNTRUSTED-PREALLOC): owner=ALLOC-AUDIT reason=line comes from Source::file bounded by MAX_FILE (16 MiB)
     let mut out = String::with_capacity(line.len());
     let mut quoted = false;
@@ -173,7 +173,7 @@ fn without_comment(line: &str) -> String {
 }
 
 /// Splits a line into its `Key=Value` pairs.
-fn pairs(mut text: &str) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn pairs(mut text: &str) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     while !text.is_empty() {
         let end = text.find(|c: char| c == '=' || c.is_whitespace());

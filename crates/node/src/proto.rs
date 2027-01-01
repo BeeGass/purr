@@ -97,6 +97,8 @@ pub(crate) enum ToShepherd {
         steps: Vec<(StepId, Vec<CardUse>)>,
         energy: Vec<(Option<StepId>, Energy)>,
     },
+    /// Conservation-bounded proportional energy for shared/shard GPU intervals.
+    SharedEnergy(Vec<(Option<StepId>, Energy)>),
 }
 
 impl ToShepherd {

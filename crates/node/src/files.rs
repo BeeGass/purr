@@ -3,15 +3,21 @@
 //! and feeds them.
 
 use std::fs::{DirBuilder, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, BufWriter, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use purr_core::step::FileSpec;
 use purr_net::poll::Waker;
 use rustix::fs::{CWD, RenameFlags, Timespec, Timestamps};
 use rustix::io::Errno;
+
+/// Buffer capacity for direct in-process file writes (64 KiB).
+const DIRECT_BUFFER: usize = 64 << 10;
+/// Process-wide sequence counter keeping temp filenames distinct across concurrent writers.
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 mod tests;
@@ -53,9 +59,7 @@ fn parsed(args: &[String]) -> Option<FileSpec> {
 
 /// An error as the C library words it.
 fn words(error: &io::Error) -> String {
-    let text = error.to_string();
-    let end = text.find(" (os error ").unwrap_or(text.len());
-    text[..end].to_owned()
+    purr_sys::os::error_words(error)
 }
 
 /// Writes standard input to the file that the arguments name, `purr receive`. Nothing of it
@@ -97,14 +101,15 @@ fn accept(args: &[String], content: &mut dyn Read) -> io::Result<()> {
     }
 }
 
-/// Writes the content beside the file and then puts it in its place, all at once.
-fn write(spec: &FileSpec, content: &mut dyn Read) -> io::Result<()> {
+/// Validates the destination path, optionally creates its parent directory,
+/// checks `!force`, and creates a private temporary file beside `spec.path`.
+fn prepare_temp(spec: &FileSpec, dir_mode: u32) -> io::Result<(PathBuf, File)> {
     let path = Path::new(&spec.path);
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
     if spec.make_dir {
-        match DirBuilder::new().mode(0o755).create(dir) {
+        match DirBuilder::new().mode(dir_mode).create(dir) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
             _ => {}
         }
@@ -113,7 +118,13 @@ fn write(spec: &FileSpec, content: &mut dyn Read) -> io::Result<()> {
         return Err(Errno::EXIST.into());
     }
     let name = name.to_string_lossy();
-    let (temp, file) = beside(dir, &name)?;
+    beside(dir, &name)
+}
+
+/// Writes the content beside the file and then puts it in its place, all at once.
+fn write(spec: &FileSpec, content: &mut dyn Read) -> io::Result<()> {
+    let path = Path::new(&spec.path);
+    let (temp, file) = prepare_temp(spec, 0o755)?;
     let done = fill(&file, content, spec).and_then(|()| place(&temp, path, spec.force));
     if done.is_err() {
         let _ = std::fs::remove_file(&temp);
@@ -121,16 +132,103 @@ fn write(spec: &FileSpec, content: &mut dyn Read) -> io::Result<()> {
     done
 }
 
+/// Incremental atomic file writer used when an unprivileged shepherd already runs as the
+/// exact job owner without mount-view isolation or SHA-256 layer verification.
+pub(crate) struct DirectFileWriter {
+    spec: FileSpec,
+    temp: PathBuf,
+    writer: Option<BufWriter<File>>,
+    written: u64,
+    committed: bool,
+}
+
+impl DirectFileWriter {
+    /// Validates destination constraints and opens a private temp file beside `spec.path`.
+    pub(crate) fn open(spec: FileSpec) -> io::Result<Self> {
+        // Match `purr receive`'s `umask 0o077` on newly created `_libs` directories.
+        let (temp, file) = prepare_temp(&spec, 0o700)?;
+        Ok(Self {
+            spec,
+            temp,
+            writer: Some(BufWriter::with_capacity(DIRECT_BUFFER, file)),
+            written: 0,
+            committed: false,
+        })
+    }
+
+    /// Appends `data`, aborting and unlinking the temporary file on oversize or I/O failure.
+    pub(crate) fn write_chunk(&mut self, data: &[u8]) -> io::Result<()> {
+        let next = self
+            .written
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| io::Error::other("the transfer was cut short"))?;
+        if next > self.spec.size {
+            self.cleanup();
+            return Err(io::Error::other("the transfer was cut short"));
+        }
+        let Some(writer) = self.writer.as_mut() else {
+            return Err(io::Error::other("the transfer was cut short"));
+        };
+        if let Err(err) = writer.write_all(data) {
+            self.cleanup();
+            return Err(err);
+        }
+        self.written = next;
+        Ok(())
+    }
+
+    /// Verifies exact byte length, flushes, restores mode and timestamps, and atomically
+    /// places the temporary file at `spec.path`.
+    pub(crate) fn finish(mut self) -> io::Result<()> {
+        if self.written != self.spec.size {
+            self.cleanup();
+            return Err(io::Error::other("the transfer was cut short"));
+        }
+        let Some(mut writer) = self.writer.take() else {
+            self.cleanup();
+            return Err(io::Error::other("the transfer was cut short"));
+        };
+        writer.flush()?;
+        let file = writer
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)?;
+        apply_metadata(&file, &self.spec)?;
+        drop(file);
+        place(&self.temp, Path::new(&self.spec.path), self.spec.force)?;
+        self.committed = true;
+        Ok(())
+    }
+
+    fn cleanup(&mut self) {
+        self.writer = None;
+        if !self.committed {
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort unlink of aborted temp file
+            let _ = std::fs::remove_file(&self.temp);
+            self.committed = true;
+        }
+    }
+}
+
+impl Drop for DirectFileWriter {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
 /// A new file next to the one that is to be written.
-fn beside(dir: &Path, name: &str) -> io::Result<(std::path::PathBuf, File)> {
+fn beside(dir: &Path, name: &str) -> io::Result<(PathBuf, File)> {
     let pid = std::process::id();
+    let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
     let mut open = OpenOptions::new();
-    open.write(true).create_new(true).mode(0o600);
+    open.write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     // A name may be as long as names can be: the end of it is enough to tell it by.
-    let end = &name[name.floor_char_boundary(name.len().saturating_sub(64))..];
+    let end = &name[name.floor_char_boundary(name.len().saturating_sub(48))..];
     let mut n = 0;
     loop {
-        let temp = dir.join(format!(".{end}.purr-{pid}-{n}"));
+        let temp = dir.join(format!(".{end}.purr-{pid}-{seq}-{n}"));
         match open.open(&temp) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n < 100 => n += 1,
             opened => return opened.map(|file| (temp, file)),
@@ -138,11 +236,7 @@ fn beside(dir: &Path, name: &str) -> io::Result<(std::path::PathBuf, File)> {
     }
 }
 
-fn fill(mut file: &File, content: &mut dyn Read, spec: &FileSpec) -> io::Result<()> {
-    let came = io::copy(&mut content.take(spec.size.saturating_add(1)), &mut file)?;
-    if came != spec.size {
-        return Err(io::Error::other("the transfer was cut short"));
-    }
+fn apply_metadata(file: &File, spec: &FileSpec) -> io::Result<()> {
     file.set_permissions(std::fs::Permissions::from_mode(spec.mode & 0o7777))?;
     if let Some((read, written)) = spec.times {
         let time = |nanos: i64| Timespec {
@@ -156,6 +250,14 @@ fn fill(mut file: &File, content: &mut dyn Read, spec: &FileSpec) -> io::Result<
         rustix::fs::futimens(file, &times)?;
     }
     Ok(())
+}
+
+fn fill(mut file: &File, content: &mut dyn Read, spec: &FileSpec) -> io::Result<()> {
+    let came = io::copy(&mut content.take(spec.size.saturating_add(1)), &mut file)?;
+    if came != spec.size {
+        return Err(io::Error::other("the transfer was cut short"));
+    }
+    apply_metadata(file, spec)
 }
 
 /// Puts the new file in place, over what is there only if `force`.
@@ -182,4 +284,72 @@ pub fn discard(args: &[String]) -> i32 {
         };
     }
     0
+}
+
+#[cfg(test)]
+mod direct_writer_tests {
+    use std::os::unix::fs::MetadataExt;
+
+    use super::*;
+
+    fn dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn direct_writer_commits_atomically_and_cleans_up_on_abort_or_bad_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bin");
+        let spec = FileSpec {
+            path: path.display().to_string(),
+            mode: 0o751,
+            size: 11,
+            times: Some((1_000_000_000, 2_000_000_000)),
+            force: false,
+            make_dir: false,
+            ..FileSpec::default()
+        };
+
+        let mut writer = DirectFileWriter::open(spec.clone()).unwrap();
+        writer.write_chunk(b"hello ").unwrap();
+        writer.write_chunk(b"world").unwrap();
+        writer.finish().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello world");
+        assert_eq!(path.metadata().unwrap().mode() & 0o7777, 0o751);
+        assert_eq!(path.metadata().unwrap().mtime(), 2);
+
+        // Non-force refuses existing destination.
+        let err = DirectFileWriter::open(spec.clone()).err().unwrap();
+        assert_eq!(words(&err), "File exists");
+
+        // Short write leaves destination untouched and removes temp file.
+        let forced = FileSpec {
+            force: true,
+            size: 5,
+            ..spec
+        };
+        let mut short = DirectFileWriter::open(forced.clone()).unwrap();
+        short.write_chunk(b"ab").unwrap();
+        assert!(short.finish().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello world");
+        assert_eq!(dir_entries(dir.path()), ["bin"]);
+
+        // Oversize write aborts and removes temp file.
+        let mut over = DirectFileWriter::open(forced.clone()).unwrap();
+        assert!(over.write_chunk(b"123456").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello world");
+        assert_eq!(dir_entries(dir.path()), ["bin"]);
+
+        // Drop without finish removes temp file.
+        let mut dropped = DirectFileWriter::open(forced).unwrap();
+        dropped.write_chunk(b"12").unwrap();
+        drop(dropped);
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello world");
+        assert_eq!(dir_entries(dir.path()), ["bin"]);
+    }
 }
