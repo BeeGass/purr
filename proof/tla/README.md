@@ -28,7 +28,7 @@ The weekly and manual **Models** run starts from the same `.cfg` files as
 | Work | Execution |
 |---|---|
 | 10 slow configurations | One runner per configuration, with four TLC workers for exhaustive positive searches. Each gets 3 GiB of heap and 9,000 seconds, except `Purr_3node` which gets 8 GiB and 18,000 seconds. |
-| 605 other configurations | Four runners start the longest measured cases first. Each runs up to four single-worker TLC processes. The weights come from previous CI timings and only affect placement. |
+| 620 other configurations | Four runners start the longest measured cases first. Each runs up to four single-worker TLC processes. The weights come from previous CI timings and only affect placement. |
 | 15 trace checks | A separate runner uses the existing trace driver. It checks three real controller settings and twelve deliberately broken builds, with 300 traces per setting and the same seeds. |
 
 `Purr_3node` can have more than eleven million pending states. TLC compresses
@@ -37,13 +37,14 @@ checkpoints for this search. The runner discards its scratch directory after
 each search and never resumes it. The workflow prints the end of the TLC log
 to distinguish timeouts from counterexamples and show the final statistics.
 
-The 615 configurations include 430 mutants. Each mutant and its unmodified
+The 630 configurations include 439 mutants. Each mutant and its unmodified
 control stay together, and both must return the expected verdict. The aggregate
 job reads every runner's saved output, reconstructs the expected names from the
 checkout, and rejects missing or repeated results, wrong counterexamples and
 missing or failed controls. It also requires every runner to have succeeded.
 The verdict files remain available as workflow artifacts for 30 days.
-There are 630 named results and 1,060 TLC invocations including the controls.
+There are 645 named results and 1,084 TLC invocations including the controls.
+The quick suite omits only the ten slow searches, leaving 635 named results.
 
 To inspect the plan, run `python3 -B scripts/model_shards.py matrix` at the
 repository root. After downloading the verdict artifacts into one directory,
@@ -162,6 +163,9 @@ in both the quick and full suites. The separate controller trace tests target
 | [Live step X11 and SPANK](StepX11AndSpankLive.tla) · [bounds](StepX11AndSpankLive_safe.cfg) | Live `srun` step execution with out-of-process SPANK hook gate, two multiplexed X11 channels (`1`, `2`) with proxy-cookie-only node state, and step-exit teardown closing channels and proxy socket. | Bypassing SPANK before launch (`NoLaunchWithoutSpank`), cross-channel X11 delivery (`X11ChannelIsolation`), and exiting with an orphaned open socket (`StepExitClosesX11Socket`). Reachability witness covers both isolated X11 channels completing before clean socket teardown. |
 | [HetJob, resize, and burst buffers](HetJobResizeAndEcosystem.tla) · [bounds](HetJobResizeAndEcosystem_safe.cfg) | Two-component atomic `HetJob` placement across `n1`/`n2`, live `NumNodes` shrink allowing a background job to reuse `n2`, and burst-buffer `StageOutFailed` teardown fencing. | Unforced teardown on `StageOutFailed` (`NoUnforcedBbDataLoss`), partial `HetJob` hold on component-2 failure (`HetJobAllOrNothing`), and double-freeing `n2` during resize (`NodeCapacityConserved`). Reachability witness covers shrink, background reuse, stage-out failure, forced teardown, and clean completion. |
 | [Daemon HA CLI failover](DaemonHaCliFailover.tla) · [bounds](DaemonHaCliFailover_safe.cfg) | Three-daemon HA cluster (`d1`, `d2`, `d3`) with single-primary-per-epoch quorum failover, pre-zeroed `FS_NOCOW_FL` WAL segment rotation, and CLI causal `minSeq` Read-Your-Writes barrier. | Dual primary in the active epoch (`SinglePrimaryPerEpoch`), dropping committed active frames across WAL rotation (`WalRotationPreservesCommitted`), and ignoring `minSeq` on a lagging standby read (`CliCausalReadYourWrites`). Reachability witness covers epoch-1 commit, WAL rotation, failover, epoch-2 commit, and causal primary read. |
+| [Pipelined tree broadcast](PipelinedTreeBcast.tla) · [bounds](PipelinedTreeBcast_safe.cfg) | Encode-once `FileRelay` broadcast (`TargetNodes = {1, 2, 3, 4}`, `TreeWidth = 2`, `Chunks = {1, 2}`, `MaxFaults = 1`) where node `1` streams chunks to `<<3, 4>>`, staging to `.purr-tmp` before atomic publish and cleaning staging on fault (`16,749` states, `pass`). | Re-compressing payload for a second subtree root (`SingleClientEncodeBound`), publishing a partial staging file (`NoPartialFilePublished`), and duplicate client delivery bypassing the assigned subtree parent (`UniqueParentDelivery`). All three mutants fail TLC with `without: pass`; reachability witness covers two-wave encode-once delivery on all four nodes. |
+| [Event-driven quorum HA](EventDrivenQuorumHa.tla) · [bounds](EventDrivenQuorumHa_safe.cfg) | Primary (`epoch = 1`) `RWF_DSYNC` WAL commits (`Tickets = 1..3`) with atomic `replicatorWake`, `AsyncPush` vs `Quorum` mode, optional primary disk loss, `ECONNREFUSED` failover disabling `acceptSync` before promoting to `epoch = 2`, late epoch-1 `PHSF` fencing, and post-promotion epoch-2 commit (`413` states, `pass`). | Early Quorum acknowledgement before standby persistence (`QuorumAckSurvivesPrimaryLoss`), promoting to `epoch = 2` with `acceptSync` still open (`PromotedStoreFencedFromLateSync`), and committing to primary WAL without waking the replicator (`DirtyWalAlwaysWakesReplicator`). All three mutants fail TLC with `without: pass`; reachability witness covers Quorum ack, primary disk loss, fenced late frame, and epoch-2 commit. |
+| [Shared GPU energy meter](SharedGpuEnergyMeter.tla) · [bounds](SharedGpuEnergyMeter_safe.cfg) | Shared GPU proportional attribution over a cumulative NVML counter (`0..6`), two managed shard jobs, an unmanaged stranger process (`strangerWeight \in {0, 1}`), mid-interval join/leave, counter reset faults, and warm-meter reuse within `MaxIdleTicks = 2` (`14,617` states, `pass`). | Billing each present job the full device delta (`DeviceEnergyConserved`), omitting `strangerWeight` from the denominator (`StrangerShareExcluded`), and charging mid-interval arrivals using `presentAtEnd` (`NoMidIntervalArrivalCharge`). All three mutants fail TLC with `without: pass`; reachability witness covers warm-meter reuse, idle expiry to `Off`, stranger exclusion, mid-interval join, and counter reset recovery. |
 
 Each `*_mutant_*` configuration is also run with the mutation removed. A wrong
 violation, an error while loading or checking the model, or a broken control fails

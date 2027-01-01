@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use purr_core::affinity::{Endpoint, IoTopology};
+use purr_core::affinity::{Endpoint, Hca, IoTopology};
 use purr_core::bits::BitSet;
 use purr_core::cluster::SelectBy;
 use purr_core::msg::{FoundGpu, Hardware};
@@ -18,7 +18,11 @@ use serde::{Deserialize, Serialize};
 use crate::gpu::Slice;
 use crate::meter::{self, Described};
 
+mod cache;
 pub(crate) mod rdma;
+
+pub use cache::set_no_gpu_probe;
+pub(crate) use cache::take_no_gpu_probe;
 
 /// How long the meter may take to say what the drivers know.
 const DESCRIBE: Duration = Duration::from_secs(10);
@@ -427,6 +431,16 @@ fn found_in(
     described: &[Described],
     topology: &Topology,
 ) -> (Vec<FoundGpu>, Vec<Slice>, IoTopology) {
+    found_in_with_ports(sys, files, described, topology, rdma::ports(sys, topology))
+}
+
+fn found_in_with_ports(
+    sys: &Path,
+    files: &[PathBuf],
+    described: &[Described],
+    topology: &Topology,
+    ports: Vec<Hca>,
+) -> (Vec<FoundGpu>, Vec<Slice>, IoTopology) {
     let about = |file: &Path| described.iter().find(|d| d.file == file).cloned();
     // Each GPU as the node hands it out, with the file of its card and what that is.
     let mut all: Vec<(Described, &PathBuf, Described)> = Vec::new();
@@ -487,30 +501,55 @@ fn found_in(
         .zip(places)
         .map(|(gpu, place)| (gpu.file.clone(), place.endpoint))
         .collect();
-    (
-        detected,
-        slices,
-        IoTopology {
-            gpus,
-            ports: rdma::ports(sys, topology),
-        },
-    )
+    (detected, slices, IoTopology { gpus, ports })
+}
+
+fn probe_gpus(program: Option<&str>) -> (Vec<PathBuf>, Vec<Described>) {
+    let files = gpus();
+    let described = if files.is_empty() {
+        Vec::new()
+    } else {
+        meter::describe(program, DESCRIBE)
+    };
+    (files, described)
 }
 
 /// The GPUs of this machine and where they sit, for a node whose cores are `topology`; in the
 /// links of each, its own entry is 0. Slices of divided cards are among them and listed once
-/// more with their files. What only the drivers know comes from one call of the meter,
+/// more with their files. What only the drivers know comes from one live call of the meter,
 /// `program` if the site has one of its own. Without GPU device files nothing is started.
 pub(crate) fn found_gpus(
     topology: &Topology,
     program: Option<&str>,
 ) -> (Vec<FoundGpu>, Vec<Slice>, IoTopology) {
-    let files = gpus();
-    if files.is_empty() {
-        return found_in(Path::new("/sys"), &files, &[], topology);
-    }
-    let described = meter::describe(program, DESCRIBE);
+    let (files, described) = probe_gpus(program);
     found_in(Path::new("/sys"), &files, &described, topology)
+}
+
+/// Reads this machine's CPU topology and RDMA ports without probing GPU drivers.
+pub(crate) fn own_hardware_without_gpus() -> (Topology, Vec<FoundGpu>, Vec<Slice>, IoTopology) {
+    let (topo, ports) = cache::cached_topology_and_ports();
+    (
+        topo,
+        Vec::new(),
+        Vec::new(),
+        IoTopology {
+            gpus: BTreeMap::new(),
+            ports,
+        },
+    )
+}
+
+/// Reads this machine's cached per-boot CPU/RDMA topology alongside a live GPU and MIG slice
+/// probe whenever GPU device files are present on the host.
+pub(crate) fn own_hardware(
+    program: Option<&str>,
+) -> (Topology, Vec<FoundGpu>, Vec<Slice>, IoTopology) {
+    let (topo, ports) = cache::cached_topology_and_ports();
+    let (files, described) = probe_gpus(program);
+    let (found, slices, io_topology) =
+        found_in_with_ports(Path::new("/sys"), &files, &described, &topo, ports);
+    (topo, found, slices, io_topology)
 }
 
 /// The lines of `gres.conf` for these slices, as `slurmd -G` prints them.
@@ -618,10 +657,7 @@ pub(crate) fn describe(topology: &Topology) -> Hardware {
             .unwrap_or_else(|| system.machine().to_string_lossy().into_owned()),
         gpu_driver: String::new(),
         booted: boot_time(),
-        boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .unwrap_or_default()
-            .trim()
-            .to_owned(),
+        boot_id: cache::current_boot_id(),
         enforcement: purr_core::msg::Enforcement::default(),
         io_topology: std::sync::Arc::clone(&topology.io),
         device_drivers: BTreeMap::new(),
@@ -631,7 +667,7 @@ pub(crate) fn describe(topology: &Topology) -> Hardware {
 
 /// The topology of the CPUs this process may use.
 pub(crate) fn own_topology() -> Topology {
-    topology(Path::new("/sys"), &purr_sys::process::affinity())
+    cache::cached_topology_and_ports().0
 }
 
 /// What this machine looks like. What can be enforced is only known to a running daemon.

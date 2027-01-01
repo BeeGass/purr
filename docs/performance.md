@@ -2,13 +2,17 @@
 
 ## Format 7 measurements
 
-On a single Linux workstation, purr launched `srun true` in **2.40 ms** and listed
-10,000 waiting jobs in **7.19 ms**. The corresponding medians for tuned Slurm 25.11.2
-were **26.80 ms** and **32.13 ms**. Slurm returned sooner for a single submission on
-NVMe, brought up the test cluster faster and took less time to broadcast a file.
+On a single Linux workstation, purr launched `srun true` in **2.40 ms**, listed
+10,000 waiting jobs in **7.19 ms**, booted a 64-node test cluster to idle in
+**133.0 ms**, and broadcast a 1 MiB ELF across 64 nodes in **26.16 ms**. The
+corresponding medians for tuned Slurm 25.11.2 were **26.80 ms**, **32.13 ms**,
+**172.5 ms**, and **39.29 ms**. Slurm returned sooner for a single submission on
+NVMe (`2.01 ms` acknowledging in volatile RAM versus `2.96 ms` for purr waiting
+on `pwritev2(..., RWF_DSYNC)`), while losing `200` of `200` acknowledged jobs on
+immediate `SIGKILL` versus `0` of `200` for purr.
 
 These [Format 7 results](../bench/results/format7) come from several development builds
-leading up to 0.2.0. The [comparison tables](benchmarks/slurm-comparison.md) give the
+leading up to and following 0.2.0. The [comparison tables](benchmarks/slurm-comparison.md) give the
 [builds and conditions](benchmarks/slurm-comparison.md#builds-and-conditions), sample sizes
 and links to individual measurements. Each pair below compares one workload on that host.
 Use the [benchmark guide](../bench/README.md) to run the single-node scenarios or redraw
@@ -24,7 +28,7 @@ the figures from the saved results.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../.assets/format7/latency-dark.svg">
-  <img src="../.assets/format7/latency-light.svg" width="100%" alt="Median command times. Purr finishes both launches, a 10,000-job listing and a PMI-2 exchange sooner. Slurm finishes the file broadcast and a single NVMe submission sooner.">
+  <img src="../.assets/format7/latency-light.svg" width="100%" alt="Median command times. Purr finishes single-node and 64-node launches, a 10,000-job listing, a PMI-2 exchange and a 64-node 1 MiB broadcast sooner. Slurm acknowledges a single NVMe submission from memory sooner.">
 </picture>
 
 The [idle launch test](../bench/results/format7/idle-5round.tsv) alternated the two
@@ -45,14 +49,17 @@ the readers. For the controller's internal dispatch time, see the
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../.assets/format7/durability-dark.svg">
-  <img src="../.assets/format7/durability-light.svg" width="100%" alt="On Btrfs NVMe, purr took 3.26 ms to acknowledge a single submission and 10.147 s to finish 1,000 jobs. Slurm took 2.01 ms and 22.492 s. After a controller kill purr lost 0 of 200 acknowledged jobs and Slurm lost 200.">
+  <img src="../.assets/format7/durability-light.svg" width="100%" alt="On Btrfs NVMe, purr took 2.96 ms to durably acknowledge a single submission and 8.744 s to finish 1,000 jobs. Slurm took 2.01 ms in memory and 22.492 s. After a controller kill purr lost 0 of 200 acknowledged jobs and Slurm lost 200.">
 </picture>
 
-With one submission outstanding, purr waited for `fdatasync` on its write-ahead log.
-Slurm acknowledged the submission in memory. Concurrent submissions can share a sync
-in purr. In the [1,000-job run](../bench/results/format7/nvme-qd1-and-burst.tsv),
-purr accepted 2,891.3 jobs/s and Slurm accepted 2,731.2 jobs/s. The time to finish
-all jobs includes execution as well as submission.
+With one submission outstanding, purr performed a single-syscall
+`pwritev2(..., RWF_DSYNC)` write into its pre-zeroed `FS_NOCOW_FL` write-ahead log
+(`2.96 ms` p50, `3.07 ms` p95). Slurm acknowledged the submission in memory (`2.01 ms`
+p50, `2.43 ms` p95). Concurrent submissions share a sync in purr. In the
+[1,000-job run](../bench/results/format7/nvme-qd1-and-burst.tsv), purr accepted
+3,082.1 durable jobs/s and Slurm accepted 2,731.2 jobs/s, and purr completed all
+1,000 jobs in 8.744 s versus 22.492 s. The time to finish all jobs includes execution
+as well as submission.
 
 The crash test killed the controller immediately after it acknowledged 200 jobs.
 The machine and storage stayed powered. A different
@@ -64,14 +71,21 @@ when comparing your own storage.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../.assets/format7/gpu-dark.svg">
-  <img src="../.assets/format7/gpu-light.svg" width="100%" alt="Four CUDA tasks finished in 1.667 s on purr shards, 2.005 s on Slurm shards and 10.006 s with whole-card reservations. The purr single-step median was slightly lower and its 95th percentile higher.">
+  <img src="../.assets/format7/gpu-light.svg" width="100%" alt="Four CUDA tasks finished in 1.667 s on purr shards, 2.005 s on Slurm shards and 10.006 s with whole-card reservations. The purr single-step median was slightly lower and its revision 12 95th percentile higher.">
 </picture>
 
 On one [RTX PRO 6000 Blackwell](../bench/results/format7/gpu-purr-vs-slurm.tsv),
 the largest difference came from letting four 1 GiB CUDA jobs share a card.
 Both schedulers could place them on shards. Purr also enforced the VRAM limit in
-this test. For a single CUDA step, the median times were close at 305.31 and
-307.54 ms, with a longer p95 for purr at 404.09 versus 334.18 ms.
+this test. For a single CUDA step in revision 12 (`4658890`), the median times were
+close at 305.31 and 307.54 ms, with a longer p95 for purr at 404.09 versus 334.18 ms
+caused by per-step `purr meter` teardown and `nvmlInit_v2()` respawn. Revision 13
+keeps the GPU meter warm for three seconds after the last GPU step (`0` respawns
+across 15 back-to-back shard steps, `10.17 ms` p50 / `11.97 ms` p95 under a
+`115 ms`-cold-init `GpuMeter`) and adds conservation-bounded, stranger-discounted
+proportional shard energy accounting; physical RTX PRO 6000 CUDA timings await host
+reboot after an NVML library upgrade (`595.112.07` kernel module vs `595.112.13`
+userspace).
 
 A [separate lending test](../bench/results/format7/physical-gpu-rtx6000.json)
 measured 3,000.12 kernels/s for the owner alone and 2,980.14 with the guests
@@ -82,21 +96,24 @@ rested. See [Keeping GPUs busy](gpus.md) for the settings and limits.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../.assets/format7/cluster-dark.svg">
-  <img src="../.assets/format7/cluster-light.svg" width="100%" alt="With 64 node daemons, purr used less memory, served more queue reads and finished launches and two-node jobs sooner. Slurm started the cluster and broadcast a 1 MiB file sooner.">
+  <img src="../.assets/format7/cluster-light.svg" width="100%" alt="With 64 node daemons, purr started the cluster sooner, used less memory, served more queue reads and finished 64-rank launches, 1 MiB file broadcasts and two-node jobs sooner.">
 </picture>
 
 The [64-node run](../bench/results/format7/cluster-64node-vs-slurm.tsv) used real
-daemon processes and TCP connections on the same workstation. Launching one rank
-per node took 136.16 ms on purr and 1,773.71 ms on Slurm at the median.
-A 1 MiB `sbcast` took 134.56 ms on purr and 39.29 ms on Slurm. These results
-include local process and protocol overhead. Physical switches and traffic
-between hosts remain unmeasured here.
+daemon processes and TCP connections on the same workstation. Cold boot to all 64
+nodes idle took 133.0 ms on purr (including standby controller and Noise-TCP tunnels)
+versus 172.5 ms on Slurm. Launching one rank per node took 63.16 ms on purr and
+1,773.71 ms on Slurm at the median. A 1 MiB `sbcast` took 26.16 ms on purr (p95
+32.11 ms at `K=16`) and 39.29 ms on Slurm. These results include local process and
+protocol overhead. Physical switches and traffic between hosts remain unmeasured here.
 
-With a replicated standby and separate state directories, killing the primary
-controller produced a recorded **180.3 ms** takeover including CLI failover.
+With event-driven replication push (`0.63 ms` catch-up) and separate state
+directories, killing the primary controller produced a recorded **55.05 ms** takeover
+including CLI failover (and **53.66 ms** with 20 of 20 jobs surviving immediate
+zero-wait `SIGKILL` plus primary WAL deletion under `PURR_HA_SYNC_MODE=quorum`).
 The [recovery tests](../crates/purr/tests/daemon_cli_ha_e2e.rs) also exercise
 the shared-state configuration. The [comparison](benchmarks/slurm-comparison.md#clusters-and-mpi)
-separates the two arrangements and the MPI startup measurements.
+separates the arrangements and the MPI startup measurements.
 
 ## Archive for 0.1.0
 

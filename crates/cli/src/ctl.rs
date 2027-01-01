@@ -193,28 +193,10 @@ impl Controller {
     /// # Errors
     /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::Jobs`.
     pub fn jobs(&mut self, filter: JobFilter) -> Result<JobsView, CtlError> {
-        match self.ask(Query::Jobs(filter))? {
-            Answer::Jobs(view) => Ok(view),
-            Answer::Queue(_)
-            | Answer::Cluster(_)
-            | Answer::Config(_)
-            | Answer::Stats(_)
-            | Answer::History(_)
-            | Answer::Script(_)
-            | Answer::Pong { .. }
-            | Answer::Explained(_)
-            | Answer::News(_)
-            | Answer::Scopes(..)
-            | Answer::Accounts(_)
-            | Answer::Priorities(_)
-            | Answer::Report(_)
-            | Answer::Accounting(_)
-            | Answer::Bundle(_)
-            | Answer::ConfigFile(..)
-            | Answer::Crontab(_)
-            | Answer::Triggers(_)
-            | Answer::Ecosystem(_) => Err(CtlError::Unexpected),
-        }
+        let Answer::Jobs(view) = self.ask(Query::Jobs(filter))? else {
+            return Err(CtlError::Unexpected);
+        };
+        Ok(view)
     }
 
     /// Compact columnar queue projection for `filter`.
@@ -222,28 +204,10 @@ impl Controller {
     /// # Errors
     /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::Queue`.
     pub fn queue(&mut self, filter: QueueFilter) -> Result<QueueView, CtlError> {
-        match self.ask(Query::Queue(filter))? {
-            Answer::Queue(view) => Ok(*view),
-            Answer::Jobs(_)
-            | Answer::Cluster(_)
-            | Answer::Config(_)
-            | Answer::Stats(_)
-            | Answer::History(_)
-            | Answer::Script(_)
-            | Answer::Pong { .. }
-            | Answer::Explained(_)
-            | Answer::News(_)
-            | Answer::Scopes(..)
-            | Answer::Accounts(_)
-            | Answer::Priorities(_)
-            | Answer::Report(_)
-            | Answer::Accounting(_)
-            | Answer::Bundle(_)
-            | Answer::ConfigFile(..)
-            | Answer::Crontab(_)
-            | Answer::Triggers(_)
-            | Answer::Ecosystem(_) => Err(CtlError::Unexpected),
-        }
+        let Answer::Queue(view) = self.ask(Query::Queue(filter))? else {
+            return Err(CtlError::Unexpected);
+        };
+        Ok(*view)
     }
 
     /// The recorded jobs that pass `filter`, and those still in memory.
@@ -251,28 +215,10 @@ impl Controller {
     /// # Errors
     /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::History`.
     pub fn history(&mut self, filter: HistoryFilter) -> Result<JobsView, CtlError> {
-        match self.ask(Query::History(filter))? {
-            Answer::History(view) => Ok(view),
-            Answer::Jobs(_)
-            | Answer::Queue(_)
-            | Answer::Cluster(_)
-            | Answer::Config(_)
-            | Answer::Stats(_)
-            | Answer::Script(_)
-            | Answer::Pong { .. }
-            | Answer::Explained(_)
-            | Answer::News(_)
-            | Answer::Scopes(..)
-            | Answer::Accounts(_)
-            | Answer::Priorities(_)
-            | Answer::Report(_)
-            | Answer::Accounting(_)
-            | Answer::Bundle(_)
-            | Answer::ConfigFile(..)
-            | Answer::Crontab(_)
-            | Answer::Triggers(_)
-            | Answer::Ecosystem(_) => Err(CtlError::Unexpected),
-        }
+        let Answer::History(view) = self.ask(Query::History(filter))? else {
+            return Err(CtlError::Unexpected);
+        };
+        Ok(view)
     }
 
     /// The last run of each of these jobs, by id: from memory, or else from the records.
@@ -302,28 +248,10 @@ impl Controller {
     /// # Errors
     /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::Cluster`.
     pub fn cluster(&mut self) -> Result<ClusterView, CtlError> {
-        match self.ask(Query::Cluster)? {
-            Answer::Cluster(view) => Ok(view),
-            Answer::Jobs(_)
-            | Answer::Queue(_)
-            | Answer::Config(_)
-            | Answer::Stats(_)
-            | Answer::History(_)
-            | Answer::Script(_)
-            | Answer::Pong { .. }
-            | Answer::Explained(_)
-            | Answer::News(_)
-            | Answer::Scopes(..)
-            | Answer::Accounts(_)
-            | Answer::Priorities(_)
-            | Answer::Report(_)
-            | Answer::Accounting(_)
-            | Answer::Bundle(_)
-            | Answer::ConfigFile(..)
-            | Answer::Crontab(_)
-            | Answer::Triggers(_)
-            | Answer::Ecosystem(_) => Err(CtlError::Unexpected),
-        }
+        let Answer::Cluster(view) = self.ask(Query::Cluster)? else {
+            return Err(CtlError::Unexpected);
+        };
+        Ok(view)
     }
 
     /// The configuration in use.
@@ -331,28 +259,10 @@ impl Controller {
     /// # Errors
     /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::Config`.
     pub fn config(&mut self) -> Result<Box<ClusterConfig>, CtlError> {
-        match self.ask(Query::Config)? {
-            Answer::Config(config) => Ok(config),
-            Answer::Jobs(_)
-            | Answer::Queue(_)
-            | Answer::Cluster(_)
-            | Answer::Stats(_)
-            | Answer::History(_)
-            | Answer::Script(_)
-            | Answer::Pong { .. }
-            | Answer::Explained(_)
-            | Answer::News(_)
-            | Answer::Scopes(..)
-            | Answer::Accounts(_)
-            | Answer::Priorities(_)
-            | Answer::Report(_)
-            | Answer::Accounting(_)
-            | Answer::Bundle(_)
-            | Answer::ConfigFile(..)
-            | Answer::Crontab(_)
-            | Answer::Triggers(_)
-            | Answer::Ecosystem(_) => Err(CtlError::Unexpected),
-        }
+        let Answer::Config(config) = self.ask(Query::Config)? else {
+            return Err(CtlError::Unexpected);
+        };
+        Ok(config)
     }
 
     /// A race assertion and its submission must use the same authenticated
@@ -378,28 +288,10 @@ impl Controller {
     /// # Errors
     /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::Script`.
     pub fn script(&mut self, job: JobId) -> Result<Option<Vec<u8>>, CtlError> {
-        match self.ask(Query::Script(job))? {
-            Answer::Script(script) => Ok(script),
-            Answer::Jobs(_)
-            | Answer::Queue(_)
-            | Answer::Cluster(_)
-            | Answer::Config(_)
-            | Answer::Stats(_)
-            | Answer::History(_)
-            | Answer::Pong { .. }
-            | Answer::Explained(_)
-            | Answer::News(_)
-            | Answer::Scopes(..)
-            | Answer::Accounts(_)
-            | Answer::Priorities(_)
-            | Answer::Report(_)
-            | Answer::Accounting(_)
-            | Answer::Bundle(_)
-            | Answer::ConfigFile(..)
-            | Answer::Crontab(_)
-            | Answer::Triggers(_)
-            | Answer::Ecosystem(_) => Err(CtlError::Unexpected),
-        }
+        let Answer::Script(script) = self.ask(Query::Script(job))? else {
+            return Err(CtlError::Unexpected);
+        };
+        Ok(script)
     }
 
     fn answered(message: ServerMsg) -> Result<Answer, CtlError> {
@@ -539,8 +431,8 @@ impl Controller {
             let entry = self.entered();
             if matches!(entry, Err(CtlError::Unreachable(_))) {
                 *self = home.reconnect_for_failover(&candidates, scope.as_deref(), &failed_sock)?;
-            } else if guarded {
-                // A rejected version or malformed greeting consumed the
+            } else {
+                // A rejected version, refusal, or malformed greeting consumed the
                 // pending answer. Checking again cannot recover that error.
                 entry?;
             }
@@ -768,10 +660,12 @@ impl Target {
         let candidates = ctl_failover::failover_sockets_for(&self.socket, self.is_own());
         if candidates.len() <= 1 {
             let asked = Instant::now();
+            let mut retry_delay = Duration::from_millis(2);
             loop {
                 match self.try_connect() {
                     Err(why) if asked.elapsed() < patience(&why) => {
-                        std::thread::sleep(Duration::from_millis(20));
+                        std::thread::sleep(retry_delay);
+                        retry_delay = retry_delay.saturating_mul(2).min(Duration::from_millis(20));
                     }
                     connected => {
                         if let Err(error) = &connected {
@@ -831,6 +725,7 @@ impl Target {
     ) -> Result<Controller, CtlError> {
         let asked = Instant::now();
         let mut round = 0_usize;
+        let mut retry_delay = Duration::from_millis(2);
         loop {
             let mut last_err = None;
             let ordered = candidates
@@ -849,7 +744,8 @@ impl Target {
                 return Err(err);
             }
             round = round.saturating_add(1);
-            std::thread::sleep(ctl_failover::DEFAULT_RETRY_BACKOFF);
+            std::thread::sleep(retry_delay);
+            retry_delay = retry_delay.saturating_mul(2).min(Duration::from_millis(20));
         }
     }
 
@@ -1017,9 +913,21 @@ impl Target {
     /// # Errors
     /// Returns an `io::Error` if connecting to the gate or controller or sending `name` fails.
     pub fn node(&self, name: &str) -> io::Result<Conn> {
+        let mut conn = self.node_queued(name)?;
+        conn.flush()?;
+        Ok(conn)
+    }
+
+    /// Connects to the node daemon of `name` with the target node name queued in the outbound
+    /// frame buffer so the caller's opening `Knock` flushes in the same write and piggybacks
+    /// directly onto the tunnel handshake's initial sealed payload.
+    pub(crate) fn node_queued(&self, name: &str) -> io::Result<Conn> {
         if self.is_own() {
             match Conn::connect(&paths::gate(&paths::find_run_dir())) {
-                Ok(mut conn) => return conn.send(name).map(|()| conn),
+                Ok(mut conn) => {
+                    conn.queue(name);
+                    return Ok(conn);
+                }
                 Err(e) if absent(&e) => {}
                 Err(e) => return Err(e),
             }
@@ -1028,7 +936,10 @@ impl Target {
                 let mut last_err = None;
                 for sock in &candidates {
                     match Self::greet_at(sock, Role::Step) {
-                        Ok(mut conn) => return conn.send(name).map(|()| conn),
+                        Ok(mut conn) => {
+                            conn.queue(name);
+                            return Ok(conn);
+                        }
                         Err(e) if absent(&e) => last_err = Some(e),
                         Err(e) => return Err(e),
                     }
@@ -1037,7 +948,7 @@ impl Target {
             }
         }
         let mut conn = self.greet(Role::Step)?;
-        conn.send(name)?;
+        conn.queue(name);
         Ok(conn)
     }
 

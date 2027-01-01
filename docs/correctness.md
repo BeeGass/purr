@@ -6,24 +6,26 @@ and tests with real processes answer different parts of those questions.
 
 ## Format 7 results
 
-These numbers come from the [Revision 12 run](../bench/results/format7/metadata.json)
-on one Linux x86-64 workstation. The [comparison with Slurm 25.11.2](benchmarks/slurm-comparison.md)
+These numbers come from the [Revision 13 metadata](../bench/results/format7/metadata.json)
+and [run record](../bench/results/format7/verified-all-axes-r13.json) (building on the
+[Revision 12 gate](../bench/results/format7/unconditional-gate.json)) on one Linux x86-64
+workstation. The [comparison with Slurm 25.11.2](benchmarks/slurm-comparison.md)
 describes the environment and the measurements.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../.assets/format7/checks-dark.svg">
-  <img src="../.assets/format7/checks-light.svg" width="100%" alt="Revision 12 results for Lean, TLA+, Rust tests, command comparisons and MPI. The table below gives the counts and scope.">
+  <img src="../.assets/format7/checks-light.svg" width="100%" alt="Format 7 results for Lean (5,298 theorems), TLA+ (615 checks), Rust tests (2,404 passed), command comparisons (208 cases) and MPI (92 checks). The table below gives the counts and scope.">
 </picture>
 
 | Check | Recorded result | What was counted |
 |---|---|---|
-| [Lean audit](../proof/AuditRunner.lean) | 4,942 theorem declarations among 9,621 declarations | The audit walks the imported proof and comparison modules. The allowed axioms are `propext`, `Classical.choice` and `Quot.sound`. |
-| [TLA+](../proof/tla/README.md) | 588 expected verdicts, 0 mismatches | The quick suite and traces of the Rust core include checks that must find a counterexample. The weekly run also includes the slow configurations. |
-| [Workspace tests and simulation](../bench/results/format7/unconditional-gate.json) | 2,362 tests passed, 0 failed, 29 ignored | The same run separately completed 50,000 fault seeds and 5,000 fuzz seeds. The PMI shim and Python SDK have separate test commands. |
+| [Lean audit](../proof/AuditRunner.lean) | 5,298 theorem declarations among 10,363 declarations | The audit walks the imported proof and optimization modules. The allowed axioms are `propext`, `Classical.choice` and `Quot.sound`. |
+| [TLA+](../proof/tla/README.md) | 615 expected verdicts, 0 mismatches | The quick suite and traces of the Rust core include checks that must find a counterexample. The weekly run also includes the slow configurations. |
+| [Workspace tests and simulation](../bench/results/format7/unconditional-gate.json) | 2,404 tests passed, 0 failed, 29 ignored | Revision 12 separately completed 50,000 fault seeds and 5,000 fuzz seeds. The PMI shim and Python SDK have separate test commands. |
 | [CLI comparison](../bench/results/format7/slurm-diff-175.json) | 208 cases across 13 commands | 185 matched exactly and 23 had documented differences. Every result was classified. [Compatibility](compatibility.md) describes the differences. |
 | [MPI](../bench/results/format7/mpi-3distro-real.json) | 92 of 92 checks passed | Multi-container jobs on Debian 12 (29), Ubuntu 26.04 (29) and Rocky Linux 9 (34). |
 | [Main](../bench/results/format7/vm-main-r12.json) and [optional](../bench/results/format7/vm-optional-r12.json) VM suites | 17 main and 5 optional suites passed | The guests exercise kernel and systemd behaviour, including cgroups, SSH adoption, reboot recovery and rootless OCI. Some device tests use simulated drivers. |
-| [Physical GPU](../bench/results/format7/physical-gpu-rtx6000.json) | 4 checks passed on one RTX PRO 6000 Blackwell | Shard memory enforcement, idle reclamation, cooperative lending and NVML energy accounting. The meter saw activity from other processes, so the job was charged zero GPU energy. |
+| [Physical GPU](../bench/results/format7/physical-gpu-rtx6000.json) | 4 checks passed on one RTX PRO 6000 Blackwell | Shard memory enforcement, idle reclamation, cooperative lending and NVML energy accounting. Exclusive whole-card accounting records zero when other processes share the GPU, while revision 13 adds conservation-bounded, stranger-discounted proportional shard accounting (`Tenants::shared_deltas`). |
 
 The [run record](../bench/results/format7/unconditional-gate.json) includes the
 Lean audit and TLA+ summaries alongside the test results. For a new checkout,

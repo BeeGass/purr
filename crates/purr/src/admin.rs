@@ -2,66 +2,18 @@
 
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use purr_net::tunnel::Key;
 
 use crate::{daemons, say};
-#[cfg(target_os = "linux")]
-use purr_node as node;
-
-/// The names a command can be called by.
-const LINKS: &[&str] = &[
-    "purr",
-    "sacct",
-    "sacctmgr",
-    "salloc",
-    "sattach",
-    "sbatch",
-    "sbcast",
-    "scancel",
-    "scontrol",
-    "scrontab",
-    "sdebug",
-    "sdiag",
-    "sinfo",
-    // For `slurmd -C` and `-G`, which say what a machine that runs jobs has.
-    #[cfg(target_os = "linux")]
-    "slurmd",
-    #[cfg(target_os = "linux")]
-    "slurmrestd",
-    "sprio",
-    "squeue",
-    "sreport",
-    "sshare",
-    "srun",
-    "sstat",
-    "strigger",
-];
 
 /// Creates links to this binary in `dir`, one for each command. Files that are not links are
 /// left alone and are an error: they may be another installation's commands.
 pub(crate) fn link(dir: &Path) -> io::Result<()> {
     let target = std::env::current_exe()?;
-    let own = std::fs::metadata(&target)?;
-    std::fs::create_dir_all(dir)?;
-    for name in LINKS {
-        let link = dir.join(name);
-        match std::fs::symlink_metadata(&link) {
-            // The binary itself, where it was installed.
-            Ok(meta) if (meta.dev(), meta.ino()) == (own.dev(), own.ino()) => continue,
-            Ok(meta) if meta.is_symlink() => std::fs::remove_file(&link)?,
-            Ok(_) => {
-                let why = format!("{} exists and is not a link", link.display());
-                return Err(io::Error::other(why));
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        std::os::unix::fs::symlink(&target, &link)?;
-    }
-    Ok(())
+    crate::links::link_commands_to(dir, &target)
 }
 
 pub(crate) const LINKS_HELP: &str = "\
@@ -193,50 +145,13 @@ Prints what this machine is, as a line for slurm.conf, or with -G its GPUs.
 /// `slurmd -C` prints the node's line for `slurm.conf`, `-G` its GPUs.
 #[cfg(target_os = "linux")]
 pub(crate) fn hardware(args: &[String]) -> i32 {
-    let hw = node::hardware::detect();
-    let gpus = node::hardware::gpus();
-    let text = match args.first().map(String::as_str) {
-        None | Some("-C") => {
-            let cpus = u32::from(hw.sockets)
-                * u32::from(hw.cores_per_socket)
-                * u32::from(hw.threads_per_core);
-            let gres = match gpus.len() {
-                0 => String::new(),
-                n => format!(" Gres=gpu:{n}"),
-            };
-            format!(
-                "NodeName={} CPUs={cpus} Boards=1 SocketsPerBoard={} CoresPerSocket={} \
-                 ThreadsPerCore={} RealMemory={}{gres}\n",
-                daemons::hostname(),
-                hw.sockets,
-                hw.cores_per_socket,
-                hw.threads_per_core,
-                hw.mem_mb
-            )
-        }
-        Some("-G") => {
-            let mut lines = String::new();
-            for (i, file) in gpus.iter().enumerate() {
-                let file = file.display();
-                let line = "Gres Name=gpu Type=(null) Count=1";
-                let _ = writeln!(lines, "{line} Index={i} File={file}");
-            }
-            // For gres.conf, where MIG has divided a card.
-            lines.push_str(&node::hardware::slice_lines());
-            lines
-        }
-        Some(_) => {
-            eprintln!("usage: purr hardware [-C | -G]");
-            return 1;
-        }
-    };
-    say(&text);
-    0
+    daemons::print_hardware("purr", args, say)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::links::LINKS;
 
     #[test]
     fn links_are_made_beside_the_binary_and_elsewhere() {

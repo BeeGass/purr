@@ -3,19 +3,20 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use purr_core::ids::JobId;
-use purr_core::step::FileSpec;
+use purr_core::step::{FileRelaySpec, FileSpec, Knock, partition_relay_targets};
 use purr_core::view::JobFilter;
 use purr_net::bcast_tree::{self, BcastTreePlan, Treewidth};
 
 use crate::args::Args;
 use crate::ctl::Target;
 use crate::facts::{Facts, People};
-use crate::send::{self, Sender, TransferStats};
+use crate::send::{self, PreparedFile, Sender, TransferStats};
 use crate::{Stop, complain, launch, running};
 
 const OPTIONS: &str = "compress?C exclude= force:f help:h jobid=j preserve:p send-libs? \
@@ -102,35 +103,6 @@ fn from_environment(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
     out
 }
 
-/// Parses `--compress[=lz4|none]`.
-fn parse_compress(value: Option<&str>) -> Option<bool> {
-    let raw = value?;
-    if raw.is_empty()
-        || raw.eq_ignore_ascii_case("lz4")
-        || raw == "1"
-        || raw.eq_ignore_ascii_case("yes")
-    {
-        Some(true)
-    } else if raw.eq_ignore_ascii_case("none")
-        || raw.eq_ignore_ascii_case("off")
-        || raw == "0"
-        || raw.eq_ignore_ascii_case("no")
-    {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-/// Parses `--treewidth=N|off`.
-fn parse_treewidth(text: &str) -> Option<Treewidth> {
-    if text.eq_ignore_ascii_case("off") {
-        return Some(Treewidth::Off);
-    }
-    let width = text.parse::<usize>().ok().filter(|&w| w >= 1)?;
-    Some(Treewidth::Width(width))
-}
-
 /// A size such as `512`, `64k` or `1m`.
 fn size(text: &str) -> Option<usize> {
     let bytes = usize::try_from(purr_conf::grammar::bytes(text)?).ok()?;
@@ -175,12 +147,12 @@ fn parse(args: Vec<String>, var: impl Fn(&str) -> Option<String>) -> Result<Opti
     let compress = match args.has("compress").then(|| args.get("compress")) {
         None => false,
         Some(None) => true,
-        Some(Some(other)) => parse_compress(Some(other))
+        Some(Some(other)) => send::parse_compress(other)
             .ok_or_else(|| fail(&format!("Invalid --compress value: {other}")))?,
     };
     let treewidth = match args.get("treewidth") {
         None => Treewidth::Width(bcast_tree::DEFAULT_TREEWIDTH),
-        Some(text) => parse_treewidth(text)
+        Some(text) => send::parse_treewidth(text)
             .ok_or_else(|| fail(&format!("Invalid --treewidth value: {text}")))?,
     };
     let block = match args.get("size") {
@@ -317,87 +289,151 @@ fn nodes(options: &Options, home: &Target) -> Result<Vec<String>, String> {
     Ok(wanted.clone())
 }
 
-/// Sends the files in K-ary tree waves bounded by `--treewidth`. Returns what went wrong.
+/// Deduplicates node names while preserving first-seen order.
+fn unique_nodes(nodes: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        if seen.insert(node.as_str()) {
+            out.push(node.clone());
+        }
+    }
+    out
+}
+
+/// Prints the deterministic K-ary broadcast wave plan for `sbcast -v`.
+fn print_verbose_plan(plan: &BcastTreePlan, files: &[Outgoing]) {
+    if let Some(root) = plan.root.as_deref() {
+        for file in files {
+            eprintln!(
+                "sbcast: wave=0 {} to {root}:{}",
+                file.source.display(),
+                file.spec.path
+            );
+        }
+    }
+    for (idx, wave) in plan.waves.iter().enumerate() {
+        let wave_num = idx + 1;
+        for (parent, children) in wave {
+            for node in children {
+                for file in files {
+                    eprintln!(
+                        "sbcast: wave={wave_num} parent={parent} {} to {node}:{}",
+                        file.source.display(),
+                        file.spec.path
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Reads and (when requested) compresses each outgoing file once, then fans out across
+/// either flat concurrent sends (`--treewidth=off`) or node-to-node K-ary subtree relays.
 fn spread(options: &Options, home: &Target, nodes: &[String], files: &[Outgoing]) -> Vec<String> {
+    let unique = unique_nodes(nodes);
+    let plan = BcastTreePlan::build_with_mode(&unique, options.treewidth);
+    if options.verbose {
+        print_verbose_plan(&plan, files);
+    }
+
+    let mut wrong = Vec::new();
+    let mut total = TransferStats::default();
+    if unique.is_empty() {
+        if options.verbose {
+            eprintln!(
+                "sbcast: raw_bytes=0 wire_bytes=0 lz4_blocks=0 raw_blocks=0 ratio=1.00x treewidth={} waves=0",
+                plan.treewidth
+            );
+        }
+        return wrong;
+    }
+
+    let mut prepared = Vec::with_capacity(files.len());
+    for file in files {
+        match PreparedFile::read(
+            &file.source,
+            file.spec.size,
+            options.block,
+            options.compress,
+        ) {
+            Ok(ready) => prepared.push((file, ready)),
+            Err(why) => {
+                wrong.push(format!("Can't open `{}`: {why}", file.source.display()));
+                return wrong;
+            }
+        }
+    }
+
     let sender = Sender {
         home,
         block: options.block,
         patience: options.patience,
         compress: options.compress,
     };
-    let to = |wave: usize, parent: Option<&str>, node: &str| -> (Option<String>, TransferStats) {
-        let mut node_stats = TransferStats::default();
-        for file in files {
-            if options.verbose {
-                match parent {
-                    Some(from) => eprintln!(
-                        "sbcast: wave={wave} parent={from} {} to {node}:{}",
-                        file.source.display(),
-                        file.spec.path
-                    ),
-                    None => eprintln!(
-                        "sbcast: wave={wave} {} to {node}:{}",
-                        file.source.display(),
-                        file.spec.path
-                    ),
-                }
-            }
-            match sender.send_with_stats(node, &file.spec, &file.source) {
-                Ok(one) => node_stats.merge(one),
-                Err(why) => {
-                    return (
-                        Some(format!("REQUEST_FILE_BCAST({node}): {why}")),
-                        node_stats,
-                    );
-                }
-            }
-        }
-        (None, node_stats)
+
+    let relay_width = match options.treewidth {
+        Treewidth::Off => 1_u16,
+        Treewidth::Width(width) => u16::try_from(width.max(1)).unwrap_or(u16::MAX),
     };
-
-    let plan = BcastTreePlan::build_with_mode(nodes, options.treewidth);
-    let mut wrong = Vec::new();
-    let mut total = TransferStats::default();
-    let to = &to;
-
-    if let Some(root) = plan.root.as_deref() {
-        let (err, stats) = to(0, None, root);
-        wrong.extend(err);
-        total.merge(stats);
-    }
-
-    let max_workers = match options.treewidth {
-        Treewidth::Off => nodes.len().max(1),
-        Treewidth::Width(width) => width.max(1),
-    };
-    for (idx, wave) in plan.waves.iter().enumerate() {
-        let wave_num = idx + 1;
-        let edges: Vec<(&str, &str)> = wave
+    let local_is_root = home.is_own()
+        && purr_net::paths::local_node(&purr_net::paths::find_run_dir()).as_deref()
+            == Some(unique[0].as_str());
+    let groups: Vec<(String, Vec<String>)> = match options.treewidth {
+        Treewidth::Off => unique
             .iter()
-            .flat_map(|(parent, children)| {
-                children
-                    .iter()
-                    .map(move |child| (parent.as_str(), child.as_str()))
+            .map(|name| (name.clone(), Vec::new()))
+            .collect(),
+        Treewidth::Width(_) if local_is_root && unique.len() > usize::from(relay_width) => {
+            // Send once over the local `node.sock` when running on the root node so `n0`'s
+            // single-threaded tunnel performs at most `K` outgoing handshakes instead of `2K`.
+            vec![(unique[0].clone(), unique[1..].to_vec())]
+        }
+        Treewidth::Width(_) => partition_relay_targets(&unique, relay_width),
+    };
+
+    let prepared_ref = &prepared;
+    std::thread::scope(|scope| {
+        let sending: Vec<_> = groups
+            .iter()
+            .map(|(root, targets)| {
+                scope.spawn(move || {
+                    let count = (1 + targets.len()) as u64;
+                    let mut root_stats = TransferStats::default();
+                    for (file, ready) in prepared_ref {
+                        let knock = if targets.is_empty() {
+                            Knock::File(Box::new(file.spec.clone()))
+                        } else {
+                            Knock::FileRelay(Box::new(FileRelaySpec {
+                                spec: file.spec.clone(),
+                                treewidth: relay_width,
+                                targets: targets.clone(),
+                            }))
+                        };
+                        match sender.send_prepared(root, &knock, ready) {
+                            Ok(one) => root_stats.merge(one.scale(count)),
+                            Err(why) => {
+                                return (
+                                    Some(format!("REQUEST_FILE_BCAST({root}): {why}")),
+                                    root_stats,
+                                );
+                            }
+                        }
+                    }
+                    (None, root_stats)
+                })
             })
             .collect();
-        for group in edges.chunks(max_workers) {
-            std::thread::scope(|scope| {
-                let sending: Vec<_> = group
-                    .iter()
-                    .map(|&(parent, node)| scope.spawn(move || to(wave_num, Some(parent), node)))
-                    .collect();
-                for one in sending {
-                    match one.join() {
-                        Ok((err, stats)) => {
-                            wrong.extend(err);
-                            total.merge(stats);
-                        }
-                        Err(_) => wrong.push("a sender failed".into()),
-                    }
+        for one in sending {
+            match one.join() {
+                Ok((err, stats)) => {
+                    wrong.extend(err);
+                    total.merge(stats);
                 }
-            });
+                Err(_) => wrong.push("a sender failed".into()),
+            }
         }
-    }
+    });
 
     if options.verbose {
         eprintln!(

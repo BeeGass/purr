@@ -114,10 +114,9 @@ pub(crate) struct Claim {
 impl Claim {
     fn persist(&self) -> io::Result<()> {
         let path = self.dir.join(INTENT);
-        let bytes = postcard::to_stdvec(&self.intent).map_err(io::Error::other)?;
+        let bytes = purr_net::to_vec(&self.intent).map_err(io::Error::from)?;
         spool::write(&path, &bytes)?;
-        File::open(&path)?.sync_all()?;
-        File::open(&self.dir)?.sync_all()
+        spool::sync_dir(&self.dir)
     }
 
     fn target(&self, now: Time) -> Device {
@@ -339,7 +338,7 @@ impl Claim {
         }
         clearance::restored(&self.dir, &self.intent)?;
         fs::remove_file(self.dir.join(INTENT))?;
-        File::open(&self.dir)?.sync_all()
+        spool::sync_dir(&self.dir)
     }
 }
 

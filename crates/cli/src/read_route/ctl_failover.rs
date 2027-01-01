@@ -8,16 +8,12 @@
 //! `NotLeader` redirect validation.
 
 use std::collections::BTreeSet;
-use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use purr_conf::{
-    ControllerEndpoint, DEFAULT_CONTROLLER_PORT, DEFAULT_HA_HEARTBEAT_MS, DEFAULT_HA_LEASE_MS,
-    HaSettings, parse_controller_endpoint, parse_ha_directives,
-};
+use purr_conf::ControllerEndpoint;
+pub use purr_conf::{parse_ha_settings_from_config, parse_slurm_conf_ha_settings};
 use purr_core::msg::ApiError;
 use purr_net::paths;
 use purr_net::retry::{DEFAULT_MAX_HOPS, Redirect, RedirectTracker};
@@ -34,12 +30,10 @@ pub const HA_RUN_DIRS_VAR: &str = "PURR_HA_RUN_DIRS";
 pub const CAUSAL_MIN_SEQ_VAR: &str = "PURR_CAUSAL_MIN_SEQ";
 
 /// Default backoff delay between failover retry rounds.
-pub const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_millis(25);
+pub const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_millis(4);
 
 /// Default per-endpoint timeout budget during multi-controller failover.
 pub const DEFAULT_FAILOVER_TIMEOUT: Duration = Duration::from_secs(5);
-
-const MAX_CONFIG_BYTES: u64 = 1 << 20;
 
 static OBSERVED_CAUSAL_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -333,31 +327,6 @@ pub fn new_redirect_tracker(current_socket: &Path) -> RedirectTracker {
     )
 }
 
-/// Parse HA settings from a `slurm.conf` or unified `.toml` configuration file.
-///
-/// Returns `None` if the file cannot be read, contains no controller entries, or fails HA
-/// validation.
-#[must_use]
-pub fn parse_ha_settings_from_config(path: &Path) -> Option<HaSettings> {
-    let mut text = String::new();
-    File::open(path)
-        .ok()?
-        .take(MAX_CONFIG_BYTES + 1)
-        .read_to_string(&mut text)
-        .ok()?;
-    if text.len() as u64 > MAX_CONFIG_BYTES {
-        return None;
-    }
-    if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
-    {
-        parse_toml_ha_section(&text)
-    } else {
-        parse_slurm_conf_ha_settings(&text)
-    }
-}
-
 /// Parse ordered `host:port` controller endpoints from `slurm.conf` text.
 #[must_use]
 pub fn parse_slurm_conf_ha_endpoints(text: &str) -> Vec<String> {
@@ -367,287 +336,6 @@ pub fn parse_slurm_conf_ha_endpoints(text: &str) -> Vec<String> {
             .map(|c| c.connect_addr())
             .collect()
     })
-}
-
-/// Parse validated [`HaSettings`] from `slurm.conf` text (supporting `SlurmctldHost`,
-/// `ControlMachine`/`ControlAddr`, `BackupController`/`BackupAddr`, `SlurmctldPort`, and
-/// `SlurmctldParameters`).
-#[must_use]
-pub fn parse_slurm_conf_ha_settings(text: &str) -> Option<HaSettings> {
-    let mut owned: Vec<(String, String)> = Vec::new();
-    let mut control_machine: Option<String> = None;
-    let mut control_addr: Option<String> = None;
-    let mut backup_controller: Option<String> = None;
-    let mut backup_addr: Option<String> = None;
-
-    for logical_line in join_continuations(text) {
-        let stripped = strip_comment(&logical_line);
-        if stripped.trim().is_empty() {
-            continue;
-        }
-        for (key, value) in split_key_value_pairs(stripped) {
-            match key.to_ascii_lowercase().as_str() {
-                "slurmctldhost" | "slurmctldport" | "slurmctldparameters" => {
-                    owned.push((key, value));
-                }
-                "controlmachine" => control_machine = Some(value),
-                "controladdr" | "slurmctldaddr" => control_addr = Some(value),
-                "backupcontroller" => backup_controller = Some(value),
-                "backupaddr" => backup_addr = Some(value),
-                _ => {}
-            }
-        }
-    }
-
-    if let Some(host) = control_machine {
-        let spec = match control_addr {
-            Some(addr) if !host.contains('(') => format!("{host}({addr})"),
-            _ => host,
-        };
-        owned.push(("SlurmctldHost".to_owned(), spec));
-    }
-    if let Some(host) = backup_controller {
-        let spec = match backup_addr {
-            Some(addr) if !host.contains('(') => format!("{host}({addr})"),
-            _ => host,
-        };
-        owned.push(("SlurmctldHost".to_owned(), spec));
-    }
-
-    let refs: Vec<(&str, &str)> = owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    parse_ha_directives(&refs).ok()
-}
-
-fn parse_toml_ha_section(text: &str) -> Option<HaSettings> {
-    let mut in_ha = false;
-    let mut settings = HaSettings {
-        controllers: Vec::new(),
-        lease_ms: DEFAULT_HA_LEASE_MS,
-        heartbeat_ms: DEFAULT_HA_HEARTBEAT_MS,
-        read_replicas: Vec::new(),
-        witness: None,
-    };
-
-    for raw_line in text.lines() {
-        let line = strip_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_ha = line.trim_matches(['[', ']']).trim() == "ha";
-            continue;
-        }
-        if !in_ha {
-            continue;
-        }
-        let Some((raw_key, raw_val)) = line.split_once('=') else {
-            continue;
-        };
-        let key = raw_key.trim();
-        let val = raw_val.trim();
-        match key {
-            "controllers" => {
-                for item in parse_toml_array_items(val) {
-                    if let Some(ep) = parse_toml_controller_item(&item) {
-                        settings.controllers.push(ep);
-                    }
-                }
-            }
-            "read_replicas" => {
-                for item in parse_toml_array_items(val) {
-                    let clean = unquote(&item);
-                    if !clean.is_empty() {
-                        settings.read_replicas.push(clean);
-                    }
-                }
-            }
-            "lease_ms" => {
-                if let Ok(ms) = val.parse::<u64>() {
-                    settings.lease_ms = ms;
-                }
-            }
-            "heartbeat_ms" => {
-                if let Ok(ms) = val.parse::<u64>() {
-                    settings.heartbeat_ms = ms;
-                }
-            }
-            "witness" => {
-                let clean = unquote(val);
-                if !clean.is_empty() {
-                    settings.witness = Some(clean);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    settings.validate().ok()?;
-    Some(settings)
-}
-
-fn parse_toml_array_items(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim();
-    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
-        return Vec::new();
-    };
-    let mut items = Vec::new();
-    let mut cur = String::new();
-    let mut in_quote = false;
-    let mut brace_depth = 0_usize;
-    for ch in inner.chars() {
-        match ch {
-            '"' => {
-                in_quote = !in_quote;
-                cur.push(ch);
-            }
-            '{' if !in_quote => {
-                brace_depth += 1;
-                cur.push(ch);
-            }
-            '}' if !in_quote => {
-                brace_depth = brace_depth.saturating_sub(1);
-                cur.push(ch);
-            }
-            ',' if !in_quote && brace_depth == 0 => {
-                let item = cur.trim().to_owned();
-                if !item.is_empty() {
-                    items.push(item);
-                }
-                cur.clear();
-            }
-            _ => cur.push(ch),
-        }
-    }
-    let last = cur.trim().to_owned();
-    if !last.is_empty() {
-        items.push(last);
-    }
-    items
-}
-
-fn parse_toml_controller_item(item: &str) -> Option<ControllerEndpoint> {
-    let trimmed = item.trim();
-    if let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-        let mut host = None;
-        let mut addr = None;
-        let mut port = DEFAULT_CONTROLLER_PORT;
-        for part in inner.split(',') {
-            let Some((k, v)) = part.split_once('=') else {
-                continue;
-            };
-            match k.trim() {
-                "host" => host = Some(unquote(v.trim())),
-                "addr" => addr = Some(unquote(v.trim())),
-                "port" => port = v.trim().parse::<u16>().ok()?,
-                _ => {}
-            }
-        }
-        return Some(ControllerEndpoint {
-            host: host?,
-            addr,
-            port,
-        });
-    }
-    parse_controller_endpoint(&unquote(trimmed), DEFAULT_CONTROLLER_PORT).ok()
-}
-
-fn unquote(text: &str) -> String {
-    let trimmed = text.trim();
-    trimmed
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| {
-            trimmed
-                .strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))
-        })
-        .unwrap_or(trimmed)
-        .to_owned()
-}
-
-fn join_continuations(text: &str) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    for raw in text.lines() {
-        let trimmed = raw.trim_end();
-        if let Some(prefix) = trimmed.strip_suffix('\\') {
-            current.push_str(prefix);
-            current.push(' ');
-        } else {
-            current.push_str(trimmed);
-            lines.push(std::mem::take(&mut current));
-        }
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    lines
-}
-
-fn strip_comment(line: &str) -> &str {
-    let mut in_quote = false;
-    for (idx, ch) in line.char_indices() {
-        if ch == '"' {
-            in_quote = !in_quote;
-        } else if ch == '#' && !in_quote {
-            return &line[..idx];
-        }
-    }
-    line
-}
-
-fn split_key_value_pairs(line: &str) -> Vec<(String, String)> {
-    let mut pairs = Vec::new();
-    let mut chars = line.chars().peekable();
-    while let Some(&ch) = chars.peek() {
-        if ch.is_whitespace() {
-            let _ws = chars.next();
-            continue;
-        }
-        let mut key = String::new();
-        while let Some(&c) = chars.peek() {
-            if c == '=' || c.is_whitespace() {
-                break;
-            }
-            key.push(c);
-            let _next = chars.next();
-        }
-        if chars.peek() != Some(&'=') {
-            while let Some(&c) = chars.peek() {
-                if c.is_whitespace() {
-                    break;
-                }
-                let _skip = chars.next();
-            }
-            continue;
-        }
-        let _eq = chars.next();
-        let mut val = String::new();
-        if chars.peek() == Some(&'"') {
-            let _open = chars.next();
-            for c in chars.by_ref() {
-                if c == '"' {
-                    break;
-                }
-                val.push(c);
-            }
-        } else {
-            while let Some(&c) = chars.peek() {
-                if c.is_whitespace() {
-                    break;
-                }
-                val.push(c);
-                let _next = chars.next();
-            }
-        }
-        if !key.is_empty() {
-            pairs.push((key, val));
-        }
-    }
-    pairs
 }
 
 fn classify_endpoint_token(token: &str, run_dir: &Path) -> ControllerCandidate {
@@ -937,13 +625,16 @@ mod tests {
         let doc = "\
 schema = 1
 [ha]
-controllers = [\"ctl1(10.0.0.1)\", { host = \"ctl2\", addr = \"10.0.0.2\", port = 6820 }]
+controllers = [
+  \"ctl1(10.0.0.1)\",
+  { host = \"ctl2\", addr = \"10.0.0.2\", port = 6820 },
+]
 lease_ms = 3000
 heartbeat_ms = 300
 read_replicas = [\"rep1:6830\", \"rep2:6830\"]
 witness = \"wit:6840\"
 ";
-        let cfg = parse_toml_ha_section(doc);
+        let cfg = purr_conf::parse_toml_ha_settings(doc);
         assert!(cfg.is_some());
         if let Some(cfg) = cfg {
             assert_eq!(cfg.controllers.len(), 2);
@@ -954,5 +645,7 @@ witness = \"wit:6840\"
             assert_eq!(cfg.read_replicas, vec!["rep1:6830", "rep2:6830"]);
             assert_eq!(cfg.witness.as_deref(), Some("wit:6840"));
         }
+        let bad_lease = "[ha]\ncontrollers = [\"ctl1:6817\"]\nlease_ms = \"bad\"\n";
+        assert!(purr_conf::parse_toml_ha_settings(bad_lease).is_none());
     }
 }

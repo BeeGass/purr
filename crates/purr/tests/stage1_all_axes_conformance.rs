@@ -7,6 +7,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
+mod ha_cluster_fixture;
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -34,7 +35,6 @@ use purr_core::queue_view::{
 };
 use purr_core::spec::JobKind;
 use purr_core::view::{Answer, JobFilter, Query};
-use purr_ctld::ha::{HaNodeConfig, HaReplicaNode, PeerEndpoint, service::HaPromotionPolicy};
 use purr_net::tls13::{Tls13ClientConfig, Tls13ClientStream, Tls13ServerConfig, Tls13Stream};
 use purr_net::{ClientMsg, Conn, Hello, Role, ServerMsg};
 use purr_node::LeaderFence;
@@ -292,88 +292,10 @@ fn check_live_ha_cluster_invariants() {
     // TLA+ `LiveHaCluster`: single leader per epoch, causal min_seq ReadReplica barrier,
     // bounded NotLeader redirect chasing, 0 committed entry loss on failover, and stale-epoch fencing.
     let key = b"stage1-conformance-ha-cluster-01";
-    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
-    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
-    let l3 = TcpListener::bind("127.0.0.1:0").unwrap();
-    let a1 = l1.local_addr().unwrap().to_string();
-    let a2 = l2.local_addr().unwrap().to_string();
-    let a3 = l3.local_addr().unwrap().to_string();
-
-    let c1 = HaReplicaNode::start_with_listener(
-        HaNodeConfig {
-            id: "c1".into(),
-            bind_addr: a1.clone(),
-            peers: vec![
-                PeerEndpoint {
-                    id: "c2".into(),
-                    addr: a2.clone(),
-                },
-                PeerEndpoint {
-                    id: "c3".into(),
-                    addr: a3.clone(),
-                },
-            ],
-            mac_key: key.to_vec(),
-            lease_ms: 5_000,
-            heartbeat_ms: 80,
-            read_wait_ms: 300,
-            initial_leader: true,
-            promotion_policy: HaPromotionPolicy::FollowerOnly,
-            total_voters: 3,
-        },
-        l1,
-    )
-    .unwrap();
-    let c2 = HaReplicaNode::start_with_listener(
-        HaNodeConfig {
-            id: "c2".into(),
-            bind_addr: a2.clone(),
-            peers: vec![
-                PeerEndpoint {
-                    id: "c1".into(),
-                    addr: a1.clone(),
-                },
-                PeerEndpoint {
-                    id: "c3".into(),
-                    addr: a3.clone(),
-                },
-            ],
-            mac_key: key.to_vec(),
-            lease_ms: 5_000,
-            heartbeat_ms: 80,
-            read_wait_ms: 300,
-            initial_leader: false,
-            promotion_policy: HaPromotionPolicy::Manual,
-            total_voters: 3,
-        },
-        l2,
-    )
-    .unwrap();
-    let c3 = HaReplicaNode::start_with_listener(
-        HaNodeConfig {
-            id: "c3".into(),
-            bind_addr: a3.clone(),
-            peers: vec![
-                PeerEndpoint {
-                    id: "c1".into(),
-                    addr: a1.clone(),
-                },
-                PeerEndpoint {
-                    id: "c2".into(),
-                    addr: a2.clone(),
-                },
-            ],
-            mac_key: key.to_vec(),
-            lease_ms: 5_000,
-            heartbeat_ms: 80,
-            read_wait_ms: 300,
-            initial_leader: false,
-            promotion_policy: HaPromotionPolicy::FollowerOnly,
-            total_voters: 3,
-        },
-        l3,
-    )
-    .unwrap();
+    let (c1, c2, c3) = ha_cluster_fixture::spawn_three_node_cluster(key, 80).unwrap();
+    let a1 = c1.listen_addr().to_owned();
+    let a2 = c2.listen_addr().to_owned();
+    let a3 = c3.listen_addr().to_owned();
 
     // Seed write so replicas learn leader address, then test NotLeader redirect from c3 -> c1.
     let mut seed_pool = HaClientPool::new(vec![a1.clone()], vec![a2.clone(), a3.clone()]).unwrap();

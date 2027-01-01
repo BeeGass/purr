@@ -234,7 +234,16 @@ impl Shepherd {
                 return self.watch(serial, client, step);
             }
             Knock::File(spec) if spec.job == self.info.run.job => {
-                return self.receive(serial, client, *spec, None);
+                return self.receive(serial, client, *spec, None, None);
+            }
+            Knock::FileRelay(relay) if relay.spec.job == self.info.run.job => {
+                return self.receive(
+                    serial,
+                    client,
+                    relay.spec,
+                    None,
+                    Some((relay.treewidth, relay.targets)),
+                );
             }
             Knock::Layer { run, file, digest }
                 if run == self.info.run
@@ -248,7 +257,7 @@ impl Shepherd {
                         .and_then(|n| n.to_str())
                         == Some(purr_net::layer::hex(&digest).as_str()) =>
             {
-                return self.receive(serial, client, *file, Some(digest));
+                return self.receive(serial, client, *file, Some(digest), None);
             }
             Knock::Adopt { job, pid } if job == self.info.run.job && cred.uid == 0 && !vouched => {
                 self.adopt(client, pid);

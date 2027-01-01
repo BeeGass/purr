@@ -5,6 +5,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use purr_core::ids::Run;
 use purr_core::job::NodeEnd;
@@ -14,9 +15,22 @@ use purr_net::{Endpoint, paths};
 use rustix::event::PollFlags;
 use rustix::termios;
 
-use super::{GATHER, Link, Mode, RETRY, Session, Timer, unreachable};
+use super::{
+    GATHER, Link, Mode, REKNOCK_FAST, REKNOCK_GIVE_UP, RETRY, Session, Timer, unreachable,
+};
 use crate::launch::{self, Halt};
 use crate::srun::streams::Feed;
+
+fn is_reknockable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::NotFound
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+    )
+}
 
 /// `PURR_ATTACHABLE=1`: the tasks do not get the streams of this process, so that `sattach`
 /// can join them.
@@ -242,11 +256,23 @@ impl Session<'_> {
             here.into_iter().chain(others).collect()
         };
         for peer in order.into_iter().map(|i| &info.peers[i]) {
-            let link = self.attach_to(peer, info.run, info.peers.len())?;
-            self.links
-                .push(link.map_err(unreachable(self.cmd, &peer.name))?);
+            match self.attach_to(peer, info.run, info.peers.len())? {
+                Ok(link) => self.links.push(link),
+                Err(e) if is_reknockable(&e) => {
+                    self.links.push(Link::disconnected(&peer.name));
+                    self.schedule_reknock(REKNOCK_FAST);
+                }
+                Err(e) => return Err(unreachable(self.cmd, &peer.name)(e)),
+            }
         }
         Ok(())
+    }
+
+    fn schedule_reknock(&mut self, delay: Duration) {
+        let now = Instant::now();
+        self.reknock_until
+            .get_or_insert_with(|| now + REKNOCK_GIVE_UP);
+        self.after(Timer::Reknock, delay);
     }
 
     /// True if tasks on several nodes may write into a file that the first node empties.
@@ -262,22 +288,40 @@ impl Session<'_> {
     fn call_held(&mut self) -> Result<(), Halt> {
         let nodes = self.held.len() + 1;
         for (peer, knock) in std::mem::take(&mut self.held) {
+            let is_attach = matches!(
+                knock,
+                Knock::Attach(_) | Knock::AttachWith(..) | Knock::X11Attach(..)
+            );
             let link = match knock {
                 Knock::Attach(run) | Knock::AttachWith(run, _) | Knock::X11Attach(run, _, _) => {
                     self.attach_to(&peer, run, nodes)?
                 }
                 knock => self.reach(&peer, &knock),
             };
-            let mut link = link.map_err(unreachable(self.cmd, &peer.name))?;
-            if let Some(end) = &mut link.end {
-                self.said.iter().for_each(|message| end.queue(message));
-                // A full socket is flushed by the loop; a broken one shows when read.
-                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=poll loop drains socket backlog and surfaces broken link on read
-                let _ = end.flush();
+            match link {
+                Ok(mut link) => {
+                    if let Some(end) = &mut link.end {
+                        self.said.iter().for_each(|message| end.queue(message));
+                        // A full socket is flushed by the loop; a broken one shows when read.
+                        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=poll loop drains socket backlog and surfaces broken link on read
+                        let _ = end.flush();
+                    }
+                    self.links.push(link);
+                }
+                Err(e) if is_attach && is_reknockable(&e) => {
+                    self.links.push(Link::disconnected(&peer.name));
+                    self.schedule_reknock(REKNOCK_FAST);
+                }
+                Err(e) => return Err(unreachable(self.cmd, &peer.name)(e)),
             }
-            self.links.push(link);
         }
-        self.said.clear();
+        if self
+            .links
+            .iter()
+            .all(|l| l.end.is_some() || l.started || l.told)
+        {
+            self.said.clear();
+        }
         Ok(())
     }
 
@@ -288,12 +332,16 @@ impl Session<'_> {
         if self.local_node().as_ref() != Some(&peer.name) {
             return Ok(self.reach(peer, &knock));
         }
+        let socket = match self.daemon() {
+            Ok(socket) => socket,
+            Err(e) => return Ok(Err(e)),
+        };
         let streams = if self.relay() {
             Vec::new()
         } else {
             self.streams(nodes == 1)?
         };
-        Ok(Self::link(self.daemon(), &knock, &peer.name, streams))
+        Ok(Self::link(Ok(socket), &knock, &peer.name, streams))
     }
 
     /// Attaches again to the nodes whose connection broke before their tasks started. A node
@@ -303,6 +351,10 @@ impl Session<'_> {
         let Some(info) = self.info.clone().filter(|_| !over) else {
             return Ok(());
         };
+        let expired = self
+            .reknock_until
+            .is_some_and(|until| Instant::now() >= until);
+        let mut pending = false;
         for i in 0..self.links.len() {
             let link = &self.links[i];
             if link.end.is_some() || link.started || link.told {
@@ -312,10 +364,29 @@ impl Session<'_> {
                 continue;
             };
             match self.attach_to(peer, info.run, info.peers.len())? {
-                Ok(link) => self.links[i] = link,
+                Ok(mut link) => {
+                    if let Some(end) = &mut link.end {
+                        self.said.iter().for_each(|message| end.queue(message));
+                        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=poll loop drains socket backlog and surfaces broken link on read
+                        let _ = end.flush();
+                    }
+                    self.links[i] = link;
+                }
                 // Not back yet.
-                Err(_) => self.after(Timer::Reknock, RETRY),
+                Err(e) if !expired && is_reknockable(&e) => {
+                    pending = true;
+                }
+                Err(e) => {
+                    self.cancel();
+                    return Err(unreachable(self.cmd, &peer.name)(e));
+                }
             }
+        }
+        if pending {
+            self.after(Timer::Reknock, Duration::from_millis(100));
+        } else {
+            self.reknock_until = None;
+            self.said.clear();
         }
         Ok(())
     }
@@ -482,7 +553,7 @@ impl Session<'_> {
             // may only have restarted its daemon, with our knock in its hands.
             Mode::Job if !self.links[i].started => {
                 if self.record.is_none() && !self.over {
-                    self.after(Timer::Reknock, RETRY);
+                    self.schedule_reknock(RETRY);
                 }
                 Ok(())
             }
@@ -546,5 +617,35 @@ impl Session<'_> {
         for message in &messages {
             self.send_to_link(link, message);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reknockable_classifies_transient_daemon_restart_errors_only() {
+        for kind in [
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::NotFound,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            assert!(is_reknockable(&io::Error::from(kind)), "{kind:?}");
+        }
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::AddrInUse,
+        ] {
+            assert!(!is_reknockable(&io::Error::from(kind)), "{kind:?}");
+        }
+        let link = Link::disconnected("n0");
+        assert!(link.end.is_none());
+        assert!(!link.started);
+        assert!(!link.told);
+        assert!(!link.holder);
     }
 }
