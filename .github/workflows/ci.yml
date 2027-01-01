@@ -1,22 +1,59 @@
 name: CI
+run-name: >-
+  ${{ github.event_name == 'pull_request' && format('CI PR #{0} · {1}', github.event.number, github.sha) || format('CI {0} · {1}', github.event_name, github.ref_name) }}
 
 on:
   push:
     branches: [main, dev]
   pull_request:
     branches: [main, dev]
+  schedule:
+    - cron: "17 1 * * 3"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      mode: ${{ steps.choose.outputs.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event_name == 'push'
+        id: checkout
+        continue-on-error: true
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Reuse a checked merge tree only on a matching protected push
+        id: choose
+        env:
+          BEFORE: ${{ github.event.before }}
+          CHECKOUT: ${{ steps.checkout.outcome }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mode=full
+          if [[ "$GITHUB_EVENT_NAME" == push && "$CHECKOUT" == success && "$BEFORE" =~ ^[0-9a-f]{40}$ ]] &&
+             git diff --quiet "$BEFORE" "$GITHUB_SHA" -- .github/workflows .github/actions scripts/ci_scope.py scripts/test_ci_scope.py &&
+             timeout 90s python3 -I -B scripts/ci_scope.py; then
+            mode=verified
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "CI mode for $GITHUB_SHA is $mode" | tee -a "$GITHUB_STEP_SUMMARY"
+
   release-integrity:
     runs-on: ubuntu-24.04
     steps:
@@ -38,6 +75,7 @@ jobs:
           bash scripts/check_no_harness.sh --self-test
           python3 -B scripts/test_pin_release_manifests.py
           python3 -B scripts/test_model_shards.py
+          python3 -B scripts/test_ci_scope.py
           python3 -B scripts/pin_release_manifests.py --self-test
           python3 -B scripts/pin_release_manifests.py --verify-no-unpinned
           python3 -B scripts/test_release_notes.py
@@ -52,6 +90,8 @@ jobs:
 
   # rust-toolchain.toml says which compiler; rustup installs it when it is first called.
   test:
+    needs: scope
+    if: needs.scope.outputs.mode != 'verified'
     strategy:
       fail-fast: false
       matrix:
@@ -73,18 +113,28 @@ jobs:
           python3 -B packaging/python/build_dist.py "$RUNNER_TEMP/pydist"
 
   linux-bin:
+    needs: scope
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --locked -p purr --bin purr
+      - name: Smoke-test the merged Linux client and a private controller
+        if: needs.scope.outputs.mode == 'verified'
+        run: |
+          target/debug/purr version
+          target/debug/purr import-slurm --help
+          cargo test --locked -p purr --test import_slurm --test accrual
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: needs.scope.outputs.mode != 'verified'
         with:
           name: linux-x86_64-purr
           path: target/debug/purr
 
   # The commands and `purr login`. Jobs run on Linux, and so does all that starts them.
   macos:
+    needs: scope
+    if: needs.scope.outputs.mode != 'verified'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -177,12 +227,16 @@ jobs:
           retention-days: 14
 
   licences:
+    needs: scope
+    if: needs.scope.outputs.mode != 'verified'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
   proofs:
+    needs: scope
+    if: needs.scope.outputs.mode != 'verified'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -200,6 +254,8 @@ jobs:
 
   # The largest configurations are left to models.yml.
   models:
+    needs: scope
+    if: needs.scope.outputs.mode != 'verified'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -236,6 +292,8 @@ jobs:
   # Tests that need root run in a virtual machine of their own, so that they cannot hurt the
   # runner and see the same system everywhere.
   root:
+    needs: scope
+    if: needs.scope.outputs.mode != 'verified'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -261,6 +319,8 @@ jobs:
 
   # The scripts, and the programs that are not part of the workspace.
   extras:
+    needs: scope
+    if: needs.scope.outputs.mode != 'verified'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -287,6 +347,8 @@ jobs:
           test -z "$(git ls-files --others --exclude-standard -- .assets)"
 
   windows:
+    needs: scope
+    if: needs.scope.outputs.mode != 'verified'
     runs-on: windows-latest
     defaults:
       run:
@@ -438,14 +500,24 @@ jobs:
   # What has to be green before anything is merged.
   green:
     if: always()
-    needs: [release-integrity, test, linux-bin, macos, simulation, licences, proofs, models, root, extras, windows, windows-wsl]
+    needs: [scope, release-integrity, test, linux-bin, macos, simulation, licences, proofs, models, root, extras, windows, windows-wsl]
     runs-on: ubuntu-slim
     steps:
-      - name: Require every job to pass, including the entire simulation matrix
+      - name: Require the exact job results for this event, including the entire simulation matrix
         env:
           RESULTS: ${{ toJSON(needs) }}
+          MODE: ${{ needs.scope.outputs.mode }}
         run: |
           printf '%s\n' "$RESULTS"
           python3 -c 'import json, os, sys
           results = json.loads(os.environ["RESULTS"])
-          sys.exit(0 if results and all(job["result"] == "success" for job in results.values()) else 1)'
+          mode = os.environ["MODE"]
+          if mode not in ("full", "verified") or (mode == "verified" and os.environ["GITHUB_EVENT_NAME"] != "push"):
+              sys.exit("missing or invalid verification mode")
+          always = {"scope", "release-integrity", "linux-bin", "simulation"}
+          full = {"test", "macos", "licences", "proofs", "models", "root", "extras", "windows", "windows-wsl"}
+          expected = {key: "success" for key in always | full}
+          if mode == "verified":
+              expected.update(dict.fromkeys(full, "skipped"))
+          if {key: job["result"] for key, job in results.items()} != expected:
+              sys.exit("unexpected job results")'

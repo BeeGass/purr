@@ -70,6 +70,18 @@ those scripts must therefore satisfy the current public rules too. See
 [local verification](docs/API_AND_VERIFICATION.md#verification-commands) for the
 equivalent checks you can run before opening a PR.
 
+Both PRs run the full CI suite. After a squash, the push can reuse a full PR
+result only when GitHub records the same tree, base and PR head. The push
+still runs release checks, builds and exercises the Linux client and controller,
+and tests fresh simulation ranges. Missing evidence triggers full CI. See
+[how push CI works](docs/API_AND_VERIFICATION.md#how-push-ci-works) for the
+decision and recovery steps.
+
+GitHub deletes eligible topic branches after merge. The protected `dev` and
+`main` branches remain. Run `git fetch --prune origin` to refresh remote-tracking
+refs. Check `git worktree list` and save local work before removing any local
+branch or linked checkout.
+
 ### Promoting `dev` to `main` (harness-free rule)
 
 `dev` carries development-only LLM harness files and directories. `main` must **never** contain any
