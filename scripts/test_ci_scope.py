@@ -1,4 +1,4 @@
-"""Offline GitHub REST fixtures for the push CI decision."""
+"""Offline GitHub REST and Git fixtures for squash and promotion decisions."""
 
 import contextlib
 import io
@@ -15,6 +15,7 @@ __all__ = []
 
 _REPO = "example/purr"
 _BASE, _HEAD, _MERGE, _SQUASH, _TREE = (c * 40 for c in "abcde")
+_MAIN, _PUBLIC, _PARENT, _CANDIDATE = (c * 40 for c in "1234")
 _PASSED = {"status": "completed", "conclusion": "success"}
 _NAMES = (
     "scope",
@@ -124,11 +125,116 @@ class PushScopeTests(unittest.TestCase):
             self.assertEqual(ci_scope.main(), expected)
             return calls.call_count
 
-    def test_only_exact_squashes_on_protected_branches(self):
-        for branch in ("dev", "main"):
-            self.env["GITHUB_REF"] = self.event["ref"] = f"refs/heads/{branch}"
-            self.pr["base"]["ref"] = branch
-            self.assertEqual(self.check(0), 5)
+    def test_exact_dev_squash(self):
+        self.assertEqual(self.check(0), 5)
+
+    def promotion(self, push=False):
+        api = f"repos/{_REPO}"
+        self.env["GITHUB_SHA"] = _MAIN
+        self.candidate = {
+            "sha": _CANDIDATE,
+            "parents": [{"sha": _PARENT}],
+            "tree": {"sha": _PUBLIC},
+            "message": f"Promote\n\nPromoted-Dev-Commit: {_SQUASH}",
+        }
+        self.result = {
+            "sha": _MAIN,
+            "parents": [{"sha": _PARENT}],
+            "tree": {"sha": _PUBLIC},
+        }
+        self.replies[f"{api}/git/commits/{_CANDIDATE}"] = self.candidate
+        self.replies[f"{api}/git/commits/{_MAIN}"] = self.result
+        self.promotion_pr = {
+            **self.pr,
+            "number": 26,
+            "head": {**self.pr["head"], "sha": _CANDIDATE},
+            "base": {**self.pr["base"], "ref": "main", "sha": _PARENT},
+            "merge_commit_sha": _MAIN,
+        }
+        if push:
+            self.env["GITHUB_REF"] = self.event["ref"] = "refs/heads/main"
+            self.event.update(before=_PARENT, after=_MAIN)
+            self.replies[f"{api}/commits/{_MAIN}/pulls?per_page=100"] = [
+                self.promotion_pr
+            ]
+        else:
+            self.env.update(
+                GITHUB_REF="refs/pull/26/merge",
+                GITHUB_EVENT_NAME="pull_request",
+                GITHUB_BASE_REF="main",
+            )
+            self.result["parents"].append({"sha": _CANDIDATE})
+            self.promotion_pr.update(state="open", merged_at=None)
+            self.event.update(number=26, pull_request=self.promotion_pr)
+        self.files = b"100755 blob " + _HEAD.encode() + b"\tbin\nscript\0"
+        self.private = b"040000 tree " + _TREE.encode() + b"\t.agents\0"
+        self.git = {
+            ("rev-parse", "--verify", "refs/remotes/origin/dev"): _SQUASH.encode(),
+            ("rev-parse", "--verify", f"{_SQUASH}^"): _BASE.encode(),
+            ("ls-tree", "-z", _SQUASH): self.private + self.files,
+            ("ls-tree", "-z", _MAIN): self.files,
+        }
+        self.enterContext(
+            patch.object(ci_scope, "_git", side_effect=lambda *args: self.git[args])
+        )
+
+    def test_promotion_pr_uses_all_dev_jobs(self):
+        self.promotion()
+        self.assertEqual(self.check(0), 7)
+        for job in self.jobs:
+            with self.subTest(job=job["name"]), patch.dict(job, conclusion="skipped"):
+                self.check()
+
+    def test_main_push_independently_proves_the_same_dev_source(self):
+        self.promotion(push=True)
+        self.assertEqual(self.check(0), 8)
+        with patch.dict(self.promotion_pr, merge_commit_sha=_HEAD):
+            self.check()
+        with patch.dict(self.jobs[0], conclusion="failure"):
+            self.check()
+
+    def test_promotion_requires_a_single_exact_current_source(self):
+        self.promotion()
+        for obj, key, value in (
+            (self.env, "GITHUB_BASE_REF", "dev"),
+            (self.env, "GITHUB_REF", "refs/pull/1/merge"),
+            (self.promotion_pr["head"], "repo", {"full_name": "fork/purr"}),
+            (self.candidate, "message", ""),
+            (self.candidate, "message", f"Promoted-Dev-Commit: {_SQUASH[:8]}"),
+            (self.candidate, "message", "\n".join([self.candidate["message"]] * 2)),
+            (self.candidate, "parents", [{"sha": _BASE}]),
+            (self.result, "tree", {"sha": _HEAD}),
+            (self.result, "parents", [{"sha": _PARENT}]),
+            (
+                self.git,
+                ("rev-parse", "--verify", "refs/remotes/origin/dev"),
+                _BASE.encode(),
+            ),
+        ):
+            with self.subTest(key=key, value=value), patch.dict(obj, {key: value}):
+                self.check()
+
+    def test_public_projection_includes_modes_and_exact_paths(self):
+        self.promotion()
+        for actual in (
+            b"",
+            self.private + self.files,
+            self.files.replace(b"755", b"644"),
+            self.files.replace(b"bin\nscript", b"script"),
+            self.files.replace(_HEAD.encode(), _BASE.encode()),
+        ):
+            with (
+                self.subTest(actual=actual),
+                patch.dict(self.git, {("ls-tree", "-z", _MAIN): actual}),
+            ):
+                self.check()
+        for protected in (b".agents-old", b"docs", b"src", b"\n.agents"):
+            changed = self.private.replace(b".agents", protected) + self.files
+            with (
+                self.subTest(protected=protected),
+                patch.dict(self.git, {("ls-tree", "-z", _SQUASH): changed}),
+            ):
+                self.check()
 
     def test_github_can_report_run_name_in_both_title_fields(self):
         self.run["name"] = self.run["display_title"]

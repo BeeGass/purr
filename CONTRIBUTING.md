@@ -61,7 +61,7 @@ still requires the checks to pass.
 |---|---|---|
 | `title` | Both branches | The PR title follows the commit convention above. |
 | `release-integrity` | Both branches | Workflow syntax and action pins, API guardrails, release metadata, distribution checksums, installer syntax and local dispatch fixtures. |
-| `green` | Both branches | All required CI jobs succeeded, including the full simulation matrix. |
+| `green` | Both branches | Every job required for the verified scope succeeded. Missing jobs and unexpected skips fail the check. |
 | `no-harness` | `main` | The public tree excludes development-only paths. |
 | `dev-ancestry` | `main` | Both the PR head and the proposed merge tree match a filtered commit on `dev`. |
 
@@ -70,12 +70,13 @@ those scripts must therefore satisfy the current public rules too. See
 [local verification](docs/API_AND_VERIFICATION.md#verification-commands) for the
 equivalent checks you can run before opening a PR.
 
-Both PRs run the full CI suite. After a squash, the push can reuse a full PR
-result only when GitHub records the same tree, base and PR head. The push
-still runs release checks, builds and exercises the Linux client and controller,
-and tests fresh simulation ranges. Missing evidence triggers full CI. See
-[how push CI works](docs/API_AND_VERIFICATION.md#how-push-ci-works) for the
-decision and recovery steps.
+Every PR to `dev` runs the full CI suite. A promotion to `main` can reuse those
+results when its head and proposed merge match the public files from that
+exact tested commit. The promotion still checks ancestry, excluded paths,
+packages and dependencies, then builds and exercises the Linux client and
+controller. Fresh simulations run on the push after merge. Missing evidence
+triggers full CI. See [how push CI works](docs/API_AND_VERIFICATION.md#how-push-ci-works)
+for the decision and recovery steps.
 
 GitHub deletes eligible topic branches after merge. The protected `dev` and
 `main` branches remain. Run `git fetch --prune origin` to refresh remote-tracking
