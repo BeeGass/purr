@@ -45,14 +45,14 @@ use purr_core::state::State;
 pub use bundles::Bundles;
 pub use history::History;
 pub use node_history::NodeHistory;
-pub use writer::WriterTelemetry;
+pub use writer::{DsyncWriteFn, QuorumGateFn, WriterTelemetry};
 
 use blobs::{Blobs, Place, Source, locked};
 use format::{BLOB, EVENT, HISTORY, NODE_HISTORY, RECORD, encode, fatal, record};
 use history::Keys;
 use node_history::NodeKeys;
 use snapshot::Cut;
-use writer::{Batch, Message, PREFIX, Progress, Writer};
+use writer::{Batch, BatchPool, Message, PREFIX, Progress, Writer};
 
 /// Commits that may wait for the writer before [`Store::commit`] blocks.
 /// Kept compact (`512` boxed slots ≈ `16 KiB`) so an idle daemon does not reserve a
@@ -158,6 +158,8 @@ pub struct Store {
     blobs: Arc<Blobs>,
     /// What the next commit holds.
     pending: Batch,
+    /// Recycled batch byte buffers shared with the writer thread.
+    pool: Arc<BatchPool>,
     /// Calls of [`Store::maybe_snapshot`] so far, plus one.
     epoch: u64,
     /// The last commit.
@@ -202,6 +204,36 @@ impl Store {
         keep_events: bool,
         notify: impl Fn() + Send + 'static,
     ) -> Result<(Self, State), StoreError> {
+        Self::open_with_events_and_dsync(dir, options, keep_events, None, None, notify)
+    }
+
+    /// Open with an optional single-syscall durable write callback (such as
+    /// `pwritev2(..., RWF_DSYNC)`).
+    ///
+    /// # Errors
+    /// As for [`Self::open`].
+    pub fn open_with_dsync(
+        dir: &Path,
+        options: Options,
+        dsync_write: Option<DsyncWriteFn>,
+        notify: impl Fn() + Send + 'static,
+    ) -> Result<(Self, State), StoreError> {
+        Self::open_with_events_and_dsync(dir, options, false, dsync_write, None, notify)
+    }
+
+    /// Open with optional archived-event retention, single-syscall durable write callback,
+    /// and an optional quorum-replication fence executed before advancing [`Self::durable`].
+    ///
+    /// # Errors
+    /// As for [`Self::open`], including any failure to preserve archived events.
+    pub fn open_with_events_and_dsync(
+        dir: &Path,
+        options: Options,
+        keep_events: bool,
+        dsync_write: Option<DsyncWriteFn>,
+        quorum_gate: Option<QuorumGateFn>,
+        notify: impl Fn() + Send + 'static,
+    ) -> Result<(Self, State), StoreError> {
         // Small snapshots go with small history segments, mostly for the sake of tests.
         let history_limit = options.snapshot_after.clamp(4 << 10, 32 << 20);
         let recovered = recover::recover(dir, options.sync, history_limit, keep_events)?;
@@ -210,6 +242,7 @@ impl Store {
         let snapshot_len = recovered.snapshot_len;
         progress.snapshot_len.store(snapshot_len, Ordering::Relaxed);
         let blobs = Arc::new(Mutex::new(recovered.blobs));
+        let pool = Arc::new(BatchPool::default());
         let history = recovered.history.history();
         history.committed_up_to(recovered.last);
         let node_history = recovered.node_history.node_history();
@@ -217,6 +250,9 @@ impl Store {
         let writer = Writer {
             dir: dir.into(),
             sync: options.sync,
+            dsync_write,
+            quorum_gate,
+            pool: Arc::clone(&pool),
             log: recovered.log,
             last: recovered.last,
             history: recovered.history,
@@ -238,7 +274,8 @@ impl Store {
             options,
             key: recovered.key,
             blobs,
-            pending: Batch::default(),
+            pending: Batch::with_buf(pool.take()),
+            pool,
             epoch: 1,
             ticket: recovered.last,
             unsnapshotted: recovered.log_bytes,
@@ -368,7 +405,8 @@ impl Store {
     fn commit_with_urgency(&mut self, urgent: bool) -> u64 {
         if !self.pending.is_empty() {
             self.ticket += 1;
-            let batch = std::mem::take(&mut self.pending);
+            let next_buf = self.pool.take();
+            let batch = std::mem::replace(&mut self.pending, Batch::with_buf(next_buf));
             self.unsnapshotted += (batch.buf.len() - PREFIX) as u64;
             self.history.committed_up_to(self.ticket);
             self.node_history.committed_up_to(self.ticket);
@@ -598,5 +636,46 @@ mod tests {
         assert_eq!(reopened.blob(b2).expect("b2"), b"urgent");
         assert_eq!(reopened.blob(b3).expect("b3"), b"third");
         assert_eq!(reopened.blob(b4).expect("b4"), b"fourth");
+    }
+
+    #[test]
+    fn open_with_dsync_recovers_committed_blobs_and_reuses_pool_buffers() {
+        use std::os::unix::fs::FileExt as _;
+        use std::sync::atomic::AtomicUsize;
+
+        static DSYNC_HITS: AtomicUsize = AtomicUsize::new(0);
+        fn sync_write(file: &File, data: &[u8], offset: u64) -> io::Result<bool> {
+            DSYNC_HITS.fetch_add(1, Ordering::SeqCst);
+            file.write_all_at(data, offset)?;
+            file.sync_data()?;
+            Ok(true)
+        }
+
+        DSYNC_HITS.store(0, Ordering::SeqCst);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = Options {
+            sync: true,
+            ..Options::default()
+        };
+        let (mut store, _) =
+            Store::open_with_dsync(dir.path(), options, Some(sync_write), || ()).expect("opens");
+        let mut ids = Vec::new();
+        for i in 0..8_u8 {
+            let id = store.put_blob(&[i; 64]);
+            let t = store.commit();
+            while store.durable() < t {
+                thread::yield_now();
+            }
+            ids.push((id, [i; 64]));
+        }
+        assert!(DSYNC_HITS.load(Ordering::SeqCst) >= 8);
+        assert!(store.pool.len() >= 1);
+        drop(store);
+
+        let (reopened, _) =
+            Store::open_with_dsync(dir.path(), options, Some(sync_write), || ()).expect("reopens");
+        for (id, expected) in ids {
+            assert_eq!(reopened.blob(id).expect("blob recovered"), expected);
+        }
     }
 }

@@ -368,19 +368,36 @@ impl Server {
         own_directory(&options.run_dir, uid, if uid == 0 { 0o755 } else { 0o700 })?;
         own_directory(&options.state_dir, uid, 0o700)?;
 
+        let active_ha = crate::ha::daemon_bridge::active_notifier(&options.state_dir);
+        let quorum_gate = active_ha.as_ref().and_then(|ha| {
+            (ha.sync_mode == crate::ha::daemon_bridge::HaSyncMode::Quorum).then(|| {
+                let notifier = ha.notifier.clone();
+                let timeout = ha.quorum_timeout;
+                Arc::new(move || notifier.wait_quorum_replicated(timeout))
+                    as purr_store::QuorumGateFn
+            })
+        });
+        let async_ha_notifier = active_ha.and_then(|ha| {
+            (ha.sync_mode == crate::ha::daemon_bridge::HaSyncMode::AsyncPush).then_some(ha.notifier)
+        });
         let wake = Waker::new()?;
         let durable = wake.clone();
         let notify = move || {
             durable.wake();
+            if let Some(ha_notifier) = &async_ha_notifier {
+                ha_notifier.notify_commit();
+            }
             after_sync();
         };
         let store_options = purr_store::Options::default();
         std::fs::create_dir_all(&options.state_dir)?;
         let _nocow = purr_sys::nocow::set_nocow_dir(&options.state_dir).unwrap_or(false);
-        let (store, state) = Store::open_with_events(
+        let (store, state) = Store::open_with_events_and_dsync(
             &options.state_dir,
             store_options,
             settings.cluster.params.keep_events,
+            Some(purr_sys::os::pwrite_dsync),
+            quorum_gate,
             notify,
         )
         .map_err(|e| io::Error::other(e.to_string()))?;

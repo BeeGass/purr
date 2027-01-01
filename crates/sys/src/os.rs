@@ -180,6 +180,71 @@ pub fn sd_notify(state: &str) {
     let _ = send();
 }
 
+/// Performs a positional durable write using Linux `pwritev2(..., RWF_DSYNC)`.
+///
+/// Returns `Ok(true)` when all bytes of `data` were durably written in a single kernel
+/// data-sync write path (or when `data` is empty). Returns `Ok(false)` on non-Linux targets
+/// or when the kernel/filesystem does not support `pwritev2` with `RWF_DSYNC` (`ENOSYS`,
+/// `EOPNOTSUPP`, or `EINVAL` before any bytes are written), signaling the caller to fall
+/// back to `write_all_at` followed by `sync_data`.
+///
+/// # Errors
+/// Returns an error if `offset` overflows `libc::off_t`, if `pwritev2` fails with an I/O
+/// error other than `EINTR` or unsupported-flag fallback, or if `pwritev2` returns `0`.
+#[cfg(target_os = "linux")]
+pub fn pwrite_dsync(file: &std::fs::File, data: &[u8], offset: u64) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    const RWF_DSYNC: libc::c_int = 0x0000_0002;
+
+    if data.is_empty() {
+        return Ok(true);
+    }
+
+    let mut written = 0_usize;
+    while written < data.len() {
+        let cur_off = offset
+            .checked_add(written as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
+        let libc_off = libc::off_t::try_from(cur_off).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "offset exceeds libc::off_t")
+        })?;
+        let remaining = &data[written..];
+        let iov = libc::iovec {
+            iov_base: remaining.as_ptr().cast_mut().cast(),
+            iov_len: remaining.len(),
+        };
+        // SAFETY: `file` is a valid open descriptor for the duration of this call, and
+        // `iov` points to `remaining.len()` readable bytes that `pwritev2` only reads.
+        let rc =
+            unsafe { libc::pwritev2(file.as_raw_fd(), &raw const iov, 1, libc_off, RWF_DSYNC) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL) if written == 0 => {
+                    return Ok(false);
+                }
+                _ => return Err(err),
+            }
+        }
+        if rc == 0 {
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        written = written.saturating_add(rc as usize);
+    }
+    Ok(true)
+}
+
+/// Non-Linux fallback signaling callers to use `write_all_at` followed by `sync_data`.
+///
+/// # Errors
+/// Never returns an error on non-Linux platforms.
+#[cfg(not(target_os = "linux"))]
+pub fn pwrite_dsync(_file: &std::fs::File, _data: &[u8], _offset: u64) -> io::Result<bool> {
+    Ok(false)
+}
+
 /// Reclaims cold, clean read-only file-backed ELF pages of `/proc/self/exe` once daemon
 /// startup initialization is complete using Linux 5.4+ non-destructive `MADV_PAGEOUT`.
 ///
@@ -320,5 +385,55 @@ mod tests {
         release_cold_startup_pages();
         assert_eq!(&RODATA_CANARY, b"purr-rodata-canary-preserved-ok!");
         assert_eq!(dyn_obj.to_string(), "relro-vtable-canary");
+    }
+
+    #[test]
+    fn pwrite_dsync_writes_full_slice_nonzero_offset_and_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(4096).unwrap();
+
+        let empty_ok = pwrite_dsync(&file, &[], 0).unwrap();
+        #[cfg(target_os = "linux")]
+        assert!(empty_ok, "empty slice on Linux completes without syscall");
+        #[cfg(not(target_os = "linux"))]
+        assert!(!empty_ok);
+
+        let payload = b"purr-rwf-dsync-record-0001";
+        let full_ok = pwrite_dsync(&file, payload, 0).unwrap();
+        if full_ok {
+            let mut got = vec![0_u8; payload.len()];
+            file.rewind().unwrap();
+            file.read_exact(&mut got).unwrap();
+            assert_eq!(got, payload);
+        }
+
+        let offset = 1024_u64;
+        let overwrite = vec![0x5a_u8; 777];
+        let off_ok = pwrite_dsync(&file, &overwrite, offset).unwrap();
+        if off_ok {
+            let mut readback = Vec::new();
+            file.rewind().unwrap();
+            file.read_to_end(&mut readback).unwrap();
+            assert_eq!(readback.len(), 4096);
+            assert_eq!(&readback[1024..1024 + 777], overwrite.as_slice());
+            assert!(readback[1024 + 777..].iter().all(|&b| b == 0));
+            if full_ok {
+                assert_eq!(&readback[..payload.len()], payload);
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let err = pwrite_dsync(&file, b"x", u64::MAX).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
     }
 }

@@ -34,7 +34,7 @@ pub const HA_RUN_DIRS_VAR: &str = "PURR_HA_RUN_DIRS";
 pub const CAUSAL_MIN_SEQ_VAR: &str = "PURR_CAUSAL_MIN_SEQ";
 
 /// Default backoff delay between failover retry rounds.
-pub const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_millis(25);
+pub const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_millis(4);
 
 /// Default per-endpoint timeout budget during multi-controller failover.
 pub const DEFAULT_FAILOVER_TIMEOUT: Duration = Duration::from_secs(5);

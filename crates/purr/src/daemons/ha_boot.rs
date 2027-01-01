@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use purr_cli::read_route::ctl_failover::parse_ha_settings_from_config;
 use purr_conf::{DEFAULT_HA_HEARTBEAT_MS, DEFAULT_HA_LEASE_MS, HaSettings, Loaded};
+use purr_ctld::ha::daemon_bridge::HaSyncMode;
 use purr_ctld::ha::service::HaPromotionPolicy;
 use purr_ctld::ha::{DaemonHaBridge, DaemonHaConfig, HaRole, PeerEndpoint, is_ha_enabled};
 use purr_net::poll::{Poller, Waker};
@@ -27,11 +28,12 @@ const HA_KEY_FILE_VAR: &str = "PURR_HA_KEY_FILE";
 const HA_STANDBY_PRIMARY_SOCKET_VAR: &str = "PURR_HA_STANDBY_PRIMARY_SOCKET";
 const HA_FAILOVER_GRACE_MS_VAR: &str = "PURR_HA_FAILOVER_GRACE_MS";
 const HA_WAL_SYNC_MS_VAR: &str = "PURR_HA_WAL_SYNC_MS";
+const HA_SYNC_MODE_VAR: &str = "PURR_HA_SYNC_MODE";
 
-const DEFAULT_FAILOVER_GRACE_MS: u64 = 200;
+const DEFAULT_FAILOVER_GRACE_MS: u64 = 30;
 const MAX_FAILOVER_GRACE_MS: u64 = 60_000;
 const INITIAL_DISCOVERY_WAIT: Duration = Duration::from_secs(2);
-const WATCHDOG_POLL: Duration = Duration::from_millis(50);
+const WATCHDOG_POLL: Duration = Duration::from_millis(5);
 const MAX_KEY_FILE_BYTES: u64 = 4096;
 
 /// Requested daemon HA role at startup.
@@ -393,6 +395,7 @@ fn build_bridge_config(
     } else {
         HaPromotionPolicy::FollowerOnly
     };
+    let ha_sync_mode = parse_sync_mode_var(env(HA_SYNC_MODE_VAR))?;
     let has_peers = !peers.is_empty();
     let read_wait_ms = heartbeat_ms.saturating_mul(2).clamp(100, 1_000);
     Ok(Some(DaemonHaConfig {
@@ -411,6 +414,7 @@ fn build_bridge_config(
         accept_store_sync: !initial_leader && has_peers,
         replicate_store: initial_leader && has_peers,
         wal_sync_interval_ms: wal_sync_ms,
+        ha_sync_mode,
     }))
 }
 
@@ -486,6 +490,19 @@ fn parse_role_var(value: Option<String>) -> Result<Option<HaStartRole>, String> 
         "replica" | "read_replica" | "read-replica" => Ok(Some(HaStartRole::Replica)),
         _ => Err(format!(
             "invalid {HA_ROLE_VAR} value '{raw}' (expected primary, standby, or replica)"
+        )),
+    }
+}
+
+fn parse_sync_mode_var(value: Option<String>) -> Result<HaSyncMode, String> {
+    let Some(raw) = non_empty(value) else {
+        return Ok(HaSyncMode::AsyncPush);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "async" | "async_push" | "async-push" => Ok(HaSyncMode::AsyncPush),
+        "quorum" | "sync" => Ok(HaSyncMode::Quorum),
+        _ => Err(format!(
+            "invalid {HA_SYNC_MODE_VAR} value '{raw}' (expected async or quorum)"
         )),
     }
 }
@@ -596,6 +613,17 @@ mod tests {
             &env_missing_key,
         );
         assert!(err.is_err());
+
+        assert_eq!(parse_sync_mode_var(None)?, HaSyncMode::AsyncPush);
+        assert_eq!(
+            parse_sync_mode_var(Some("async".to_owned()))?,
+            HaSyncMode::AsyncPush
+        );
+        assert_eq!(
+            parse_sync_mode_var(Some("quorum".to_owned()))?,
+            HaSyncMode::Quorum
+        );
+        assert!(parse_sync_mode_var(Some("invalid".to_owned())).is_err());
         Ok(())
     }
 }
