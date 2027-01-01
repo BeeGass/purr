@@ -66,6 +66,10 @@ if (($path -split ";") -notcontains $there) {
     [Environment]::SetEnvironmentVariable("Path", "$path;$there", "User")
     Write-Host "Added to your Path; open a new window to use it."
 }
-if ($Distro) { [Environment]::SetEnvironmentVariable("PURR_DISTRO", $Distro, "User") }
+if ($Distro) {
+    $env:PURR_DISTRO = $Distro
+    [Environment]::SetEnvironmentVariable("PURR_DISTRO", $Distro, "User")
+}
 & (Join-Path $there "purr.exe") version
+if ($LASTEXITCODE -ne 0) { throw "The Windows launcher could not reach purr in WSL." }
 Write-Host "Tip: enable PowerShell tab-completion with: purr completions powershell >> `$PROFILE"
