@@ -180,6 +180,13 @@ rules that keep the design sound.
 5. In a follow-up PR, run `scripts/pin_release_manifests.py` with the published version,
    checksum file and the SHA-256 and SHA-512 of GitHub's exact tag source archive.
    Verify the pins, then promote that PR through the same process.
+6. Check the committed Nix input lock with
+   `nix flake check --no-update-lock-file --all-systems --no-build ./packaging/nix`.
+   Test the remote PR commit in a fresh profile using
+   `nix run "github:BeeGass/purr/$SHA?dir=packaging/nix" -- version` and
+   `nix profile add "github:BeeGass/purr/$SHA?dir=packaging/nix#purr"`, with
+   `SHA` set to the reviewed commit. Repeat on `main` after promotion. A local
+   checkout can write a missing lockfile and conceal a remote install failure.
 
 ## Security
 
