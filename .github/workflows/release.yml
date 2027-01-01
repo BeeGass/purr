@@ -413,6 +413,11 @@ jobs:
           tags: |
             ghcr.io/beegass/purr:${{ needs.version.outputs.version }}
             ghcr.io/beegass/purr:latest
+          annotations: |
+            index:org.opencontainers.image.description=Single-node purr cluster for Linux amd64 and arm64. Pull with docker pull ghcr.io/beegass/purr:${{ needs.version.outputs.version }}
+            index:org.opencontainers.image.source=https://github.com/BeeGass/purr
+            index:org.opencontainers.image.version=${{ needs.version.outputs.version }}
+            index:org.opencontainers.image.revision=${{ github.sha }}
           labels: |
             org.opencontainers.image.source=https://github.com/BeeGass/purr
             org.opencontainers.image.description=A cluster of one machine to try purr with
