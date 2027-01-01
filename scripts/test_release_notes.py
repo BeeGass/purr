@@ -47,6 +47,20 @@ class ReleaseNotesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.render(template=self.template.replace("{{changes}}", ""))
 
+    def test_installation_paths_and_container_tag(self):
+        page = self.render()
+        for platform in ("Ubuntu", "NixOS", "macOS", "Windows with WSL 2", "Docker"):
+            with self.subTest(platform=platform):
+                self.assertIn(f"| {platform}", page)
+        image = f"ghcr.io/beegass/purr:{self.v}"
+        self.assertIn(f"docker pull {image}\n", page)
+        self.assertIn(f"docker run --rm {image} purr version\n", page)
+        self.assertIn("github:BeeGass/purr/main?dir=packaging/nix#purr", page)
+        for name in release.artifacts(self.v):
+            if name.endswith((".deb", "-musl.tar.gz")):
+                with self.subTest(name=name):
+                    self.assertIn(f"/releases/download/v{self.v}/{name})", page)
+
     def test_payload_requires_each_platform_and_installer(self):
         with TemporaryDirectory() as tmp:
             directory = Path(tmp)

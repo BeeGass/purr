@@ -27,11 +27,25 @@ Submit a `#SBATCH` script, ask `purr why` what is holding it up, then follow its
 with `purr logs`. On a cluster, the same binary can run the controller, compute nodes
 and login services separately.
 
+## Install purr 0.2.2
+
+| Platform | Installation | What runs there |
+|---|---|---|
+| [Ubuntu](docs/installation.md#ubuntu) | Download the [amd64](https://github.com/BeeGass/purr/releases/download/v0.2.2/purr_0.2.2_amd64.deb) or [arm64](https://github.com/BeeGass/purr/releases/download/v0.2.2/purr_0.2.2_arm64.deb) DEB, verify it, then run `sudo apt install ./purr_0.2.2_$(dpkg --print-architecture).deb`. | Controller, worker and client. Debian packages also cover ppc64el and riscv64. |
+| [NixOS](docs/installation.md#nixos) | `nix profile add 'github:BeeGass/purr/main?dir=packaging/nix#purr'` | Static Linux binaries for x86-64 and Arm64. The guide also covers declarative installation. |
+| [macOS](docs/installation.md#macos) | `brew tap beegass/purr https://github.com/BeeGass/purr` then `brew install beegass/purr/purr-bin` | Apple Silicon and Intel clients submit jobs to Linux. A [Universal2 archive](https://github.com/BeeGass/purr/releases/download/v0.2.2/purr-0.2.2-macos.tar.gz) is also available. |
+| [Windows](docs/installation.md#windows) | Extract the [x64](https://github.com/BeeGass/purr/releases/download/v0.2.2/purr-0.2.2-windows-x86_64.zip) or [Arm64](https://github.com/BeeGass/purr/releases/download/v0.2.2/purr-0.2.2-windows-arm64.zip) ZIP and run `.\install.ps1` from its folder in PowerShell. | Windows commands call purr inside WSL 2. |
+| [Docker](docs/installation.md#docker) | `docker pull ghcr.io/beegass/purr:0.2.2` | A disposable Linux cluster for amd64 and arm64. |
+
+Check `purr version` after installing. The [release page](https://github.com/BeeGass/purr/releases/tag/v0.2.2)
+has the versioned downloads and checksums. Package managers follow the latest published pins.
+
 ## Try it
 
 For a disposable single-node queue, start a shell in the [container](packaging/container/Dockerfile).
 
 ```bash
+docker pull ghcr.io/beegass/purr:0.2.2
 docker run -it --rm ghcr.io/beegass/purr:0.2.2
 ```
 
