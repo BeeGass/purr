@@ -20,6 +20,16 @@ still start ordinary steps. They refuse steps that request MPI, including a new
 
 ## Which kind for which library
 
+The [Format 7 run](../bench/results/format7/mpi-3distro-real.json) recorded
+92 checks in containers on Debian 12, Ubuntu 26.04 and Rocky Linux 9 on one
+host. These include failure handling. See the [PMI-2 timing and limits](benchmarks/slurm-comparison.md#clusters-and-mpi)
+for the separate 16-rank measurement.
+
+Programs built against a PMI C library can use purr's
+[`libpmi.so` and `libpmi2.so`](../packaging/pmi/src/lib.rs) in
+`/usr/lib/purr` on the DEB, RPM and Arch packages. Check which library
+the program actually loads before diagnosing rank discovery.
+
 | Library | `--mpi` | Tried with |
 |---|---|---|
 | MPICH 3 and 4 | `pmi2` | 4.0 to 4.3 |

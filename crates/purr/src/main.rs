@@ -96,6 +96,7 @@ For whoever looks after the machine
   doctor      inspect host, config, links, cgroup/systemd and controller readiness
   init        generate starter slurm.conf and purr.conf templates
   check       read the configuration and report what is not honoured (--config)
+  import-slurm import historical Slurm `sacct -P` records into purr's store
   plugin      try a configured plugin without a running cluster
   rest        Slurm REST service (Linux only, also as slurmrestd)
   adopt       attach an ssh login to a job on Linux
@@ -182,6 +183,36 @@ fn on_a_node(what: &str, args: &[String]) -> Option<i32> {
         "adopt" => purr_node::adopt::main(args.to_vec()),
         "rest" | "slurmrestd" => purr_cli::rest::run(args.to_vec()),
         "hardware" | "slurmd" => explained(admin::HARDWARE_HELP, args, || admin::hardware(args)),
+        "import-slurm" => {
+            explained(
+                purr_ctld::import_slurm::HELP,
+                args,
+                || match purr_ctld::import_slurm::run_cli(args) {
+                    Ok(rep) => {
+                        if purr_cli::agent::structured::enabled() {
+                            say(&purr_cli::json::Json::compact(|j| {
+                                j.raw("imported_jobs", rep.imported_jobs);
+                                j.raw("imported_steps", rep.imported_steps);
+                                j.raw("skipped_existing", rep.skipped_existing);
+                                j.raw("skipped_nonfinal", rep.skipped_nonfinal);
+                                j.raw("max_job_id", rep.max_job_id);
+                            }));
+                        } else {
+                            say(&format!(
+                                "imported {} job(s) and {} step(s) ({} already present, {} non-final skipped; max job id {})\n",
+                                rep.imported_jobs,
+                                rep.imported_steps,
+                                rep.skipped_existing,
+                                rep.skipped_nonfinal,
+                                rep.max_job_id,
+                            ));
+                        }
+                        0
+                    }
+                    Err(e) => report(Err(e.to_string())),
+                },
+            )
+        }
         // These helpers and `tunnel` are started by daemons and shepherds.
         "shepherd" => purr_node::shepherd::main(args.to_vec()),
         "bundle-exec" => purr_cli::provenance::run(args),
@@ -207,6 +238,7 @@ fn on_a_node(what: &str, _: &[String]) -> Option<i32> {
             | "mig-layout"
             | "tenant-fabric"
             | "hardware"
+            | "import-slurm"
             | "slurmd"
             | "rest"
             | "slurmrestd"

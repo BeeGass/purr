@@ -1,7 +1,8 @@
 # The REST interface
 
-`slurmrestd`, Slurm's REST API, also as `purr rest`. It answers with the documents of `--json`,
-tells what happens as server-sent events, and keeps nothing between requests.
+Run `purr rest` or its `slurmrestd` link on Linux to submit jobs, query the controller
+and follow events. Responses use JSON or YAML. The event stream uses server-sent events.
+For a local Unix socket, start the service like this.
 
 ```bash
 slurmrestd unix:/run/purr/rest.sock
@@ -47,10 +48,63 @@ WantedBy=multi-user.target
   `Authorization: Bearer`. `scontrol token` makes one. A request that says who it is from twice,
   or with a field that is empty, is refused.
 
-`-a rest_auth/jwt` believes tokens only, which is what a server behind a proxy on a Unix socket
-needs: the kernel would name the proxy. Nothing is encrypted here: put a proxy that speaks TLS in
-front of an address that others can reach. [Access](design/access.md) says what is checked and
-what is bounded.
+Use `-a rest_auth/jwt` on a Unix socket behind a proxy. Otherwise the kernel
+identifies the proxy itself as the caller. [Access](design/access.md) describes
+who can speak for another user and which requests a narrow token may make.
+
+## HTTPS and client certificates
+
+Use an explicit `https://` address for native TLS 1.3. A bare `host:port` or
+`http://` address still serves plaintext, even when the process also serves HTTPS.
+Keep plaintext listeners local or behind a TLS proxy.
+
+For example, with JWT authentication configured on the controller, start a listener
+with a PEM server certificate chain and its private key. The optional
+`--tls-client-ca` makes a client certificate mandatory on the HTTPS listener.
+Here the server certificate covers `localhost`.
+
+```sh
+purr rest -a rest_auth/jwt \
+  --tls-cert=server.pem --tls-key=server.key --tls-client-ca=clients-ca.pem \
+  https://127.0.0.1:8443
+```
+
+From a second terminal, use the CA that issued the server certificate and a client
+certificate signed by a CA in `clients-ca.pem`. The controller still needs a user
+token for the request. This example asks for YAML.
+
+```sh
+export "$(scontrol token lifespan=600)"
+curl --fail --tlsv1.3 --cacert server-ca.pem --cert client.pem --key client.key \
+  -H "X-SLURM-USER-TOKEN: $SLURM_JWT" -H 'Accept: application/x-yaml' \
+  https://localhost:8443/slurm/v0.0.44/ping
+```
+
+JSON is the default. For ordinary REST documents, `?format=yaml` or `?format=json`
+overrides `Accept`. Use `Content-Type: application/x-yaml` to send a YAML request.
+The [YAML parser](../crates/cli/src/rest/yaml.rs) accepts a bounded subset of block
+YAML and JSON. The [interoperability test](../crates/purr/tests/rest_enterprise_tls_yaml.rs)
+covers mutual TLS with curl, content negotiation and accounting changes.
+
+## Clients
+
+Install the [Python wheel](installation.md#get-it) to use the standard-library
+[`PurrClient`](../sdk/python/purr_client.py) over a Unix socket, HTTP or HTTPS.
+This example uses the local service from the unit above.
+
+```python
+from purr_client import PurrClient
+
+with PurrClient(unix_socket="/run/purr-rest/rest.sock") as client:
+    for job in client.list_jobs():
+        print(job.job_id, job.name, job.states)
+```
+
+For HTTPS, pass a base URL, `jwt_token` and optionally `ca_file` to validate the
+server. Use a client such as curl for listeners that require a client certificate.
+Rust's [`purr_net::retry::sdk::ClusterClient`](../crates/net/src/retry/sdk.rs)
+uses the controller's native Unix socket protocol. It connects to a different
+socket from the REST service.
 
 ## Examples
 
@@ -157,7 +211,9 @@ for a client generator.
 
 ## Paths
 
-Below `/slurm/v0.0.44/` (also v0.0.41 to v0.0.46):
+The [router](../crates/cli/src/rest/route.rs) accepts `v0.0.40` through `v0.0.46`
+on both `/slurm/` and `/slurmdb/`. All use the `v0.0.44` document layout. The
+following paths are relative to `/slurm/v0.0.44/`.
 
 | Method | Path | What |
 |---|---|---|
@@ -176,7 +232,8 @@ Below `/slurm/v0.0.44/` (also v0.0.41 to v0.0.46):
 | GET | `partitions`, `partition/{partition_name}` | `flags=ALL` shows hidden ones too |
 | POST | `partition/{partition_name}` | Change a partition's `state` (`UP`, `DOWN`, `DRAIN`, `INACTIVE`); wildcards are rejected |
 | GET | `reservations`, `reservation/{reservation_name}` | |
-| POST, DELETE | `reservation`, `reservations`, `reservation/{reservation_name}` | As `scontrol create`, `update` and `delete reservation` (`licenses` is supported; `accounts`, `burst_buffer`, `comment`, `core_count`, `features`, `max_start_delay` and `tres` are listed in `reservation_desc_msg` and rejected as unsupported by `scontrol` reservation parsing) |
+| POST | `reservation`, `reservations` | Create or change one reservation or a list. Fields include `accounts`, `core_count` and `licenses`. The command parser rejects `burst_buffer`, `max_start_delay` and `tres`. |
+| DELETE | `reservation/{reservation_name}` | Delete a named reservation. |
 
 Below `/slurmdb/v0.0.44/`: `GET jobs` with `users`, `start_time`, `end_time`, `state`,
 `partition`, `job_name`, `account`, `node`, `groups`, `qos`, `step` and `show_duplicates`, and
@@ -187,8 +244,8 @@ nobody's leave, and `GET /events` is the stream below.
 
 ### Accounting
 
-These read-only paths under `/slurmdb/v0.0.44/` also accept v0.0.41 through v0.0.46.
-Each reads the controller's current records. The names follow the
+The following queries under `/slurmdb/v0.0.44/` read the controller's current
+records. The names follow the
 [Slurm REST API](https://slurm.schedmd.com/rest_api.html).
 
 | GET | Filters |
@@ -207,7 +264,23 @@ Use commas for alternatives within one filter. Different filters must all match.
 on visible user records.
 `WithAssociations` and `WithCoordinators` also work. A bad filter or an ambiguous
 `association` gets 400. A single record that is missing or hidden gets 404.
-Writing to these paths gets 405. Change the records with `sacctmgr`.
+
+Operators can also change these records through [accounting requests](../crates/cli/src/rest/accounting.rs).
+Use the same `/slurmdb/v0.0.44/` prefix. A request with several entries can commit
+earlier entries before a later entry fails. Check the current records before retrying.
+
+| POST | DELETE |
+|---|---|
+| `accounts` | `account/{account_name}` |
+| `users` | `user/{user_name}` |
+| `qos` | `qos/{qos}` |
+| `associations` | `association` or `associations` with an account or user selector |
+
+The `wckeys` catalog returns an empty list. Its operator write routes return 501.
+To inspect job usage by workload key, use `sacct --format=JobID,WCKey` or
+`sreport job SizesByWckey`.
+
+For example, to list one account with its associations and inspect its shares, run
 
 ```bash
 curl -s --unix-socket "$R" 'http://localhost/slurmdb/v0.0.44/account/lab?with_assocs=true' \
@@ -253,6 +326,5 @@ when the token that opened it expires.
   `description` say what went wrong, and the status says what kind of thing it was: 400 the
   request, 401 who, 403 not allowed, 404 not there, 409 the state, 429 too much, 502 no
   controller.
-- There is no TLS, no YAML, no `-u` or `-g`, and no `util` or accounting writes.
-- The documents are those of data parser v0.0.44 under every version of the path.
+- Start the server as the intended user. The `-u` and `-g` flags and the `util` paths are unavailable.
 - The server may run as root or `SlurmUser`.
