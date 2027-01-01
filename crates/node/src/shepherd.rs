@@ -318,6 +318,8 @@ impl Shepherd {
             .then_some(files.current.unwrap_or(u64::MAX));
         let order: Order = spool::load(&dir.join(spool::LAUNCH))
             .ok_or_else(|| io::Error::other("the launch order cannot be read"))?;
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort spawned marker recorded by shepherd on startup
+        let _ = spool::create(&dir.join(spool::SPAWNED), 0o600);
         // Being left in the daemon's group does no harm beyond not being tidy.
         if let Some(tree) = &order.cgroups
             && let Err(e) = tree.join_shepherds()

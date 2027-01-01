@@ -454,8 +454,25 @@ impl Daemon {
                 }
                 match self.listen_to(run, &record.dir) {
                     Ok(shepherd) => {
+                        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort spawned marker backfill on live recovered shepherd
+                        let _ = spool::create(&record.dir.join(spool::SPAWNED), 0o600);
                         record.shepherd = Some(shepherd);
                         self.tenants.join(run, &record.facts, &record.dir);
+                    }
+                    Err(_)
+                        if is_unspawned_staging_dir(
+                            &record.dir,
+                            record.managed,
+                            record.scrub,
+                            record.tenant,
+                        ) =>
+                    {
+                        // An earlier daemon was killed while staging `record`/`launch`
+                        // before spawning a shepherd. Remove the unspawned directory so
+                        // controller reconciliation re-delivers `CtlMsg::Launch`.
+                        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort cleanup of unspawned run staging directory
+                        let _ = std::fs::remove_dir_all(&record.dir);
+                        continue;
                     }
                     Err(_) => gone = true,
                 }
@@ -615,9 +632,35 @@ impl Daemon {
     }
 }
 
+/// True when `dir` was created during `start_run` by a daemon that died before spawning
+/// a shepherd process (and without arming managed hardware, GPU scrub, or tenant state).
+fn is_unspawned_staging_dir(dir: &Path, managed: bool, scrub: bool, tenant: bool) -> bool {
+    !managed
+        && !scrub
+        && !tenant
+        && !dir.join(spool::SPAWNED).exists()
+        && !dir.join(spool::SHEPHERD).exists()
+        && stored_report(dir).is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unspawned_staging_dir_detection_requires_no_markers_or_privileges() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("job2.0");
+        spool::make_dir(&dir, 0o711).unwrap();
+        spool::write(&dir.join(spool::RECORD), b"owner 1000\n").unwrap();
+        assert!(is_unspawned_staging_dir(&dir, false, false, false));
+        assert!(!is_unspawned_staging_dir(&dir, true, false, false));
+        assert!(!is_unspawned_staging_dir(&dir, false, true, false));
+        assert!(!is_unspawned_staging_dir(&dir, false, false, true));
+
+        spool::create(&dir.join(spool::SPAWNED), 0o600).unwrap();
+        assert!(!is_unspawned_staging_dir(&dir, false, false, false));
+    }
 
     #[test]
     fn what_is_not_limited_is_named() {

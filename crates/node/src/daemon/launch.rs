@@ -430,6 +430,8 @@ impl Daemon {
             .stdout(Stdio::null())
             .stderr(spool::create(&dir.join(spool::LOG), 0o600)?)
             .spawn()?;
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort spawned marker; live shepherd also holds listener socket and records SPAWNED
+        let _ = spool::create(&dir.join(spool::SPAWNED), 0o600);
         match self.listen_to(run, &dir) {
             Ok(shepherd) => record.shepherd = Some(shepherd),
             // Its job was over before we came: it has reported and closed its socket.
