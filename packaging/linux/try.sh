@@ -20,6 +20,9 @@ case $file in
         ;;
 esac
 purr version
+purr import-slurm --help > /tmp/import-help
+grep -Fq -- '--state-dir' /tmp/import-help
+grep -Fq -- '--sacct' /tmp/import-help
 if command -v purr-daemon >/dev/null 2>&1; then
     purr-daemon version
 fi

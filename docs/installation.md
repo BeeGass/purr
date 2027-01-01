@@ -19,23 +19,24 @@ meter uses the driver library and works without a CUDA toolkit.
 
 ## Get it
 
-Download the file for your architecture from [v0.2.0](https://github.com/BeeGass/purr/releases/tag/v0.2.0).
+Download the file for your architecture from [v0.2.1](https://github.com/BeeGass/purr/releases/tag/v0.2.1).
 The examples below use x86-64 filenames. Check the selected file against
-[`SHA256SUMS`](../packaging/checksums/SHA256SUMS) before installing.
+[the release checksums](https://github.com/BeeGass/purr/releases/download/v0.2.1/SHA256SUMS) before installing.
+Package manager recipes can lag a release. Use the versioned files below when you need an exact build.
 
 | System | Installation example |
 |---|---|
-| Debian, Ubuntu (`amd64`, `arm64`, `ppc64el`, `riscv64`) | `sudo apt install ./purr_0.2.0_amd64.deb` |
-| Fedora, RHEL, Rocky, Alma (`x86_64`, `aarch64`, `ppc64le`, `riscv64`) | `sudo dnf install ./purr-0.2.0-1.x86_64.rpm` (RPM spec: [`packaging/rpm/purr.spec`](../packaging/rpm/purr.spec)) |
-| openSUSE | `sudo zypper install --allow-unsigned-rpm ./purr-0.2.0-1.x86_64.rpm` |
-| Arch Linux (`x86_64`, `aarch64`) | `sudo pacman -U purr-0.2.0-1-x86_64.pkg.tar.zst` ([source](../packaging/arch/PKGBUILD) and [binary](../packaging/arch/PKGBUILD.bin) PKGBUILDs) |
-| Alpine Linux (`x86_64`, `aarch64`, static `musl`) | `sudo apk add --allow-untrusted ./purr_0.2.0_x86_64.apk` (APKBUILD: [`packaging/alpine/APKBUILD`](../packaging/alpine/APKBUILD)) |
+| Debian, Ubuntu (`amd64`, `arm64`, `ppc64el`, `riscv64`) | `sudo apt install ./purr_0.2.1_amd64.deb` |
+| Fedora, RHEL, Rocky, Alma (`x86_64`, `aarch64`, `ppc64le`, `riscv64`) | `sudo dnf install ./purr-0.2.1-1.x86_64.rpm` (RPM spec: [`packaging/rpm/purr.spec`](../packaging/rpm/purr.spec)) |
+| openSUSE | `sudo zypper install --allow-unsigned-rpm ./purr-0.2.1-1.x86_64.rpm` |
+| Arch Linux (`x86_64`, `aarch64`) | `sudo pacman -U purr-0.2.1-1-x86_64.pkg.tar.zst` ([source](../packaging/arch/PKGBUILD) and [binary](../packaging/arch/PKGBUILD.bin) PKGBUILDs) |
+| Alpine Linux (`x86_64`, `aarch64`, static `musl`) | `sudo apk add --allow-untrusted ./purr_0.2.1_x86_64.apk` (APKBUILD: [`packaging/alpine/APKBUILD`](../packaging/alpine/APKBUILD)) |
 | Nix / NixOS (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`, `x86_64-darwin`) | `nix profile install "github:BeeGass/purr?dir=packaging/nix"` ([`packaging/nix/flake.nix`](../packaging/nix/flake.nix)) |
-| Any other Linux (`glibc` or static `musl`) | Unpack `purr-0.2.0-linux-x86_64.tar.gz` (or `-musl.tar.gz`), or run [`install.sh`](../install.sh) |
-| macOS, as a client (Universal2, `arm64`, `x86_64`) | `brew tap beegass/purr https://github.com/BeeGass/purr && brew install beegass/purr/purr-bin` (prebuilt) or `brew install beegass/purr/purr` (from source), or `purr-0.2.0-macos.tar.gz` |
-| Windows, through WSL 2 (`x86_64`, `arm64`) | `scoop install https://raw.githubusercontent.com/BeeGass/purr/main/packaging/scoop/purr.json`, `winget install --manifest packaging/winget`, or unpack `purr-0.2.0-windows.zip` and run `install.ps1` |
-| Python 3 REST client SDK | `pip install ./purr_client-0.2.0-py3-none-any.whl` |
-| Container sandbox | `docker run -it --rm ghcr.io/beegass/purr:0.2.0`, or one controller and two compute nodes with `docker compose -f packaging/container/compose.yaml up -d` |
+| Any other Linux (`glibc` or static `musl`) | Unpack `purr-0.2.1-linux-x86_64.tar.gz` (or `-musl.tar.gz`), or run `VERSION=0.2.1 sh install.sh` with the [release installer](https://github.com/BeeGass/purr/releases/download/v0.2.1/install.sh) |
+| macOS, as a client (Universal2, `arm64`, `x86_64`) | `brew tap beegass/purr https://github.com/BeeGass/purr && brew install beegass/purr/purr-bin` (prebuilt) or `brew install beegass/purr/purr` (from source), or `purr-0.2.1-macos.tar.gz` |
+| Windows, through WSL 2 (`x86_64`, `arm64`) | `scoop install https://raw.githubusercontent.com/BeeGass/purr/main/packaging/scoop/purr.json`, `winget install --manifest packaging/winget`, or unpack `purr-0.2.1-windows-x86_64.zip` and run `install.ps1` |
+| Python 3 REST client SDK | `pip install ./purr_client-0.2.1-py3-none-any.whl` |
+| Container sandbox | `docker run -it --rm ghcr.io/beegass/purr:0.2.1`, or one controller and two compute nodes with `docker compose -f packaging/container/compose.yaml up -d` |
 
 The Debian, RPM and Arch packages include `purr-daemon`, systemd units and
 `/usr/lib/purr/libpmi{,2}.so`. The [Alpine package](../packaging/linux/nfpm-apk.yaml)
@@ -92,22 +93,24 @@ users are not given those controls. `scontrol show node` says what is not enforc
 
 ## Side-by-side trials and automated cutover
 
-This source tree includes [`install-coexist.sh`](../install-coexist.sh) and
-[`install-transition.sh`](../install-transition.sh). Run them from the repository
-root. The [v0.2.0 downloads](https://github.com/BeeGass/purr/releases/tag/v0.2.0)
-predate both scripts and the offline importer. For a standalone download, fetch the
-scripts from the same revision you reviewed.
+The [0.2.1 release](https://github.com/BeeGass/purr/releases/tag/v0.2.1) includes
+[`install-coexist.sh`](../install-coexist.sh) and [`install-transition.sh`](../install-transition.sh).
+Use the scripts from the tagged source tree or download them into an empty directory
+on Linux. Check that both scripts report `OK` before running either one.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/BeeGass/purr/main/install-coexist.sh -o install-coexist.sh
-curl -fsSL https://raw.githubusercontent.com/BeeGass/purr/main/install-transition.sh -o install-transition.sh
+release=https://github.com/BeeGass/purr/releases/download/v0.2.1
+curl -fSLO "$release/install-coexist.sh"
+curl -fSLO "$release/install-transition.sh"
+curl -fSLO "$release/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS
 ```
 
 | Goal | Start here | Effect |
 |---|---|---|
 | Try the released CLI | [Private cluster](getting-started.md) | Uses a dedicated runtime directory, state directory and command path. |
-| Run both schedulers | `sh install-coexist.sh --user --cpus 8 --mem 16G --gpus 0 --dry-run` | Previews a per-user installation with separate links and a `purr-coexist` service. |
-| Move a controller | `sh install-transition.sh --dry-run` | Inspects the local Slurm installation and previews the switch. Review the [transfer checklist](migration-from-slurm.md#transfer-a-slurm-site) before proceeding. |
+| Run both schedulers | `sh install-coexist.sh --version 0.2.1 --user --cpus 8 --mem 16G --gpus 0 --dry-run` | Previews a per-user installation with separate links and a `purr-coexist` service. |
+| Move a controller | `sh install-transition.sh --version 0.2.1 --dry-run` | Inspects the local Slurm installation and previews the switch. Review the [transfer checklist](migration-from-slurm.md#transfer-a-slurm-site) before proceeding. |
 
 With the coexistence installer, omit `--dry-run` to install. Plain `squeue`
 continues to use the system Slurm. Run `with-purr squeue` or
@@ -120,8 +123,9 @@ offered by purr. Slurm still makes independent placement decisions.
 Both scripts default to the latest published package. `--version` selects a
 release, and `--package` selects an existing local artifact. Downloads are
 checked against the release's `SHA256SUMS`. Verify a local package yourself.
-Use a Linux tarball for a per-user installation. The installer can leave
-history in export files only if the binary lacks `import-slurm`.
+Use a Linux tarball for a per-user installation. For a history transfer, confirm
+that `purr import-slurm --help` works with the Linux binary you plan to use.
+The 0.2.0 binary lacks this command.
 
 ## Replacing Slurm
 
@@ -301,13 +305,13 @@ Jobs keep running while daemons are replaced, and so do sessions of `srun`.
   The protocol 6 controller also accepts a [limited set of local requests](#older-local-clients)
   from earlier clients.
 
-Version 0.2.0 reads store formats 1–6 and writes format 7. Take a
+Version 0.2.1 reads store formats 1–6 and writes format 7. Take a
 [consistent backup](operations.md#disks-and-backups) before the first start.
 See [Format 7](design/format-7.md) for rollback and standby replication.
 
 ### Older local clients
 
-The 0.2.0 controller accepts the local client greeting for
+The 0.2.1 controller accepts the local client greeting for
 protocols 1, 2, 3, 4 and 5. Its [compatibility checks](../crates/ctld/src/previous.rs)
 are limited to ordinary untied batch submissions, job and accounting
 history reads, script reads, cluster and configuration reads, ping,
