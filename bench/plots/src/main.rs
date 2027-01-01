@@ -40,7 +40,7 @@ const CURRENT: [(&str, &str, Figure); 11] = [
 /// The figures of 0.1.0, which stay as they were.
 const FIRST: [(&str, Figure); 7] = [
     ("latency", figures::latency),
-    ("throughput", figures::throughput),
+    ("throughput", figures::archived_throughput),
     ("scheduler", figures::scheduler),
     ("gpu", figures::gpu),
     ("footprint", figures::footprint),

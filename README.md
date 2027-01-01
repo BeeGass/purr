@@ -33,14 +33,15 @@ something has to wait, you can ask why, and the answer is one you can act on:
   <img src=".assets/terminal/why-light.svg" width="100%" alt="A session in a terminal. Job 3 waits. purr why 3 says that it would start now with a time limit of at most 01:59:00. After scontrol update job=3 timelimit=1:30:00 the queue shows it running at once.">
 </picture>
 
-- **It starts things now.** There is no timer to wait for. A command is through the queue and done
-  in 5 ms, and the next job starts 4 ms after the last one ends.
+- **It starts short jobs quickly.** In the [0.2.2 single-host run](docs/performance.md#waiting),
+  `srun true` took 5 ms. For jobs submitted back to back, the time from submission
+  to the first command in the job script was about 4 ms.
 - **It explains itself.** Why a job waits, what would let it start, where its processes hang, who
   holds a GPU and does nothing with it.
 - **It keeps GPUs busy.** Jobs can share a card, and guests can use one while its owner is away.
-- **It does not forget.** A job is on disk before you get its number. Kill the controller, and every
-  job it accepted is still there.
-- **It is one program.** No database, no second daemon for accounts, 7 MB of memory. On a single
+- **It records jobs before answering by default.** The released controller retained all acknowledged
+  jobs across [24 process-crash trials](docs/performance.md#after-a-crash).
+- **It is one program.** No database, no second daemon for accounts, 7 MiB of idle memory in our test. On a single
   machine it needs no configuration.
 - **Programs can use it too.** JSON everywhere, a REST interface, and budgets for coding agents.
 
@@ -90,11 +91,13 @@ and [jobs that save their work](docs/preemption.md) when asked to make room.
   <img src=".assets/figures/latency-light.svg" width="100%" alt="How long six everyday things take with purr 0.2.2, with Slurm 25.11.2 tuned for quick starts, and with Slurm as it comes. The table on the performance page has the numbers.">
 </picture>
 
-These are the released 0.2.2 and Slurm 25.11.2, by turns on the same eight hardware threads, with
-both keeping their state on an NVMe disk. purr waits for that disk before it answers and Slurm does
-not, so [the file system matters](docs/performance.md#your-disk-decides): on Btrfs, submitting a job
-takes longer with purr. [Performance](docs/performance.md) has every number, where Slurm is ahead,
-and how to measure it yourself.
+We ran the released 0.2.2 and Slurm 25.11.2 on the same eight hardware threads and XFS volume.
+Each point averages two or three round medians. [Changing the storage setup](docs/performance.md#your-disk-decides)
+reversed the submission result. With Btrfs on a different drive, `sbatch` took 4.66 ms with purr
+and 1.26 ms with tuned Slurm. [Performance](docs/performance.md) covers admission, completion,
+resource use and how to repeat the measurements. On Linux with Docker,
+`just bench-slurm` runs the [strict comparison](bench/README.md#test-against-stock-and-tuned-slurm).
+One slower observation in any paired round fails the test.
 
 ## GPUs that do not sit idle
 
@@ -121,7 +124,7 @@ purr can also [end jobs that exceed their part](docs/gpus.md#share-a-card), whic
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".assets/diagrams/overview-dark.svg">
-  <img src=".assets/diagrams/overview-light.svg" width="100%" alt="Commands and programs ask the controller. It plans when each job starts, syncs its log before it answers, and sends orders to the nodes, which run jobs in control groups. An optional standby holds a copy of the log.">
+  <img src=".assets/diagrams/overview-light.svg" width="100%" alt="Commands and programs ask the controller. By default it syncs its log before answering. It plans and sends orders to nodes, which run jobs in control groups. An optional standby holds a copy of the log.">
 </picture>
 
 The scheduler is a pure function of what has happened: no clock, no threads, no input or output. That
@@ -151,7 +154,7 @@ again with the same key waits for the same job instead of starting another.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".assets/figures/checks-dark.svg">
-  <img src=".assets/figures/checks-light.svg" width="100%" alt="5,386 theorems proved in Lean 4, 287 million states explored in 661 TLA+ checks, 2,314 tests on x86-64 and on Arm, 50,000 random histories with failures for each change, and 208 command lines compared with Slurm's own.">
+  <img src=".assets/figures/checks-light.svg" width="100%" alt="0.2.2 verification included 5,386 Lean theorems, 287 million states in 661 TLA+ checks, 2,595 workspace tests on each Linux architecture, 50,000 fault histories per dev PR and 208 command comparisons with Slurm.">
 </picture>
 
 A scheduler that loses jobs, or hands out the same GPU twice, is worse than none. So the rules are

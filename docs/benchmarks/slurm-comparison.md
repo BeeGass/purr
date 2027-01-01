@@ -136,7 +136,8 @@ Munge authentication respectively. They shared one physical host.
 | Workload | purr | Slurm |
 |---|---:|---:|
 | Cold start until all nodes were idle | 133.0 ms | 172.5 ms |
-| Total daemon PSS, reported MB | 46.59 | 107.89 |
+| Controller and node daemon PSS, reported MB | 46.59 | 107.89 |
+| PSS with 65 purr tunnels, same Slurm baseline excluding `munged`, MB | 73.51 | 107.89 |
 | `srun -N64 -n64 /bin/true` p50 | 63.16 ms | 1,773.71 ms |
 | Same launch, p95 | 68.86 ms | 1,787.01 ms |
 | 256 two-node jobs, time to completion | 0.486 s | 0.738 s |

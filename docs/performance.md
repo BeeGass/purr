@@ -1,7 +1,14 @@
 # Performance
 
-A scheduler should be something you do not notice. This page says how close purr comes, next to
-Slurm 25.11.2 on the same machine, and where it does not.
+The released purr 0.2.2 finished 1,000 independent short jobs in 2.05 seconds
+on our XFS setup. Tuned Slurm 25.11.2 took 3.37 seconds. Slurm accepted a
+1,000-task array sooner, and on a different drive with Btrfs it accepted
+individual jobs sooner too. These experiments measured one host.
+
+For the current checkout, [compare against stock and tuned Slurm](../bench/README.md#test-against-stock-and-tuned-slurm)
+with `just bench-slurm`. The test uses identical workload sizes and checks
+individual rounds and latency ranks. The historical release tables below
+use different sample counts and cannot establish a pass for a new build.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../.assets/figures/latency-dark.svg">
@@ -19,17 +26,22 @@ Slurm 25.11.2 on the same machine, and where it does not.
 - [Where purr is not ahead](#where-purr-is-not-ahead)
 - [How it was measured](#how-it-was-measured), and how to do it yourself
 
-**Slurm, default** is Slurm as it comes. **Slurm, tuned** looks for jobs to backfill every second
-instead of every 30, does not batch submissions, and has an empty epilog so that it looks for the next
-job when one ends. Few sites run it like that, but it is the fairer comparison.
+**Slurm, default** uses the packaged scheduler settings. **Slurm, tuned**
+checks for backfill every second, sets `batch_sched_delay=0` and runs
+`/usr/bin/true` as its epilog. These changes help some workloads and hurt
+others. Both columns use the same [test adapter](../bench/adapter-slurm.sh).
 
 ## Waiting
 
-| Median, in milliseconds | purr | Slurm, tuned | Slurm, default |
+Each value is the arithmetic mean of the round medians. The two job-start
+rows used two rounds apiece. The other commands used three. Both systems
+stored state on the same XFS volume.
+
+| Mean of round medians, ms | purr | Slurm, tuned | Slurm, default |
 |---|--:|--:|--:|
 | `sbatch` returns | **0.96** | 1.24 | 1.20 |
 | `srun true` has run | **5.0** | 24.6 | 14.3 |
-| The next job starts after one that has just ended | **4.1** | 427 | 2,980 |
+| Submission to script start, back-to-back jobs | **4.1** | 427 | 2,980 |
 | A small job starts beside a large one that waits | **15** | 444 | 24,000 |
 | `squeue` with 10,000 jobs in the queue | **11** | 27 | 28 |
 | `squeue -j` for one of them | **0.69** | 1.20 | 1.19 |
@@ -37,29 +49,49 @@ job when one ends. Few sites run it like that, but it is the fairer comparison.
 | `scancel` of a waiting job | **0.79** | 1.04 | 1.01 |
 | `squeue` with an empty queue | **0.65** | 1.00 | 1.00 |
 
-Starting any program takes 0.2 ms here, so the quickest commands cannot get much quicker.
+The back-to-back test waits for an empty queue before submitting the next job.
+Its timer starts at submission and ends at a timestamp written by the script.
+The wait for the preceding job to finish falls outside that interval.
 
-The large differences have one cause. Slurm looks for work when a timer says so. purr has no such
-timer: a job starts when something changes that lets it start. The rest is the disk, and the cost of
-starting a process.
+Launching `/usr/bin/true` directly took about 0.2 ms. The end-to-end measurements
+also include the client, controller, scheduling, storage and job launch. The
+backfill comparison changes several scheduler settings together.
 
-A small job beside a large one takes longer than the next job in line because there is a pause before
-each: an SSD that has been idle for a moment takes some 10 ms to wake up.
+The [individual rounds](../bench/results/0.2.2/commands.tsv) show the spread.
+For example, after a quiet interval the purr start-time medians were **15.64
+and 5.57 ms**. Starting jobs back to back gave **4.05 and 4.22 ms**. With
+20 or 50 calls in a round the nearest-rank p99 equals the maximum. Count
+that as one tail observation.
 
 ## Many short jobs
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../.assets/figures/throughput-dark.svg">
-  <img src="../.assets/figures/throughput-light.svg" width="100%" alt="Jobs per second when a thousand jobs run a program that does nothing: purr 487, tuned Slurm 297, Slurm with its default settings 2.9">
+  <img src="../.assets/figures/throughput-light.svg" width="100%" alt="Mean completion rates for 1,000 jobs in three rounds were 487 jobs per second for purr and 297 for tuned Slurm. Default Slurm completed 2.9 jobs per second in one 200-job round.">
 </picture>
 
-| Until the last of 1,000 jobs is over | purr | Slurm, tuned | Slurm, default |
-|---|--:|--:|--:|
-| An `sbatch` for each, eight at once | **2.1 s** | 3.4 s | 5.7 min |
-| One job array | **2.0 s** | 3.3 s | 5.7 min |
-| All of them queued behind a large job that ends | **2.0 s** | 2.5 s | 5.5 min |
+The [burst results](../bench/results/0.2.2/burst.tsv) separate the time spent
+submitting work from the time until all 1,000 jobs finished. Each row below
+averages three rounds on an initially idle node.
 
-For Slurm with its default settings the time was measured with 200 jobs and multiplied by five.
+| Workload | purr admission | Tuned Slurm admission | purr completion | Tuned Slurm completion |
+|---|---:|---:|---:|---:|
+| 1,000 `sbatch` calls from eight clients | 200 ms | 275 ms | 2.05 s | 3.37 s |
+| One `sbatch` call for a 1,000-task array | 2.12 ms | 1.46 ms | 1.98 s | 3.33 s |
+
+An array admission measures one request. It cannot establish the sustained
+rate of independent requests. For queued work, the drain clock starts when
+the blocking job is cancelled. The completion probe polls every 100 ms.
+
+| Time until the last job finished | purr, 1,000 jobs | Slurm tuned, 1,000 jobs | Slurm default, **200 jobs** |
+|---|--:|--:|--:|
+| Independent jobs, idle | 2.05 s | 3.37 s | 68.02 s |
+| Array, idle | 1.98 s | 3.33 s | 68.67 s |
+| Independent jobs, queued | 2.04 s | 2.53 s | 66.02 s |
+| Array, queued | 1.96 s | 2.51 s | 66.03 s |
+
+The default Slurm column is one smaller run. Scaling the idle independent
+run linearly to 1,000 jobs would give 5.7 minutes. That is an estimate.
 Thousands of tasks of a few milliseconds each are better off in one job with
 [workers that fetch them](sweeps.md), whatever the scheduler.
 
@@ -73,40 +105,53 @@ Thousands of tasks of a few milliseconds each are better off in one job with
 Sixteen clients list a queue of 5,000 jobs again and again, as fast as they can, and somebody wants
 to work meanwhile:
 
-| Median, in milliseconds | purr | Slurm, tuned |
+| Mean of three round medians, ms | purr | Slurm, tuned |
 |---|--:|--:|
 | `sbatch`, nobody asks | **0.89** | 1.45 |
 | `sbatch`, while everybody asks | **3.1** | 17 |
 | `srun true`, nobody asks | **6.0** | 1,000 |
 | `srun true`, while everybody asks | **17** | 1,000 |
-| Lists of 5,000 jobs answered in a second | **1,300** | 340 |
 
-With 5,000 jobs in its queue, tuned Slurm starts `srun` at the next turn of its timer, which is one
-second. purr answers lists from [a copy of its state](design/architecture.md#reading-snapshots), so
-that readers do not hold up the scheduler.
+The [mean query rates](../bench/results/0.2.2/queries.tsv) were 1,298 and
+338 lists per second respectively. Under load, purr's `sbatch` medians
+ranged from 2.80 to 3.50 ms. purr answers queries using
+[a copy of its state](design/architecture.md#reading-snapshots).
 
 ## Your disk decides
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../.assets/figures/storage-dark.svg">
-  <img src="../.assets/figures/storage-light.svg" width="100%" alt="sbatch and srun true with the state in memory, on XFS and on Btrfs. purr gets slower with the disk; Slurm does not, because it does not wait for it.">
+  <img src="../.assets/figures/storage-light.svg" width="100%" alt="Mean of three latency medians on tmpfs, XFS on a WD SN850X and Btrfs on a Samsung 9100 PRO. The submission ranking depends on this combination of hardware and filesystem.">
 </picture>
 
-purr answers `sbatch` when the job is on disk. That is a promise, and it has a price that depends on
-where `StateSaveLocation` and `SlurmdSpoolDir` are:
+The released controller waits for a synced record before acknowledging
+`sbatch`. Both schedulers used the same storage for each paired run.
+The XFS volume was on a WD SN850X. The Btrfs volume used a Samsung 9100 PRO
+with zstd:1 compression. The figures therefore measure two combined setups.
+`tmpfs` is a volatile reference and loses state on power failure.
 
-| Median, in milliseconds | purr | Slurm, tuned |
+| Mean of three round medians, ms | purr | Slurm, tuned |
 |---|--:|--:|
 | `sbatch`, in memory (`tmpfs`) | **0.72** | 1.19 |
 | `sbatch`, XFS on NVMe | **0.96** | 1.24 |
-| `sbatch`, Btrfs on NVMe | 4.7 | **1.26** |
+| `sbatch`, Btrfs on NVMe | 4.66 | **1.26** |
 | `srun true`, in memory | **1.7** | 24.4 |
 | `srun true`, XFS on NVMe | **5.0** | 24.6 |
 | `srun true`, Btrfs on NVMe | **18** | 24.7 |
 
-On Btrfs a small synced write costs several milliseconds. If you have the choice, put the state on XFS
-or ext4; the files are small. Slurm is as fast on any of them, because it does not wait. What that
-means is the next section.
+Eight clients also submitted 125 independent jobs each, while jobs could run.
+The rates below average three rounds and count accepted submissions per second.
+
+| Storage | purr | Slurm, tuned |
+|---|---:|---:|
+| In memory | 4,360 | 3,846 |
+| XFS on WD SN850X | 4,845 | 3,668 |
+| Btrfs on Samsung 9100 PRO | 866 | 3,633 |
+
+See the [latency samples by round](../bench/results/0.2.2/storage.tsv)
+and [parallel submission rates](../bench/results/0.2.2/storage-submissions.tsv).
+The XFS rows reuse the main run. To isolate a filesystem effect, repeat
+the measurements on the same device with comparable mount and power settings.
 
 ## After a crash
 
@@ -115,37 +160,40 @@ means is the next section.
   <img src="../.assets/figures/durability-light.svg" width="100%" alt="Of a hundred accepted jobs, a hundred are left with purr and one with Slurm when the controller is killed and started again">
 </picture>
 
-| `sbatch` has accepted | and `kill -9` comes | purr loses | Slurm loses |
-|---|---|--:|--:|
-| 100 jobs, one after another | at once | **0** | 99 |
-| 1 job | at once | **0** | 1 |
-| 120 jobs, ten a second | at once | **0** | 14 to 18 |
-| 100 jobs, one after another | six seconds later | **0** | 0 |
+| Work accepted before `kill -9` | Delay | Trials per profile | purr lost | Slurm tuned lost | Slurm default lost |
+|---|---|---:|---:|---:|---:|
+| 100 jobs, one after another | None | 9 | 0 | 99 | 99 |
+| 1 job | None | 9 | 0 | 1 | 1 |
+| 120 jobs, ten a second | None | 3 | 0 | 14–16 | 15–18 |
+| 100 jobs, one after another | 6 s | 3 | 0 | 0 | 0 |
 
-Slurm saves its jobs every few seconds. What it accepted since then is gone if `slurmctld` dies, and it
-hands out the same job ids again. Each row was tried three to nine times with either system. These
-trials kill a process; they do not cut the power or break the disk. Against a lost disk there is a
-[standby controller](design/format-7.md#what-survives-a-controller-failure).
+Each cell gives the observed range of losses per trial. In the [24 trials per
+profile](../bench/results/0.2.2/crash.tsv), purr lost no acknowledged jobs and
+reused no IDs. Slurm reused IDs after losing records. These trials killed the
+controller process. Power loss and disk loss require separate checks. See
+[standby replication](design/format-7.md#what-survives-a-controller-failure).
 
 ## What it costs to have it
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../.assets/figures/footprint-dark.svg">
-  <img src="../.assets/figures/footprint-light.svg" width="100%" alt="Memory with an empty queue and with 10,000 jobs, wakeups when idle, and daemons to run, for purr and for Slurm. The table below has the numbers.">
+  <img src="../.assets/figures/footprint-light.svg" width="100%" alt="Three-round mean PSS in MiB, voluntary context switches per second and process counts for purr and tuned Slurm.">
 </picture>
 
 | | purr | Slurm, tuned |
 |---|--:|--:|
-| Memory, empty queue | **7 MB** | 13 MB |
-| Memory, 10,000 jobs waiting | **31 MB** | 86 MB |
-| Wakes up when idle, times a second | **0.1** | 134 |
-| Daemons to run, with accounting | **1** | 5 |
-| Installed | 18 MB | **16 MB**, and a database |
+| Proportional set size, empty queue | **7.1 MiB** | 12.5 MiB |
+| Proportional set size, 10,000 jobs waiting | **31.5 MiB** | 85.9 MiB |
+| Voluntary context switches per second while idle | **0.1** | 134 |
+| Processes counted in the sample | 1 | 3 |
 | Lines of code, without comments and tests | **195,000** | 522,000 |
 
-Memory and wakeups are those of the controller and of one node's daemon together: one process for
-purr, `slurmctld` and `slurmd` for Slurm, without `munged`, `slurmdbd` and its database. Started as
-`purr-daemon`, which has no commands in it, purr takes 6 MB and 30 MB.
+The [three-round measurements](../bench/results/0.2.2/footprint.tsv)
+include the combined purr process or Slurm's controller, script helper and
+node daemon. They exclude `munged`, `slurmdbd` and its database. PSS apportions
+shared pages across processes. The legacy `wakeups_per_s` column reports
+changes in Linux voluntary context-switch counters over 30 seconds.
+That is a proxy for idle activity, with no direct measure of energy use.
 
 ## Large clusters
 
@@ -155,10 +203,16 @@ No large cluster of real machines has run purr yet. There are two ways to learn 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../.assets/figures/cluster-dark.svg">
-  <img src="../.assets/figures/cluster-light.svg" width="100%" alt="With 64 node daemons on one machine purr launches 64 ranks 28 times as fast as Slurm, answers 2.9 times as many queue queries, needs 2.3 times less memory, and is 1.3 to 1.5 times as fast at two-node jobs, sending a file and starting the cluster.">
+  <img src="../.assets/figures/cluster-light.svg" width="100%" alt="On one host purr launched 64 ranks 28 times as fast and served 2.9 times as many queue queries per second. Its daemons used 46.59 MB, or 73.51 MB with tunnels, against 107.89 MB for Slurm excluding munged.">
 </picture>
 
-This was measured with a build shortly before 0.2.2. When the first controller was killed, the standby
+The [development build](../bench/results/format7/verified-all-axes-r13.json)
+used 46.59 MB for its controller and node daemons. Adding 65 detached TCP
+tunnels brought the measured total to **73.51 MB**. The same Slurm daemon
+baseline of 107.89 MB excludes `munged` in both rows. Its ratio to purr
+falls from 2.32× to 1.47× when the tunnels are included.
+
+This run predates 0.2.2. When the first controller was killed, the standby
 had taken over after 55 ms, with all 20 jobs. The
 [comparison of the development builds](benchmarks/slurm-comparison.md#clusters-and-mpi) has the
 details, and the start of MPI programs.
@@ -206,8 +260,11 @@ timeline in [Keeping GPUs busy](gpus.md) was recorded with 0.1.0.
 
 ## Where purr is not ahead
 
-- **On Btrfs**, `sbatch` takes 4.7 ms and Slurm's 1.3 ms. Eight clients at once submit 870 jobs a
-  second, and 3,600 with Slurm. On XFS it is 4,800 against 3,700.
+- **On the Btrfs and Samsung configuration**, `sbatch` returned in 4.66 ms
+  for purr and 1.26 ms for tuned Slurm. Eight clients submitted 866 jobs/s
+  and 3,633 jobs/s respectively.
+- **Array admission on XFS** took 2.12 ms for purr and 1.46 ms for tuned
+  Slurm. The 1,000 tasks finished sooner with purr.
 - **Against its own first version.** 0.1.0 needed 2.0 ms for `srun true` and 0.42 s for the thousand
   jobs in the same setup. Since then a node also syncs what it knows about each job, five small files,
   so that a crash cannot leave one of them empty. `StateSaveLocation` and `SlurmdSpoolDir` on a quick
@@ -215,7 +272,9 @@ timeline in [Keeping GPUs busy](gpus.md) was recorded with 0.1.0.
 - **The slowest of many steps on a GPU.** With a build of December 2026 one step in twenty took 404 ms,
   and 334 ms with Slurm; the medians were the same. 0.2.2 keeps its GPU meter running between steps to
   avoid that, which has not been measured on a real card yet.
-- **Size on disk.** Two programs and two libraries for MPI take 18 MB.
+- **Size on disk.** Two programs and two MPI libraries take 17.6 MB.
+  The [size table](../bench/results/0.2.2/size.tsv) retains an older Slurm
+  package estimate. The file sets differ, so a direct ranking would be misleading.
 
 ## How it was measured
 
@@ -223,19 +282,26 @@ timeline in [Keeping GPUs busy](gpus.md) was recorded with 0.1.0.
 |---|---|
 | Versions | The released `purr-0.2.2-linux-x86_64`, and Slurm 25.11.2 as Ubuntu 26.04 packages it |
 | Machine | AMD Ryzen 9 9950X3D, of which each measurement had 4 cores and 8 threads; 1 January 2027 |
-| State | On XFS on an NVMe SSD for both, unless it says otherwise |
-| Rounds | Three, the systems by turns, each with a fresh state; two for the start times beside a large job. A figure shows the mean of the medians. The rounds differ by a few per cent |
-| Setup | One container for both, without limits on what jobs use, since those take root |
+| State | XFS on the same WD SN850X for both systems except in the storage comparison |
+| Rounds | Three with fresh state per profile, two in the backfill scenario and one 200-job burst for default Slurm. Timings average per-round p50s, rates average per-round rates and burst durations average elapsed seconds. |
+| Setup | The systems ran sequentially in one container. The launcher requested 2 GiB. Docker had a separate 14 GiB ceiling. Container peak use was not recorded. Per-job cgroup enforcement was disabled. |
 | GPU, 64 nodes | Measured earlier on the same machine, as their sections say |
 
-The [tables behind the figures](../bench/results/0.2.2) are in the repository, and CI checks that the
-figures agree with them. To measure on your machine, you need an installed Slurm and nobody else on it:
+See the [run conditions and binary digest](../bench/results/0.2.2/conditions.json)
+and [tables behind the figures](../bench/results/0.2.2). CI redraws the charts
+from those tables. Reproducing a chart checks the rendering, while a fresh
+benchmark measures the code and hardware in use. To try a comparison,
+use an otherwise idle machine with Slurm installed.
 
 ```bash
-cargo build --release -p purr
-bench/compare.sh srun_true sbatch_submit deep_queue burst
+cargo build --locked --release -p purr --bin purr
+PURR="${CARGO_TARGET_DIR:-target}/release/purr" COUNT=200 SCENARIO_TIMEOUT=1800 \
+    SYSTEMS="slurm tuned purr" RESULTS_DIR="$(mktemp -d)" \
+    bench/compare.sh -r 3 srun_true sbatch_submit deep_queue burst
 ```
 
+This example uses the same 200-job burst for every system. The historical
+table above records the different batch sizes originally measured.
 [Benchmarks](../bench/README.md) explains the scripts. We would like to
 [hear what you find](https://github.com/BeeGass/purr/issues), most of all from clusters of real machines
 and from people who have tuned Slurm for years.

@@ -1,6 +1,7 @@
 metric	purr	slurm_25_11_2	speedup_x	notes
 cluster64_cold_boot_all_idle_ms	133.0	172.5	1.297	64 node daemons + HA controllers cold boot to 64/64 idle (5-round median, 12-CPU cgroup)
-cluster64_total_daemon_pss_mb	46.59	107.89	2.316	Summed smaps_rollup Pss across controllers + 64 node daemons (73.51 MB incl. 65 Noise-TCP tunnels)
+cluster64_daemons_only_pss_mb	46.59	107.89	2.316	Controller and 64 node daemons on each side. Excludes purr tunnels and Slurm munged.
+cluster64_total_daemon_pss_mb	73.51	107.89	1.468	All 131 purr processes including 65 Noise-TCP tunnels vs the same Slurm daemons excluding munged. See verified-all-axes-r13.json.
 cluster64_srun_64rank_p50_ms	63.16	1773.71	28.083	srun -N64 -n64 /bin/true across 64 live daemons (Noise_NNpsk0 vs Munge)
 cluster64_srun_64rank_p95_ms	68.86	1787.01	25.951	p95 64-node 64-rank step latency
 cluster64_256_multinode_gang_makespan_s	0.486	0.738	1.519	256 x (-N2) batch jobs scheduled & completed across 64 nodes (12-CPU cgroup)

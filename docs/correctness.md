@@ -6,15 +6,15 @@ program, and real kernels, GPUs and MPI libraries for the rest.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../.assets/figures/checks-dark.svg">
-  <img src="../.assets/figures/checks-light.svg" width="100%" alt="5,386 theorems proved in Lean 4, 287 million states explored in 661 TLA+ checks, 2,314 tests on x86-64 and on Arm, 50,000 random histories with failures for each change, and 208 command lines compared with Slurm's own.">
+  <img src="../.assets/figures/checks-light.svg" width="100%" alt="0.2.2 verification included 5,386 Lean theorems, 287 million states in 661 TLA+ checks, 2,595 workspace tests on each Linux architecture, 50,000 fault histories per dev PR and 208 command comparisons with Slurm.">
 </picture>
 
 | Question | How it is answered | With 0.2.2 |
 |---|---|---|
 | Are the scheduling rules sound? | [Proofs in Lean](../proof/README.md), compared with the Rust code on generated histories | 5,386 theorems among 10,607 declarations, from three standard axioms only |
 | Do controller and nodes agree, whatever gets lost? | [Models in TLA+](../proof/tla/README.md), and traces of the real state machine | 661 checks, 287 million states. 550 of the checks have to find a violation, [see below](#tests-that-test-the-tests) |
-| Does the program survive what happens to it? | [A simulator](#the-simulator) that breaks things at random | 50,000 histories for each change, a million every night |
-| Do the parts and the commands work? | Tests, with whole clusters in them | 2,314 on Linux, on x86-64 and on Arm; 1,561 on macOS |
+| Does the program survive what happens to it? | [A simulator](#the-simulator) that injects faults | 50,000 fault histories per dev PR, a million nightly |
+| Do the parts and the commands work? | Rust tests including private clusters | 2,595 workspace passes on each Linux architecture and 1,662 passes in the selected macOS suites |
 | Do the commands do what Slurm's do? | [The same command lines for both](../bench/results/format7/slurm-diff-175.json) | 208 cases: 185 alike, 23 [different on purpose](compatibility.md) |
 | Does it hold on a real kernel? | [Virtual machines](../tests/README.md) with root: control groups, device access, ssh, reboots, containers | 22 suites, [17](../bench/results/format7/vm-main-r12.json) and [5](../bench/results/format7/vm-optional-r12.json) |
 | Do MPI programs start? | [Open MPI, MPICH and MVAPICH2](../bench/results/format7/mpi-3distro-real.json) on three distributions | 92 checks |
@@ -23,6 +23,14 @@ program, and real kernels, GPUs and MPI libraries for the rest.
 The first four rows are from the [checks](https://github.com/BeeGass/purr/actions/runs/53128876452) and
 the [full run of the models](https://github.com/BeeGass/purr/actions/runs/53111643423) for 0.2.2. The
 others take hardware or hours, and were recorded with a build of December 2026.
+
+The [Linux x86-64](https://github.com/BeeGass/purr/actions/runs/53128876452/job/164520656808)
+and [Linux Arm64](https://github.com/BeeGass/purr/actions/runs/53128876452/job/164520656791)
+workspace totals each include 2,313 standard test passes and 95 launch, 10 query
+and 177 node tests with custom runners. The separate PMI test is excluded.
+[macOS](https://github.com/BeeGass/purr/actions/runs/53128876452/job/164520656780)
+ran a different selection with 1,561 standard passes, 91 launch and 10 query passes.
+These are recorded 0.2.2 results. A later checkout needs its own verification.
 
 - [What the checks establish](#what-the-development-checks-establish)
 - [Tests that test the tests](#tests-that-test-the-tests)
@@ -95,7 +103,10 @@ just simulate             # 200,000 random histories, and 10,000 hostile ones
 ```
 
 The [CI workflow](../.github/workflows/ci.yml) runs 50,000 fault seeds and
-3,000 fuzz seeds across four parallel jobs per run. The
+3,000 fuzz seeds across four parallel jobs for each `dev` PR and push. An exact
+promotion reuses the verified `dev` results. Its subsequent `main` push runs
+100,000 fault seeds and 6,000 fuzz seeds across eight jobs. See [the fallback
+rules](API_AND_VERIFICATION.md#how-push-ci-works). The
 [nightly workflow](../.github/workflows/nightly-assurance.yml) divides
 1,000,000 fault seeds and 50,000 fuzz seeds across eight jobs by default.
 Each range has a reproducible start and count. CI also runs the quick

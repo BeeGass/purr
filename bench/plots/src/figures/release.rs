@@ -14,7 +14,7 @@ fn times(purr: f64, slurm: f64) -> String {
     }
 }
 
-fn median(table: &Table, system: &str, metric: &str) -> Result<f64, Problem> {
+fn mean_of_medians(table: &Table, system: &str, metric: &str) -> Result<f64, Problem> {
     table.mean(&[("metric", metric), ("system", system)], "p50")
 }
 
@@ -23,8 +23,8 @@ const WAITS: [(&str, &str, &str); 6] = [
     ("Submit a job", "sbatch", "sbatch_sequential_latency_live"),
     ("Run a command", "srun true", "srun_true_latency"),
     (
-        "Start the next job",
-        "when the one before it ends",
+        "Submit to start",
+        "back-to-back jobs",
         "submit_to_start_idle_back_to_back",
     ),
     (
@@ -48,7 +48,7 @@ pub(crate) fn latency(results: &Results, theme: &'static Theme) -> Result<String
     let mut c = Canvas::new(theme, WIDTH, bottom + 32.0);
     c.heading(
         "How long you wait",
-        "Median of three rounds with the state on an NVMe disk. Each line to the right is ten times as long.",
+        "Mean of round medians on XFS. Three rounds per command, two per job-start test. Logarithmic time scale.",
     );
     for (x, name) in [
         (5.0, "purr"),
@@ -63,7 +63,7 @@ pub(crate) fn latency(results: &Results, theme: &'static Theme) -> Result<String
         72.5,
         Align::End,
         Look::Note,
-        "faster than tuned Slurm",
+        "tuned time / purr time",
     );
     for value in SCALE.tens() {
         let x = SCALE.at(value);
@@ -80,9 +80,9 @@ pub(crate) fn latency(results: &Results, theme: &'static Theme) -> Result<String
         c.text(0.0, y + 1.0, Align::Start, Look::Label, what);
         c.text(0.0, y + 17.0, Align::Start, Look::Note, how);
         let y = y + 4.0;
-        let purr = median(&table, "purr", metric)?;
-        let tuned = median(&table, "tuned", metric)?;
-        let default = median(&table, "slurm", metric)?;
+        let purr = mean_of_medians(&table, "purr", metric)?;
+        let tuned = mean_of_medians(&table, "tuned", metric)?;
+        let default = mean_of_medians(&table, "slurm", metric)?;
         let (least, most) = (purr.min(tuned).min(default), purr.max(tuned).max(default));
         c.line(&[(SCALE.at(least), y), (SCALE.at(most), y)], theme.grid);
         mark(&mut c, SCALE.at(default), y, "Slurm, default");
@@ -105,7 +105,7 @@ pub(crate) fn latency(results: &Results, theme: &'static Theme) -> Result<String
         let gain = times(purr, tuned);
         c.text(WIDTH, y + 4.5, Align::End, Look::Value, &gain);
         c.describe(&format!(
-            "{what} ({how}): purr {}, tuned Slurm {}, default Slurm {}, {gain} faster than tuned.",
+            "{what} ({how}): purr {}, tuned Slurm {}, default Slurm {}, tuned time / purr time {gain}.",
             time(purr),
             time(tuned),
             time(default)
@@ -136,7 +136,7 @@ pub(crate) fn load(results: &Results, theme: &'static Theme) -> Result<String, P
     c.heading(
         "When everybody looks at the queue",
         &format!(
-            "Sixteen clients list 5,000 jobs without a pause: purr answers {} lists a second, tuned Slurm {}. What does everyone else notice?",
+            "16 clients list 5,000 jobs. Mean rates: purr {} lists/s, tuned Slurm {}. Times average three round medians.",
             count(ours),
             count(theirs)
         ),
@@ -176,8 +176,8 @@ pub(crate) fn load(results: &Results, theme: &'static Theme) -> Result<String, P
         .enumerate()
         {
             let y = top + 26.0 * i as f64;
-            let calm = median(&table, system, &format!("calm_{metric}"))?;
-            let busy = median(&table, system, &format!("storm_{metric}"))?;
+            let calm = mean_of_medians(&table, system, &format!("calm_{metric}"))?;
+            let busy = mean_of_medians(&table, system, &format!("storm_{metric}"))?;
             c.text(200.0, y + 4.5, Align::End, Look::Note, name);
             let (from, to) = (SCALE.at(calm), SCALE.at(busy));
             c.line(&[(from, y), (to, y)], color);
@@ -203,8 +203,8 @@ pub(crate) fn storage(results: &Results, theme: &'static Theme) -> Result<String
     let table = results.table("storage.tsv")?;
     let mut c = Canvas::new(theme, WIDTH, 246.0);
     c.heading(
-        "Your disk decides what certainty costs",
-        "purr waits until the disk has a job before it says yes. Slurm answers from memory, and writes it down seconds later.",
+        "Latency on three storage configurations",
+        "Mean of three round medians. XFS ran on a WD SN850X and Btrfs on a Samsung 9100 PRO.",
     );
     let panels = [
         ("Submit a job", "sbatch_sequential_latency_live", 0.0, 8.0),
@@ -264,45 +264,43 @@ pub(crate) fn storage(results: &Results, theme: &'static Theme) -> Result<String
 
 pub(crate) fn footprint(results: &Results, theme: &'static Theme) -> Result<String, Problem> {
     let table = results.table("footprint.tsv")?;
-    let size = results.table("size.tsv")?;
     let of = |queue: &str, column: &str| -> Result<[f64; 2], Problem> {
         let one = |system| table.mean(&[("system", system), ("metric", queue)], column);
         Ok([one("purr")?, one("tuned")?])
     };
-    let daemons = |system| size.mean(&[("system", system)], "daemons");
     let panels = [
         (
-            "Memory, empty queue",
-            "MB",
+            "PSS, empty queue",
+            "MiB",
             of("footprint_empty", "memory_mb")?,
         ),
         (
-            "Memory, 10,000 jobs",
-            "MB",
+            "PSS, 10,000 jobs",
+            "MiB",
             of("footprint_queue", "memory_mb")?,
         ),
         (
-            "Wakes up when idle",
-            "times a second",
+            "Voluntary switches",
+            "per second while idle",
             of("footprint_empty", "wakeups_per_s")?,
         ),
         (
-            "Daemons to look after",
-            "with accounting",
-            [daemons("purr")?, daemons("slurm")?],
+            "Processes counted",
+            "in the PSS sample",
+            of("footprint_empty", "processes")?,
         ),
     ];
     Ok(super::footprint::panels(
         theme,
-        "Easy to forget about",
-        "One controller and one node on the same machine, with nothing to do.",
+        "Single-node resource use",
+        "Three-round means for purr and tuned Slurm. Slurm excludes munged, slurmdbd and the database.",
         &panels,
     ))
 }
 
 /// The 64 nodes: one scale for everything, which is how many times better purr did.
 pub(crate) fn cluster(results: &Results, theme: &'static Theme) -> Result<String, Problem> {
-    const ROWS: [(&str, &str, bool, usize, &str); 6] = [
+    const ROWS: [(&str, &str, bool, usize, &str); 7] = [
         (
             "Launch 64 ranks",
             "cluster64_srun_64rank_p50_ms",
@@ -318,10 +316,17 @@ pub(crate) fn cluster(results: &Results, theme: &'static Theme) -> Result<String
             "/s",
         ),
         (
-            "Memory of all daemons",
+            "Daemon PSS",
+            "cluster64_daemons_only_pss_mb",
+            false,
+            2,
+            "MB",
+        ),
+        (
+            "PSS with purr tunnels",
             "cluster64_total_daemon_pss_mb",
             false,
-            0,
+            2,
             "MB",
         ),
         (
@@ -351,17 +356,18 @@ pub(crate) fn cluster(results: &Results, theme: &'static Theme) -> Result<String
         values: (1.0, 40.0),
         places: (218.0, 610.0),
     };
-    let mut c = Canvas::new(theme, WIDTH, 322.0);
+    let bottom = 80.0 + ROWS.len() as f64 * 39.0;
+    let mut c = Canvas::new(theme, WIDTH, bottom + 8.0);
     c.heading(
-        "64 nodes, and how many times better",
-        "Real daemons and TCP connections, all on one machine. The line on the left is Slurm 25.11.2.",
+        "64 logical nodes on one host",
+        "Ratios relative to Slurm 25.11.2. The second PSS row adds 65 purr tunnels. Both Slurm values exclude munged.",
     );
     c.text(746.0, 72.0, Align::End, Look::Value, "purr");
     c.text(WIDTH, 72.0, Align::End, Look::Label, "Slurm");
     for value in [1.0, 2.0, 5.0, 10.0, 20.0] {
         let x = scale.at(value);
         let color = if value > 1.0 { theme.grid } else { theme.gray };
-        c.rule((x, 84.0), (x, 314.0), color);
+        c.rule((x, 84.0), (x, bottom), color);
         let name = if value > 1.0 {
             format!("{value}×")
         } else {
@@ -386,7 +392,11 @@ pub(crate) fn cluster(results: &Results, theme: &'static Theme) -> Result<String
         c.text(0.0, y + 4.5, Align::Start, Look::Label, what);
         c.line(&[(scale.places.0, y), (x, y)], theme.accent);
         c.dot(x, y, theme.accent);
-        let gain = times(1.0, factor);
+        let gain = if unit == "MB" {
+            format!("{factor:.2}×")
+        } else {
+            times(1.0, factor)
+        };
         c.text(x + 13.0, y + 4.5, Align::Start, Look::Value, &gain);
         let shown = |value: f64| match places {
             0 => format!("{} {unit}", count(value)),

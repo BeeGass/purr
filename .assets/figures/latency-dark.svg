@@ -1,15 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 391.5" width="880" height="391.5" role="img" aria-labelledby="t d" font-family="system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
 <title id="t">How long you wait</title>
-<desc id="d">Submit a job (sbatch): purr 1.0 ms, tuned Slurm 1.2 ms, default Slurm 1.2 ms, 1.3× faster than tuned. Run a command (srun true): purr 5.0 ms, tuned Slurm 25 ms, default Slurm 14 ms, 4.9× faster than tuned. Start the next job (when the one before it ends): purr 4.1 ms, tuned Slurm 427 ms, default Slurm 3.0 s, 103× faster than tuned. Fill a gap (a small job beside a large one that waits): purr 15 ms, tuned Slurm 444 ms, default Slurm 24 s, 29× faster than tuned. List 10,000 jobs (squeue): purr 11 ms, tuned Slurm 27 ms, default Slurm 28 ms, 2.4× faster than tuned. Look up one of them (squeue -j): purr 0.7 ms, tuned Slurm 1.2 ms, default Slurm 1.2 ms, 1.7× faster than tuned.</desc>
+<desc id="d">Submit a job (sbatch): purr 1.0 ms, tuned Slurm 1.2 ms, default Slurm 1.2 ms, tuned time / purr time 1.3×. Run a command (srun true): purr 5.0 ms, tuned Slurm 25 ms, default Slurm 14 ms, tuned time / purr time 4.9×. Submit to start (back-to-back jobs): purr 4.1 ms, tuned Slurm 427 ms, default Slurm 3.0 s, tuned time / purr time 103×. Fill a gap (a small job beside a large one that waits): purr 15 ms, tuned Slurm 444 ms, default Slurm 24 s, tuned time / purr time 29×. List 10,000 jobs (squeue): purr 11 ms, tuned Slurm 27 ms, default Slurm 28 ms, tuned time / purr time 2.4×. Look up one of them (squeue -j): purr 0.7 ms, tuned Slurm 1.2 ms, default Slurm 1.2 ms, tuned time / purr time 1.7×.</desc>
 <text x="0.0" y="20.0" text-anchor="start" font-size="17" font-weight="600" fill="#f0f6fc">How long you wait</text>
-<text x="0.0" y="41.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">Median of three rounds with the state on an NVMe disk. Each line to the right is ten times as long.</text>
+<text x="0.0" y="41.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">Mean of round medians on XFS. Three rounds per command, two per job-start test. Logarithmic time scale.</text>
 <circle cx="5.0" cy="68.0" r="7" fill="#0d1117"/><circle cx="5.0" cy="68.0" r="5" fill="#ee7433"/>
 <text x="18.0" y="72.5" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">purr</text>
 <circle cx="75.0" cy="68.0" r="7" fill="#0d1117"/><circle cx="75.0" cy="68.0" r="5" fill="#7d8590"/>
 <text x="88.0" y="72.5" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">Slurm, tuned</text>
 <circle cx="192.0" cy="68.0" r="7" fill="#0d1117"/><circle cx="192.0" cy="68.0" r="4" fill="none" stroke="#7d8590" stroke-width="2"/>
 <text x="205.0" y="72.5" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">Slurm, default</text>
-<text x="880.0" y="72.5" text-anchor="end" font-size="12.5" font-weight="400" fill="#9198a1">faster than tuned Slurm</text>
+<text x="880.0" y="72.5" text-anchor="end" font-size="12.5" font-weight="400" fill="#9198a1">tuned time / purr time</text>
 <path d="M347.1 92.0L347.1 359.5" stroke="#262c34" stroke-width="1" fill="none"/>
 <text x="347.1" y="379.5" text-anchor="middle" font-size="12.5" font-weight="400" fill="#9198a1">1 ms</text>
 <path d="M425.6 92.0L425.6 359.5" stroke="#262c34" stroke-width="1" fill="none"/>
@@ -38,8 +38,8 @@
 <text x="389.1" y="165.5" text-anchor="end" font-size="13.5" font-weight="600" fill="#f0f6fc">5.0 ms</text>
 <text x="469.3" y="165.5" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">25 ms</text>
 <text x="880.0" y="165.5" text-anchor="end" font-size="13.5" font-weight="600" fill="#f0f6fc">4.9×</text>
-<text x="0.0" y="203.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">Start the next job</text>
-<text x="0.0" y="219.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">when the one before it ends</text>
+<text x="0.0" y="203.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">Submit to start</text>
+<text x="0.0" y="219.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">back-to-back jobs</text>
 <path d="M395.5 206.0L619.9 206.0" stroke="#262c34" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
 <circle cx="619.9" cy="206.0" r="7" fill="#0d1117"/><circle cx="619.9" cy="206.0" r="4" fill="none" stroke="#7d8590" stroke-width="2"/>
 <circle cx="553.6" cy="206.0" r="7" fill="#0d1117"/><circle cx="553.6" cy="206.0" r="5" fill="#7d8590"/>

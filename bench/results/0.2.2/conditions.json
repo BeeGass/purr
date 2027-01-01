@@ -5,19 +5,46 @@
   "slurm": "25.11.2, as packaged by Ubuntu 26.04",
   "cpu": "AMD Ryzen 9 9950X3D, 4 cores and 8 threads for each measurement",
   "kernel": "7.0.0-48-generic x86_64",
-  "setup": "one container for both systems, without control groups for jobs; the systems by turns",
+  "setup": "one container, one system at a time, no per-job control groups",
+  "launcher_request_mib": 2048,
+  "docker_limit_mib": 14336,
+  "container_peak_mib": null,
+  "aggregation": {
+    "latency": "Arithmetic mean of the p50 values from each round, with equal weight per round",
+    "throughput": "Arithmetic mean of the rates per round. Each array admission is one submission call.",
+    "footprint": "PSS in MiB. The legacy wakeups_per_s field counts voluntary context switches per second.",
+    "crash": "Per-trial losses and ID reuse, including repeated trials within each round"
+  },
   "state": {
-    "default": "XFS on NVMe",
-    "storage.tsv": "tmpfs, XFS on NVMe and Btrfs with zstd:1 on NVMe, as its last column says"
+    "default": "XFS on WD Black SN850X",
+    "xfs": "WD Black SN850X, same measurements as the default run",
+    "btrfs": "Samsung 9100 PRO, zstd:1",
+    "tmpfs": "Memory-backed, no persistence across power loss",
+    "storage.tsv and storage-submissions.tsv": "The medium and filesystem changed together. The compared profiles were purr and tuned Slurm."
   },
   "rounds": {
     "default": 3,
     "backfill_latency": 2,
-    "burst with default Slurm": "1, with 200 jobs"
+    "burst with default Slurm": "1, with 200 jobs. Any time quoted for 1,000 jobs is a linear extrapolation.",
+    "burst with purr or tuned Slurm": "3, each with 1,000 jobs"
   },
   "scheduler.tsv": "purr-sim bench, built from the sources of the release",
   "checks.tsv": {
     "theorems, tests, histories": "https://github.com/BeeGass/purr/actions/runs/53128876452",
+    "Linux workspace passes per architecture": {
+      "standard": 2313,
+      "launch": 95,
+      "query": 10,
+      "node": 177,
+      "total": 2595,
+      "standalone PMI passes excluded": 1
+    },
+    "macOS selected Rust tests": {
+      "standard": 1561,
+      "launch": 91,
+      "query": 10,
+      "total": 1662
+    },
     "states": "https://github.com/BeeGass/purr/actions/runs/53111643423",
     "command lines": "bench/results/format7/slurm-diff-175.json"
   }

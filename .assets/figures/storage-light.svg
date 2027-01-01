@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 246" width="880" height="246" role="img" aria-labelledby="t d" font-family="system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
-<title id="t">Your disk decides what certainty costs</title>
+<title id="t">Latency on three storage configurations</title>
 <desc id="d">Submit a job, In memory, purr: 0.7 ms. Submit a job, In memory, tuned Slurm: 1.2 ms. Submit a job, XFS, NVMe, purr: 1.0 ms. Submit a job, XFS, NVMe, tuned Slurm: 1.2 ms. Submit a job, Btrfs, NVMe, purr: 4.7 ms. Submit a job, Btrfs, NVMe, tuned Slurm: 1.3 ms. Run a command, In memory, purr: 1.7 ms. Run a command, In memory, tuned Slurm: 24 ms. Run a command, XFS, NVMe, purr: 5.0 ms. Run a command, XFS, NVMe, tuned Slurm: 25 ms. Run a command, Btrfs, NVMe, purr: 18 ms. Run a command, Btrfs, NVMe, tuned Slurm: 25 ms.</desc>
-<text x="0.0" y="20.0" text-anchor="start" font-size="17" font-weight="600" fill="#1f2328">Your disk decides what certainty costs</text>
-<text x="0.0" y="41.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">purr waits until the disk has a job before it says yes. Slurm answers from memory, and writes it down seconds later.</text>
+<text x="0.0" y="20.0" text-anchor="start" font-size="17" font-weight="600" fill="#1f2328">Latency on three storage configurations</text>
+<text x="0.0" y="41.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">Mean of three round medians. XFS ran on a WD SN850X and Btrfs on a Samsung 9100 PRO.</text>
 <text x="0.0" y="78.0" text-anchor="start" font-size="13.5" font-weight="600" fill="#1f2328">Submit a job</text>
 <path d="M112.0 90.0L112.0 236.0" stroke="#c2c9d1" stroke-width="1" fill="none"/>
 <text x="100.0" y="117.0" text-anchor="end" font-size="13.5" font-weight="400" fill="#1f2328">In memory</text>
