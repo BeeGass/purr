@@ -195,7 +195,7 @@ purr agent run -c 8 --mem 16G --time 10m --key test-1f3a -- cargo test
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".assets/format7/checks-dark.svg">
-  <img src=".assets/format7/checks-light.svg" width="100%" alt="Recorded Format 7 results include 5,298 Lean theorems, 615 expected TLA+ verdicts, 2,403 workspace tests passed with 29 ignored, 208 CLI comparisons and 92 MPI checks.">
+  <img src=".assets/format7/checks-light.svg" width="100%" alt="Recorded Format 7 results include 5,298 Lean theorems, 615 expected TLA+ verdicts, 2,404 workspace tests passed with 29 ignored, 208 CLI comparisons and 92 MPI checks.">
 </picture>
 
 [Lean proofs](proof/README.md) cover scheduling rules under stated assumptions.
