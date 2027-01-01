@@ -26,6 +26,7 @@
       apps = forAllSystems (system: {
         default = {
           type = "app";
+          inherit (self.packages.${system}.default) meta;
           program = "${self.packages.${system}.default}/bin/purr";
         };
       });
