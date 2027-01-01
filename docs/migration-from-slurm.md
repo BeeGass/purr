@@ -4,9 +4,9 @@ Start by trying a representative job in a [private cluster](getting-started.md).
 many of your existing scripts, but Slurm and purr have separate queues and control protocols.
 Keep the trial small or use spare machines. Both schedulers can allocate the same resources.
 
-Choose the [released manual cutover](installation.md#replacing-slurm), a
+Choose the [manual cutover](installation.md#replacing-slurm), a
 [side-by-side trial](installation.md#side-by-side-trials-and-automated-cutover),
-or the [data transfer workflow in this source tree](#transfer-a-slurm-site).
+or the [automated transfer](#transfer-a-slurm-site).
 
 The [comparison with Slurm 25.11.2](benchmarks/slurm-comparison.md) covers
 [208 command cases](../bench/results/format7/slurm-diff-175.json). In that run, 185 matched
@@ -15,7 +15,7 @@ for the options, output and failure behavior that matter to your scripts.
 
 ## Before switching
 
-1. Install the [0.2.0 package](installation.md#get-it) without changing system command links.
+1. Install the [0.2.1 package](installation.md#get-it) without changing system command links.
    Inspect your site configuration and the host. The first command reports settings purr
    cannot honor. The second also checks the host and controller, so an inactive controller
    can produce a note before the trial starts.
@@ -36,7 +36,7 @@ for the options, output and failure behavior that matter to your scripts.
 
 ## Which commands to use
 
-| Task | purr 0.2.0 |
+| Task | purr 0.2.1 |
 |---|---|
 | Run one machine | `purr daemon` combines the controller, compute node, accounting and local storage. |
 | Run a cluster | Run `purr ctld` on the controller and `purr noded` on compute hosts. [Installation](installation.md#several-machines) covers the shared key and service units. |
@@ -64,25 +64,20 @@ for the options, output and failure behavior that matter to your scripts.
 
 ## Transfer a Slurm site
 
-> [!IMPORTANT]
-> The [transition installer](../install-transition.sh) and
-> [history importer](../crates/ctld/src/import_slurm.rs) are newer than the
-> 0.2.0 packages. Downloading the latest release can still give you a binary
-> without `import-slurm`. The installer preserves available exports for later
-> import and warns if native history could not be transferred.
-
-For an offline rehearsal, build the full Linux binary from this checkout.
-Use its absolute path for the import, keeping the original Slurm commands
-on your path until the export is complete.
+Use the [0.2.1 transition installer](installation.md#side-by-side-trials-and-automated-cutover)
+and the full Linux `purr` binary. Keep Slurm's commands on your path for the
+export. Confirm the version and the presence of the
+[history importer](../crates/ctld/src/import_slurm.rs) before draining.
 
 ```sh
-cargo build --locked --release -p purr --bin purr
-importer="$PWD/target/release/purr"
+importer=$(command -v purr)
+"$importer" version
 "$importer" import-slurm --help
 ```
 
-If you use a custom Cargo target directory, adjust `importer` accordingly.
-Building a binary does not change which package the installer selects.
+If you built from source, set `importer` to the absolute path of that binary.
+The installer selects its own package with `--version` or `--package`. If you
+select 0.2.0, the installer warns and leaves the accounting export for later import.
 
 The transition has three distinct operations. An offline import adds finished
 jobs to history. Administrator commands recreate selected configuration in
@@ -111,7 +106,7 @@ reconciled all three.
 ```sh
 SAVE_DIR="$HOME/.local/state/purr/from-slurm-$(date +%Y%m%d-%H%M%S)"
 sh install-transition.sh --help
-sh install-transition.sh --dry-run --save-dir="$SAVE_DIR"
+sh install-transition.sh --version 0.2.1 --dry-run --save-dir="$SAVE_DIR"
 ```
 
 The default archive for a user is `${XDG_STATE_HOME:-$HOME/.local/state}/purr/from-slurm`.
@@ -186,9 +181,15 @@ resolvable user. An unresolved owner stops the import before history is written.
 
 ### Cut over and check the destination
 
-For an attended cutover, `sh install-transition.sh --wait --save-dir="$SAVE_DIR"`
-drains and waits for running jobs, captures the available records, stops Slurm
-services, and attempts the history import before starting purr. `--now`
+When the rehearsal and backups are complete, run the transition on the
+controller host.
+
+```sh
+sh install-transition.sh --version 0.2.1 --wait --save-dir="${SAVE_DIR:?set the archive directory}"
+```
+
+The installer drains Slurm, waits for running jobs, captures available records,
+stops Slurm services and attempts the history import before starting purr. `--now`
 requests requeue and hold for running batch work and ends interactive sessions.
 `--skip-jobs` skips capture and resubmission of waiting batches. Use `--dry-run`
 for inspection. Running without a job-handling flag can still install software.
@@ -283,6 +284,7 @@ and multi-user replay on a disposable copy before scheduling a production cutove
 
 ## Upgrading an existing purr site
 
-purr 0.2.0 reads [purr store formats 1 through 6](design/format-7.md) and writes format 7.
-Back up the state directory before the [upgrade](installation.md#upgrades). An older binary
-cannot read new records. This compatibility applies only to purr stores.
+purr 0.2.1 uses the same [store format 7](design/format-7.md) as 0.2.0.
+It also reads purr stores in formats 1 through 6. Back up the state directory
+before the [upgrade](installation.md#upgrades). A controller that only understands
+an earlier store format cannot read format 7 records.

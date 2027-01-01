@@ -83,8 +83,11 @@ just simulate             # 200,000 random histories, and 10,000 hostile ones
 ```
 
 The [CI workflow](../.github/workflows/ci.yml) runs 50,000 fault seeds and
-3,000 fuzz seeds per simulation job, using the run number to vary the starting
-seed. It runs the quick TLA+ suite. The [Models workflow](../.github/workflows/models.yml)
+3,000 fuzz seeds across four parallel jobs per run. The
+[nightly workflow](../.github/workflows/nightly-assurance.yml) divides
+1,000,000 fault seeds and 50,000 fuzz seeds across eight jobs by default.
+Each range has a reproducible start and count. CI also runs the quick
+TLA+ suite. The [Models workflow](../.github/workflows/models.yml)
 runs the full suite weekly and on request.
 
 ### When a job is charged

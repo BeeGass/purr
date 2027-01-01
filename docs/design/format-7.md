@@ -1,6 +1,6 @@
 # Format 7, upgrades and controller failover
 
-purr 0.2.0 writes **store format 7** and speaks **protocol 6**. The numbers
+purr 0.2.1 and 0.2.0 both use **store format 7** and **protocol 6**. The numbers
 answer different questions. The [store version](../../crates/core/src/format.rs)
 determines how to decode each file. The [protocol number](../../crates/core/src/msg.rs)
 in the greeting governs which messages a connection can exchange.
@@ -16,7 +16,7 @@ in the greeting governs which messages a connection can exchange.
    Local clients on protocols 1–5 retain a [limited set of requests](../installation.md#older-local-clients).
    Node, peer and direct step connections have separate compatibility rules.
 
-**Rollback requires the old backup.** A format 6 controller cannot read new
+**Rolling back to format 6 requires the old backup.** A format 6 controller cannot read new
 format 7 records. Restoring the backup returns the queue to that point in time.
 Account for submissions and running attempts since the backup before resuming work.
 

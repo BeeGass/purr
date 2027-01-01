@@ -15,6 +15,7 @@ use purr_core::state::State;
 use purr_core::time::{Span, Time};
 
 use super::{Facts, lends, network};
+use crate::world::books::Books;
 
 /// A node that has lost a run although it answers is probably going down. It gets nothing new for
 /// this long.
@@ -84,7 +85,7 @@ fn measured_room(
 }
 
 /// A job that waits for what others find starts only once they have found it.
-fn found_first(replay: &State, job: &Job) -> Result<(), String> {
+fn found_first(replay: &State, job: &Job, books: &Books) -> Result<(), String> {
     let all = job.spec.dependency.iter().filter(|d| d.all);
     for term in all.flat_map(|d| &d.terms) {
         let DepTerm::AfterIf(t, conditions) = term else {
@@ -99,14 +100,13 @@ fn found_first(replay: &State, job: &Job) -> Result<(), String> {
             }
         };
         for target in targets.map(JobId) {
-            // One that has been forgotten was looked at when this job ran before. One that has
-            // been queued again may have been looked at before that: a job that is queued keeps
-            // what it was queued for, as with every dependency.
+            // A retried consumer may already have run before its producer was forgotten.
+            // For a retried producer, require evidence that an earlier attempt matched.
             let met = replay.jobs.get(target).map_or(job.attempt > 0, |o| {
                 let succeeded = o.end.is_some() && o.state == JobState::Completed;
-                o.attempt > 0 || succeeded && conditions.iter().all(|c| c.holds(&o.spec.labels))
+                succeeded && conditions.iter().all(|c| c.holds(&o.spec.labels))
             });
-            if !met {
+            if !met && !books.previously_met(target, job.id, conditions) {
                 let id = job.id;
                 return Err(format!(
                     "job {id} started although job {target} did not find what {term:?} asks"
@@ -145,6 +145,7 @@ pub(in crate::world) fn decision(
     core: &Core,
     replay: &State,
     facts: &Facts,
+    books: &Books,
     now: Time,
     event: &Event,
 ) -> Result<(), String> {
@@ -170,7 +171,7 @@ pub(in crate::world) fn decision(
     if job.hold.is_some() {
         return Err(format!("job {id} started while held"));
     }
-    found_first(replay, job)?;
+    found_first(replay, job, books)?;
     network::placed(core, job, alloc, now)?;
     let res = &job.spec.res;
     if let Some(wanted) = &res.constraint {
@@ -327,4 +328,84 @@ pub(in crate::world) fn decision(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use purr_core::job::{Exit, Reason};
+    use purr_core::outcome::Condition;
+    use purr_core::spec::{Dependency, JobSpec};
+
+    #[test]
+    fn a_queued_consumer_can_start_after_the_next_producer_attempt_is_purged() {
+        let report = crate::world::play(20_261_541_421, None);
+        assert_eq!(report.failure, None);
+        assert_eq!(
+            report.counts.get("jobs started on what another found"),
+            Some(&1)
+        );
+    }
+
+    #[test]
+    fn an_earlier_result_only_covers_matching_consumers_present_before_requeue() {
+        let mut replay = State::default();
+        let mut books = Books::default();
+        let producer = JobId(1);
+        let submit = |first, spec| Event::Submitted {
+            first: JobId(first),
+            spec: Arc::new(spec),
+            tasks: vec![],
+            parts: vec![],
+            limit: Span::from_secs(60),
+            priority: 1,
+            at: Time(0),
+        };
+        let consumer = |text| JobSpec {
+            dependency: Some(Dependency {
+                all: true,
+                terms: vec![DepTerm::AfterIf(
+                    producer.into(),
+                    vec![Condition::parse(text).unwrap()],
+                )],
+            }),
+            ..JobSpec::default()
+        };
+        replay
+            .apply(&submit(
+                1,
+                JobSpec {
+                    labels: vec![("outcome.acc".into(), "1".into())],
+                    ..JobSpec::default()
+                },
+            ))
+            .unwrap();
+        replay.apply(&submit(2, consumer("acc.eq.1"))).unwrap();
+        replay.apply(&submit(3, consumer("acc.eq.0"))).unwrap();
+        let run = replay.jobs.get(producer).unwrap().run();
+        replay
+            .apply(&Event::Finished {
+                run,
+                state: JobState::Completed,
+                exit: Exit::default(),
+                reason: Reason::None,
+                by: None,
+                at: Time(0),
+            })
+            .unwrap();
+        let requeue = Event::Requeued {
+            run,
+            hold: None,
+            reason: Reason::None,
+            launch_failures: 0,
+            at: Time(0),
+        };
+        books.before_requeue(&replay, &requeue);
+        replay.apply(&requeue).unwrap();
+        replay.apply(&submit(4, consumer("acc.eq.1"))).unwrap();
+        let check = |id| found_first(&replay, replay.jobs.get(JobId(id)).unwrap(), &books);
+        assert_eq!(check(2), Ok(()));
+        assert!(check(3).is_err());
+        assert!(check(4).is_err());
+    }
 }

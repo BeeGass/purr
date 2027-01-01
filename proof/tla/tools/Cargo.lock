@@ -13,14 +13,14 @@ dependencies = [
 
 [[package]]
 name = "purr-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "purr-tracegen"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "purr-core",
 ]

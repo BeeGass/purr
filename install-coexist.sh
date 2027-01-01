@@ -60,7 +60,7 @@ Options:
   --gpus N             Advertise N NVIDIA GPUs to purr (default: auto-detect, 0 offers none)
   --shards N           Configure N shares across purr's GPUs (e.g. 96)
   --cluster NAME       ClusterName in coexist.toml (default: purr-coexist)
-  --version VERSION    Install a specific release version (e.g. 0.2.0; defaults to latest release)
+  --version VERSION    Install a specific release version (e.g. 0.2.1; defaults to latest release)
   --package FILE       Install from a local .tar.gz, .deb, .rpm, .pkg.tar.zst, or .apk
   --prefix DIR         Install prefix (default: ~/.local for --user, /usr/local for --system tarball)
   --links-dir DIR      Isolated directory for purr's Slurm command links
