@@ -296,9 +296,8 @@ impl Daemon {
             // The site's own meter is only known once the controller has spoken; ours is asked.
             hardware::own_hardware(None)
         };
-        let mut hardware = hardware::describe(&topology);
         topology.io = std::sync::Arc::new(io_topology);
-        hardware.io_topology = std::sync::Arc::clone(&topology.io);
+        let mut hardware = hardware::describe(&topology);
         topology.note_gpus(&found);
         hardware.gpus = found;
         let gpus = hardware

@@ -59,9 +59,7 @@ fn parsed(args: &[String]) -> Option<FileSpec> {
 
 /// An error as the C library words it.
 fn words(error: &io::Error) -> String {
-    let text = error.to_string();
-    let end = text.find(" (os error ").unwrap_or(text.len());
-    text[..end].to_owned()
+    purr_sys::os::error_words(error)
 }
 
 /// Writes standard input to the file that the arguments name, `purr receive`. Nothing of it
@@ -103,14 +101,15 @@ fn accept(args: &[String], content: &mut dyn Read) -> io::Result<()> {
     }
 }
 
-/// Writes the content beside the file and then puts it in its place, all at once.
-fn write(spec: &FileSpec, content: &mut dyn Read) -> io::Result<()> {
+/// Validates the destination path, optionally creates its parent directory,
+/// checks `!force`, and creates a private temporary file beside `spec.path`.
+fn prepare_temp(spec: &FileSpec, dir_mode: u32) -> io::Result<(PathBuf, File)> {
     let path = Path::new(&spec.path);
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
     if spec.make_dir {
-        match DirBuilder::new().mode(0o755).create(dir) {
+        match DirBuilder::new().mode(dir_mode).create(dir) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
             _ => {}
         }
@@ -119,7 +118,13 @@ fn write(spec: &FileSpec, content: &mut dyn Read) -> io::Result<()> {
         return Err(Errno::EXIST.into());
     }
     let name = name.to_string_lossy();
-    let (temp, file) = beside(dir, &name)?;
+    beside(dir, &name)
+}
+
+/// Writes the content beside the file and then puts it in its place, all at once.
+fn write(spec: &FileSpec, content: &mut dyn Read) -> io::Result<()> {
+    let path = Path::new(&spec.path);
+    let (temp, file) = prepare_temp(spec, 0o755)?;
     let done = fill(&file, content, spec).and_then(|()| place(&temp, path, spec.force));
     if done.is_err() {
         let _ = std::fs::remove_file(&temp);
@@ -140,22 +145,8 @@ pub(crate) struct DirectFileWriter {
 impl DirectFileWriter {
     /// Validates destination constraints and opens a private temp file beside `spec.path`.
     pub(crate) fn open(spec: FileSpec) -> io::Result<Self> {
-        let path = Path::new(&spec.path);
-        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-            return Err(io::ErrorKind::InvalidInput.into());
-        };
-        if spec.make_dir {
-            // Match `purr receive`'s `umask 0o077` on newly created `_libs` directories.
-            match DirBuilder::new().mode(0o700).create(dir) {
-                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
-                _ => {}
-            }
-        }
-        if !spec.force && path.symlink_metadata().is_ok() {
-            return Err(Errno::EXIST.into());
-        }
-        let name = name.to_string_lossy();
-        let (temp, file) = beside(dir, &name)?;
+        // Match `purr receive`'s `umask 0o077` on newly created `_libs` directories.
+        let (temp, file) = prepare_temp(&spec, 0o700)?;
         Ok(Self {
             spec,
             temp,

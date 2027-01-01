@@ -33,19 +33,12 @@ pub(super) fn steps(sample: &Sample, run: Run, holder: &Holder) -> Vec<(StepId, 
         if !holder.units.iter().any(|(d, _)| *d == device) {
             continue;
         }
-        let total = out.entry(id).or_default().entry(device).or_insert(CardUse {
-            device,
-            mem_mb: card.mem_mb,
-            used_mb: 0,
-            busy: card.by_process.then_some(0),
-            slowed: card.slowed,
-            clock: card.clock,
-        });
-        total.used_mb = total.used_mb.saturating_add(p.used_mb);
-        total.busy = total
-            .busy
-            .zip(p.busy)
-            .map(|(a, b)| a.saturating_add(b).min(100));
+        let total = out
+            .entry(id)
+            .or_default()
+            .entry(device)
+            .or_insert_with(|| super::card_use(device, Some(card)));
+        super::add_process_use(total, p.used_mb, p.busy);
     }
     out.into_iter()
         .map(|(step, cards)| (step, cards.into_values().collect()))
@@ -198,54 +191,46 @@ impl Tenants {
             }
             if let Some(before) = prev_shared.get(&device)
                 && let Ok(us) = u64::try_from(now.saturating_duration_since(before.at).as_micros())
-                && (1..=5_000_000).contains(&us)
-                && let Some(delta_mj) = mj.checked_sub(before.mj)
             {
-                let all_busy_known =
-                    card.by_process && all_on_device.iter().all(|p| p.busy.is_some());
-                let sum_busy: u128 = if all_busy_known {
-                    all_on_device.iter().fold(0_u128, |acc, p| {
-                        acc.saturating_add(u128::from(p.busy.unwrap_or(0)))
-                    })
-                } else {
-                    0
-                };
-                let sum_mem: u128 = all_on_device
+                let (all_busy_known, sum_busy, sum_mem) = all_on_device.iter().fold(
+                    (card.by_process, 0_u128, 0_u128),
+                    |(known, busy, mem), p| {
+                        (
+                            known && p.busy.is_some(),
+                            busy.saturating_add(u128::from(p.busy.unwrap_or(0))),
+                            mem.saturating_add(u128::from(p.used_mb)),
+                        )
+                    },
+                );
+                let use_busy = all_busy_known && sum_busy > 0;
+                let observations: Vec<(Option<Run>, u128, bool)> = all_on_device
                     .iter()
-                    .fold(0_u128, |acc, p| acc.saturating_add(u128::from(p.used_mb)));
-                let weight_of = |p: &&super::Use| -> u128 {
-                    if sum_busy > 0 {
-                        u128::from(p.busy.unwrap_or(0))
-                    } else if sum_mem > 0 {
-                        u128::from(p.used_mb)
-                    } else {
-                        1
-                    }
-                };
-                let total_weight: u128 = all_on_device
-                    .iter()
-                    .fold(0_u128, |acc, p| acc.saturating_add(weight_of(p)));
-                if total_weight > 0 {
-                    for (&run, &now_step) in &eligible_runs {
-                        let Some(&before_step) = before.eligible_runs.get(&run) else {
-                            continue;
+                    .map(|p| {
+                        let weight = if use_busy {
+                            u128::from(p.busy.unwrap_or(0))
+                        } else if sum_mem > 0 {
+                            u128::from(p.used_mb)
+                        } else {
+                            1
                         };
-                        let run_weight: u128 = all_on_device
-                            .iter()
-                            .filter(|p| p.run == Some(run))
-                            .fold(0_u128, |acc, p| acc.saturating_add(weight_of(p)));
-                        let share = u128::from(delta_mj)
-                            .saturating_mul(run_weight)
-                            .checked_div(total_weight)
-                            .unwrap_or(0)
-                            .min(u128::from(delta_mj));
-                        let attributed_mj = u64::try_from(share).unwrap_or(delta_mj);
+                        let full = p.run.is_some_and(|r| {
+                            eligible_runs.contains_key(&r) && before.eligible_runs.contains_key(&r)
+                        });
+                        (p.run, weight, full)
+                    })
+                    .collect();
+                if let Some((interval, attributed)) =
+                    Energy::attribute_shared(before.mj, mj, us, &observations)
+                {
+                    for (run, attributed_mj) in attributed {
+                        let now_step = eligible_runs.get(&run).copied().flatten();
+                        let before_step = before.eligible_runs.get(&run).copied().flatten();
                         let step = now_step.filter(|s| Some(*s) == before_step);
                         out.entry(run).or_default().push((
                             step,
                             Energy {
                                 mj: attributed_mj,
-                                observed_us: us,
+                                observed_us: interval.observed_us,
                             },
                         ));
                     }

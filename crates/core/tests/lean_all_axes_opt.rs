@@ -215,72 +215,40 @@ fn byte_vec_wire_framing_is_bit_identical_to_legacy_postcard_vec()
     Ok(())
 }
 
-/// Evaluates the proportional stranger-discounted GPU energy formula proven in
-/// `SharedGpuAndFastBootOpt.lean` on top of live [`Energy::between`] interval validation.
-fn proportional_shared_energy(
-    before_mj: u64,
-    after_mj: u64,
-    elapsed_us: u64,
-    observations: &[(Option<u32>, u64, bool)],
-) -> BTreeMap<u32, u64> {
-    let mut attributed = BTreeMap::new();
-    let Some(interval) = Energy::between(before_mj, after_mj, elapsed_us) else {
-        return attributed;
-    };
-    let total_weight: u128 = observations
-        .iter()
-        .fold(0_u128, |acc, &(_, w, _)| acc.saturating_add(u128::from(w)));
-    if total_weight == 0 {
-        return attributed;
-    }
-    let mut eligible_runs = BTreeSet::new();
-    for &(owner, _, full_interval) in observations {
-        if let Some(run_id) = owner
-            && full_interval
-        {
-            eligible_runs.insert(run_id);
-        }
-    }
-    for run_id in eligible_runs {
-        let run_weight: u128 = observations
-            .iter()
-            .filter(|&&(owner, _, full)| owner == Some(run_id) && full)
-            .fold(0_u128, |acc, &(_, w, _)| acc.saturating_add(u128::from(w)));
-        let share = (u128::from(interval.mj) * run_weight) / total_weight;
-        let mj = u64::try_from(share).unwrap_or(interval.mj);
-        attributed.insert(run_id, mj);
-    }
-    attributed
-}
-
 #[test]
 fn shared_gpu_energy_conservation_and_stranger_discount_lockstep() {
-    // Counter reset (`after < before`), zero elapsed, and stale gap (`> 5_000_000` us) return zero.
-    let sample_obs = vec![(Some(1_u32), 40_u64, true), (None, 60_u64, true)];
+    // Counter reset (`after < before`), zero elapsed, and stale gap (`> 5_000_000` us) return none.
+    let sample_obs = vec![(Some(1_u32), 40_u128, true), (None, 60_u128, true)];
     assert_eq!(Energy::between(500, 400, 1_000_000), None);
     assert_eq!(Energy::between(500, 600, 0), None);
     assert_eq!(Energy::between(500, 600, 5_000_001), None);
-    assert!(proportional_shared_energy(500, 400, 1_000_000, &sample_obs).is_empty());
-    assert!(proportional_shared_energy(500, 600, 0, &sample_obs).is_empty());
-    assert!(proportional_shared_energy(500, 600, 5_000_001, &sample_obs).is_empty());
+    assert_eq!(
+        Energy::attribute_shared(500, 400, 1_000_000, &sample_obs),
+        None
+    );
+    assert_eq!(Energy::attribute_shared(500, 600, 0, &sample_obs), None);
+    assert_eq!(
+        Energy::attribute_shared(500, 600, 5_000_001, &sample_obs),
+        None
+    );
 
     // Exact match with the concrete Lean `decide` witness in `SharedGpuAndFastBootOpt.lean`:
     // runs 1 (w=30, full), 2 (w=20, full), stranger (w=50, full), run 3 (w=10, mid-interval);
     // totalWeight = 110, deltaMj = 110 -> run 1 gets 30 mJ, run 2 gets 20 mJ, run 3 gets 0 mJ.
     let lean_witness = vec![
-        (Some(1_u32), 30_u64, true),
-        (Some(2_u32), 20_u64, true),
-        (None, 50_u64, true),
-        (Some(3_u32), 10_u64, false),
+        (Some(1_u32), 30_u128, true),
+        (Some(2_u32), 20_u128, true),
+        (None, 50_u128, true),
+        (Some(3_u32), 10_u128, false),
     ];
-    let out = proportional_shared_energy(1_000, 1_110, 1_000_000, &lean_witness);
+    let (_, out) = Energy::attribute_shared(1_000, 1_110, 1_000_000, &lean_witness).unwrap();
     assert_eq!(out.get(&1).copied(), Some(30));
     assert_eq!(out.get(&2).copied(), Some(20));
     assert_eq!(out.get(&3).copied(), None);
 
     // Sole full-interval owner receives exact `delta_mj`.
-    let sole = vec![(Some(9_u32), 48_u64, true)];
-    let sole_out = proportional_shared_energy(2_000, 2_825, 500_000, &sole);
+    let sole = vec![(Some(9_u32), 48_u128, true)];
+    let (_, sole_out) = Energy::attribute_shared(2_000, 2_825, 500_000, &sole).unwrap();
     assert_eq!(sole_out.get(&9).copied(), Some(825));
 }
 
@@ -291,23 +259,24 @@ proptest! {
         delta_mj in 0_u64..5_000_000,
         elapsed_us in 1_u64..=5_000_000,
         obs in proptest::collection::vec(
-            (prop::option::of(1_u32..=6), 1_u64..=100, any::<bool>()),
+            (prop::option::of(1_u32..=6), 1_u128..=100, any::<bool>()),
             1..=16,
         ),
     ) {
         let after_mj = before_mj + delta_mj;
-        let out = proportional_shared_energy(before_mj, after_mj, elapsed_us, &obs);
+        let out = Energy::attribute_shared(before_mj, after_mj, elapsed_us, &obs)
+            .map_or_else(BTreeMap::new, |(_, map)| map);
         let sum_attributed: u128 = out.values().fold(0_u128, |acc, &v| acc + u128::from(v));
 
         // Theorem `proportional_energy_conserved`: sum <= delta_mj.
         prop_assert!(sum_attributed <= u128::from(delta_mj));
 
         // Theorem `stranger_discount_bound`: sum <= delta_mj * (total - stranger) / total.
-        let total_w: u128 = obs.iter().fold(0_u128, |acc, &(_, w, _)| acc + u128::from(w));
+        let total_w: u128 = obs.iter().fold(0_u128, |acc, &(_, w, _)| acc + w);
         let stranger_w: u128 = obs
             .iter()
             .filter(|&&(owner, _, _)| owner.is_none())
-            .fold(0_u128, |acc, &(_, w, _)| acc + u128::from(w));
+            .fold(0_u128, |acc, &(_, w, _)| acc + w);
         let cap = (u128::from(delta_mj) * (total_w - stranger_w)) / total_w;
         prop_assert!(sum_attributed <= cap);
     }

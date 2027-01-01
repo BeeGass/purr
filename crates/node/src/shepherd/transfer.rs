@@ -115,6 +115,32 @@ struct ChildRelay {
 }
 
 impl ChildRelay {
+    fn try_push(&mut self, frame: Arc<ToStep>) -> Option<Arc<ToStep>> {
+        match self.tx.try_send(frame) {
+            Ok(()) => None,
+            Err(TrySendError::Disconnected(_)) => {
+                self.disconnected = true;
+                None
+            }
+            Err(TrySendError::Full(returned)) => {
+                // Store-then-retry prevents losing a wakeup if the worker drained concurrently.
+                self.wake_when_room.store(true, Ordering::Release);
+                match self.tx.try_send(returned) {
+                    Ok(()) => {
+                        self.wake_when_room.store(false, Ordering::Release);
+                        None
+                    }
+                    Err(TrySendError::Disconnected(_)) => {
+                        self.wake_when_room.store(false, Ordering::Release);
+                        self.disconnected = true;
+                        None
+                    }
+                    Err(TrySendError::Full(still_full)) => Some(still_full),
+                }
+            }
+        }
+    }
+
     fn enqueue(&mut self, frame: Arc<ToStep>) {
         if self.disconnected {
             return;
@@ -123,21 +149,8 @@ impl ChildRelay {
             self.pending.push_back(frame);
             return;
         }
-        match self.tx.try_send(frame) {
-            Ok(()) => {}
-            Err(TrySendError::Disconnected(_)) => self.disconnected = true,
-            Err(TrySendError::Full(returned)) => {
-                // Store-then-retry prevents losing a wakeup if the worker drained concurrently.
-                self.wake_when_room.store(true, Ordering::Release);
-                match self.tx.try_send(returned) {
-                    Ok(()) => self.wake_when_room.store(false, Ordering::Release),
-                    Err(TrySendError::Disconnected(_)) => {
-                        self.wake_when_room.store(false, Ordering::Release);
-                        self.disconnected = true;
-                    }
-                    Err(TrySendError::Full(still_full)) => self.pending.push_back(still_full),
-                }
-            }
+        if let Some(still_full) = self.try_push(frame) {
+            self.pending.push_back(still_full);
         }
     }
 
@@ -147,29 +160,13 @@ impl ChildRelay {
             return;
         }
         while let Some(frame) = self.pending.pop_front() {
-            match self.tx.try_send(frame) {
-                Ok(()) => {}
-                Err(TrySendError::Disconnected(_)) => {
-                    self.disconnected = true;
-                    self.pending.clear();
-                    return;
-                }
-                Err(TrySendError::Full(returned)) => {
-                    self.wake_when_room.store(true, Ordering::Release);
-                    match self.tx.try_send(returned) {
-                        Ok(()) => self.wake_when_room.store(false, Ordering::Release),
-                        Err(TrySendError::Disconnected(_)) => {
-                            self.wake_when_room.store(false, Ordering::Release);
-                            self.disconnected = true;
-                            self.pending.clear();
-                            return;
-                        }
-                        Err(TrySendError::Full(still_full)) => {
-                            self.pending.push_front(still_full);
-                            return;
-                        }
-                    }
-                }
+            if let Some(still_full) = self.try_push(frame) {
+                self.pending.push_front(still_full);
+                return;
+            }
+            if self.disconnected {
+                self.pending.clear();
+                return;
             }
         }
     }
@@ -450,6 +447,36 @@ impl Transfer {
         self.update_backpressure(watcher);
     }
 
+    fn write_and_relay(
+        &mut self,
+        watcher: &mut Watcher,
+        decoded: Option<&[u8]>,
+        frame: ToStep,
+    ) -> bool {
+        let bytes = match (decoded, &frame) {
+            (Some(bytes), _) => bytes,
+            (None, ToStep::Stdin(bytes)) => bytes.as_slice(),
+            (None, _) => &[],
+        };
+        match &mut self.writer {
+            Writer::Direct(direct) => {
+                if let Err(err) = direct.write_chunk(bytes) {
+                    let why = reason(&err);
+                    self.abort(watcher, &why);
+                    return false;
+                }
+            }
+            Writer::Helper(helper) if helper.input.is_some() => {
+                helper.queue.extend(bytes.iter().copied());
+            }
+            Writer::Helper(_) | Writer::Done(_) => {}
+        }
+        if let Some(relay) = &mut self.relay {
+            relay.send_frame(Arc::new(frame));
+        }
+        true
+    }
+
     /// Takes what the client has sent.
     fn hear(&mut self, watcher: &mut Watcher) {
         loop {
@@ -458,25 +485,12 @@ impl Transfer {
                 None => return,
             };
             match next {
-                Ok(Some(ToStep::Stdin(data))) => {
+                Ok(Some(frame @ ToStep::Stdin(_))) => {
                     if self.complete {
                         continue;
                     }
-                    match &mut self.writer {
-                        Writer::Direct(direct) => {
-                            if let Err(err) = direct.write_chunk(&data) {
-                                let why = reason(&err);
-                                self.abort(watcher, &why);
-                                return;
-                            }
-                        }
-                        Writer::Helper(helper) if helper.input.is_some() => {
-                            helper.queue.extend(data.iter().copied());
-                        }
-                        Writer::Helper(_) | Writer::Done(_) => {}
-                    }
-                    if let Some(relay) = &mut self.relay {
-                        relay.send_frame(Arc::new(ToStep::Stdin(data)));
+                    if !self.write_and_relay(watcher, None, frame) {
+                        return;
                     }
                 }
                 Ok(Some(ToStep::StdinLz4 { raw_len, data })) => {
@@ -495,21 +509,9 @@ impl Transfer {
                             return;
                         }
                     };
-                    match &mut self.writer {
-                        Writer::Direct(direct) => {
-                            if let Err(err) = direct.write_chunk(&decoded) {
-                                let why = reason(&err);
-                                self.abort(watcher, &why);
-                                return;
-                            }
-                        }
-                        Writer::Helper(helper) if helper.input.is_some() => {
-                            helper.queue.extend(decoded);
-                        }
-                        Writer::Helper(_) | Writer::Done(_) => {}
-                    }
-                    if let Some(relay) = &mut self.relay {
-                        relay.send_frame(Arc::new(ToStep::StdinLz4 { raw_len, data }));
+                    let frame = ToStep::StdinLz4 { raw_len, data };
+                    if !self.write_and_relay(watcher, Some(&decoded), frame) {
+                        return;
                     }
                 }
                 Ok(Some(ToStep::StdinEnd)) => {
@@ -823,16 +825,22 @@ impl Shepherd {
         }
     }
 
+    fn finish_transfer_if_done(&mut self, at: usize) -> bool {
+        if self.transfers[at].is_finished() {
+            let transfer = self.transfers.swap_remove(at);
+            self.complete_transfer(transfer);
+            return true;
+        }
+        false
+    }
+
     /// The pipe to a writer takes more, or a relay child finished or freed queue space.
     pub(super) fn transfer_ready(&mut self, serial: u32) {
         let Some(at) = self.transfers.iter().position(|t| t.serial == serial) else {
             return;
         };
         self.transfers[at].pump(&mut self.watcher);
-        if self.transfers[at].is_finished() {
-            let transfer = self.transfers.swap_remove(at);
-            self.complete_transfer(transfer);
-        }
+        self.finish_transfer_if_done(at);
     }
 
     /// Something happened on the connection of a file's sender. False if `serial` is none.
@@ -863,10 +871,7 @@ impl Shepherd {
                 transfer.abort(&mut self.watcher, "the transfer was cut short");
             }
         }
-        if self.transfers[at].is_finished() {
-            let transfer = self.transfers.swap_remove(at);
-            self.complete_transfer(transfer);
-        }
+        self.finish_transfer_if_done(at);
         true
     }
 
@@ -911,10 +916,7 @@ impl Shepherd {
             }
         }
         self.transfers[at].writer = Writer::Done(outcome);
-        if self.transfers[at].is_finished() {
-            let transfer = self.transfers.swap_remove(at);
-            self.complete_transfer(transfer);
-        }
+        self.finish_transfer_if_done(at);
         true
     }
 
@@ -928,10 +930,7 @@ impl Shepherd {
                     "Job/step already completing or completed",
                 );
             }
-            if self.transfers[idx].is_finished() {
-                let transfer = self.transfers.swap_remove(idx);
-                self.complete_transfer(transfer);
-            } else {
+            if !self.finish_transfer_if_done(idx) {
                 idx += 1;
             }
         }
@@ -951,10 +950,7 @@ impl Shepherd {
                 }
                 self.transfers[idx].abort(&mut self.watcher, "the transfer was cut short");
             }
-            if self.transfers[idx].is_finished() {
-                let transfer = self.transfers.swap_remove(idx);
-                self.complete_transfer(transfer);
-            } else {
+            if !self.finish_transfer_if_done(idx) {
                 idx += 1;
             }
         }
@@ -990,5 +986,70 @@ impl Shepherd {
         }
         // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort reap of discard helper
         let _ = purr_sys::process::reap(child.pid);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stdin_frame(tag: u8) -> Arc<ToStep> {
+        Arc::new(ToStep::Stdin(vec![tag]))
+    }
+
+    fn recv_tag(rx: &mpsc::Receiver<Arc<ToStep>>) -> Option<u8> {
+        match rx.try_recv().ok()?.as_ref() {
+            ToStep::Stdin(bytes) => bytes.first().copied(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn child_relay_preserves_fifo_signals_wakeup_and_handles_disconnect() {
+        let (tx, rx) = mpsc::sync_channel::<Arc<ToStep>>(1);
+        let wake_when_room = Arc::new(AtomicBool::new(false));
+        let mut relay = ChildRelay {
+            tx,
+            pending: VecDeque::new(),
+            wake_when_room: Arc::clone(&wake_when_room),
+            disconnected: false,
+        };
+
+        // Frame 1 fills capacity-1 channel without arming wake_when_room.
+        relay.enqueue(stdin_frame(1));
+        assert!(relay.pending.is_empty());
+        assert!(!wake_when_room.load(Ordering::Acquire));
+
+        // Frames 2 and 3 queue in pending order with wake_when_room armed.
+        relay.enqueue(stdin_frame(2));
+        relay.enqueue(stdin_frame(3));
+        assert_eq!(relay.pending.len(), 2);
+        assert!(wake_when_room.load(Ordering::Acquire));
+
+        // Draining while still full keeps frame 2 at the front (FIFO).
+        relay.drain_pending();
+        assert_eq!(relay.pending.len(), 2);
+        assert!(wake_when_room.load(Ordering::Acquire));
+
+        // Draining after freeing one slot sends frame 2 and keeps frame 3 queued.
+        assert_eq!(recv_tag(&rx), Some(1));
+        relay.drain_pending();
+        assert_eq!(relay.pending.len(), 1);
+        assert_eq!(recv_tag(&rx), Some(2));
+        relay.drain_pending();
+        assert!(relay.pending.is_empty());
+        assert_eq!(recv_tag(&rx), Some(3));
+
+        // Receiver disconnect clears pending frames and ignores later enqueues.
+        relay.enqueue(stdin_frame(4));
+        relay.enqueue(stdin_frame(5));
+        assert_eq!(relay.pending.len(), 1);
+        drop(rx);
+        relay.drain_pending();
+        assert!(relay.disconnected);
+        assert!(relay.pending.is_empty());
+        assert!(!relay.held_back());
+        relay.enqueue(stdin_frame(6));
+        assert!(relay.pending.is_empty());
     }
 }

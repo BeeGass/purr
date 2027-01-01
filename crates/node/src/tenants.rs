@@ -504,27 +504,40 @@ impl Tenants {
     }
 }
 
-/// What the processes of a run do on one GPU.
-fn usage(sample: &Sample, run: Run, device: u16) -> CardUse {
-    let card = sample.cards.get(usize::from(device)).copied().flatten();
-    let mine = sample
-        .uses
-        .iter()
-        .filter(|u| u.run == Some(run) && u.card == device);
-    let (used_mb, busy) = mine.fold((0_u64, Some(0_u8)), |(used, busy), u| {
-        (
-            used.saturating_add(u.used_mb),
-            busy.zip(u.busy).map(|(a, b)| a.saturating_add(b).min(100)),
-        )
-    });
+/// Initializes a [`CardUse`] summary from an optional device [`Card`] sample.
+#[must_use]
+pub(super) fn card_use(device: u16, card: Option<Card>) -> CardUse {
     CardUse {
         device,
         mem_mb: card.map_or(0, |c| c.mem_mb),
-        used_mb,
-        busy: card.filter(|c| c.by_process).and(busy),
+        used_mb: 0,
+        busy: card.filter(|c| c.by_process).and(Some(0)),
         slowed: card.is_some_and(|c| c.slowed),
         clock: card.map_or(0, |c| c.clock),
     }
+}
+
+/// Accumulates one process observation into `total`, saturating memory and utilization.
+pub(super) fn add_process_use(total: &mut CardUse, used_mb: u64, busy: Option<u8>) {
+    total.used_mb = total.used_mb.saturating_add(used_mb);
+    total.busy = total
+        .busy
+        .zip(busy)
+        .map(|(a, b)| a.saturating_add(b).min(100));
+}
+
+/// What the processes of a run do on one GPU.
+fn usage(sample: &Sample, run: Run, device: u16) -> CardUse {
+    let card = sample.cards.get(usize::from(device)).copied().flatten();
+    let mut total = card_use(device, card);
+    for u in sample
+        .uses
+        .iter()
+        .filter(|u| u.run == Some(run) && u.card == device)
+    {
+        add_process_use(&mut total, u.used_mb, u.busy);
+    }
+    total
 }
 
 #[cfg(test)]

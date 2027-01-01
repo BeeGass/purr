@@ -212,11 +212,7 @@ fn log(message: impl std::fmt::Display) {
 
 /// The text of an error as the C library has it.
 fn reason(error: &io::Error) -> String {
-    let text = error.to_string();
-    match text.find(" (os error ") {
-        Some(at) => text[..at].to_owned(),
-        None => text,
-    }
+    purr_sys::os::error_words(error)
 }
 
 pub(crate) fn now() -> Time {
