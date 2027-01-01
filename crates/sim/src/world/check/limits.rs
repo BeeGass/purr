@@ -4,6 +4,8 @@
 //! controller counts of each group is what its jobs come to.
 
 mod grants;
+#[cfg(test)]
+mod tests;
 
 pub(in crate::world) use grants::Grants;
 
@@ -14,6 +16,7 @@ use purr_core::event::Event;
 use purr_core::ids::PartIdx;
 use purr_core::job::{Job, Reason};
 use purr_core::machine::Core;
+use purr_core::spec::Resources;
 use purr_core::state::State;
 use purr_core::time::Span;
 
@@ -46,25 +49,39 @@ fn holding(core: &Core, db: &Accounts, job: &Job) -> Option<(Vec<Whose>, u64)> {
     Some((groups, cpus))
 }
 
-/// The most that an allocation of a job can take of processors: whole cores may double what
-/// it asks for. None for a job that takes whole nodes.
-fn at_most(job: &Job) -> Option<u64> {
-    let res = &job.spec.res;
-    // A count in the constraint can require more nodes than -N. Each has at
-    // least one task, even when -n is smaller than that number.
+/// Conservative bounds for the simulator's two-thread cores and explicit task counts.
+fn at_most(res: &Resources) -> Option<Takes> {
+    if res.exclusive {
+        return None;
+    }
+    // Each counted node needs a task. A preference replaces the ordinary
+    // constraint, so sum within a shape and take the larger feasible count.
     let counted = res
         .constraint
         .iter()
-        .flat_map(|c| c.parts().counts)
-        .map(|(_, n)| u64::from(n))
-        .sum::<u64>();
+        .chain(res.prefer())
+        .map(|c| {
+            c.parts()
+                .counts
+                .iter()
+                .map(|&(_, n)| u64::from(n))
+                .sum::<u64>()
+        })
+        .filter(|&n| res.max_nodes.is_none_or(|cap| n <= u64::from(cap)))
+        .max()
+        .unwrap_or_default();
     let requested = u64::from(res.ntasks.unwrap_or(res.min_nodes).max(res.min_nodes));
     let tasks = requested.max(counted).max(res.nodelist.len() as u64);
-    (!res.exclusive).then(|| 2 * tasks * u64::from(res.cpus_per_task.unwrap_or(1)))
+    let per_task = 2 * u64::from(res.cpus_per_task.unwrap_or(1));
+    // Extra tasks needed to cover additional nodes cannot all land on one node.
+    Some(Takes {
+        all: tasks * per_task,
+        most: requested * per_task,
+    })
 }
 
 /// What a job takes of processors, together and on the node where it takes most.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Takes {
     all: u64,
     most: u64,
@@ -429,13 +446,16 @@ fn waiting(core: &Core) -> Result<(), String> {
                 | Bound::MaxTresPn
                 | Bound::MaxWall
         );
-        let most = at_most(job).filter(|_| checked && said.tres == TresClass::Cpu);
-        let Some(most) =
-            most.filter(|_| !job.holds_resources() && !core.scheduler().is_arriving(job.id))
-        else {
+        if !checked
+            || said.tres != TresClass::Cpu
+            || job.holds_resources()
+            || core.scheduler().is_arriving(job.id)
+        {
+            continue;
+        }
+        let Some(takes) = at_most(&job.spec.res) else {
             continue;
         };
-        let takes = Takes { all: most, most };
         let held = job.parts.iter().any(|&p| {
             let limits = limits_on(core, db, job, Some(p));
             let mut each = limits.into_iter().filter(|l| l.bound == said.bound);
@@ -444,7 +464,7 @@ fn waiting(core: &Core) -> Result<(), String> {
         if !held {
             let limits = limits_on(core, db, job, job.parts.first().copied());
             return Err(format!(
-                "job {} waits for {:?}, which it does not break: CPU bound {most}, request {:?}, limits {limits:?}",
+                "job {} waits for {:?}, which it does not break: CPU bounds {takes:?}, request {:?}, limits {limits:?}",
                 job.id, said.bound, job.spec.res
             ));
         }
