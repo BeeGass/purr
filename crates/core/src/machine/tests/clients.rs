@@ -3,6 +3,51 @@
 
 use super::*;
 
+#[test]
+fn accounting_contract_client_reports() -> std::io::Result<()> {
+    let mut cases = Vec::new();
+    for (ordered, timeout_first) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut w = World::with(config(2));
+        let mut spec = srun(1);
+        spec.res.min_nodes = 2;
+        spec.res.max_nodes = Some(2);
+        spec.res.ntasks = Some(2);
+        let id = JobId(1);
+        w.ask_on(5, USER, Request::Submit(Box::new(spec)));
+        if ordered {
+            w.input(Input::Closed(ConnId(5)));
+        }
+        let mut reports = [(0, NodeEnd::ClientGone), (1, NodeEnd::TimeLimit)];
+        if timeout_first {
+            reports.reverse();
+        }
+        w.report(reports[0].0, id, reports[0].1, 0, 15);
+        let cause = w.job(id).ending.as_ref().unwrap().cause;
+        w.report(reports[1].0, id, reports[1].1, 0, 15);
+        assert_eq!(
+            cause,
+            if ordered {
+                EndCause::ClientGone
+            } else {
+                EndCause::Done
+            }
+        );
+        let expected = if ordered || timeout_first {
+            (JobState::Timeout, Reason::TimeLimit)
+        } else {
+            (JobState::Cancelled, Reason::ClientGone)
+        };
+        assert_eq!(w.state(id), expected);
+        if !timeout_first {
+            cases.push((
+                format!("client-reports {}", u8::from(ordered)),
+                w.state(id).0.name().into(),
+            ));
+        }
+    }
+    lean::compare(&cases)
+}
+
 /// The machine of the controller may have been suspended, so that all of it is due at once.
 #[test]
 fn what_is_overdue_is_dealt_with_in_its_order() {

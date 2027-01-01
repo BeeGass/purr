@@ -1313,6 +1313,14 @@ impl State {
                     .is_some_and(|d| d.attempt == job.attempt));
         let lost_while_saving = saving && job.node_end == NodeEnd::Yielded && gone;
         let first_result = job.node_end == NodeEnd::Ended && !too_late;
+        // A natural failure outranks a peer's acknowledgement of a yield or
+        // disconnect order. A spontaneous ClientGone is itself a result.
+        let own_failure = matches!(cause, Some(EndCause::Yield | EndCause::ClientGone))
+            && matches!(job.node_end, NodeEnd::Yielded | NodeEnd::ClientGone)
+            && matches!(
+                end,
+                NodeEnd::TimeLimit | NodeEnd::OutOfMemory | NodeEnd::ShardLimit | NodeEnd::BadJob
+            );
         // The peer's launch failed before the script host was lost. We
         // cannot infer that its script never ran, even with no step record.
         let leader_lost = rank == 0
@@ -1321,10 +1329,18 @@ impl State {
             && end == NodeEnd::Lost;
         // Any agent may report a failed reset, including the last peer
         // after a failure elsewhere would normally trigger a batch retry.
-        if first_result || lost_while_saving || leader_lost || end == NodeEnd::CleanupFailed {
+        if first_result
+            || own_failure
+            || lost_while_saving
+            || leader_lost
+            || end == NodeEnd::CleanupFailed
+        {
             job.node_end = end;
         }
-        if job.note.is_none() || end == NodeEnd::CleanupFailed {
+        if job.note.is_none()
+            || own_failure && report.note.is_some()
+            || end == NodeEnd::CleanupFailed
+        {
             job.note.clone_from(&report.note);
         }
         // What processes did on their own counts. What ending them did to them does not: a

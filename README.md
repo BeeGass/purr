@@ -210,6 +210,12 @@ the models with Rust, and a simulator drives the controller through failures.
 [Correctness](docs/correctness.md) explains the recorded results, including 22 VM
 suites and the limits of tests on a single physical GPU.
 
+The current source also checks a failure found after v0.2.1. If a guest job
+is yielding when another node reaches its time limit, the order of the three
+node reports should not change the timeout into a script failure. CI tries
+all six orders, compares the controller with Lean and makes TLC reproduce
+the old behaviour. The v0.2.1 binaries predate this correction.
+
 ## Documentation
 
 | Use it | Run it | Look inside |

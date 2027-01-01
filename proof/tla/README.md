@@ -28,7 +28,7 @@ The weekly and manual **Models** run starts from the same `.cfg` files as
 | Work | Execution |
 |---|---|
 | 10 slow configurations | One runner per configuration, with four TLC workers for exhaustive positive searches. Each gets 3 GiB of heap and 9,000 seconds, except `Purr_3node` which gets 8 GiB and 18,000 seconds. |
-| 585 other configurations | Four runners start the longest measured cases first. Each runs up to four single-worker TLC processes. The weights come from previous CI timings and only affect placement. |
+| 605 other configurations | Four runners start the longest measured cases first. Each runs up to four single-worker TLC processes. The weights come from previous CI timings and only affect placement. |
 | 15 trace checks | A separate runner uses the existing trace driver. It checks three real controller settings and twelve deliberately broken builds, with 300 traces per setting and the same seeds. |
 
 `Purr_3node` can have more than eleven million pending states. TLC compresses
@@ -37,12 +37,13 @@ checkpoints for this search. The runner discards its scratch directory after
 each search and never resumes it. The workflow prints the end of the TLC log
 to distinguish timeouts from counterexamples and show the final statistics.
 
-The 595 configurations include 419 mutants. Each mutant and its unmodified
+The 615 configurations include 430 mutants. Each mutant and its unmodified
 control stay together, and both must return the expected verdict. The aggregate
 job reads every runner's saved output, reconstructs the expected names from the
 checkout, and rejects missing or repeated results, wrong counterexamples and
 missing or failed controls. It also requires every runner to have succeeded.
 The verdict files remain available as workflow artifacts for 30 days.
+There are 630 named results and 1,060 TLC invocations including the controls.
 
 To inspect the plan, run `python3 -B scripts/model_shards.py matrix` at the
 repository root. After downloading the verdict artifacts into one directory,
@@ -59,6 +60,33 @@ counts, mutant controls and trace generation remain unchanged.
 | `Trace.tla` | Follows recorded runs of the real controller |
 | `tools/` | `tracegen`, which drives `Core` with random faults, and `trace.sh` |
 | `Purr*.cfg` | One per configuration; the first line says what it must give |
+
+## Accounting and report order
+
+Four models reproduce failures from the post-release checks and test the
+boundaries of the corrections. Their safe configurations require progress
+under weak fairness. Each mutation must violate its named invariant, then
+pass with the mutation removed. A witness checks that a particular state is
+reachable by asking TLC to refute the invariant that rules it out.
+
+| Model | Bounds and intended outcome | Safe states / depth | Cases |
+|---|---|---:|---:|
+| [PlacementBounds](PlacementBounds.tla) | Enumerate node sets on four hosts, including the two-node preference in seed `75003619`. Enforce the width cap, distinguish per-node and group CPU charges, and try an affordable ordinary placement before waiting. | 3,986 / 2 | 7 |
+| [HistoryWindow](HistoryWindow.tla) | Two array tasks, five clock values and an independent observation time. An immediate read must include a waiting task without inventing age. | 90 / 7 | 4 |
+| [GuestReports](GuestReports.tla) | All six report orders for three ranks, five peer outcomes and two script exits. The terminal history record must include every rank and preserve natural failures. | 220 / 5 | 4 |
+| [ClientReports](ClientReports.tla) | Two interactive ranks, both delivery orders, with or without an earlier controller disconnect. A spontaneous loss first means cancellation. A peer timeout outranks an acknowledgement. | 14 / 5 | 5 |
+
+Run these 20 configurations and their 11 unmodified controls independently.
+The five reachability cases are included in the 20.
+
+```bash
+cd proof/tla
+configs=(PlacementBounds_*.cfg HistoryWindow_*.cfg GuestReports_*.cfg ClientReports_*.cfg)
+TLA_CACHE_DIR= TLA_NO_CACHE=1 ./check.sh "${configs[@]%.cfg}"
+```
+
+See the [Lean statements and Rust comparisons](../README.md#accounting-and-event-order)
+for the arithmetic assumptions and the exact cases compared with executable code.
 
 ## Resource and recovery models
 
