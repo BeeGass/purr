@@ -30,7 +30,9 @@ class ReleaseNotesTests(unittest.TestCase):
         self.assertNotIn("](docs/", page)
         self.assertNotIn("/main/", page)
         self.assertNotIn("{{", page)
-        self.assertNotIn("## 0.2.0 (", page)
+        previous = self.changes.split("\n## ")[2].split()[0]
+        self.assertIn(f"/compare/v{previous}...v{self.v}", page)
+        self.assertNotIn(f"## {previous} (", page)
 
     def test_missing_or_ambiguous_notes_are_rejected(self):
         for text in (

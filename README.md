@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/BeeGass/purr/releases/tag/v0.2.1">Download v0.2.1</a> ·
+  <a href="https://github.com/BeeGass/purr/releases/tag/v0.2.2">Download v0.2.2</a> ·
   <a href="#try-it">Try it</a> ·
   <a href="docs/README.md">Documentation</a> ·
   <a href="docs/migration-from-slurm.md">Moving from Slurm</a> ·
@@ -32,7 +32,7 @@ and login services separately.
 For a disposable single-node queue, start a shell in the [container](packaging/container/Dockerfile).
 
 ```bash
-docker run -it --rm ghcr.io/beegass/purr:0.2.1
+docker run -it --rm ghcr.io/beegass/purr:0.2.2
 ```
 
 Inside the container, run a foreground job and then follow a batch job by its ID.
@@ -50,11 +50,20 @@ For a private Linux trial, follow [Getting started](docs/getting-started.md).
 [Installation](docs/installation.md) covers Linux packages, the macOS client, Windows
 through WSL 2, and a [Compose cluster](packaging/container/compose.yaml) with two compute nodes.
 
-## What's new in 0.2.1
+## What's new in 0.2.2
 
-You can now [try purr alongside Slurm or switch schedulers](#bringing-slurm-history-with-you)
-using two installers from the release. The Linux `purr` binary can import completed
-jobs and steps from a Slurm accounting export into an offline purr store.
+- **File distribution.** `sbcast` can prepare chunks once and relay them to
+  the rest of an allocation. During a rolling upgrade, use `--treewidth=off`
+  until all forwarding nodes and job shepherds support the new operation.
+- **Controller recovery.** With replication configured, an operator can choose
+  local or quorum acknowledgement. An incomplete scan cannot confirm a quorum
+  write. The default remains asynchronous replication.
+- **Job results and GPU accounting.** A yielding guest retains a peer's
+  timeout regardless of report order. Shared GPU accounting keeps the sum of
+  the attributed energy within the measured device total.
+
+The release also includes the tools to [try purr alongside Slurm or switch schedulers](#bringing-slurm-history-with-you)
+and import completed jobs and steps into an offline purr store.
 
 ## Run jobs and manage a cluster
 
@@ -68,7 +77,7 @@ jobs and steps from a Slurm accounting export into an offline purr store.
 | Operate several controllers or sites | [Controller failover](docs/design/format-7.md#what-survives-a-controller-failure) protects one queue. [Federation](docs/federation.md) routes work across independent clusters. |
 
 **Upgrading an existing queue?** Back up the whole state directory first.
-Like 0.2.0, purr 0.2.1 writes [store format 7](docs/design/format-7.md) and uses
+Like 0.2.0 and 0.2.1, purr 0.2.2 writes [store format 7](docs/design/format-7.md) and uses
 [protocol 6](docs/installation.md#older-local-clients). It reads formats 1–6.
 Rolling back to one of those formats requires the old backup.
 
@@ -80,11 +89,11 @@ for the limits on flags, plugins and protocols.
 ## Bringing Slurm history with you
 
 [Download and verify the installers](docs/installation.md#side-by-side-trials-and-automated-cutover)
-or use the scripts in the v0.2.1 source tree. Preview either option on Linux.
+or use the scripts in the v0.2.2 source tree. Preview either option on Linux.
 
 ```sh
-sh install-coexist.sh --version 0.2.1 --user --cpus 8 --mem 16G --gpus 0 --dry-run
-sh install-transition.sh --version 0.2.1 --dry-run
+sh install-coexist.sh --version 0.2.2 --user --cpus 8 --mem 16G --gpus 0 --dry-run
+sh install-transition.sh --version 0.2.2 --dry-run
 ```
 
 [`install-coexist.sh`](install-coexist.sh) sets up a separate queue. Use
@@ -212,11 +221,12 @@ the models with Rust, and a simulator drives the controller through failures.
 [Correctness](docs/correctness.md) explains the recorded results, including 22 VM
 suites and the limits of tests on a single physical GPU.
 
-The current source also checks a failure found after v0.2.1. If a guest job
+The 0.2.2 checks also cover a failure found after v0.2.1. If a guest job
 is yielding when another node reaches its time limit, the order of the three
 node reports should not change the timeout into a script failure. CI tries
 all six orders, compares the controller with Lean and makes TLC reproduce
-the old behaviour. The v0.2.1 binaries predate this correction.
+the old behaviour. A separate model checks that an incomplete replication
+scan cannot advance a quorum acknowledgement.
 
 ## Documentation
 

@@ -70,6 +70,8 @@ srun -N2 -n4 --mpi=pmi2 --bcast ./solver
 `--bcast` copies the program to the nodes before the tasks start. To send a separate file,
 use `sbcast --compress --treewidth=2 input.dat /tmp/input.dat` in the allocation.
 This requests LZ4 compression and limits the number of children per forwarding node.
+The default `sbcast` fan-out is 16. Use `sbcast --treewidth=off` to send to
+each destination directly, including when older job shepherds are still running.
 For a graphical application, [forward X11](design/slurm-bridge-adr.md#x11-forwarding)
 from the first task with `srun --x11=first xclock`. For a
 [heterogeneous allocation](groups.md), `srun --het-group=1 hostname` selects the

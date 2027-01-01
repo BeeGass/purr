@@ -25,6 +25,9 @@ pub mod ha;
 pub use ha::runtime as ha_runtime;
 mod hooks;
 pub mod import_slurm;
+#[cfg(test)]
+#[path = "../../../proof/accounting_cases.rs"]
+mod lean;
 mod log;
 mod periods;
 mod plugins;

@@ -360,7 +360,7 @@ arrangement alone.
 ## Upgrades
 
 When daemons are replaced under running jobs one host at a time, the
-connection greeting identifies the protocol, role and node. In purr 0.2.1
+connection greeting identifies the protocol, role and node. In purr 0.2.2
 the [store uses format 7](format-7.md) and the greeting uses protocol 6.
 
 - A node with an incompatible protocol still counts as alive while it

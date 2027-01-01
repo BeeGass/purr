@@ -3,6 +3,66 @@
 Versions follow [semantic versioning](https://semver.org). Until 1.0, a minor version may change
 how something behaves; what it stores stays readable for every later version.
 
+## 0.2.2 (2027-01-01) — Parallel broadcasts, quorum replication and job accounting
+
+**Send a file once to a tree of workers, choose when a replicated controller
+can acknowledge a write, and get a consistent result when a guest times out.**
+This patch keeps **store format 7 and protocol 6**. Existing purr sites can
+upgrade in place after taking a backup.
+
+**[PR #16 — Performance improvements and benchmark results](https://github.com/BeeGass/purr/pull/16)**
+compares launch times, file transfers, queue throughput, memory use and
+failover across the two development builds.
+
+### What changes for users
+
+| Task | Change in 0.2.2 |
+|---|---|
+| Distribute inputs | `sbcast` prepares file chunks once and sends them through a relay tree. The default fan-out is 16. Use `--compress=lz4` to compress blocks when it saves space. |
+| Launch work | Connections can be prepared in parallel. Nodes reuse hardware discovery within a boot and skip unnecessary GPU probes on CPU-only configurations. |
+| Interpret a guest's result | Fixes the [v0.2.1 reporting issue](https://github.com/BeeGass/purr/releases/tag/v0.2.1). A yield acknowledgement can no longer mask a peer's timeout. A spontaneous client loss still counts as a cancellation when it arrives first. |
+| Account for shared GPUs | A warm meter avoids repeated startup work. Energy attribution is bounded by observed device energy and discounts unrelated work and late arrivals. |
+
+### Controller durability
+
+The write-ahead log uses a durable positional write where supported, with
+a write-and-sync fallback. The [replication bridge](docs/design/format-7.md#what-survives-a-controller-failure)
+wakes on commits. The default `async` mode acknowledges a local commit, so
+a standby can still lag after sudden loss of the primary disk.
+
+With an active bridge and replication peers, `PURR_HA_SYNC_MODE=quorum` waits
+for replication before acknowledging a write. A missing or replaced store,
+an incomplete scan or an unreadable log cannot confirm a new write. A later
+complete scan can let work proceed. A timeout does not undo local log bytes.
+Check the queue and accounting before resubmitting an uncertain job.
+
+### Upgrade and verify
+
+1. [Back up the controller state](docs/operations.md#disks-and-backups) and retain the previous package and configuration.
+2. [Upgrade the controller and nodes](docs/installation.md#upgrades). During a mixed-version rollout, use `sbcast --treewidth=off` until every forwarding node and job shepherd supports the relay operation.
+3. Run `purr version`, `purr doctor` and `purr queue`. Verify a known job with `sacct`. Existing purr deployments do not need either Slurm migration installer.
+
+### Measurements and verification
+
+The [64-node comparison](docs/benchmarks/slurm-comparison.md#clusters-and-mpi)
+ran 64 node daemons on one Linux host. These are median times from the
+recorded development builds.
+
+| Workload | Revision 12 | Revision 13 | Speedup |
+|---|---:|---:|---:|
+| Launch 64 ranks with `srun` | 136.16 ms | 63.16 ms | **2.16×** |
+| Broadcast 1 MiB with `sbcast`, fan-out 8 | 134.56 ms | 26.49 ms | **5.08×** |
+
+At the new default fan-out of 16, the broadcast took **26.16 ms**.
+Performance across physical network links can differ. Physical CUDA
+measurements remain from Revision 12.
+
+The [verification guide](docs/correctness.md) covers real controller tests,
+Lean comparisons and TLA+ counterexamples. CI now checks complete model
+inventories across parallel runners and verifies the release payload against
+the published file list. Both previously failing simulation histories are
+permanent regression tests.
+
 ## 0.2.1 (2026-12-31) — Slurm migration and history import
 
 **Try purr alongside Slurm, or bring your job history with you when you switch.**
