@@ -219,11 +219,12 @@ fn a_machine_can_be_had_for_oneself() {
     let c = Cluster::single();
     let job = batch(&c, &["sh", "-c", "echo begun; sleep 60"]);
     c.wait_state(job, &["RUNNING"]);
-    let session = c
-        .command("purr", &start("run", &["sleep", "60"]))
-        .spawn()
-        .unwrap();
+    let ready = "echo ready > session-ready; exec sleep 60";
+    let args = ["--name", "sleep", "--", "sh", "-c", ready];
+    let session = c.command("purr", &start("run", &args)).spawn().unwrap();
     c.wait_state(job + 1, &["RUNNING"]);
+    // The allocation can be RUNNING before the task has started and can receive SIGTERM.
+    c.wait_file("session-ready", "ready");
     let array = ["--parsable", "--array=7", "-Jseven", "--wrap=sleep 60"];
     c.run("sbatch", &array).ok();
     c.wait_state(job + 2, &["RUNNING"]);
@@ -239,7 +240,9 @@ fn a_machine_can_be_had_for_oneself() {
          Cancelled, since they cannot be repeated: {session_id} (sleep).\n"
     );
     assert_eq!(said, expected);
-    assert_eq!(session.wait_with_output().unwrap().status.code(), Some(143));
+    let output = session.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(143), "{err}");
     // Jobs can still be submitted, and hear what they wait for.
     let next = batch(&c, &["true"]);
     let why = about(&c, "why", next).ok();

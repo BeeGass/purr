@@ -1,22 +1,22 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 PackageIdentifier: BeeGass.purr
-PackageVersion: 0.2.1
+PackageVersion: 0.2.2
 InstallerType: zip
 NestedInstallerType: portable
 Commands:
   - purr
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/BeeGass/purr/releases/download/v0.2.1/purr-0.2.1-windows-x86_64.zip
-    InstallerSha256: 1b79c835b138c0199ff839946853b0030fa3c584479f827c13570edf874b2230 # PIN:purr-windows-x86_64.zip
+    InstallerUrl: https://github.com/BeeGass/purr/releases/download/v0.2.2/purr-0.2.2-windows-x86_64.zip
+    InstallerSha256: cefa273fd755fa68e59c98b5699bab6d1b017324d68d81fb5121699fe058bcda # PIN:purr-windows-x86_64.zip
     NestedInstallerFiles:
-      - RelativeFilePath: purr-0.2.1-windows-x86_64\purr.exe
+      - RelativeFilePath: purr-0.2.2-windows-x86_64\purr.exe
         PortableCommandAlias: purr
   - Architecture: arm64
-    InstallerUrl: https://github.com/BeeGass/purr/releases/download/v0.2.1/purr-0.2.1-windows-arm64.zip
-    InstallerSha256: cd9f627c2eed149581f333045f362ddc392e77aefaa3d13ecbf65bc9fb83369a # PIN:purr-windows-arm64.zip
+    InstallerUrl: https://github.com/BeeGass/purr/releases/download/v0.2.2/purr-0.2.2-windows-arm64.zip
+    InstallerSha256: c83de0e2ec885c8464ee3bdbe04a7da64df83d4b1b50b32505a6a1cc8a4cc4eb # PIN:purr-windows-arm64.zip
     NestedInstallerFiles:
-      - RelativeFilePath: purr-0.2.1-windows-arm64\purr.exe
+      - RelativeFilePath: purr-0.2.2-windows-arm64\purr.exe
         PortableCommandAlias: purr
 ManifestType: installer
 ManifestVersion: 1.6.0
