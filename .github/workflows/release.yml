@@ -356,6 +356,8 @@ jobs:
         run: |
           mkdir dist
           cp built/*/purr[-_]* dist/
+          cp install.sh install-transition.sh install-coexist.sh dist/
+          chmod 755 dist/install.sh dist/install-transition.sh dist/install-coexist.sh
           (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
           for each in x86_64:amd64 aarch64:arm64; do
             install -D -m 755 "built/linux-${each%:*}/bin/purr" "image/${each#*:}/purr"

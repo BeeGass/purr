@@ -3,7 +3,7 @@
 Two ways lead to the same jobs.
 
 The **commands of Slurm**, `sbatch`, `srun`, `salloc`, `squeue`, `scancel`, `sinfo`, `scontrol`, `sacct`,
-`sacctmgr`, `sshare`, `sprio`, `sreport`, `sdiag`, `sstat`, `sattach` and `sbcast`, follow their
+`sacctmgr`, `sshare`, `sprio`, `sreport`, `sdiag`, `sstat`, `sattach`, `sbcast`, `scrontab` and `strigger`, follow their
 manual pages, except for what [Compatibility](compatibility.md) lists.
 [Accounts](configuration.md#accounts-and-fair-share) explains how to set up accounts, limits and fair share.
 
@@ -21,7 +21,10 @@ The **plain commands** need no knowledge of Slurm: say what something needs, run
 | [`purr cancel`](#purr-logs-wait-status-and-cancel) | End jobs | `scancel` |
 | [`purr history`](#purr-history) | What ran lately | `sacct` |
 
-And there is what neither has:
+## More ways to use the queue
+
+Use [versioned JSON Lines](command-json.md) from a program. Put `--json=v1` before
+the command, as in `purr --json=v1 queue`. On a link, use `squeue --purr-json=v1`.
 
 | | |
 |---|---|
@@ -47,6 +50,7 @@ And there is what neither has:
 | [`purr rest`](rest.md) | Slurm's REST interface, also as `slurmrestd` |
 | [`purr adopt`](operations.md#logging-in-to-nodes-with-ssh) | Makes an ssh login part of its user's job |
 | [For administrators](#for-administrators) | `off` and `on`, `check`, `keygen`, `hardware`, `links`, and the daemons |
+| [Host setup](installation.md#check-a-host-and-prepare-configuration) | `purr doctor`, `purr init` and `purr completions` |
 
 Each of them has `--help`. The output on this page is from made-up clusters.
 
@@ -64,7 +68,12 @@ srun -N2 -n4 --mpi=pmi2 --bcast ./solver
 ```
 
 `--bcast` copies the program to the nodes before the tasks start. To send a separate file,
-use `sbcast input.dat /tmp/input.dat` in the allocation. To run different programs in
+use `sbcast --compress --treewidth=2 input.dat /tmp/input.dat` in the allocation.
+This requests LZ4 compression and limits the number of children per forwarding node.
+For a graphical application, [forward X11](design/slurm-bridge-adr.md#x11-forwarding)
+from the first task with `srun --x11=first xclock`. For a
+[heterogeneous allocation](groups.md), `srun --het-group=1 hostname` selects the
+second component. To run different programs in
 one step, write a file with one rank list and command per line, such as `0 ./writer` and
 `1-3 ./reader`, and run `srun -n4 --multi-prog programs.conf`.
 
@@ -490,6 +499,20 @@ JOB  NAME    STATE      ENDED  TIME  LIMIT  CPUS    MEMORY  GPU  EXIT
 The latest twenty jobs of yours, with `-n` more or fewer. `--failed` shows those that went wrong by
 themselves, `--name train` those with that in their name.
 
+## Workload keys and burst buffers
+
+Use a workload key to find related jobs across submissions. If the site provides
+a burst buffer, `--bb` requests capacity and `--bbf` reads directives from a file.
+
+```bash
+sbatch --wckey=proj-alpha --bb=capacity=4G train.sh
+scontrol show bbstat
+sacct --wckeys=proj-alpha --format=JobID,WCKey,State
+```
+
+The [controller test](../crates/purr/tests/ecosystem_live_daemon_e2e.rs)
+covers an oversized request, filtering by key and recovery after a restart.
+
 ## Resource counters in sacct
 
 Use the allocation row for a job's total and the step rows to identify where
@@ -521,8 +544,8 @@ an older shepherd can finish without the new measurements.
 | `GPUMemMaxMiB` | Largest observed simultaneous GPU memory footprint on one node, summed across that node's devices. |
 | `GPUUtilMax`, `GPUUtilAvg` | Highest observed busy percentage of one device and the rounded, device-time-weighted average across known intervals. |
 | `GPUSamples`, `GPUObservedUS`, `GPUBusyUS` | Number of device samples, device time with successive known readings and the estimated busy portion of that time. |
-| `GPUEnergyMJ`, `GPUEnergyObservedUS` | Exclusive whole-device energy deltas and their observed device time. See [GPU accounting](gpus.md#measured-energy). |
-| `ConsumedEnergy`, `ConsumedEnergyRaw` | The measured GPU energy in joules with millijoule precision and in whole joules, respectively. |
+| `GPUEnergyMJ`, `GPUEnergyObservedUS` | Accumulated energy and observation time in the shared measurement record. See [energy sources](gpus.md#measured-energy) before interpreting these fields. |
+| `ConsumedEnergy`, `ConsumedEnergyRaw` | The same energy in joules with millijoule precision and in whole joules, respectively. |
 
 An unavailable value is blank in text and omitted from the `purr_usage`
 object on each measured job or step in `sacct --json`. The same counters
@@ -537,6 +560,9 @@ after their processes have exited. These observations do not identify the
 anonymous and file components at the instant of the kernel peak.
 
 ## purr top
+
+For one snapshot over SSH, run `purr top --dashboard`. Use `purr top --json`
+to read one snapshot in a script. The default view is interactive.
 
 The queue, every GPU and the nodes that are out of service on one screen, for as long as you watch.
 
@@ -1048,6 +1074,7 @@ that is described in [Coding agents](agents.md).
 |---|---|
 | `purr off`, `purr on` | Have this machine for oneself for a while, and give it back, see [Operations](operations.md#having-a-machine-for-oneself) |
 | `purr check [--config FILE]` | Which settings are not honoured, and what follows from that |
+| [`purr import-slurm --state-dir=DIR --sacct=FILE`](migration-from-slurm.md#rehearse-the-history-import) | Linux source builds after 0.2.0. Import terminal jobs and steps from a headed `sacct -P` export while the target controller is stopped. |
 | `purr plugin test NAME [--config FILE]` | Try a [plugin](plugins.md) with one JSON question on standard input |
 | `purr daemon` | Controller and node in one process, for a single machine |
 | `purr ctld`, `purr noded`, `purr login` | The controller, a compute node, and a host that only submits |

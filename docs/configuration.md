@@ -315,6 +315,19 @@ After `Partition=name[,name...]`, on the same line:
 
 ## slurm.conf
 
+Use [`purr init`](installation.md#check-a-host-and-prepare-configuration) for a
+starter file. `purr check --config PATH` reports unsupported settings.
+
+For normal cancellation the node waits for the longer of `KillWait` and
+`ShepherdGraceFloor` before forcing cleanup. The floor defaults to five seconds.
+It accepts values from zero through 60 seconds, including `250ms`. Lowering the
+floor alone has no effect when `KillWait` is longer.
+
+Set `ScronParameters=enable` to allow recurring jobs with `scrontab`.
+The default timezone is UTC. In a user's schedule, `CRON_TZ=America/New_York`
+sets the zone for later entries and `CRON_TZ=` restores UTC. See
+[time changes and migration](migration-from-slurm.md#settings-to-check).
+
 By default only operators can use [`scontrol top`](commands.md#reorder-pending-jobs).
 Add [`enable_user_top`](https://slurm.schedmd.com/slurm.conf.html#OPT_enable_user_top)
 to `SchedulerParameters` to allow owners to reorder their pending work.

@@ -1,25 +1,44 @@
 # Correctness
 
-A scheduler that is wrong now and then is worse than a slow one: it hands out a GPU twice, or
-loses a night's work. So the parts of purr that must not be wrong are checked in several ways that
-fail differently.
+How do we know a job keeps its place in the queue, or that the controller
+remembers a submission after a crash? The scheduling proofs, protocol models
+and tests with real processes answer different parts of those questions.
+
+## Format 7 results
+
+These numbers come from the [Revision 12 run](../bench/results/format7/metadata.json)
+on one Linux x86-64 workstation. The [comparison with Slurm 25.11.2](benchmarks/slurm-comparison.md)
+describes the environment and the measurements.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/checks-dark.svg">
-  <img src="assets/checks-light.svg" alt="How it is checked, in numbers">
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/format7/checks-dark.svg">
+  <img src="../.assets/format7/checks-light.svg" width="100%" alt="Revision 12 results for Lean, TLA+, Rust tests, command comparisons and MPI. The table below gives the counts and scope.">
 </picture>
 
-| What | How | Covers | Does not cover |
-|---|---|---|---|
-| **The scheduler** | [Proofs in Lean](../proof/README.md), and a test that the proven model and the Rust code decide the same | Nothing is oversubscribed; whoever starts early does not delay the first in line; shortcuts change nothing | Spare partitions and reservations |
-| **The protocol** between controller, nodes and clients | [Models in TLA+](../proof/tla/README.md), with crashes, lost messages, reboots and disks that forget; and traces of the real controller | No job runs twice at once, unless its node was cut off and given up; none is lost; a cancelled one stays cancelled | Clusters larger than a few nodes and jobs |
-| **The whole controller** | A [simulator](#the-simulator) that plays random histories of whole clusters through the real code | Everything that people and nodes can do, at every moment | The operating system |
-| **Its input** | Hostile requests and files that no command would send | It neither crashes nor stops answering | |
-| **The daemons** | Tests with real processes, sockets and disks, and with a `kill -9` at any moment | Launching, output, limits, recovery | |
-| **What needs root** | [Virtual machines](../tests/README.md) with a real kernel and systemd: one machine, and five hosts in two clusters that lose their network and their power | Limits, users, devices, installation | More than a handful of nodes; upgrades from one version to the next, which are tried by hand |
-| **GPUs** | A [script](../tests/README.md#gpus) for a real card | Guests that stop for owners, memory that is lent and given back | MIG; cards of AMD and Intel |
+| Check | Recorded result | What was counted |
+|---|---|---|
+| [Lean audit](../proof/AuditRunner.lean) | 4,942 theorem declarations among 9,621 declarations | The audit walks the imported proof and comparison modules. The allowed axioms are `propext`, `Classical.choice` and `Quot.sound`. |
+| [TLA+](../proof/tla/README.md) | 588 expected verdicts, 0 mismatches | The quick suite and traces of the Rust core include checks that must find a counterexample. The weekly run also includes the slow configurations. |
+| [Workspace tests and simulation](../bench/results/format7/unconditional-gate.json) | 2,362 tests passed, 0 failed, 29 ignored | The same run separately completed 50,000 fault seeds and 5,000 fuzz seeds. The PMI shim and Python SDK have separate test commands. |
+| [CLI comparison](../bench/results/format7/slurm-diff-175.json) | 208 cases across 13 commands | 185 matched exactly and 23 had documented differences. Every result was classified. [Compatibility](compatibility.md) describes the differences. |
+| [MPI](../bench/results/format7/mpi-3distro-real.json) | 92 of 92 checks passed | Multi-container jobs on Debian 12 (29), Ubuntu 26.04 (29) and Rocky Linux 9 (34). |
+| [Main](../bench/results/format7/vm-main-r12.json) and [optional](../bench/results/format7/vm-optional-r12.json) VM suites | 17 main and 5 optional suites passed | The guests exercise kernel and systemd behaviour, including cgroups, SSH adoption, reboot recovery and rootless OCI. Some device tests use simulated drivers. |
+| [Physical GPU](../bench/results/format7/physical-gpu-rtx6000.json) | 4 checks passed on one RTX PRO 6000 Blackwell | Shard memory enforcement, idle reclamation, cooperative lending and NVML energy accounting. The meter saw activity from other processes, so the job was charged zero GPU energy. |
+
+The [run record](../bench/results/format7/unconditional-gate.json) includes the
+Lean audit and TLA+ summaries alongside the test results. For a new checkout,
+[run the relevant checks](#running-the-checks) to establish its own results.
 
 ## What the development checks establish
+
+The [scheduling model](../proof/README.md#what-the-model-covers) proves that
+allocations respect capacity and that backfill preserves the first eligible
+job's promised start under [specific assumptions](../proof/README.md#no-starvation).
+The [Rust comparison](../crates/core/tests/lean_conformance.rs) checks the
+decisions of both implementations on generated histories. Separate models
+cover [guest eviction](../proof/PurrProofs/Hospitality.lean) and
+[reservation intervals](../proof/PurrProofs/Reservations.lean). Combining
+all these policies in a live cluster is outside the scheduling proof.
 
 The [Lean decision proofs](../proof/README.md#decisions-checked-separately)
 cover whole-MiB shard arithmetic, checkpoint freshness across attempts,
@@ -29,6 +48,16 @@ windows, [soak quorum](soak.md), budget floors, uniform partitions and flexible 
 concurrent returns, crash recovery, cancellation, and stale observations.
 These results apply to the stated models. Actual process cleanup, hardware
 telemetry and end-to-end response time require separate tests.
+
+For example, the [failover model](../proof/tla/DaemonHaCliFailover.tla)
+explores replication, promotion and client reads with three peers and one
+possible crash. Its acknowledgement rule requires a quorum. The daemon's
+ordinary submission path acknowledges a local commit.
+The [daemon test](../crates/purr/tests/daemon_cli_ha_e2e.rs) starts two real
+controllers. With separate stores it waits for the key and log to match
+before killing the primary, then lists the held jobs through the standby.
+A crash before that copy finishes can leave the standby behind. See
+[the failover sequence](design/format-7.md#what-survives-a-controller-failure).
 
 ## Tests that test the tests
 
@@ -53,7 +82,10 @@ it.
 just simulate             # 200,000 random histories, and 10,000 hostile ones
 ```
 
-Every push runs 50,000 others, and all but the largest TLA+ models; those are checked once a week.
+The [CI workflow](../.github/workflows/ci.yml) runs 50,000 fault seeds and
+3,000 fuzz seeds per simulation job, using the run number to vary the starting
+seed. It runs the quick TLA+ suite. The [Models workflow](../.github/workflows/models.yml)
+runs the full suite weekly and on request.
 
 ### When a job is charged
 
@@ -74,14 +106,17 @@ unobserved grant, a different attempt or allocation and a missing time cut.
 ```bash
 just ci                   # formatting, lints, tests
 just prove                # the Lean proofs, their axioms, and the comparison with the Rust code
-just model                # the TLA+ models, their mutants, and traces of the real controller; 15 minutes
+just model                # the full TLA+ suite, mutants and traces of the Rust core
 just simulate             # random histories with failures
 just vm                   # tests that need root, in a virtual machine
 ```
 
 ## What this does not mean
 
-purr is young. It has run on one workstation, in virtual machines and in the simulator, not on a
-large cluster. Proofs are about models, models leave things out, and the late reviews of this code
-found real mistakes that all of the above had missed. They were fixed and got tests. If you find
-another one, [please say so](https://github.com/BeeGass/purr/issues).
+The [64-node experiment](../bench/results/format7/cluster-64node-vs-slurm.tsv)
+ran 64 node daemons on one host. Physical network partitions, multi-host
+InfiniBand performance, real MIG reconfiguration and CXL hotplug need their
+own hardware tests. The [feature register](feature-coverage.md) tracks the
+remaining work. If you find an unexpected result, please
+[report it](https://github.com/BeeGass/purr/issues) with the command,
+configuration and, for simulation failures, the seed.

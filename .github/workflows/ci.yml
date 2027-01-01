@@ -33,7 +33,13 @@ jobs:
           python3 -B scripts/check_main_promotion.py --self-test
           python3 -B scripts/pin_release_manifests.py --self-test
           python3 -B scripts/pin_release_manifests.py --verify-no-unpinned
-          sh -n install.sh
+          for installer in install.sh install-transition.sh install-coexist.sh; do
+            sh -n "$installer"
+            bash -n "$installer"
+          done
+          sh install-transition.sh --help >/dev/null
+          sh install-coexist.sh --help >/dev/null
+          sh tests/installers.sh
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # What needs root or a systemd session of the user is skipped here, see tests/vm.
@@ -103,7 +109,12 @@ jobs:
           printf 'ClusterName=bad\nUnknownBogusDirective=1\n' > "$RUNNER_TEMP/bad.conf"
           ! "$RUNNER_TEMP/purr" check --config="$RUNNER_TEMP/bad.conf"
           python3 -m unittest discover -s sdk/python -p "test_*.py" -v
-          sh -n install.sh
+          for installer in install.sh install-transition.sh install-coexist.sh; do
+            sh -n "$installer"
+            bash -n "$installer"
+          done
+          sh install-transition.sh --help >/dev/null
+          sh install-coexist.sh --help >/dev/null
 
   # Other histories every time, so that the rare ones are met as well.
   simulation:
@@ -219,7 +230,8 @@ jobs:
       - name: The figures are what the measurements say
         run: |
           cargo run --manifest-path bench/plots/Cargo.toml
-          git diff --exit-code docs/assets
+          git diff --exit-code -- .assets
+          test -z "$(git ls-files --others --exclude-standard -- .assets)"
 
   windows:
     runs-on: windows-latest
