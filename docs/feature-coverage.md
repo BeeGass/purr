@@ -6,6 +6,14 @@ Start with the [migration guide](migration-from-slurm.md) for existing scripts,
 the [Format 7 guide](design/format-7.md) for upgrades, or the
 [comparison with Slurm 25.11.2](benchmarks/slurm-comparison.md) for measured behaviour.
 
+## Scheduling and operations in 0.2.2
+
+The [0.2.2 release](https://github.com/BeeGass/purr/releases/tag/v0.2.2)
+adds file relays for `sbcast`, event-driven replication with optional quorum
+acknowledgement, and shared GPU energy attribution. It fixes the guest timeout
+classification described in the [accounting checks](correctness.md#accounting-regressions-after-v021).
+The [upgrade instructions](installation.md#upgrades) cover older forwarding nodes.
+
 ## Migration tools in 0.2.1
 
 The [0.2.1 release](https://github.com/BeeGass/purr/releases/tag/v0.2.1) adds

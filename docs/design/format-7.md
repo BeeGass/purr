@@ -1,6 +1,6 @@
 # Format 7, upgrades and controller failover
 
-purr 0.2.1 and 0.2.0 both use **store format 7** and **protocol 6**. The numbers
+purr 0.2.0, 0.2.1 and 0.2.2 use **store format 7** and **protocol 6**. The numbers
 answer different questions. The [store version](../../crates/core/src/format.rs)
 determines how to decode each file. The [protocol number](../../crates/core/src/msg.rs)
 in the greeting governs which messages a connection can exchange.
@@ -44,17 +44,29 @@ crontab, trigger and history.
 ## What survives a controller failure
 
 A job ID from `sbatch` confirms a [local commit](architecture.md#durability-rule).
-With separate state directories, the optional [replication bridge](../../crates/ctld/src/ha/daemon_bridge.rs)
-streams changes to the standby immediately via an event-driven commit wake hook
-([`HaStoreNotifier`](../../crates/ctld/src/ha/daemon_bridge.rs), `0.63 ms` measured
-separate-store catch-up), backed by a periodic fallback scan (`25 ms` by default).
-In the default `async` mode (`PURR_HA_SYNC_MODE=async`), a sudden primary failure
-with primary disk loss before an in-flight push reaches the standby can still lose
-the most recent write; setting `PURR_HA_SYNC_MODE=quorum` fences client
-acknowledgements until the standby has replicated the WAL frontier (failing closed
-if the replication quorum is unreachable).
+With separate stores, the optional [replication bridge](../../crates/ctld/src/ha/daemon_bridge.rs)
+wakes on commits and also scans periodically. Its default scan interval is 25 ms.
+The Revision 13 fixture measured 0.63 ms to catch up on a single host.
 
-This is the separate-store case in the [daemon and CLI test](../../crates/purr/tests/daemon_cli_ha_e2e.rs).
+| Mode | When the client can receive an acknowledgement |
+|---|---|
+| `PURR_HA_SYNC_MODE=async` (default) | After the local write is durable. If the primary and its disk are lost before the standby catches up, the latest write can be missing on the standby. |
+| `PURR_HA_SYNC_MODE=quorum` | With an active replication bridge and peers, the writer also waits for a complete replication scan covering its request. The default wait is 500 ms. |
+
+Setting the mode alone does not enable replication. Check the controller's
+peer configuration, listener and shared key before relying on quorum mode.
+The scan must see a nonempty write-ahead log (WAL) in the same store. A
+directory read error, an incomplete transfer or a lost leadership role leaves
+the request unconfirmed. The writer also checks that the path still names
+the same open WAL segment before and after the wait.
+
+If confirmation times out, the local bytes can still exist. A later successful
+scan can cover them. Check the controller, queue and accounting before retrying
+a submission. Restore access to the original directory if it was moved.
+An empty directory at the old path is insufficient.
+
+The diagram shows the default asynchronous case in the
+[daemon and CLI test](../../crates/purr/tests/daemon_cli_ha_e2e.rs).
 
 ![The primary returns each job ID after a local sync. The test waits for replication, kills the primary and retrieves all three held jobs from the promoted standby.](../../.assets/failover.svg)
 
@@ -81,5 +93,5 @@ The [three-peer test](../../crates/purr/tests/live_ha_failover.rs) exercises
 a different interface. It writes 50 payloads through `HaClientPool`, checks
 that reads on both replicas have reached the requested sequence, and tests
 promotion after lease expiry. These checks establish the behaviour of the
-replication service. The ordinary CLI submission path still acknowledges
-the local store.
+replication service. For CLI submissions, the configured bridge and mode
+determine the additional acknowledgement requirement described above.

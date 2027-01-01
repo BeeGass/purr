@@ -406,10 +406,16 @@ snapshot at any time; a copy from any instant is good. The directory contains th
 recent jobs, and of jobs submitted with `--bundle` as long as their records, and only the daemon can
 read it.
 
-**The disk with the state should be fast at syncing.** A job is acknowledged once it is on disk, so
-`sbatch` takes at least as long as one `fdatasync`: well below a millisecond on a server SSD, several
-on a consumer one, ten and more on a hard disk. Many submissions at the same time share one sync.
-`sdiag` shows how long the syncs take.
+**Choose storage with low sync latency.** The writer can use
+`pwritev2(RWF_DSYNC)` for frames that fit in preallocated space on supported
+Linux filesystems. Otherwise it writes and syncs separately. Concurrent
+submissions can share a sync. Use `sdiag` to check the observed times.
+
+By default the controller can acknowledge a durable local write while its
+standby catches up. With [quorum replication](design/format-7.md#what-survives-a-controller-failure)
+enabled, check peer health and the original state directory if acknowledgements
+stall. A failed replication check withholds the acknowledgement without undoing
+the local write. Look for the submitted job before sending it again.
 
 Many SSDs save power when they are idle and need some 10 ms to wake up for the first submission
 after a pause; the kernel parameter `nvme_core.default_ps_max_latency_us` limits that.

@@ -15,7 +15,7 @@ for the options, output and failure behavior that matter to your scripts.
 
 ## Before switching
 
-1. Install the [0.2.1 package](installation.md#get-it) without changing system command links.
+1. Install the [0.2.2 package](installation.md#get-it) without changing system command links.
    Inspect your site configuration and the host. The first command reports settings purr
    cannot honor. The second also checks the host and controller, so an inactive controller
    can produce a note before the trial starts.
@@ -36,7 +36,7 @@ for the options, output and failure behavior that matter to your scripts.
 
 ## Which commands to use
 
-| Task | purr 0.2.1 |
+| Task | purr 0.2.2 |
 |---|---|
 | Run one machine | `purr daemon` combines the controller, compute node, accounting and local storage. |
 | Run a cluster | Run `purr ctld` on the controller and `purr noded` on compute hosts. [Installation](installation.md#several-machines) covers the shared key and service units. |
@@ -64,7 +64,7 @@ for the options, output and failure behavior that matter to your scripts.
 
 ## Transfer a Slurm site
 
-Use the [0.2.1 transition installer](installation.md#side-by-side-trials-and-automated-cutover)
+Use the [0.2.2 transition installer](installation.md#side-by-side-trials-and-automated-cutover)
 and the full Linux `purr` binary. Keep Slurm's commands on your path for the
 export. Confirm the version and the presence of the
 [history importer](../crates/ctld/src/import_slurm.rs) before draining.
@@ -106,7 +106,7 @@ reconciled all three.
 ```sh
 SAVE_DIR="$HOME/.local/state/purr/from-slurm-$(date +%Y%m%d-%H%M%S)"
 sh install-transition.sh --help
-sh install-transition.sh --version 0.2.1 --dry-run --save-dir="$SAVE_DIR"
+sh install-transition.sh --version 0.2.2 --dry-run --save-dir="$SAVE_DIR"
 ```
 
 The default archive for a user is `${XDG_STATE_HOME:-$HOME/.local/state}/purr/from-slurm`.
@@ -185,7 +185,7 @@ When the rehearsal and backups are complete, run the transition on the
 controller host.
 
 ```sh
-sh install-transition.sh --version 0.2.1 --wait --save-dir="${SAVE_DIR:?set the archive directory}"
+sh install-transition.sh --version 0.2.2 --wait --save-dir="${SAVE_DIR:?set the archive directory}"
 ```
 
 The installer drains Slurm, waits for running jobs, captures available records,
@@ -284,7 +284,7 @@ and multi-user replay on a disposable copy before scheduling a production cutove
 
 ## Upgrading an existing purr site
 
-purr 0.2.1 uses the same [store format 7](design/format-7.md) as 0.2.0.
+purr 0.2.2 uses the same [store format 7](design/format-7.md) as 0.2.0 and 0.2.1.
 It also reads purr stores in formats 1 through 6. Back up the state directory
 before the [upgrade](installation.md#upgrades). A controller that only understands
 an earlier store format cannot read format 7 records.

@@ -10,7 +10,7 @@ import socket
 import ssl
 import urllib.parse
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 __all__ = [
     "ClusterPing",

@@ -7,7 +7,7 @@
 # program is there, for example to submit jobs to a cluster elsewhere. -Uninstall removes the
 # Windows shims and User Path entry cleanly.
 param(
-    [string]$Version = "0.2.1",
+    [string]$Version = "0.2.2",
     [string]$Distro = "",
     [switch]$Service,
     [switch]$Uninstall
