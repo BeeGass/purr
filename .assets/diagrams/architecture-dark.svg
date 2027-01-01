@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 462" width="880" height="462" role="img" aria-labelledby="title desc" font-family="system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+  <title id="title">How purr runs a job</title>
+  <desc id="desc">Native commands, Slurm links and the REST service share the controller's I/O loop. The core schedules the job and records events in the local write-ahead log. Once the log is durable, the controller can send orders to the node daemon, which starts a shepherd to run tasks in a cgroup. Readers answer queries from snapshots. An optional standby receives a background copy of the store.</desc>
+  <style>
+    .surface { fill: #ffffff }
+    text { fill: #1f2328; font-size: 15px; font-weight: 600 }
+    .heading { font-size: 18px }
+    .note { fill: #59636e; font-size: 13.5px; font-weight: 400 }
+    .area { fill: #ffffff; stroke: #c2c9d1 }
+    .box { fill: #ffffff; stroke: #8b949e }
+    .core { fill: #dd5b1c; fill-opacity: .07; stroke: #dd5b1c }
+    .replica { fill: #257de0; fill-opacity: .06; stroke: #257de0 }
+    .wire { fill: none; stroke: #59636e; stroke-width: 1.8; stroke-linejoin: round }
+    .commit { stroke: #dd5b1c }
+    .copy { stroke: #257de0; stroke-dasharray: 6 5 }
+    .arrow { fill: #59636e }
+    .orange { fill: #dd5b1c }
+    .blue { fill: #257de0 }
+    .surface { fill: #0d1117 }
+    text { fill: #f0f6fc }
+    .note { fill: #9198a1 }
+    .area { fill: #0d1117; stroke: #444c56 }
+    .box { fill: #0d1117; stroke: #7d8590 }
+    .core { fill: #ee7433; stroke: #ee7433 }
+    .replica { fill: #338ced; stroke: #338ced }
+    .wire { stroke: #9198a1 }
+    .commit { stroke: #ee7433 }
+    .copy { stroke: #338ced }
+    .arrow { fill: #9198a1 }
+    .orange { fill: #ee7433 }
+    .blue { fill: #338ced }
+  </style>
+  <rect class="surface" width="880" height="462"/>
+  <text class="heading" x="2" y="23">How purr runs a job</text>
+  <text class="note" x="2" y="46">The controller waits for the local log to sync before releasing a launch order.</text>
+
+  <rect class="area" x="222" y="65" width="656" height="250" rx="12"/>
+  <text x="242" y="91">Controller</text>
+  <text class="note" x="858" y="91" text-anchor="end">purr ctld</text>
+  <rect class="area" x="2" y="336" width="658" height="122" rx="12"/>
+  <text x="108" y="361">Compute node</text>
+  <text class="note" x="640" y="361" text-anchor="end">purr noded</text>
+
+  <g text-anchor="middle">
+    <rect class="box" x="2" y="89" width="158" height="66" rx="7"/>
+    <text x="81" y="117">Commands</text>
+    <text class="note" x="81" y="138">purr and Slurm links</text>
+    <rect class="box" x="2" y="176" width="158" height="66" rx="7"/>
+    <text x="81" y="204">REST service</text>
+    <text class="note" x="81" y="225">purr rest</text>
+    <rect class="box" x="242" y="107" width="148" height="65" rx="7"/>
+    <text x="316" y="135">I/O loop</text>
+    <text class="note" x="316" y="156">Unix socket</text>
+    <rect class="core" x="473" y="107" width="161" height="65" rx="7"/>
+    <text x="553.5" y="135">Scheduler</text>
+    <text class="note" x="553.5" y="156">Core state machine</text>
+    <rect class="core" x="713" y="107" width="145" height="65" rx="7"/>
+    <text x="785.5" y="135">Local store</text>
+    <text class="note" x="785.5" y="156">WAL and snapshots</text>
+    <rect class="box" x="473" y="236" width="161" height="57" rx="7"/>
+    <text x="553.5" y="259">Reader workers</text>
+    <text class="note" x="553.5" y="280">Queue and reports</text>
+    <rect class="box" x="22" y="376" width="163" height="62" rx="7"/>
+    <text x="103.5" y="402">Node daemon</text>
+    <text class="note" x="103.5" y="423">Receives orders</text>
+    <rect class="box" x="249" y="376" width="163" height="62" rx="7"/>
+    <text x="330.5" y="402">Job shepherd</text>
+    <text class="note" x="330.5" y="423">Supervises steps</text>
+    <rect class="box" x="477" y="376" width="163" height="62" rx="7"/>
+    <text x="558.5" y="402">Job tasks</text>
+    <text class="note" x="558.5" y="423">Linux cgroup</text>
+    <rect class="replica" x="698" y="376" width="180" height="62" rx="7"/>
+    <text x="788" y="402">Optional standby</text>
+    <text class="note" x="788" y="423">Separate store</text>
+  </g>
+
+  <path class="wire" d="M160 122H193V209H160 M193 140H234 M390 140H465 M634 140H705"/>
+  <path class="arrow" d="M241 140l-9 -5v10z M472 140l-9 -5v10z M712 140l-9 -5v10z"/>
+  <text class="note" x="431" y="130" text-anchor="middle">Input</text>
+  <text class="note" x="673" y="130" text-anchor="middle">Events</text>
+  <path class="wire commit" d="M765 172V206H365V180"/>
+  <path class="orange" d="M365 173l-5 9h10z"/>
+  <text class="note" x="565" y="196" text-anchor="middle">Durable ticket after sync</text>
+  <path class="wire" d="M313 180V264H465"/>
+  <path class="arrow" d="M313 173l-5 9h10z M472 264l-9 -5v10z"/>
+  <text class="note" x="393" y="254" text-anchor="middle">Snapshot and reply</text>
+  <path class="wire" d="M259 180V285H81V368 M185 407H241 M412 407H469"/>
+  <path class="arrow" d="M259 173l-5 9h10z M81 375l-5 -9h10z M248 407l-9 -5v10z M476 407l-9 -5v10z"/>
+  <text class="note" x="205" y="276" text-anchor="end">Orders and reports</text>
+  <path class="wire copy" d="M806 172V368"/>
+  <path class="blue" d="M806 375l-5 -9h10z"/>
+  <text class="note" x="793" y="261" text-anchor="end">Background copy</text>
+  <text class="note" x="793" y="281" text-anchor="end">over TCP</text>
+</svg>

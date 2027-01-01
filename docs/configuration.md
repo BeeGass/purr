@@ -328,7 +328,7 @@ The default timezone is UTC. In a user's schedule, `CRON_TZ=America/New_York`
 sets the zone for later entries and `CRON_TZ=` restores UTC. See
 [time changes and migration](migration-from-slurm.md#settings-to-check).
 
-By default only operators can use [`scontrol top`](commands.md#reorder-pending-jobs).
+By default only operators can use [`scontrol top`](slurm-commands.md#reorder-pending-jobs).
 Add [`enable_user_top`](https://slurm.schedmd.com/slurm.conf.html#OPT_enable_user_top)
 to `SchedulerParameters` to allow owners to reorder their pending work.
 The flag takes no value. For example, `SchedulerParameters=bf_max_job_test=100,enable_user_top`

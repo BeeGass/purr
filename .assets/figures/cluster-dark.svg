@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 322" width="880" height="322" role="img" aria-labelledby="t d" font-family="system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title id="t">64 nodes, and how many times better</title>
+<desc id="d">Launch 64 ranks: purr 63 ms, Slurm 1,774 ms, 28×. Answer queue queries: purr 5,919 /s, Slurm 2,061 /s, 2.9×. Memory of all daemons: purr 47 MB, Slurm 108 MB, 2.3×. Finish 256 two-node jobs: purr 0.49 s, Slurm 0.74 s, 1.5×. Send 1 MiB to every node: purr 26 ms, Slurm 39 ms, 1.5×. Start the whole cluster: purr 133 ms, Slurm 172 ms, 1.3×.</desc>
+<text x="0.0" y="20.0" text-anchor="start" font-size="17" font-weight="600" fill="#f0f6fc">64 nodes, and how many times better</text>
+<text x="0.0" y="41.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">Real daemons and TCP connections, all on one machine. The line on the left is Slurm 25.11.2.</text>
+<text x="746.0" y="72.0" text-anchor="end" font-size="13.5" font-weight="600" fill="#f0f6fc">purr</text>
+<text x="880.0" y="72.0" text-anchor="end" font-size="13.5" font-weight="400" fill="#f0f6fc">Slurm</text>
+<path d="M218.0 84.0L218.0 314.0" stroke="#7d8590" stroke-width="1" fill="none"/>
+<text x="218.0" y="72.0" text-anchor="middle" font-size="12.5" font-weight="400" fill="#9198a1">the same</text>
+<path d="M291.7 84.0L291.7 314.0" stroke="#262c34" stroke-width="1" fill="none"/>
+<text x="291.7" y="72.0" text-anchor="middle" font-size="12.5" font-weight="400" fill="#9198a1">2×</text>
+<path d="M389.0 84.0L389.0 314.0" stroke="#262c34" stroke-width="1" fill="none"/>
+<text x="389.0" y="72.0" text-anchor="middle" font-size="12.5" font-weight="400" fill="#9198a1">5×</text>
+<path d="M462.7 84.0L462.7 314.0" stroke="#262c34" stroke-width="1" fill="none"/>
+<text x="462.7" y="72.0" text-anchor="middle" font-size="12.5" font-weight="400" fill="#9198a1">10×</text>
+<path d="M536.3 84.0L536.3 314.0" stroke="#262c34" stroke-width="1" fill="none"/>
+<text x="536.3" y="72.0" text-anchor="middle" font-size="12.5" font-weight="400" fill="#9198a1">20×</text>
+<text x="0.0" y="106.5" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">Launch 64 ranks</text>
+<path d="M218.0 102.0L572.4 102.0" stroke="#ee7433" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+<circle cx="572.4" cy="102.0" r="7" fill="#0d1117"/><circle cx="572.4" cy="102.0" r="5" fill="#ee7433"/>
+<text x="585.4" y="106.5" text-anchor="start" font-size="13.5" font-weight="600" fill="#f0f6fc">28×</text>
+<text x="746.0" y="106.5" text-anchor="end" font-size="13.5" font-weight="600" fill="#f0f6fc">63 ms</text>
+<text x="880.0" y="106.5" text-anchor="end" font-size="13.5" font-weight="400" fill="#f0f6fc">1,774 ms</text>
+<text x="0.0" y="145.5" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">Answer queue queries</text>
+<path d="M218.0 141.0L330.1 141.0" stroke="#ee7433" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+<circle cx="330.1" cy="141.0" r="7" fill="#0d1117"/><circle cx="330.1" cy="141.0" r="5" fill="#ee7433"/>
+<text x="343.1" y="145.5" text-anchor="start" font-size="13.5" font-weight="600" fill="#f0f6fc">2.9×</text>
+<text x="746.0" y="145.5" text-anchor="end" font-size="13.5" font-weight="600" fill="#f0f6fc">5,919 /s</text>
+<text x="880.0" y="145.5" text-anchor="end" font-size="13.5" font-weight="400" fill="#f0f6fc">2,061 /s</text>
+<text x="0.0" y="184.5" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">Memory of all daemons</text>
+<path d="M218.0 180.0L307.2 180.0" stroke="#ee7433" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+<circle cx="307.2" cy="180.0" r="7" fill="#0d1117"/><circle cx="307.2" cy="180.0" r="5" fill="#ee7433"/>
+<text x="320.2" y="184.5" text-anchor="start" font-size="13.5" font-weight="600" fill="#f0f6fc">2.3×</text>
+<text x="746.0" y="184.5" text-anchor="end" font-size="13.5" font-weight="600" fill="#f0f6fc">47 MB</text>
+<text x="880.0" y="184.5" text-anchor="end" font-size="13.5" font-weight="400" fill="#f0f6fc">108 MB</text>
+<text x="0.0" y="223.5" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">Finish 256 two-node jobs</text>
+<path d="M218.0 219.0L262.4 219.0" stroke="#ee7433" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+<circle cx="262.4" cy="219.0" r="7" fill="#0d1117"/><circle cx="262.4" cy="219.0" r="5" fill="#ee7433"/>
+<text x="275.4" y="223.5" text-anchor="start" font-size="13.5" font-weight="600" fill="#f0f6fc">1.5×</text>
+<text x="746.0" y="223.5" text-anchor="end" font-size="13.5" font-weight="600" fill="#f0f6fc">0.49 s</text>
+<text x="880.0" y="223.5" text-anchor="end" font-size="13.5" font-weight="400" fill="#f0f6fc">0.74 s</text>
+<text x="0.0" y="262.5" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">Send 1 MiB to every node</text>
+<path d="M218.0 258.0L261.2 258.0" stroke="#ee7433" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+<circle cx="261.2" cy="258.0" r="7" fill="#0d1117"/><circle cx="261.2" cy="258.0" r="5" fill="#ee7433"/>
+<text x="274.2" y="262.5" text-anchor="start" font-size="13.5" font-weight="600" fill="#f0f6fc">1.5×</text>
+<text x="746.0" y="262.5" text-anchor="end" font-size="13.5" font-weight="600" fill="#f0f6fc">26 ms</text>
+<text x="880.0" y="262.5" text-anchor="end" font-size="13.5" font-weight="400" fill="#f0f6fc">39 ms</text>
+<text x="0.0" y="301.5" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">Start the whole cluster</text>
+<path d="M218.0 297.0L245.6 297.0" stroke="#ee7433" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+<circle cx="245.6" cy="297.0" r="7" fill="#0d1117"/><circle cx="245.6" cy="297.0" r="5" fill="#ee7433"/>
+<text x="258.6" y="301.5" text-anchor="start" font-size="13.5" font-weight="600" fill="#f0f6fc">1.3×</text>
+<text x="746.0" y="301.5" text-anchor="end" font-size="13.5" font-weight="600" fill="#f0f6fc">133 ms</text>
+<text x="880.0" y="301.5" text-anchor="end" font-size="13.5" font-weight="400" fill="#f0f6fc">172 ms</text>
+</svg>

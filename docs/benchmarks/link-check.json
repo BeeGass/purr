@@ -3,6 +3,7 @@
     "docs/API_AND_VERIFICATION.md",
     "docs/README.md",
     "docs/agents.md",
+    "docs/benchmarks/archive.md",
     "docs/benchmarks/slurm-comparison.md",
     "docs/command-json.md",
     "docs/commands.md",
@@ -52,6 +53,7 @@
     "docs/request-checks.md",
     "docs/rest.md",
     "docs/services.md",
+    "docs/slurm-commands.md",
     "docs/soak.md",
     "docs/sweeps.md",
     "docs/tenant-isolation.md",
@@ -61,8 +63,8 @@
     "bench/README.md"
   ],
   "scope": "Local links, Markdown heading fragments, image sources and picture variants in rendered Markdown. External URLs excluded.",
-  "checked_links": 1133,
-  "referenced_svgs": 41,
+  "checked_links": 1169,
+  "referenced_svgs": 66,
   "broken_count": 0,
   "broken": [],
   "public_docs_agents_leaks": []

@@ -1,0 +1,24 @@
+{
+  "date": "2027-01-01",
+  "purr": "0.2.2, as released: purr-0.2.2-linux-x86_64.tar.gz",
+  "purr_sha256": "dcb59714300db949b17b1136a8fe2558e8490258a68ba609524d59ddeca498a9",
+  "slurm": "25.11.2, as packaged by Ubuntu 26.04",
+  "cpu": "AMD Ryzen 9 9950X3D, 4 cores and 8 threads for each measurement",
+  "kernel": "7.0.0-48-generic x86_64",
+  "setup": "one container for both systems, without control groups for jobs; the systems by turns",
+  "state": {
+    "default": "XFS on NVMe",
+    "storage.tsv": "tmpfs, XFS on NVMe and Btrfs with zstd:1 on NVMe, as its last column says"
+  },
+  "rounds": {
+    "default": 3,
+    "backfill_latency": 2,
+    "burst with default Slurm": "1, with 200 jobs"
+  },
+  "scheduler.tsv": "purr-sim bench, built from the sources of the release",
+  "checks.tsv": {
+    "theorems, tests, histories": "https://github.com/BeeGass/purr/actions/runs/53128876452",
+    "states": "https://github.com/BeeGass/purr/actions/runs/53111643423",
+    "command lines": "bench/results/format7/slurm-diff-175.json"
+  }
+}

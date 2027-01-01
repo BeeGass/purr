@@ -179,7 +179,7 @@ after a killed worker.
 
 ## Performance and deployment limits
 
-See [50,000-query trials](performance.md#reader-handoff-and-reuse),
+See [50,000-query trials](benchmarks/archive.md#reader-handoff-and-reuse),
 [process exit timing](agents.md#race-cancellation-latency) and
 [pool timing](pools.md). Scheduling and query traffic still share resources.
 Durability can delay the first order. A disconnected node cannot provide a

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 178" width="880" height="178" role="img" aria-labelledby="t d" font-family="system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title id="t">A thousand jobs that do nothing</title>
+<desc id="d">purr: 487 jobs per second. Slurm, tuned: 297 jobs per second. Slurm, default: 2.9 jobs per second.</desc>
+<text x="0.0" y="20.0" text-anchor="start" font-size="17" font-weight="600" fill="#1f2328">A thousand jobs that do nothing</text>
+<text x="0.0" y="41.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">Jobs per second, from the first submission until the last job is over. Each job has an sbatch of its own.</text>
+<path d="M130.0 62.0L130.0 170.0" stroke="#c2c9d1" stroke-width="1" fill="none"/>
+<text x="118.0" y="84.5" text-anchor="end" font-size="13.5" font-weight="400" fill="#1f2328">purr</text>
+<path d="M130.0 70.0h636.0a4.0 4.0 0 0 1 4.0 4.0v12.0a4.0 4.0 0 0 1 -4.0 4.0h-636.0z" fill="#dd5b1c"/>
+<text x="780.0" y="84.5" text-anchor="start" font-size="13.5" font-weight="600" fill="#1f2328">487</text>
+<text x="118.0" y="120.5" text-anchor="end" font-size="13.5" font-weight="400" fill="#1f2328">Slurm, tuned</text>
+<path d="M130.0 106.0h385.8a4.0 4.0 0 0 1 4.0 4.0v12.0a4.0 4.0 0 0 1 -4.0 4.0h-385.8z" fill="#8b949e"/>
+<text x="529.8" y="120.5" text-anchor="start" font-size="13.5" font-weight="600" fill="#1f2328">297</text>
+<text x="118.0" y="156.5" text-anchor="end" font-size="13.5" font-weight="400" fill="#1f2328">Slurm, default</text>
+<path d="M130.0 142.0h1.9a1.9 1.9 0 0 1 1.9 1.9v16.2a1.9 1.9 0 0 1 -1.9 1.9h-1.9z" fill="#8b949e"/>
+<text x="143.8" y="156.5" text-anchor="start" font-size="13.5" font-weight="600" fill="#1f2328">2.9</text>
+</svg>

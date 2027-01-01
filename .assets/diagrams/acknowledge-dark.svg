@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 330" width="880" height="330" role="img" aria-labelledby="title desc" font-family="system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+  <title id="title">When sbatch says yes</title>
+  <desc id="desc">In async mode, the default, the controller answers once the job is on its own disk, and the standby gets its copy right after. If the disk is lost in between, the newest jobs are missing on the standby. In quorum mode the answer waits until the standby has confirmed its copy, so a lost disk loses nothing that was accepted.</desc>
+  <style>
+    .surface { fill: #ffffff }
+    text { fill: #1f2328; font-size: 15px; font-weight: 600 }
+    .heading { font-size: 18px }
+    .note { fill: #59636e; font-size: 13.5px; font-weight: 400 }
+    .code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace; font-size: 13px; font-weight: 400 }
+    .area { fill: #ffffff; stroke: #c2c9d1 }
+    .box { fill: #ffffff; stroke: #8b949e }
+    .hot { fill: #dd5b1c; fill-opacity: .07; stroke: #dd5b1c }
+    .cool { fill: #257de0; fill-opacity: .06; stroke: #257de0 }
+    .wire { fill: none; stroke: #59636e; stroke-width: 1.8; stroke-linejoin: round }
+    .thin { fill: none; stroke: #c2c9d1; stroke-width: 1.4 }
+    .hotwire { stroke: #dd5b1c }
+    .coolwire { stroke: #257de0 }
+    .dash { stroke-dasharray: 6 5 }
+    .tip { fill: #59636e }
+    .orange { fill: #dd5b1c }
+    .blue { fill: #257de0 }
+    .surface { fill: #0d1117 }
+    text { fill: #f0f6fc }
+    .note { fill: #9198a1 }
+    .area { fill: #0d1117; stroke: #444c56 }
+    .box { fill: #0d1117; stroke: #7d8590 }
+    .hot { fill: #ee7433; stroke: #ee7433 }
+    .cool { fill: #338ced; stroke: #338ced }
+    .wire { stroke: #9198a1 }
+    .thin { stroke: #444c56 }
+    .hotwire { stroke: #ee7433 }
+    .coolwire { stroke: #338ced }
+    .tip { fill: #9198a1 }
+    .orange { fill: #ee7433 }
+    .blue { fill: #338ced }
+  </style>
+  <rect class="surface" width="880" height="330"/>
+  <text class="heading" x="2" y="23">When sbatch says yes</text>
+  <text class="note" x="2" y="46">With a standby controller you choose what an answer promises.</text>
+  <rect class="area" x="2" y="64" width="876" height="120" rx="12"/>
+  <text x="18" y="91">async</text>
+  <text class="note" x="18" y="111">The default</text>
+  <rect class="hot" x="150" y="84" width="150" height="40" rx="7"/>
+  <text class="note" x="225" y="109" text-anchor="middle">On this disk</text>
+  <rect class="orange" x="350" y="84" width="150" height="40" rx="20" opacity=".16"/>
+  <text x="425" y="109" text-anchor="middle">Job id</text>
+  <rect class="cool" x="550" y="84" width="170" height="40" rx="7"/>
+  <text class="note" x="635" y="109" text-anchor="middle">Copy on the standby</text>
+  <path class="wire hotwire" d="M300 104H341"/>
+  <path class="orange" d="M349 104l-10 -5v10z"/>
+  <path class="wire coolwire dash" d="M500 104H541"/>
+  <path class="blue" d="M549 104l-10 -5v10z"/>
+  <text class="note" x="150" y="160">Survives a crash and a restart. A disk lost in between takes the newest jobs with it.</text>
+  <rect class="area" x="2" y="202" width="876" height="120" rx="12"/>
+  <text x="18" y="229">quorum</text>
+  <text class="note" x="18" y="249">If you ask for it</text>
+  <rect class="hot" x="150" y="222" width="150" height="40" rx="7"/>
+  <text class="note" x="225" y="247" text-anchor="middle">On this disk</text>
+  <rect class="cool" x="350" y="222" width="170" height="40" rx="7"/>
+  <text class="note" x="435" y="247" text-anchor="middle">Copy on the standby</text>
+  <rect class="orange" x="570" y="222" width="150" height="40" rx="20" opacity=".16"/>
+  <text x="645" y="247" text-anchor="middle">Job id</text>
+  <path class="wire coolwire" d="M300 242H341"/>
+  <path class="blue" d="M349 242l-10 -5v10z"/>
+  <path class="wire hotwire" d="M520 242H561"/>
+  <path class="orange" d="M569 242l-10 -5v10z"/>
+  <text class="note" x="150" y="298">Survives the loss of the first disk too. Each answer waits for the other controller.</text>
+</svg>

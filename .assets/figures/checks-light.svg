@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 104" width="880" height="104" role="img" aria-labelledby="t d" font-family="system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title id="t">How it is checked</title>
+<desc id="d">5,386 theorems, proved in Lean 4. 287 million states, in 661 TLA+ checks. 2,314 tests, on x86-64 and on Arm. 50,000 random histories, for each change. 208 command lines, compared with Slurm's own.</desc>
+<text x="0.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#1f2328">5,386</text>
+<text x="0.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#1f2328">theorems</text>
+<text x="0.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">proved in Lean 4</text>
+<path d="M158.0 8.0L158.0 96.0" stroke="#e4e8ec" stroke-width="1" fill="none"/>
+<text x="176.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#1f2328">287</text>
+<text x="176.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#1f2328">million states</text>
+<text x="176.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">in 661 TLA+ checks</text>
+<path d="M334.0 8.0L334.0 96.0" stroke="#e4e8ec" stroke-width="1" fill="none"/>
+<text x="352.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#1f2328">2,314</text>
+<text x="352.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#1f2328">tests</text>
+<text x="352.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">on x86-64 and on Arm</text>
+<path d="M510.0 8.0L510.0 96.0" stroke="#e4e8ec" stroke-width="1" fill="none"/>
+<text x="528.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#1f2328">50,000</text>
+<text x="528.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#1f2328">random histories</text>
+<text x="528.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">for each change</text>
+<path d="M686.0 8.0L686.0 96.0" stroke="#e4e8ec" stroke-width="1" fill="none"/>
+<text x="704.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#1f2328">208</text>
+<text x="704.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#1f2328">command lines</text>
+<text x="704.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">compared with Slurm's own</text>
+</svg>

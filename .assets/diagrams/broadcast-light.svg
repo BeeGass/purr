@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 316" width="880" height="316" role="img" aria-labelledby="title desc" font-family="system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+  <title id="title">How a file reaches every node</title>
+  <desc id="desc">Without a tree the sender sends the whole file to each node itself. With a tree, which is the default, it prepares the blocks once and sends them to a few nodes, which pass each block on as it arrives. By default every node passes the file on to at most sixteen others.</desc>
+  <style>
+    .surface { fill: #ffffff }
+    text { fill: #1f2328; font-size: 15px; font-weight: 600 }
+    .heading { font-size: 18px }
+    .note { fill: #59636e; font-size: 13.5px; font-weight: 400 }
+    .code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace; font-size: 13px; font-weight: 400 }
+    .area { fill: #ffffff; stroke: #c2c9d1 }
+    .box { fill: #ffffff; stroke: #8b949e }
+    .hot { fill: #dd5b1c; fill-opacity: .07; stroke: #dd5b1c }
+    .cool { fill: #257de0; fill-opacity: .06; stroke: #257de0 }
+    .wire { fill: none; stroke: #59636e; stroke-width: 1.8; stroke-linejoin: round }
+    .thin { fill: none; stroke: #c2c9d1; stroke-width: 1.4 }
+    .hotwire { stroke: #dd5b1c }
+    .coolwire { stroke: #257de0 }
+    .dash { stroke-dasharray: 6 5 }
+    .tip { fill: #59636e }
+    .orange { fill: #dd5b1c }
+    .blue { fill: #257de0 }
+  </style>
+  <rect class="surface" width="880" height="316"/>
+  <text class="heading" x="2" y="23">How a file reaches every node</text>
+  <text class="note" x="2" y="46">Blocks are prepared once, and nodes pass each of them on as it arrives.</text>
+  <rect class="area" x="2" y="64" width="330" height="246" rx="12"/>
+  <text class="code" x="18" y="90">sbcast --treewidth=off</text>
+  <text class="note" x="18" y="292">One sender feeds every node.</text>
+  <rect class="area" x="350" y="64" width="528" height="246" rx="12"/>
+  <text class="code" x="366" y="90">sbcast</text>
+  <text class="note" x="862" y="90" text-anchor="end">The default. Up to 16 branches from each node.</text>
+  <text class="note" x="366" y="292">The sender feeds a few, and they feed the rest at the same time.</text>
+  <path class="wire" d="M167 130L36 222 M167 130L80 222 M167 130L124 222 M167 130L167 222 M167 130L210 222 M167 130L254 222 M167 130L298 222"/>
+  <path class="wire hotwire" d="M614 124L448 176 M614 124L614 176 M614 124L780 176"/>
+  <path class="wire coolwire" d="M448 184L390 240 M448 184L429 240 M448 184L467 240 M448 184L506 240 M614 184L556 240 M614 184L595 240 M614 184L633 240 M614 184L672 240 M780 184L722 240 M780 184L761 240 M780 184L799 240 M780 184L838 240"/>
+  <circle class="orange" cx="167" cy="130" r="11"/>
+  <g class="tip"><circle cx="36" cy="222" r="8"/><circle cx="80" cy="222" r="8"/><circle cx="124" cy="222" r="8"/><circle cx="167" cy="222" r="8"/><circle cx="210" cy="222" r="8"/><circle cx="254" cy="222" r="8"/><circle cx="298" cy="222" r="8"/></g>
+  <circle class="orange" cx="614" cy="124" r="11"/>
+  <g class="blue"><circle cx="448" cy="180" r="9"/><circle cx="614" cy="180" r="9"/><circle cx="780" cy="180" r="9"/></g>
+  <g class="tip"><circle cx="390" cy="240" r="8"/><circle cx="429" cy="240" r="8"/><circle cx="467" cy="240" r="8"/><circle cx="506" cy="240" r="8"/><circle cx="556" cy="240" r="8"/><circle cx="595" cy="240" r="8"/><circle cx="633" cy="240" r="8"/><circle cx="672" cy="240" r="8"/><circle cx="722" cy="240" r="8"/><circle cx="761" cy="240" r="8"/><circle cx="799" cy="240" r="8"/><circle cx="838" cy="240" r="8"/></g>
+</svg>

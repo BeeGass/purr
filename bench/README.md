@@ -13,7 +13,7 @@ SYSTEMS="tuned purr" bench/compare.sh burst
 COUNT=200 SCENARIO_TIMEOUT=600 SYSTEMS=slurm bench/compare.sh burst
 ```
 
-It needs an installed Slurm 25.11 with a running `munged`, `jq`, and nobody else on the machine if
+A container that has Slurm will do as well. It needs an installed Slurm 25.11 with a running `munged`, `jq`, and nobody else on the machine if
 the numbers are to mean anything. If the machine has a scheduler already, run it within one of its
 jobs: it uses the CPUs that it is given.
 
@@ -41,30 +41,43 @@ default settings needs more for `storm`, and for `burst` too unless `COUNT` is l
 
 ## Redraw the published figures
 
-Run `just figures` from the repository root. This reads the checked-in tables and writes both
-colour schemes for the original figures and the [Format 7 comparisons](../docs/performance.md#format-7-measurements).
-To draw just the newer set in a separate directory, run
+Run `just figures` from the repository root. It writes every picture of the documentation twice, for
+light and for dark pages, and measures nothing. CI draws them too and fails if one differs.
+
+| In `.assets` | What | Drawn from |
+|---|---|---|
+| `figures/` | The [current measurements](../docs/performance.md) | [`results/0.2.2`](results/0.2.2); the 64 nodes and the shards from [`results/format7`](results/format7), the lent card from [`results/gpu.tsv`](results/gpu.tsv) |
+| `diagrams/` | How things work | The SVG files in [`plots/diagrams`](plots/diagrams), which are drawn by hand |
+| `terminal/` | Sessions in a terminal | The recordings in [`plots/terminal`](plots/terminal) |
+| `*.svg` | The figures of [0.1.0](../docs/benchmarks/archive.md) | [`results/*.tsv`](results) |
+| `format6/` | A development build | No longer redrawn |
+
+To see what your own run of the benchmarks looks like:
 
 ```bash
-cargo run --locked --manifest-path bench/plots/Cargo.toml -- --format7 bench/results/format7 bench/out/figures
+bench/collect.sh bench/out my-results      # tables from what compare.sh has left
+cargo run --locked --manifest-path bench/plots/Cargo.toml -- my-results my-figures
 ```
 
-The generator reads named pairs from the same row in each TSV. The [comparison](../docs/benchmarks/slurm-comparison.md)
-identifies the builds and conditions. The [check counts](results/format7/checks.tsv) transcribe
-the [verification summary](results/format7/unconditional-gate.json) and [MPI run](results/format7/mpi-3distro-real.json).
-Update those counts together when publishing new evidence. Redrawing runs no benchmarks.
-
-## Collect the original single-node series
+## Measure a new release
 
 ```bash
+bench/compare.sh -r 3 srun_true sbatch_submit deep_queue footprint crash_durability
+bench/compare.sh -r 2 backfill_latency
+SYSTEMS="tuned purr" bench/compare.sh -r 3 burst storm
+COUNT=200 SCENARIO_TIMEOUT=600 SYSTEMS=slurm bench/compare.sh -r 1 burst
+for disk in xfs btrfs tmpfs; do            # directories on file systems of these kinds
+    RESULTS_DIR=bench/out/disk-$disk BENCH_BASE=/some/$disk SYSTEMS="tuned purr" \
+        bench/compare.sh -r 3 srun_true sbatch_submit
+done
 cargo run --release -p purr-sim -- bench --nodes 10,30,100,300,1000,3000,10000 --pending 10000 \
     > bench/out/scheduler.txt
-bench/collect.sh bench/out                                # writes the tables in results/
-bench/gpu_timeline.sh target/release/purr > bench/results/gpu.tsv
-just figures                                              # draws .assets/*.svg
+bench/collect.sh bench/out bench/results/X.Y.Z
 ```
 
-[`results/`](results) has the tables behind the published figures. Two of them are not measured by
-a script: `size.tsv` counts lines of code (without comments, blank lines and tests; for Slurm the C
-files and headers of its repository), and `checks.tsv` what is said about the
-[checks](../docs/correctness.md).
+Use the released program, with `PURR=` in front of its path. Two tables are not measured by a script:
+`size.tsv` counts lines of code (without comments, blank lines and tests; for Slurm the C files and
+headers of its repository), and `checks.tsv` has the totals of CI for the
+[checks](../docs/correctness.md). Then point `CURRENT` in
+[`plots/src/main.rs`](plots/src/main.rs) at the new directory.
+[`conditions.json`](results/0.2.2/conditions.json) says what was measured, where and when.

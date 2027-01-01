@@ -48,6 +48,11 @@ With separate stores, the optional [replication bridge](../../crates/ctld/src/ha
 wakes on commits and also scans periodically. Its default scan interval is 25 ms.
 The Revision 13 fixture measured 0.63 ms to catch up on a single host.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.assets/diagrams/acknowledge-dark.svg">
+  <img src="../../.assets/diagrams/acknowledge-light.svg" width="100%" alt="In async mode, the default, the job id is returned once the job is on this disk, and the copy on the standby follows. In quorum mode the job id is returned after the standby has its copy.">
+</picture>
+
 | Mode | When the client can receive an acknowledgement |
 |---|---|
 | `PURR_HA_SYNC_MODE=async` (default) | After the local write is durable. If the primary and its disk are lost before the standby catches up, the latest write can be missing on the standby. |
@@ -68,7 +73,10 @@ An empty directory at the old path is insufficient.
 The diagram shows the default asynchronous case in the
 [daemon and CLI test](../../crates/purr/tests/daemon_cli_ha_e2e.rs).
 
-![The primary returns each job ID after a local sync. The test waits for replication, kills the primary and retrieves all three held jobs from the promoted standby.](../../.assets/failover.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.assets/diagrams/failover-dark.svg">
+  <img src="../../.assets/diagrams/failover-light.svg" width="100%" alt="The primary returns each job ID after a local sync. The test waits for replication, kills the primary and retrieves all three held jobs from the promoted standby.">
+</picture>
 
 The CLI uses a comma-separated list of run directories in `PURR_HA_RUN_DIRS`.
 The same test also exercises a shared store with five held jobs. Both cases

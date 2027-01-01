@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 318" width="880" height="318" role="img" aria-labelledby="title desc" font-family="system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+  <title id="title">One program, from your shell to the process</title>
+  <desc id="desc">Commands and programs ask the controller. The controller plans when each job starts, writes every decision to its log on disk and answers. Node daemons start jobs in control groups and keep them running while the controller restarts. A standby can hold a copy of the log. All of it is the same program.</desc>
+  <style>
+    .surface { fill: #ffffff }
+    text { fill: #1f2328; font-size: 15px; font-weight: 600 }
+    .heading { font-size: 18px }
+    .note { fill: #59636e; font-size: 13.5px; font-weight: 400 }
+    .code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace; font-size: 13px; font-weight: 400 }
+    .area { fill: #ffffff; stroke: #c2c9d1 }
+    .box { fill: #ffffff; stroke: #8b949e }
+    .hot { fill: #dd5b1c; fill-opacity: .07; stroke: #dd5b1c }
+    .cool { fill: #257de0; fill-opacity: .06; stroke: #257de0 }
+    .wire { fill: none; stroke: #59636e; stroke-width: 1.8; stroke-linejoin: round }
+    .thin { fill: none; stroke: #c2c9d1; stroke-width: 1.4 }
+    .hotwire { stroke: #dd5b1c }
+    .coolwire { stroke: #257de0 }
+    .dash { stroke-dasharray: 6 5 }
+    .tip { fill: #59636e }
+    .orange { fill: #dd5b1c }
+    .blue { fill: #257de0 }
+    @media (prefers-color-scheme: dark) {
+      .surface { fill: #0d1117 }
+      text { fill: #f0f6fc }
+      .note { fill: #9198a1 }
+      .area { fill: #0d1117; stroke: #444c56 }
+      .box { fill: #0d1117; stroke: #7d8590 }
+      .hot { fill: #ee7433; stroke: #ee7433 }
+      .cool { fill: #338ced; stroke: #338ced }
+      .wire { stroke: #9198a1 }
+      .thin { stroke: #444c56 }
+      .hotwire { stroke: #ee7433 }
+      .coolwire { stroke: #338ced }
+      .tip { fill: #9198a1 }
+      .orange { fill: #ee7433 }
+      .blue { fill: #338ced }
+    }
+  </style>
+  <rect class="surface" width="880" height="318"/>
+  <text class="heading" x="2" y="23">One program, from your shell to the process</text>
+  <text class="note" x="2" y="46">Commands, controller and nodes are the same binary. There is no database to look after.</text>
+  <text class="note" x="2" y="84">Ask</text>
+  <text class="note" x="318" y="84">Decide, and write it down</text>
+  <text class="note" x="654" y="84">Run</text>
+  <rect class="box" x="2" y="96" width="224" height="60" rx="8"/>
+  <text x="18" y="121">You</text>
+  <text class="code" x="18" y="142">purr run, sbatch, squeue</text>
+  <rect class="box" x="2" y="170" width="224" height="60" rx="8"/>
+  <text x="18" y="195">Your programs</text>
+  <text class="code" x="18" y="216">JSON, REST, Python</text>
+  <rect class="hot" x="318" y="96" width="244" height="134" rx="8"/>
+  <text x="334" y="121">Controller</text>
+  <text class="note" x="334" y="147">Plans when each job starts</text>
+  <text class="note" x="334" y="169">Starts it when something changes</text>
+  <text class="note" x="334" y="191">Syncs its log before it answers</text>
+  <text class="note" x="334" y="213">Knows why every job waits</text>
+  <rect class="box" x="654" y="96" width="224" height="60" rx="8"/>
+  <text x="670" y="121">Node</text>
+  <text class="note" x="670" y="142">Jobs in control groups</text>
+  <rect class="box" x="654" y="170" width="224" height="60" rx="8"/>
+  <text x="670" y="195">More nodes</text>
+  <text class="note" x="670" y="216">Encrypted connections</text>
+  <rect class="cool" x="318" y="256" width="244" height="54" rx="8"/>
+  <text x="334" y="279">Standby, if you want one</text>
+  <text class="note" x="334" y="299">Holds a copy, ready to take over</text>
+  <path class="wire" d="M226 126H272V163H309 M226 200H272V163 M562 163H608V126H645 M608 163V200H645"/>
+  <path class="tip" d="M317 163l-10 -5v10z M653 126l-10 -5v10z M653 200l-10 -5v10z"/>
+  <path class="wire coolwire dash" d="M440 230V247"/>
+  <path class="blue" d="M440 255l-5 -9h10z"/>
+  <text class="note" x="654" y="256">Jobs go on while the controller</text>
+  <text class="note" x="654" y="275">restarts or is upgraded.</text>
+</svg>

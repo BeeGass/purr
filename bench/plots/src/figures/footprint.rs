@@ -15,7 +15,7 @@ pub(crate) fn footprint(results: &Results, theme: &'static Theme) -> Result<Stri
         let of = |system| size.mean(&[("system", system)], column);
         Ok([of("purr")?, of("slurm")?])
     };
-    let panels = [
+    let figures = [
         (
             "Memory, 10,000 jobs waiting",
             "MB",
@@ -29,12 +29,23 @@ pub(crate) fn footprint(results: &Results, theme: &'static Theme) -> Result<Stri
         ("Daemons to run", "with accounting", sizes("daemons")?),
         ("Lines of code", "without tests", sizes("lines_of_code")?),
     ];
-
-    let mut canvas = Canvas::new(theme, WIDTH, 172.0);
-    canvas.heading(
+    Ok(panels(
+        theme,
         "Small enough to forget about",
         "One controller and one node on the same machine.",
-    );
+        &figures,
+    ))
+}
+
+/// One small chart for each number, each with a scale of its own.
+pub(super) fn panels(
+    theme: &'static Theme,
+    title: &str,
+    note: &str,
+    panels: &[(&str, &str, [f64; 2])],
+) -> String {
+    let mut canvas = Canvas::new(theme, WIDTH, 172.0);
+    canvas.heading(title, note);
     let pitch = (WIDTH + 30.0) / panels.len() as f64;
     for (i, (name, unit, values)) in panels.iter().enumerate() {
         let left = pitch * i as f64;
@@ -65,5 +76,5 @@ pub(crate) fn footprint(results: &Results, theme: &'static Theme) -> Result<Stri
             canvas.describe(&format!("{name}, {system}: {shown}."));
         }
     }
-    Ok(canvas.finish())
+    canvas.finish()
 }

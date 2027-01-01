@@ -1,63 +1,35 @@
 # Correctness
 
-How do we know a job keeps its place in the queue, or that the controller
-remembers a submission after a crash? The scheduling proofs, protocol models
-and tests with real processes answer different parts of those questions.
-
-## Format 7 results
-
-These numbers come from the [Revision 13 metadata](../bench/results/format7/metadata.json)
-and [run record](../bench/results/format7/verified-all-axes-r13.json) (building on the
-[Revision 12 gate](../bench/results/format7/unconditional-gate.json)) on one Linux x86-64
-workstation. The [comparison with Slurm 25.11.2](benchmarks/slurm-comparison.md)
-describes the environment and the measurements.
+A scheduler that loses a job, or gives the same GPU to two, is worse than none. So purr is checked in
+several ways that fail differently: proofs for the rules, models for the protocol, a simulator for the
+program, and real kernels, GPUs and MPI libraries for the rest.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../.assets/format7/checks-dark.svg">
-  <img src="../.assets/format7/checks-light.svg" width="100%" alt="Format 7 results for Lean (5,298 theorems), TLA+ (615 checks), Rust tests (2,404 passed), command comparisons (208 cases) and MPI (92 checks). The table below gives the counts and scope.">
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/figures/checks-dark.svg">
+  <img src="../.assets/figures/checks-light.svg" width="100%" alt="5,386 theorems proved in Lean 4, 287 million states explored in 661 TLA+ checks, 2,314 tests on x86-64 and on Arm, 50,000 random histories with failures for each change, and 208 command lines compared with Slurm's own.">
 </picture>
 
-| Check | Recorded result | What was counted |
+| Question | How it is answered | With 0.2.2 |
 |---|---|---|
-| [Lean audit](../proof/AuditRunner.lean) | 5,298 theorem declarations among 10,363 declarations | The audit walks the imported proof and optimization modules. The allowed axioms are `propext`, `Classical.choice` and `Quot.sound`. |
-| [TLA+](../proof/tla/README.md) | 615 expected verdicts, 0 mismatches | The quick suite and traces of the Rust core include checks that must find a counterexample. The weekly run also includes the slow configurations. |
-| [Workspace tests and simulation](../bench/results/format7/unconditional-gate.json) | 2,404 tests passed, 0 failed, 29 ignored | Revision 12 separately completed 50,000 fault seeds and 5,000 fuzz seeds. The PMI shim and Python SDK have separate test commands. |
-| [CLI comparison](../bench/results/format7/slurm-diff-175.json) | 208 cases across 13 commands | 185 matched exactly and 23 had documented differences. Every result was classified. [Compatibility](compatibility.md) describes the differences. |
-| [MPI](../bench/results/format7/mpi-3distro-real.json) | 92 of 92 checks passed | Multi-container jobs on Debian 12 (29), Ubuntu 26.04 (29) and Rocky Linux 9 (34). |
-| [Main](../bench/results/format7/vm-main-r12.json) and [optional](../bench/results/format7/vm-optional-r12.json) VM suites | 17 main and 5 optional suites passed | The guests exercise kernel and systemd behaviour, including cgroups, SSH adoption, reboot recovery and rootless OCI. Some device tests use simulated drivers. |
-| [Physical GPU](../bench/results/format7/physical-gpu-rtx6000.json) | 4 checks passed on one RTX PRO 6000 Blackwell | Shard memory enforcement, idle reclamation, cooperative lending and NVML energy accounting. Exclusive whole-card accounting records zero when other processes share the GPU, while revision 13 adds conservation-bounded, stranger-discounted proportional shard accounting (`Tenants::shared_deltas`). |
+| Are the scheduling rules sound? | [Proofs in Lean](../proof/README.md), compared with the Rust code on generated histories | 5,386 theorems among 10,607 declarations, from three standard axioms only |
+| Do controller and nodes agree, whatever gets lost? | [Models in TLA+](../proof/tla/README.md), and traces of the real state machine | 661 checks, 287 million states. 550 of the checks have to find a violation, [see below](#tests-that-test-the-tests) |
+| Does the program survive what happens to it? | [A simulator](#the-simulator) that breaks things at random | 50,000 histories for each change, a million every night |
+| Do the parts and the commands work? | Tests, with whole clusters in them | 2,314 on Linux, on x86-64 and on Arm; 1,561 on macOS |
+| Do the commands do what Slurm's do? | [The same command lines for both](../bench/results/format7/slurm-diff-175.json) | 208 cases: 185 alike, 23 [different on purpose](compatibility.md) |
+| Does it hold on a real kernel? | [Virtual machines](../tests/README.md) with root: control groups, device access, ssh, reboots, containers | 22 suites, [17](../bench/results/format7/vm-main-r12.json) and [5](../bench/results/format7/vm-optional-r12.json) |
+| Do MPI programs start? | [Open MPI, MPICH and MVAPICH2](../bench/results/format7/mpi-3distro-real.json) on three distributions | 92 checks |
+| Are GPU limits kept? | [One real card](../bench/results/format7/physical-gpu-rtx6000.json), an RTX PRO 6000 | Memory limits, lending, idle jobs and energy |
 
-The [run record](../bench/results/format7/unconditional-gate.json) includes the
-Lean audit and TLA+ summaries alongside the test results. For a new checkout,
-[run the relevant checks](#running-the-checks) to establish its own results.
+The first four rows are from the [checks](https://github.com/BeeGass/purr/actions/runs/53128876452) and
+the [full run of the models](https://github.com/BeeGass/purr/actions/runs/53111643423) for 0.2.2. The
+others take hardware or hours, and were recorded with a build of December 2026.
 
-## Accounting regressions after v0.2.1
-
-The results above describe the recorded run. Version 0.2.2 includes the
-following corrections. The regression tests exercise the intended result
-and the earlier rule that gave the wrong answer.
-
-| Case | Failure and correction | How to check it |
-|---|---|---|
-| Guest job, seed `70047331` | A yield acknowledgement arrived before another node's timeout and the script's exit code 2. The old controller recorded `FAILED`. Acknowledging a controller order no longer masks a natural timeout. | Try all six orders. The final state must be `TIMEOUT` on attempt zero, with one history record. |
-| Interactive client | A node can report a lost client on its own, or acknowledge an order from the controller. Treating both as acknowledgements can turn a cancellation into a timeout. | Deliver client loss and a peer timeout in either order, with and without a prior controller order. An unsolicited client loss that arrives first stays `CANCELLED`. |
-| Placement, seed `75003619` | The simulator overlooked a two-node preference. One two-thread core on each node can cost four CPUs against a group cap of three. The ordinary placement needed only two CPUs but was unavailable. | Calculate a separate bound for each feasible alternative. Compare the larger total with the group cap and the per-node charge with the node cap. The scheduler still checks each actual allocation. |
-| Array accounting | The first poll can share the submission millisecond. A query ending at that instant excludes the new task. | Move only the selection endpoint forward one second. Verify a missing row, a row with zero credit and a task that has earned a full second separately. |
-
-Run `just prove` to build and audit Lean and compare the executable model with
-Rust. Run `just model` for the full TLA+ suite. To replay the two fault histories
-from a release build of the current source, run the following commands.
-
-```bash
-cargo build --locked --release -p purr-sim
-target/release/purr-sim faults --seed 70047331 --trace
-target/release/purr-sim faults --seed 75003619 --trace
-```
-
-The four small TLA+ models explore the stated event orders and resource bounds.
-The Lean proofs cover the arithmetic and report rules under their stated
-assumptions. The Rust comparisons connect those models to the implementation.
-None of these checks establishes that every possible cluster history is safe.
+- [What the checks establish](#what-the-development-checks-establish)
+- [Tests that test the tests](#tests-that-test-the-tests)
+- [The simulator](#the-simulator)
+- [Four mistakes, and how they were found](#accounting-regressions-after-v021)
+- [Running the checks](#running-the-checks)
+- [What this does not mean](#what-this-does-not-mean)
 
 ## What the development checks establish
 
@@ -143,6 +115,32 @@ This distinction matters when a later job uses an overriding QOS. Seeds
 job again at launch and counted the second job against a limit that applied to
 the earlier decision. The regression cases check both orders and refuse an
 unobserved grant, a different attempt or allocation and a missing time cut.
+
+## Accounting regressions after v0.2.1
+
+These are corrected in 0.2.2. Each has a test for the right result and one that the earlier rule fails.
+
+| Case | Failure and correction | How to check it |
+|---|---|---|
+| Guest job, seed `70047331` | A yield acknowledgement arrived before another node's timeout and the script's exit code 2. The old controller recorded `FAILED`. Acknowledging a controller order no longer masks a natural timeout. | Try all six orders. The final state must be `TIMEOUT` on attempt zero, with one history record. |
+| Interactive client | A node can report a lost client on its own, or acknowledge an order from the controller. Treating both as acknowledgements can turn a cancellation into a timeout. | Deliver client loss and a peer timeout in either order, with and without a prior controller order. An unsolicited client loss that arrives first stays `CANCELLED`. |
+| Placement, seed `75003619` | The simulator overlooked a two-node preference. One two-thread core on each node can cost four CPUs against a group cap of three. The ordinary placement needed only two CPUs but was unavailable. | Calculate a separate bound for each feasible alternative. Compare the larger total with the group cap and the per-node charge with the node cap. The scheduler still checks each actual allocation. |
+| Array accounting | The first poll can share the submission millisecond. A query ending at that instant excludes the new task. | Move only the selection endpoint forward one second. Verify a missing row, a row with zero credit and a task that has earned a full second separately. |
+
+Run `just prove` to build and audit Lean and compare the executable model with
+Rust. Run `just model` for the full TLA+ suite. To replay the two fault histories
+from a release build of the current source, run the following commands.
+
+```bash
+cargo build --locked --release -p purr-sim
+target/release/purr-sim faults --seed 70047331 --trace
+target/release/purr-sim faults --seed 75003619 --trace
+```
+
+The four small TLA+ models explore the stated event orders and resource bounds.
+The Lean proofs cover the arithmetic and report rules under their stated
+assumptions. The Rust comparisons connect those models to the implementation.
+None of these checks establishes that every possible cluster history is safe.
 
 ## Running the checks
 
