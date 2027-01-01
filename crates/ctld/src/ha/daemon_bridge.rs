@@ -153,6 +153,40 @@ pub struct DaemonHaConfig {
     pub ha_sync_mode: HaSyncMode,
 }
 
+/// Collect non-local HA peer endpoints (including optional witness) and total voter count.
+#[must_use]
+pub fn collect_ha_peers(
+    settings: &HaSettings,
+    local_id: &str,
+    bind_addr: &str,
+) -> (Vec<PeerEndpoint>, usize) {
+    let mut peers = Vec::new();
+    for ctl in &settings.controllers {
+        let addr = ctl.connect_addr();
+        if ctl.host.eq_ignore_ascii_case(local_id) || addr == bind_addr {
+            continue;
+        }
+        peers.push(PeerEndpoint {
+            id: ctl.host.clone(),
+            addr,
+        });
+    }
+    if let Some(witness) = &settings.witness
+        && !peers.iter().any(|p| p.addr == *witness)
+        && *witness != bind_addr
+    {
+        peers.push(PeerEndpoint {
+            id: "witness".to_owned(),
+            addr: witness.clone(),
+        });
+    }
+    let total_voters = settings
+        .controllers
+        .len()
+        .saturating_add(usize::from(settings.witness.is_some()));
+    (peers, total_voters)
+}
+
 impl DaemonHaConfig {
     /// Derive a [`DaemonHaConfig`] from validated [`HaSettings`], returning `None` when HA is
     /// disabled (single controller, no read replicas, no witness).
@@ -169,30 +203,7 @@ impl DaemonHaConfig {
         if !is_ha_enabled(settings) {
             return None;
         }
-        let mut peers = Vec::new();
-        for ctl in &settings.controllers {
-            let addr = ctl.connect_addr();
-            if ctl.host.eq_ignore_ascii_case(local_id) || addr == bind_addr {
-                continue;
-            }
-            peers.push(PeerEndpoint {
-                id: ctl.host.clone(),
-                addr,
-            });
-        }
-        if let Some(witness) = &settings.witness
-            && !peers.iter().any(|p| p.addr == *witness)
-            && *witness != bind_addr
-        {
-            peers.push(PeerEndpoint {
-                id: "witness".to_owned(),
-                addr: witness.clone(),
-            });
-        }
-        let total_voters = settings
-            .controllers
-            .len()
-            .saturating_add(usize::from(settings.witness.is_some()));
+        let (peers, total_voters) = collect_ha_peers(settings, local_id, &bind_addr);
         let read_wait_ms = settings.heartbeat_ms.saturating_mul(2).clamp(100, 1_000);
         let has_store = state_dir.is_some() && !peers.is_empty();
         Some(Self {
@@ -353,30 +364,67 @@ impl StoreSyncFrame {
     }
 }
 
-/// Validate that `name` is an allowed single-segment controller store file (never `lock`).
-#[must_use]
-pub fn is_replicable_store_file(name: &str) -> bool {
-    if name.is_empty()
-        || name.len() > MAX_STORE_NAME_BYTES
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoreFileKind {
+    Key,
+    Snap,
+    Wal,
+    HistoryLog,
+    HistoryIdx,
+    Nodes,
+}
+
+impl StoreFileKind {
+    const fn priority(self) -> u8 {
+        match self {
+            Self::Key => 0,
+            Self::Snap => 1,
+            Self::Wal => 2,
+            Self::HistoryLog | Self::HistoryIdx => 3,
+            Self::Nodes => 4,
+        }
+    }
+
+    const fn is_atomic(self) -> bool {
+        matches!(self, Self::Key | Self::Snap | Self::HistoryIdx)
+    }
+}
+
+fn classify_store_file(name: &str) -> Option<StoreFileKind> {
+    if !(1..=MAX_STORE_NAME_BYTES).contains(&name.len())
         || name.starts_with('.')
         || name.contains(['/', '\\', '\0'])
         || name.contains("..")
     {
-        return false;
+        return None;
     }
     if name == "key" {
-        return true;
+        return Some(StoreFileKind::Key);
     }
     let numbered = |prefix: &str, suffix: &str| {
         name.strip_prefix(prefix)
             .and_then(|rest| rest.strip_suffix(suffix))
             .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
     };
-    numbered("wal-", ".log")
-        || numbered("snap-", ".bin")
-        || numbered("history-", ".log")
-        || numbered("history-", ".idx")
-        || numbered("nodes-", ".log")
+    if numbered("snap-", ".bin") {
+        Some(StoreFileKind::Snap)
+    } else if numbered("wal-", ".log") {
+        Some(StoreFileKind::Wal)
+    } else if numbered("history-", ".log") {
+        Some(StoreFileKind::HistoryLog)
+    } else if numbered("history-", ".idx") {
+        Some(StoreFileKind::HistoryIdx)
+    } else if numbered("nodes-", ".log") {
+        Some(StoreFileKind::Nodes)
+    } else {
+        None
+    }
+}
+
+/// Validate that `name` is an allowed single-segment controller store file (never `lock`).
+#[must_use]
+pub fn is_replicable_store_file(name: &str) -> bool {
+    classify_store_file(name).is_some()
 }
 
 /// Apply one encoded [`StoreSyncFrame`] into `state_dir`, ignoring non-`PHSF` payloads.
@@ -409,10 +457,7 @@ pub fn apply_store_sync_frame(state_dir: &Path, payload: &[u8]) -> Result<bool, 
                 .mode(0o600)
                 .open(&tmp)?;
             file.write_all(&frame.data)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp, &target)?;
-            sync_dir(state_dir)?;
+            finalize_atomic(file, &tmp, &target, state_dir)?;
         }
         FLAG_ATOMIC_PART => {
             let tmp = staging_path(state_dir, &frame.file_name);
@@ -438,10 +483,7 @@ pub fn apply_store_sync_frame(state_dir: &Path, payload: &[u8]) -> Result<bool, 
                 .ok_or_else(|| BridgeError::InvalidFrame("atomic commit offset overflow".into()))?;
             let file = write_positional_keep_open(&tmp, frame.offset, exact_len, &frame.data)?;
             file.set_len(exact_len)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp, &target)?;
-            sync_dir(state_dir)?;
+            finalize_atomic(file, &tmp, &target, state_dir)?;
         }
         _ => {
             return Err(BridgeError::InvalidFrame(format!(
@@ -533,6 +575,18 @@ fn write_positional_keep_open(
     Ok(file)
 }
 
+fn finalize_atomic(
+    file: File,
+    tmp: &Path,
+    target: &Path,
+    state_dir: &Path,
+) -> Result<(), BridgeError> {
+    file.sync_all()?;
+    drop(file);
+    fs::rename(tmp, target)?;
+    sync_dir(state_dir)
+}
+
 fn sync_dir(dir: &Path) -> Result<(), BridgeError> {
     let handle = File::open(dir)?;
     handle.sync_all()?;
@@ -550,28 +604,6 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 
 fn all_zeros(bytes: &[u8]) -> bool {
     bytes.iter().all(|&b| b == 0)
-}
-
-fn is_atomic_store_file(name: &str) -> bool {
-    name == "key"
-        || name.starts_with("snap-")
-        || Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("idx"))
-}
-
-fn store_file_priority(name: &str) -> u8 {
-    if name == "key" {
-        0
-    } else if name.starts_with("snap-") {
-        1
-    } else if name.starts_with("wal-") {
-        2
-    } else if name.starts_with("history-") {
-        3
-    } else {
-        4
-    }
 }
 
 struct ReplicatorSync {
@@ -1131,23 +1163,23 @@ fn scan_and_replicate_once(
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if !is_replicable_store_file(&name) {
+        let Some(kind) = classify_store_file(&name) else {
             continue;
-        }
+        };
         let path = entry.path();
         if let Ok(meta) = fs::symlink_metadata(&path)
             && meta.file_type().is_file()
         {
-            files.push((store_file_priority(&name), name, path, meta.len()));
+            files.push((kind.priority(), kind, name, path, meta.len()));
         }
     }
-    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
 
-    for (_prio, name, path, file_len) in files {
+    for (_prio, kind, name, path, file_len) in files {
         if stop.load(Ordering::Acquire) || node.role() != HaRole::Leader {
             return false;
         }
-        let ok = if is_atomic_store_file(&name) {
+        let ok = if kind.is_atomic() {
             replicate_atomic_file(node, &name, &path, file_len, &mut cache.sent_atomic, stop)
         } else {
             replicate_positional_file(node, &name, &path, file_len, cache, full_verify, stop)
@@ -1448,24 +1480,17 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn purr_daemon_ha_boot_and_bridge_replicates_preallocated_wal_changes()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let primary_dir = tempdir()?;
-        let standby_dir = tempdir()?;
-        let key = b"daemon-bridge-test-mac-key-0001".to_vec();
-
-        // Pre-populate primary with key + 1 MiB zero-filled WAL file (matching purr-store).
-        fs::write(primary_dir.path().join("key"), b"0123456789abcdef")?;
-        let mut wal = vec![0_u8; 1 << 20];
-        wal[..24].copy_from_slice(b"PURW_HEADER_BYTES_000001");
-        fs::write(primary_dir.path().join("wal-000000000001.log"), &wal)?;
-
+    fn start_bridge_pair(
+        primary_dir: &Path,
+        standby_dir: &Path,
+        key: &[u8],
+        wal_sync_interval_ms: u64,
+        primary_sync_mode: HaSyncMode,
+    ) -> Result<(DaemonHaBridge, DaemonHaBridge), BridgeError> {
         let l1 = TcpListener::bind("127.0.0.1:0")?;
         let l2 = TcpListener::bind("127.0.0.1:0")?;
         let a1 = l1.local_addr()?.to_string();
         let a2 = l2.local_addr()?.to_string();
-
         let standby = DaemonHaBridge::start_with_listener(
             DaemonHaConfig {
                 node_id: "ctl2".into(),
@@ -1475,17 +1500,17 @@ mod tests {
                     addr: a1.clone(),
                 }],
                 read_replicas: Vec::new(),
-                mac_key: key.clone(),
+                mac_key: key.to_vec(),
                 lease_ms: 5_000,
                 heartbeat_ms: 100,
                 read_wait_ms: 200,
                 initial_leader: false,
                 promotion_policy: HaPromotionPolicy::FollowerOnly,
                 total_voters: 2,
-                state_dir: Some(standby_dir.path().to_path_buf()),
+                state_dir: Some(standby_dir.to_path_buf()),
                 accept_store_sync: true,
                 replicate_store: false,
-                wal_sync_interval_ms: 20,
+                wal_sync_interval_ms,
                 ha_sync_mode: HaSyncMode::AsyncPush,
             },
             l2,
@@ -1499,20 +1524,43 @@ mod tests {
                     addr: a2,
                 }],
                 read_replicas: Vec::new(),
-                mac_key: key,
+                mac_key: key.to_vec(),
                 lease_ms: 5_000,
                 heartbeat_ms: 100,
                 read_wait_ms: 200,
                 initial_leader: true,
                 promotion_policy: HaPromotionPolicy::FollowerOnly,
                 total_voters: 2,
-                state_dir: Some(primary_dir.path().to_path_buf()),
+                state_dir: Some(primary_dir.to_path_buf()),
                 accept_store_sync: false,
                 replicate_store: true,
-                wal_sync_interval_ms: 20,
-                ha_sync_mode: HaSyncMode::AsyncPush,
+                wal_sync_interval_ms,
+                ha_sync_mode: primary_sync_mode,
             },
             l1,
+        )?;
+        Ok((primary, standby))
+    }
+
+    #[test]
+    fn purr_daemon_ha_boot_and_bridge_replicates_preallocated_wal_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let primary_dir = tempdir()?;
+        let standby_dir = tempdir()?;
+        let key = b"daemon-bridge-test-mac-key-0001";
+
+        // Pre-populate primary with key + 1 MiB zero-filled WAL file (matching purr-store).
+        fs::write(primary_dir.path().join("key"), b"0123456789abcdef")?;
+        let mut wal = vec![0_u8; 1 << 20];
+        wal[..24].copy_from_slice(b"PURW_HEADER_BYTES_000001");
+        fs::write(primary_dir.path().join("wal-000000000001.log"), &wal)?;
+
+        let (primary, standby) = start_bridge_pair(
+            primary_dir.path(),
+            standby_dir.path(),
+            key,
+            20,
+            HaSyncMode::AsyncPush,
         )?;
 
         // Overwrite inside the pre-allocated 1 MiB region (file length does not change).
@@ -1561,64 +1609,18 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let primary_dir = tempdir()?;
         let standby_dir = tempdir()?;
-        let key = b"event-driven-ha-mac-key-00000001".to_vec();
+        let key = b"event-driven-ha-mac-key-00000001";
 
         let mut wal = vec![0_u8; 1 << 20];
         wal[..24].copy_from_slice(b"PURW_HEADER_BYTES_000002");
         fs::write(primary_dir.path().join("wal-000000000001.log"), &wal)?;
 
-        let l1 = TcpListener::bind("127.0.0.1:0")?;
-        let l2 = TcpListener::bind("127.0.0.1:0")?;
-        let a1 = l1.local_addr()?.to_string();
-        let a2 = l2.local_addr()?.to_string();
-
-        let standby = DaemonHaBridge::start_with_listener(
-            DaemonHaConfig {
-                node_id: "ctl2".into(),
-                bind_addr: a2.clone(),
-                peers: vec![PeerEndpoint {
-                    id: "ctl1".into(),
-                    addr: a1.clone(),
-                }],
-                read_replicas: Vec::new(),
-                mac_key: key.clone(),
-                lease_ms: 5_000,
-                heartbeat_ms: 100,
-                read_wait_ms: 200,
-                initial_leader: false,
-                promotion_policy: HaPromotionPolicy::FollowerOnly,
-                total_voters: 2,
-                state_dir: Some(standby_dir.path().to_path_buf()),
-                accept_store_sync: true,
-                replicate_store: false,
-                wal_sync_interval_ms: 500,
-                ha_sync_mode: HaSyncMode::AsyncPush,
-            },
-            l2,
-        )?;
-        let primary = DaemonHaBridge::start_with_listener(
-            DaemonHaConfig {
-                node_id: "ctl1".into(),
-                bind_addr: a1,
-                peers: vec![PeerEndpoint {
-                    id: "ctl2".into(),
-                    addr: a2,
-                }],
-                read_replicas: Vec::new(),
-                mac_key: key,
-                lease_ms: 5_000,
-                heartbeat_ms: 100,
-                read_wait_ms: 200,
-                initial_leader: true,
-                promotion_policy: HaPromotionPolicy::FollowerOnly,
-                total_voters: 2,
-                state_dir: Some(primary_dir.path().to_path_buf()),
-                accept_store_sync: false,
-                replicate_store: true,
-                wal_sync_interval_ms: 500,
-                ha_sync_mode: HaSyncMode::Quorum,
-            },
-            l1,
+        let (primary, standby) = start_bridge_pair(
+            primary_dir.path(),
+            standby_dir.path(),
+            key,
+            500,
+            HaSyncMode::Quorum,
         )?;
 
         let active = active_notifier(primary_dir.path()).ok_or("primary notifier registered")?;

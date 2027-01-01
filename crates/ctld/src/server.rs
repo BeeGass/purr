@@ -390,7 +390,6 @@ impl Server {
             after_sync();
         };
         let store_options = purr_store::Options::default();
-        std::fs::create_dir_all(&options.state_dir)?;
         let _nocow = purr_sys::nocow::set_nocow_dir(&options.state_dir).unwrap_or(false);
         let (store, state) = Store::open_with_events_and_dsync(
             &options.state_dir,
@@ -1246,7 +1245,16 @@ mod tests {
 
     use super::*;
 
-    fn test_connect(server: &mut Server, role: Role) -> (u64, Conn) {
+    pub(super) struct RaceHarness {
+        pub(super) _dir: tempfile::TempDir,
+        pub(super) server: Server,
+        pub(super) node_id: u64,
+        pub(super) node: Conn,
+        pub(super) owner_id: u64,
+        pub(super) owner: Conn,
+    }
+
+    pub(super) fn connect(server: &mut Server, role: Role) -> (u64, Conn) {
         let (local, remote) = UnixStream::pair().unwrap();
         let token = server.next_peer;
         server.take_in(Endpoint::new(local).unwrap());
@@ -1262,7 +1270,7 @@ mod tests {
         (token, client)
     }
 
-    fn test_send(server: &mut Server, token: u64) {
+    pub(super) fn send(server: &mut Server, token: u64) {
         server.turn(&[Ready {
             token,
             readable: true,
@@ -1270,13 +1278,124 @@ mod tests {
         }]);
     }
 
-    fn test_sync(server: &mut Server) {
+    pub(super) fn sync(server: &mut Server) {
         let end = Instant::now() + Duration::from_secs(5);
         while server.store.durable() < server.committed {
             assert!(Instant::now() < end, "writer stalled");
             std::thread::sleep(Duration::from_millis(1));
         }
         server.turn(&[]);
+    }
+
+    pub(super) fn setup_race_server(
+        epoch: u8,
+        after_sync: impl Fn() + Send + 'static,
+    ) -> RaceHarness {
+        let dir = tempfile::tempdir().unwrap();
+        let options = Options {
+            run_dir: dir.path().join("run"),
+            commands: dir.path().join("commands"),
+            state_dir: dir.path().join("store"),
+            node: None,
+            tunnel: None,
+            port: None,
+        };
+        let mut settings = Settings::default();
+        settings.cluster.name = "test".into();
+        settings.cluster.nodes = vec![NodeConfig::simple("n", 4, 1, 4000)];
+        settings.cluster.partitions = vec![PartitionConfig::simple("main", vec!["n".into()])];
+        let mut server = Server::with_notification(
+            Box::new(move || Ok(settings.clone())),
+            options,
+            Waker::new().unwrap(),
+            None,
+            after_sync,
+        )
+        .unwrap();
+
+        let (node_id, mut node) = connect(&mut server, Role::Node);
+        node.send(&NodeHello {
+            name: "n".into(),
+            version: "test".into(),
+            epoch: [epoch; 16],
+            hardware: Hardware {
+                sockets: 1,
+                cores_per_socket: 4,
+                threads_per_core: 1,
+                mem_mb: 4000,
+                ..Hardware::default()
+            },
+            running: vec![],
+            finished: vec![],
+        })
+        .unwrap();
+        send(&mut server, node_id);
+        sync(&mut server);
+        assert!(matches!(node.recv(), Ok(Some(CtlMsg::Welcome { .. }))));
+
+        let (owner_id, mut owner) = connect(&mut server, Role::Client);
+        owner
+            .send(&ClientMsg::Request(Request::OpenScope {
+                path: "race".into(),
+                limits: Box::new(Limits {
+                    race: Race::FirstSuccess,
+                    ..Limits::default()
+                }),
+            }))
+            .unwrap();
+        send(&mut server, owner_id);
+        sync(&mut server);
+        assert!(
+            matches!(owner.recv(), Ok(Some(ServerMsg::Reply(Reply::Failed(ref e)))) if e.is_empty())
+        );
+
+        RaceHarness {
+            _dir: dir,
+            server,
+            node_id,
+            node,
+            owner_id,
+            owner,
+        }
+    }
+
+    pub(super) fn submit_race_candidate(harness: &mut RaceHarness, name: &str) -> CtlMsg {
+        let spec = JobSpec {
+            cwd: "/tmp".into(),
+            name: name.into(),
+            scope: Some("race".into()),
+            res: Resources {
+                mem: Some(MemReq::PerNode(10)),
+                ..Resources::default()
+            },
+            ..JobSpec::default()
+        };
+        harness
+            .owner
+            .send(&ClientMsg::Submit {
+                spec: Box::new(spec),
+                script: Some(b"#!/bin/sh\ntrue\n".to_vec()),
+                env: Vec::new(),
+                test: false,
+                strict: true,
+            })
+            .unwrap();
+        send(&mut harness.server, harness.owner_id);
+        sync(&mut harness.server);
+        let Some(ServerMsg::Reply(Reply::Submitted { job, .. })) = harness.owner.recv().unwrap()
+        else {
+            panic!("submission")
+        };
+        let placed = harness.server.core.state().jobs.get(job).unwrap();
+        assert_eq!(placed.state, JobState::Running, "{:?}", placed.reason);
+        let Some(msg) = harness.node.recv().unwrap() else {
+            panic!("launch")
+        };
+        let CtlMsg::Launch(ref launch) = msg else {
+            panic!("launch")
+        };
+        assert_eq!(job, launch.info.run.job);
+        msg
     }
 
     #[test]
@@ -1317,97 +1436,20 @@ mod tests {
 
     #[test]
     fn release_batches_flushes_urgent_scope_ended_ahead_of_launch_history_and_replies() {
-        let dir = tempfile::tempdir().unwrap();
-        let options = Options {
-            run_dir: dir.path().join("run"),
-            commands: dir.path().join("commands"),
-            state_dir: dir.path().join("store"),
-            node: None,
-            tunnel: None,
-            port: None,
-        };
-        let mut settings = Settings::default();
-        settings.cluster.name = "test".into();
-        settings.cluster.nodes = vec![NodeConfig::simple("n", 4, 1, 4000)];
-        settings.cluster.partitions = vec![PartitionConfig::simple("main", vec!["n".into()])];
-        let mut server = Server::with_notification(
-            Box::new(move || Ok(settings.clone())),
-            options,
-            Waker::new().unwrap(),
-            None,
-            || {},
-        )
-        .unwrap();
-
-        let (node_id, mut node) = test_connect(&mut server, Role::Node);
-        node.send(&NodeHello {
-            name: "n".into(),
-            version: "test".into(),
-            epoch: [7; 16],
-            hardware: Hardware {
-                sockets: 1,
-                cores_per_socket: 4,
-                threads_per_core: 1,
-                mem_mb: 4000,
-                ..Hardware::default()
-            },
-            running: vec![],
-            finished: vec![],
-        })
-        .unwrap();
-        test_send(&mut server, node_id);
-        test_sync(&mut server);
-        assert!(matches!(node.recv(), Ok(Some(CtlMsg::Welcome { .. }))));
-
-        let (owner_id, mut owner) = test_connect(&mut server, Role::Client);
-        owner
-            .send(&ClientMsg::Request(Request::OpenScope {
-                path: "race".into(),
-                limits: Box::new(Limits {
-                    race: Race::FirstSuccess,
-                    ..Limits::default()
-                }),
-            }))
-            .unwrap();
-        test_send(&mut server, owner_id);
-        test_sync(&mut server);
-        assert!(
-            matches!(owner.recv(), Ok(Some(ServerMsg::Reply(Reply::Failed(ref e)))) if e.is_empty())
-        );
-
-        let spec = JobSpec {
-            cwd: "/tmp".into(),
-            name: "candidate".into(),
-            scope: Some("race".into()),
-            res: Resources {
-                mem: Some(MemReq::PerNode(10)),
-                ..Resources::default()
-            },
-            ..JobSpec::default()
-        };
-        owner
-            .send(&ClientMsg::Submit {
-                spec: Box::new(spec),
-                script: Some(b"#!/bin/sh\ntrue\n".to_vec()),
-                env: Vec::new(),
-                test: false,
-                strict: true,
-            })
-            .unwrap();
-        test_send(&mut server, owner_id);
-        test_sync(&mut server);
-        let Some(ServerMsg::Reply(Reply::Submitted { job, .. })) = owner.recv().unwrap() else {
-            panic!("submission")
-        };
-        assert_eq!(
-            server.core.state().jobs.get(job).unwrap().state,
-            JobState::Running
-        );
-        let Some(CtlMsg::Launch(launch)) = node.recv().unwrap() else {
+        let mut harness = setup_race_server(7, || {});
+        let CtlMsg::Launch(launch) = submit_race_candidate(&mut harness, "candidate") else {
             panic!("launch")
         };
+        let RaceHarness {
+            _dir,
+            mut server,
+            node_id,
+            mut node,
+            owner_id,
+            owner,
+        } = harness;
         let run = launch.info.run;
-        let job_snapshot = Arc::clone(server.core.state().jobs.get(job).unwrap());
+        let job_snapshot = Arc::clone(server.core.state().jobs.get(run.job).unwrap());
 
         let mut answer_frame = Vec::new();
         purr_net::encode(
@@ -1474,101 +1516,21 @@ mod tests {
 
     #[test]
     fn scope_ended_uses_urgent_lane_for_other_runs_and_preserves_same_run_fifo() {
-        let dir = tempfile::tempdir().unwrap();
-        let options = Options {
-            run_dir: dir.path().join("run"),
-            commands: dir.path().join("commands"),
-            state_dir: dir.path().join("store"),
-            node: None,
-            tunnel: None,
-            port: None,
+        let mut harness = setup_race_server(9, || {});
+        let CtlMsg::Launch(launch_a) = submit_race_candidate(&mut harness, "first") else {
+            panic!("launch")
         };
-        let mut settings = Settings::default();
-        settings.cluster.name = "test".into();
-        settings.cluster.nodes = vec![NodeConfig::simple("n", 4, 1, 4000)];
-        settings.cluster.partitions = vec![PartitionConfig::simple("main", vec!["n".into()])];
-        let mut server = Server::with_notification(
-            Box::new(move || Ok(settings.clone())),
-            options,
-            Waker::new().unwrap(),
-            None,
-            || {},
-        )
-        .unwrap();
-
-        let (node_id, mut node) = test_connect(&mut server, Role::Node);
-        node.send(&NodeHello {
-            name: "n".into(),
-            version: "test".into(),
-            epoch: [9; 16],
-            hardware: Hardware {
-                sockets: 1,
-                cores_per_socket: 4,
-                threads_per_core: 1,
-                mem_mb: 4000,
-                ..Hardware::default()
-            },
-            running: vec![],
-            finished: vec![],
-        })
-        .unwrap();
-        test_send(&mut server, node_id);
-        test_sync(&mut server);
-        assert!(matches!(node.recv(), Ok(Some(CtlMsg::Welcome { .. }))));
-
-        let (owner_id, mut owner) = test_connect(&mut server, Role::Client);
-        owner
-            .send(&ClientMsg::Request(Request::OpenScope {
-                path: "race".into(),
-                limits: Box::new(Limits {
-                    race: Race::FirstSuccess,
-                    ..Limits::default()
-                }),
-            }))
-            .unwrap();
-        test_send(&mut server, owner_id);
-        test_sync(&mut server);
-        assert!(
-            matches!(owner.recv(), Ok(Some(ServerMsg::Reply(Reply::Failed(ref e)))) if e.is_empty())
-        );
-
-        let mut launches = Vec::new();
-        for name in ["first", "second"] {
-            let spec = JobSpec {
-                cwd: "/tmp".into(),
-                name: name.into(),
-                scope: Some("race".into()),
-                res: Resources {
-                    mem: Some(MemReq::PerNode(10)),
-                    ..Resources::default()
-                },
-                ..JobSpec::default()
-            };
-            owner
-                .send(&ClientMsg::Submit {
-                    spec: Box::new(spec),
-                    script: Some(b"#!/bin/sh\ntrue\n".to_vec()),
-                    env: Vec::new(),
-                    test: false,
-                    strict: true,
-                })
-                .unwrap();
-            test_send(&mut server, owner_id);
-            test_sync(&mut server);
-            let Some(ServerMsg::Reply(Reply::Submitted { job, .. })) = owner.recv().unwrap() else {
-                panic!("submission")
-            };
-            assert_eq!(
-                server.core.state().jobs.get(job).unwrap().state,
-                JobState::Running
-            );
-            let Some(CtlMsg::Launch(launch)) = node.recv().unwrap() else {
-                panic!("launch")
-            };
-            launches.push(launch);
-        }
-        let launch_b = launches.pop().unwrap();
-        let launch_a = launches.pop().unwrap();
+        let CtlMsg::Launch(launch_b) = submit_race_candidate(&mut harness, "second") else {
+            panic!("launch")
+        };
+        let RaceHarness {
+            _dir,
+            mut server,
+            node_id,
+            mut node,
+            owner_id: _owner_id,
+            owner: _owner,
+        } = harness;
         let run_a = launch_a.info.run;
         let run_b = launch_b.info.run;
 

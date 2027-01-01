@@ -251,15 +251,10 @@ pub(crate) fn run(roles: Roles, args: &[String]) -> Result<(), String> {
     };
     let trust = Trust::of(daemon);
     let mut ways = if let Some((tun, node_cfg)) = early_node_tunnel {
-        let mut ways = Ways::default();
-        if let Some(keys) = keys.as_ref()
-            && !controller_is_here(daemon, &name, &loaded.cluster.nodes)
-        {
-            ways_out(&tun, keys, &loaded, &run_dir)?;
-            ways.gate = Some(Arc::clone(&tun));
+        Ways {
+            controller: None,
+            gate: finish_node_tunnel(tun, node_cfg, keys.as_ref(), &loaded, &name, &run_dir)?,
         }
-        tun.exit(listen(node_cfg.port)?, paths::node(&run_dir));
-        ways
     } else if roles == Roles::Controller {
         Ways::default()
     } else {
@@ -451,6 +446,25 @@ struct Ways {
     gate: Option<Arc<Tunnel>>,
 }
 
+fn finish_node_tunnel(
+    tun: Arc<Tunnel>,
+    node_cfg: &NodeConfig,
+    wire_gate: Option<&Keys>,
+    loaded: &Loaded,
+    name: &str,
+    run_dir: &Path,
+) -> Result<Option<Arc<Tunnel>>, String> {
+    let mut gate = None;
+    if let Some(keys) = wire_gate
+        && !controller_is_here(&loaded.daemon, name, &loaded.cluster.nodes)
+    {
+        ways_out(&tun, keys, loaded, run_dir)?;
+        gate = Some(Arc::clone(&tun));
+    }
+    tun.exit(listen(node_cfg.port)?, paths::node(run_dir));
+    Ok(gate)
+}
+
 /// Starts the tunnels of a daemon in a cluster with a key. The controller and the node daemon
 /// each have one, with the same key, because only the controller's lets guests in. The node
 /// daemon must be listening already.
@@ -473,12 +487,9 @@ fn tunnels(
     }
     if roles != Roles::Controller {
         let node = find_node_config(nodes, name)?;
-        let tunnel = tunnel(keys, loaded, run_dir)?;
-        if roles == Roles::Node && !controller_is_here(daemon, name, nodes) {
-            ways_out(&tunnel, keys, loaded, run_dir)?;
-            ways.gate = Some(Arc::clone(&tunnel));
-        }
-        tunnel.exit(listen(node.port)?, paths::node(run_dir));
+        let tun = tunnel(keys, loaded, run_dir)?;
+        let wire_gate = (roles == Roles::Node).then_some(keys);
+        ways.gate = finish_node_tunnel(tun, node, wire_gate, loaded, name, run_dir)?;
     }
     Ok(ways)
 }

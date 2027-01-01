@@ -10,6 +10,7 @@ mod admin;
 mod daemons;
 mod doctor;
 mod init_conf;
+mod links;
 mod plugin;
 
 use std::path::Path;

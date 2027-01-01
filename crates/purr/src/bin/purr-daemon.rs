@@ -7,44 +7,19 @@
 
 #[path = "../daemons/mod.rs"]
 mod daemons;
+#[cfg(target_os = "linux")]
+#[path = "../links.rs"]
+mod links;
 
 use std::io::Write;
 use std::process::ExitCode;
 
 #[cfg(target_os = "linux")]
 mod admin {
-    use std::fmt::Write as _;
     use std::io;
-    use std::os::unix::fs::MetadataExt;
     use std::path::Path;
 
-    use super::{daemons, say};
-    use purr_node as node;
-
-    const LINKS: &[&str] = &[
-        "purr",
-        "sacct",
-        "sacctmgr",
-        "salloc",
-        "sattach",
-        "sbatch",
-        "sbcast",
-        "scancel",
-        "scontrol",
-        "scrontab",
-        "sdebug",
-        "sdiag",
-        "sinfo",
-        "slurmd",
-        "slurmrestd",
-        "sprio",
-        "squeue",
-        "sreport",
-        "sshare",
-        "srun",
-        "sstat",
-        "strigger",
-    ];
+    use super::{daemons, links, say};
 
     /// Links Slurm command names in `dir` to the sibling `purr` CLI binary when present.
     pub(crate) fn link(dir: &Path) -> io::Result<()> {
@@ -53,23 +28,7 @@ mod admin {
         if !target.is_file() {
             return Ok(());
         }
-        let own = std::fs::metadata(&target)?;
-        std::fs::create_dir_all(dir)?;
-        for name in LINKS {
-            let link = dir.join(name);
-            match std::fs::symlink_metadata(&link) {
-                Ok(meta) if (meta.dev(), meta.ino()) == (own.dev(), own.ino()) => continue,
-                Ok(meta) if meta.is_symlink() => std::fs::remove_file(&link)?,
-                Ok(_) => {
-                    let why = format!("{} exists and is not a link", link.display());
-                    return Err(io::Error::other(why));
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-            std::os::unix::fs::symlink(&target, &link)?;
-        }
-        Ok(())
+        links::link_commands_to(dir, &target)
     }
 
     pub(crate) const HARDWARE_HELP: &str = "\
@@ -78,44 +37,7 @@ Prints what this machine is, as a line for slurm.conf, or with -G its GPUs.
 ";
 
     pub(crate) fn hardware(args: &[String]) -> i32 {
-        let hw = node::hardware::detect();
-        let gpus = node::hardware::gpus();
-        let text = match args.first().map(String::as_str) {
-            None | Some("-C") => {
-                let cpus = u32::from(hw.sockets)
-                    * u32::from(hw.cores_per_socket)
-                    * u32::from(hw.threads_per_core);
-                let gres = match gpus.len() {
-                    0 => String::new(),
-                    n => format!(" Gres=gpu:{n}"),
-                };
-                format!(
-                    "NodeName={} CPUs={cpus} Boards=1 SocketsPerBoard={} CoresPerSocket={} \
-                     ThreadsPerCore={} RealMemory={}{gres}\n",
-                    daemons::hostname(),
-                    hw.sockets,
-                    hw.cores_per_socket,
-                    hw.threads_per_core,
-                    hw.mem_mb
-                )
-            }
-            Some("-G") => {
-                let mut lines = String::new();
-                for (i, file) in gpus.iter().enumerate() {
-                    let file = file.display();
-                    let line = "Gres Name=gpu Type=(null) Count=1";
-                    let _ = writeln!(lines, "{line} Index={i} File={file}");
-                }
-                lines.push_str(&node::hardware::slice_lines());
-                lines
-            }
-            Some(_) => {
-                eprintln!("usage: purr-daemon hardware [-C | -G]");
-                return 1;
-            }
-        };
-        say(&text);
-        0
+        daemons::print_hardware("purr-daemon", args, say)
     }
 }
 

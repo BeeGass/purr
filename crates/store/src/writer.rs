@@ -225,6 +225,12 @@ impl Progress {
         }
     }
 
+    pub(crate) fn record_sync(&self, elapsed: Duration) {
+        let micros = micros_u64(elapsed);
+        self.sync_us.fetch_add(micros, Ordering::Relaxed);
+        self.sync_max_us.fetch_max(micros, Ordering::Relaxed);
+    }
+
     pub(crate) fn telemetry(&self) -> WriterTelemetry {
         let (pending_commits, oldest_pending_age_us) = {
             let pending = locked(&self.pending);
@@ -372,6 +378,50 @@ pub(crate) struct Writer {
     pub bundles: Bundles,
 }
 
+enum DrainOutcome {
+    Absorbed,
+    Empty,
+    Held,
+    Disconnected,
+}
+
+struct PendingBatch {
+    batch: Batch,
+    last: u64,
+    urgent: bool,
+    absorbed: usize,
+}
+
+impl PendingBatch {
+    fn try_absorb(
+        &mut self,
+        queue: &Receiver<Message>,
+        pool: &BatchPool,
+        held: &mut Option<Message>,
+    ) -> DrainOutcome {
+        match queue.try_recv() {
+            Ok(Message::Commit {
+                ticket,
+                batch: more,
+                urgent: more_urgent,
+            }) => {
+                let recycled = self.batch.absorb(*more);
+                pool.recycle(recycled);
+                self.last = ticket;
+                self.urgent = more_urgent;
+                self.absorbed = self.absorbed.saturating_add(1);
+                DrainOutcome::Absorbed
+            }
+            Ok(other @ Message::Snapshot(_)) => {
+                *held = Some(other);
+                DrainOutcome::Held
+            }
+            Err(TryRecvError::Empty) => DrainOutcome::Empty,
+            Err(TryRecvError::Disconnected) => DrainOutcome::Disconnected,
+        }
+    }
+}
+
 impl Writer {
     pub(crate) fn run(mut self, queue: &Receiver<Message>) {
         let mut held = None;
@@ -380,40 +430,30 @@ impl Writer {
         while let Some(message) = held.take().or_else(|| queue.recv().ok()) {
             match message {
                 Message::Commit {
-                    ticket: mut last,
+                    ticket: last,
                     batch,
-                    mut urgent,
+                    urgent,
                 } => {
-                    let mut batch = *batch;
-                    let mut absorbed = 0_usize;
+                    let mut pending = PendingBatch {
+                        batch: *batch,
+                        last,
+                        urgent,
+                        absorbed: 0,
+                    };
                     let mut disconnected = false;
-                    while !urgent && batch.buf.len() < GROUP {
-                        match queue.try_recv() {
-                            Ok(Message::Commit {
-                                ticket,
-                                batch: more,
-                                urgent: more_urgent,
-                            }) => {
-                                let recycled = batch.absorb(*more);
-                                self.pool.recycle(recycled);
-                                last = ticket;
-                                urgent = more_urgent;
-                                absorbed = absorbed.saturating_add(1);
-                            }
-                            Ok(other @ Message::Snapshot(_)) => {
-                                held = Some(other);
-                                break;
-                            }
-                            Err(TryRecvError::Empty) => break,
-                            Err(TryRecvError::Disconnected) => {
+                    while !pending.urgent && pending.batch.buf.len() < GROUP {
+                        match pending.try_absorb(queue, &self.pool, &mut held) {
+                            DrainOutcome::Absorbed => {}
+                            DrainOutcome::Empty | DrainOutcome::Held => break,
+                            DrainOutcome::Disconnected => {
                                 disconnected = true;
                                 break;
                             }
                         }
                     }
-                    let burst_active = self.sync && (absorbed > 0 || prev_batch_coalesced);
-                    if !urgent
-                        && batch.buf.len() < GROUP
+                    let burst_active = self.sync && (pending.absorbed > 0 || prev_batch_coalesced);
+                    if !pending.urgent
+                        && pending.batch.buf.len() < GROUP
                         && held.is_none()
                         && !disconnected
                         && burst_active
@@ -421,32 +461,19 @@ impl Writer {
                         let deadline = Instant::now() + MAX_COALESCE_SPIN;
                         while Instant::now() < deadline {
                             thread::yield_now();
-                            match queue.try_recv() {
-                                Ok(Message::Commit {
-                                    ticket,
-                                    batch: more,
-                                    urgent: more_urgent,
-                                }) => {
-                                    let recycled = batch.absorb(*more);
-                                    self.pool.recycle(recycled);
-                                    last = ticket;
-                                    urgent = more_urgent;
-                                    absorbed = absorbed.saturating_add(1);
-                                    if urgent || batch.buf.len() >= GROUP {
+                            match pending.try_absorb(queue, &self.pool, &mut held) {
+                                DrainOutcome::Absorbed => {
+                                    if pending.urgent || pending.batch.buf.len() >= GROUP {
                                         break;
                                     }
                                 }
-                                Ok(other @ Message::Snapshot(_)) => {
-                                    held = Some(other);
-                                    break;
-                                }
-                                Err(TryRecvError::Empty) => {}
-                                Err(TryRecvError::Disconnected) => break,
+                                DrainOutcome::Empty => {}
+                                DrainOutcome::Held | DrainOutcome::Disconnected => break,
                             }
                         }
                     }
-                    self.write(batch, last, urgent);
-                    prev_batch_coalesced = absorbed > 0;
+                    self.write(pending.batch, pending.last, pending.urgent);
+                    prev_batch_coalesced = pending.absorbed > 0;
                 }
                 Message::Snapshot(cut) => {
                     self.start_snapshot(*cut, &mut snapshot);
@@ -476,11 +503,7 @@ impl Writer {
                 dsync_fn(&log.file, &batch.buf, self.log.len)
             });
             if ok {
-                let micros = micros_u64(start.elapsed());
-                self.progress.sync_us.fetch_add(micros, Ordering::Relaxed);
-                self.progress
-                    .sync_max_us
-                    .fetch_max(micros, Ordering::Relaxed);
+                self.progress.record_sync(start.elapsed());
                 used_dsync = true;
             }
         }
@@ -495,11 +518,7 @@ impl Writer {
             if self.sync {
                 let start = Instant::now();
                 must(log.file.sync_data(), "sync", &log.path);
-                let micros = micros_u64(start.elapsed());
-                self.progress.sync_us.fetch_add(micros, Ordering::Relaxed);
-                self.progress
-                    .sync_max_us
-                    .fetch_max(micros, Ordering::Relaxed);
+                self.progress.record_sync(start.elapsed());
             }
         }
         if !batch.blobs.is_empty() {
@@ -619,8 +638,24 @@ mod tests {
         }
     }
 
-    #[test]
-    fn urgent_commit_flushes_without_absorbing_non_urgent_commits() {
+    fn count_wal_frames(path: &Path) -> io::Result<usize> {
+        use crate::format::{Frames, Next};
+        let mut frames = Frames::open(path, Kind::Log, 1).map_err(io::Error::other)?;
+        let mut count = 0_usize;
+        loop {
+            match frames.next()? {
+                Next::Frame(_) => count += 1,
+                Next::End => return Ok(count),
+                Next::Bad(offset) => {
+                    return Err(io::Error::other(format!("corrupt frame at {offset}")));
+                }
+            }
+        }
+    }
+
+    type CommitSnapshot = (u64, u64, u64, u64, u64);
+
+    fn run_commit_sequence(commits: &[(u64, &[u8], bool)]) -> (Arc<Progress>, Vec<CommitSnapshot>) {
         let dir = tempfile::tempdir().expect("tempdir");
         let progress = Arc::new(Progress::default());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -639,32 +674,32 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         let now = Instant::now();
-        let b1 = test_batch(b"urgent-1");
-        let b2 = test_batch(b"normal-2");
-        let b3 = test_batch(b"normal-3");
-        let b4 = test_batch(b"normal-4");
-        let b1_len = b1.buf.len() as u64;
-        let grouped_len = (b2.buf.len() + (b3.buf.len() - PREFIX) + (b4.buf.len() - PREFIX)) as u64;
-
-        for (ticket, batch, urgent) in [
-            (1, b1, true),
-            (2, b2, false),
-            (3, b3, false),
-            (4, b4, false),
-        ] {
+        for &(ticket, payload, urgent) in commits {
             progress.record_submitted(ticket, now);
             tx.send(Message::Commit {
                 ticket,
-                batch: Box::new(batch),
+                batch: Box::new(test_batch(payload)),
                 urgent,
             })
             .expect("enqueues commit");
         }
         drop(tx);
-
         writer.run(&rx);
-
         let snapshots = locked(&seen).clone();
+        (progress, snapshots)
+    }
+
+    #[test]
+    fn urgent_commit_flushes_without_absorbing_non_urgent_commits() {
+        let b1_len = (PREFIX + b"urgent-1".len()) as u64;
+        let grouped_len =
+            ((PREFIX + b"normal-2".len()) + b"normal-3".len() + b"normal-4".len()) as u64;
+        let (progress, snapshots) = run_commit_sequence(&[
+            (1, b"urgent-1", true),
+            (2, b"normal-2", false),
+            (3, b"normal-3", false),
+            (4, b"normal-4", false),
+        ]);
         assert_eq!(
             snapshots,
             vec![(1, 1, b1_len, 1, 3), (4, 2, b1_len + grouped_len, 1, 0),]
@@ -677,37 +712,17 @@ mod tests {
 
     #[test]
     fn non_urgent_batch_stops_absorbing_after_urgent_commit() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let progress = Arc::new(Progress::default());
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let seen_writer = Arc::clone(&seen);
-        let progress_writer = Arc::clone(&progress);
-        let writer = test_writer(dir.path(), false, Arc::clone(&progress), move || {
-            let t = progress_writer.telemetry();
-            locked(&seen_writer).push((
-                progress_writer.durable.load(Ordering::Acquire),
-                progress_writer.batches.load(Ordering::Relaxed),
-                t.urgent_commits,
-                t.pending_commits,
-            ));
-        });
-
-        let (tx, rx) = mpsc::channel();
-        let now = Instant::now();
-        for (ticket, urgent) in [(1, false), (2, true), (3, false), (4, false)] {
-            progress.record_submitted(ticket, now);
-            tx.send(Message::Commit {
-                ticket,
-                batch: Box::new(test_batch(b"payload")),
-                urgent,
-            })
-            .expect("enqueues commit");
-        }
-        drop(tx);
-
-        writer.run(&rx);
-
-        assert_eq!(*locked(&seen), vec![(2, 1, 1, 2), (4, 2, 1, 0)]);
+        let (_progress, snapshots) = run_commit_sequence(&[
+            (1, b"payload", false),
+            (2, b"payload", true),
+            (3, b"payload", false),
+            (4, b"payload", false),
+        ]);
+        let projected: Vec<_> = snapshots
+            .into_iter()
+            .map(|(durable, batches, _bytes, urgent, pending)| (durable, batches, urgent, pending))
+            .collect();
+        assert_eq!(projected, vec![(2, 1, 1, 2), (4, 2, 1, 0)]);
     }
 
     #[test]
@@ -790,19 +805,7 @@ mod tests {
         assert_eq!(writer.log.filled % GROWTH, 0);
         assert_eq!(writer.log.file.file.metadata()?.len(), writer.log.filled);
 
-        let mut frames =
-            Frames::open(&writer.log.file.path, Kind::Log, 1).map_err(io::Error::other)?;
-        let mut count = 0_usize;
-        loop {
-            match frames.next()? {
-                Next::Frame(_) => count += 1,
-                Next::End => break,
-                Next::Bad(offset) => {
-                    return Err(io::Error::other(format!("corrupt frame at {offset}")));
-                }
-            }
-        }
-        assert_eq!(count, 3);
+        assert_eq!(count_wal_frames(&writer.log.file.path)?, 3);
         Ok(())
     }
 
@@ -842,8 +845,6 @@ mod tests {
     #[test]
     fn dsync_write_fast_path_fallback_growth_and_pool_recycle() -> io::Result<()> {
         use std::sync::atomic::AtomicUsize;
-
-        use crate::format::{Frames, Next};
 
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         static MODE: AtomicUsize = AtomicUsize::new(0);
@@ -898,17 +899,7 @@ mod tests {
         assert_eq!(progress.durable.load(Ordering::Acquire), 5);
 
         // Verify all 5 frames recover cleanly.
-        let mut frames =
-            Frames::open(&writer.log.file.path, Kind::Log, 1).map_err(io::Error::other)?;
-        let mut count = 0_usize;
-        loop {
-            match frames.next()? {
-                Next::Frame(_) => count += 1,
-                Next::End => break,
-                Next::Bad(off) => return Err(io::Error::other(format!("bad frame at {off}"))),
-            }
-        }
-        assert_eq!(count, 5);
+        assert_eq!(count_wal_frames(&writer.log.file.path)?, 5);
         Ok(())
     }
 }

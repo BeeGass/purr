@@ -2,14 +2,16 @@
 
 #![cfg(target_os = "linux")]
 
+mod ha_cluster_fixture;
+
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use purr_cli::read_route::{HaClientPool, PoolError};
 use purr_ctld::ha::{
-    ClientHaResponse, HaNodeConfig, HaReplicaNode, HaRole, HaSocketHandle, PeerEndpoint,
-    service::{ERR_UNAUTHORIZED, HaPromotionPolicy, decode_client_response},
+    ClientHaResponse, HaRole,
+    service::{ERR_UNAUTHORIZED, decode_client_response},
 };
 use purr_net::ha_rpc::{HA_RPC_MAGIC, HaRpc, encode_frame};
 use purr_node::LeaderFence;
@@ -19,91 +21,6 @@ fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
-fn spawn_three_node_cluster(
-    key: &[u8],
-) -> io::Result<(HaSocketHandle, HaSocketHandle, HaSocketHandle)> {
-    let l1 = TcpListener::bind("127.0.0.1:0")?;
-    let l2 = TcpListener::bind("127.0.0.1:0")?;
-    let l3 = TcpListener::bind("127.0.0.1:0")?;
-    let a1 = l1.local_addr()?.to_string();
-    let a2 = l2.local_addr()?.to_string();
-    let a3 = l3.local_addr()?.to_string();
-
-    let c1 = HaReplicaNode::start_with_listener(
-        HaNodeConfig {
-            id: "c1".into(),
-            bind_addr: a1.clone(),
-            peers: vec![
-                PeerEndpoint {
-                    id: "c2".into(),
-                    addr: a2.clone(),
-                },
-                PeerEndpoint {
-                    id: "c3".into(),
-                    addr: a3.clone(),
-                },
-            ],
-            mac_key: key.to_vec(),
-            lease_ms: 5_000,
-            heartbeat_ms: 100,
-            read_wait_ms: 300,
-            initial_leader: true,
-            promotion_policy: HaPromotionPolicy::FollowerOnly,
-            total_voters: 3,
-        },
-        l1,
-    )?;
-    let c2 = HaReplicaNode::start_with_listener(
-        HaNodeConfig {
-            id: "c2".into(),
-            bind_addr: a2.clone(),
-            peers: vec![
-                PeerEndpoint {
-                    id: "c1".into(),
-                    addr: a1.clone(),
-                },
-                PeerEndpoint {
-                    id: "c3".into(),
-                    addr: a3.clone(),
-                },
-            ],
-            mac_key: key.to_vec(),
-            lease_ms: 5_000,
-            heartbeat_ms: 100,
-            read_wait_ms: 300,
-            initial_leader: false,
-            promotion_policy: HaPromotionPolicy::Manual,
-            total_voters: 3,
-        },
-        l2,
-    )?;
-    let c3 = HaReplicaNode::start_with_listener(
-        HaNodeConfig {
-            id: "c3".into(),
-            bind_addr: a3,
-            peers: vec![
-                PeerEndpoint {
-                    id: "c1".into(),
-                    addr: a1,
-                },
-                PeerEndpoint {
-                    id: "c2".into(),
-                    addr: a2,
-                },
-            ],
-            mac_key: key.to_vec(),
-            lease_ms: 5_000,
-            heartbeat_ms: 100,
-            read_wait_ms: 300,
-            initial_leader: false,
-            promotion_policy: HaPromotionPolicy::FollowerOnly,
-            total_voters: 3,
-        },
-        l3,
-    )?;
-    Ok((c1, c2, c3))
 }
 
 fn send_raw_peer_frame(addr: &str, frame: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -132,7 +49,7 @@ fn send_raw_peer_frame(addr: &str, frame: &[u8]) -> Result<Vec<u8>, Box<dyn std:
 fn live_three_node_failover_preserves_fifty_writes_and_fences_stale_epoch()
 -> Result<(), Box<dyn std::error::Error>> {
     let key = b"purr-live-ha-failover-mac-key-01";
-    let (c1, c2, c3) = spawn_three_node_cluster(key)?;
+    let (c1, c2, c3) = ha_cluster_fixture::spawn_three_node_cluster(key, 100)?;
     let a1 = c1.listen_addr().to_owned();
     let a2 = c2.listen_addr().to_owned();
     let a3 = c3.listen_addr().to_owned();
@@ -272,7 +189,7 @@ fn live_three_node_failover_preserves_fifty_writes_and_fences_stale_epoch()
 fn not_leader_redirect_and_unauthorized_peer_rpc_rejected() -> Result<(), Box<dyn std::error::Error>>
 {
     let key = b"purr-live-ha-redirect-mac-key-02";
-    let (c1, c2, c3) = spawn_three_node_cluster(key)?;
+    let (c1, c2, c3) = ha_cluster_fixture::spawn_three_node_cluster(key, 100)?;
     let a1 = c1.listen_addr().to_owned();
     let a2 = c2.listen_addr().to_owned();
     let a3 = c3.listen_addr().to_owned();
