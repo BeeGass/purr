@@ -101,14 +101,13 @@ TypeOK ==
     /\ ep2Committed \in BOOLEAN
     /\ sawWakeAndSync \in BOOLEAN
 
-\* Primary appends and RWF_DSYNC-flushes the next epoch-1 ticket, atomically waking replicator.
-PrimaryWalCommit ==
+CommitPrimaryTicket(wake) ==
     /\ primaryAlive
     /\ primaryWal < 2
     /\ LET nextTicket == primaryWal + 1
        IN  /\ primaryWal' = nextTicket
            /\ primaryTickets' = primaryTickets \cup {nextTicket}
-           /\ replicatorWake' = TRUE
+           /\ replicatorWake' = wake
            /\ IF syncMode = "AsyncPush" THEN
                   /\ ackedTickets' = ackedTickets \cup {nextTicket}
                   /\ ep1TicketAcked' = TRUE
@@ -122,26 +121,14 @@ PrimaryWalCommit ==
         ep2Committed, sawWakeAndSync
        >>
 
+\* Primary appends and RWF_DSYNC-flushes the next epoch-1 ticket, atomically waking replicator.
+PrimaryWalCommit ==
+    CommitPrimaryTicket(TRUE)
+
 \* Mutant MissedWake: commits to primary WAL without signaling replicatorWake.
 MutantPrimaryCommitMissedWake ==
     /\ "MissedWake" \in Mutations
-    /\ primaryAlive
-    /\ primaryWal < 2
-    /\ LET nextTicket == primaryWal + 1
-       IN  /\ primaryWal' = nextTicket
-           /\ primaryTickets' = primaryTickets \cup {nextTicket}
-           /\ IF syncMode = "AsyncPush" THEN
-                  /\ ackedTickets' = ackedTickets \cup {nextTicket}
-                  /\ ep1TicketAcked' = TRUE
-              ELSE
-                  /\ UNCHANGED <<ackedTickets, ep1TicketAcked>>
-    /\ UNCHANGED <<
-        syncMode, primaryAlive, primaryEpoch, primaryDiskLost,
-        standbyRole, standbyEpoch, acceptSync, standbyWal, standbyMaxEp1,
-        promotedBaseWal, standbyWalEp2, leaderHist, replicatorWake,
-        standbySent, inFlightFrames, lateFrameArrived, lateSyncClobbered,
-        ep2Committed, sawWakeAndSync
-       >>
+    /\ CommitPrimaryTicket(replicatorWake)
 
 \* Replicator wakes and pushes the next epoch-1 PHSF prefix frame.
 ReplicatorSendFrame ==
@@ -180,13 +167,11 @@ StandbyReceiveSyncFrame(k) ==
         ep1TicketAcked, ep2Committed, sawWakeAndSync
        >>
 
-\* Quorum mode acknowledges an epoch-1 ticket only after standby persistence.
-QuorumAckTicket(t) ==
+RecordQuorumAck(t) ==
     /\ syncMode = "Quorum"
     /\ primaryAlive
     /\ t \in {1, 2}
     /\ t \in primaryTickets
-    /\ t \in standbyWal
     /\ t \notin ackedTickets
     /\ ackedTickets' = ackedTickets \cup {t}
     /\ ep1TicketAcked' = TRUE
@@ -198,24 +183,16 @@ QuorumAckTicket(t) ==
         lateSyncClobbered, ep2Committed, sawWakeAndSync
        >>
 
+\* Quorum mode acknowledges an epoch-1 ticket only after standby persistence.
+QuorumAckTicket(t) ==
+    /\ t \in standbyWal
+    /\ RecordQuorumAck(t)
+
 \* Mutant EarlyAck: acknowledges a Quorum-mode ticket before standby persists it.
 MutantEarlyQuorumAck(t) ==
     /\ "EarlyAck" \in Mutations
-    /\ syncMode = "Quorum"
-    /\ primaryAlive
-    /\ t \in {1, 2}
-    /\ t \in primaryTickets
     /\ t \notin standbyWal
-    /\ t \notin ackedTickets
-    /\ ackedTickets' = ackedTickets \cup {t}
-    /\ ep1TicketAcked' = TRUE
-    /\ UNCHANGED <<
-        syncMode, primaryAlive, primaryEpoch, primaryDiskLost, primaryWal,
-        primaryTickets, standbyRole, standbyEpoch, acceptSync, standbyWal,
-        standbyMaxEp1, promotedBaseWal, standbyWalEp2, leaderHist,
-        replicatorWake, standbySent, inFlightFrames, lateFrameArrived,
-        lateSyncClobbered, ep2Committed, sawWakeAndSync
-       >>
+    /\ RecordQuorumAck(t)
 
 \* Abrupt primary crash with optional total loss of primary WAL disk.
 PrimaryCrash(diskLost) ==
@@ -259,10 +236,7 @@ StandbyDisableAcceptSync ==
         lateSyncClobbered, ep1TicketAcked, ep2Committed, sawWakeAndSync
        >>
 
-\* Standby promotes to epoch 2 once sync ingress is fenced off.
-StandbyPromoteEpoch2 ==
-    /\ standbyRole = "FencingSync"
-    /\ ~acceptSync
+FinishStandbyPromotion ==
     /\ standbyRole' = "Primary"
     /\ standbyEpoch' = 2
     /\ promotedBaseWal' = standbyWal
@@ -275,21 +249,17 @@ StandbyPromoteEpoch2 ==
         ep2Committed, sawWakeAndSync
        >>
 
+\* Standby promotes to epoch 2 once sync ingress is fenced off.
+StandbyPromoteEpoch2 ==
+    /\ standbyRole = "FencingSync"
+    /\ ~acceptSync
+    /\ FinishStandbyPromotion
+
 \* Mutant LateSyncSink: promotes to epoch 2 while leaving acceptSync open.
 MutantPromoteKeepSyncOpen ==
     /\ "LateSyncSink" \in Mutations
     /\ standbyRole = "DetectingRefused"
-    /\ standbyRole' = "Primary"
-    /\ standbyEpoch' = 2
-    /\ promotedBaseWal' = standbyWal
-    /\ leaderHist' = leaderHist \cup {<<2, "standby">>}
-    /\ UNCHANGED <<
-        syncMode, primaryAlive, primaryEpoch, primaryDiskLost, primaryWal,
-        primaryTickets, acceptSync, standbyWal, standbyMaxEp1, standbyWalEp2,
-        replicatorWake, standbySent, inFlightFrames, ackedTickets,
-        lateFrameArrived, lateSyncClobbered, ep1TicketAcked,
-        ep2Committed, sawWakeAndSync
-       >>
+    /\ FinishStandbyPromotion
 
 \* Late epoch-1 PHSF frame arrives after promotion: fenced when ~acceptSync,
 \* otherwise injects/clobbers the promoted store without dropping quorum-acked entries.

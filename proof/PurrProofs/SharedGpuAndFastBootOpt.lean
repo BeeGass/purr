@@ -442,6 +442,15 @@ def runBackToBackSteps (m : MeterTracker) (gapMs : Nat) : Nat → MeterTracker
     | 0 => after
     | _ => runBackToBackSteps (after.advanceIdle gapMs) gapMs k
 
+private theorem advanceIdle_from_warm_zero (m : MeterTracker) (gapMs : Nat)
+    (hstate : m.state = .warmIdle 0) (hgap : gapMs < m.keepaliveMs) :
+    m.advanceIdle gapMs = { m with state := .warmIdle gapMs } := by
+  unfold MeterTracker.advanceIdle
+  rw [hstate]
+  dsimp only
+  have hlt : ¬ (0 + gapMs ≥ m.keepaliveMs) := by omega
+  rw [ite_eq_right hlt, Nat.zero_add]
+
 private theorem runBackToBack_from_warm (m : MeterTracker) (gapMs rem : Nat)
     (hwarm : ∃ prev, m.state = .warmIdle prev)
     (hgap : gapMs < m.keepaliveMs)
@@ -461,14 +470,7 @@ private theorem runBackToBack_from_warm (m : MeterTracker) (gapMs rem : Nat)
       simp only [runBackToBackSteps, hafter, and_self]
     | succ j =>
       simp only [runBackToBackSteps, hafter]
-      have hadv :
-          ({ m with state := .warmIdle 0 } : MeterTracker).advanceIdle gapMs =
-            { m with state := .warmIdle gapMs } := by
-        unfold MeterTracker.advanceIdle
-        dsimp only
-        have hlt : ¬ (0 + gapMs ≥ m.keepaliveMs) := by omega
-        rw [ite_eq_right hlt, Nat.zero_add]
-      rw [hadv]
+      rw [advanceIdle_from_warm_zero { m with state := .warmIdle 0 } gapMs rfl hgap]
       exact ih { m with state := .warmIdle gapMs } ⟨gapMs, rfl⟩ hgap (by omega)
 
 /-- Running `steps ≥ 1` back-to-back GPU steps with inter-step gap strictly below `keepaliveMs`
@@ -487,15 +489,8 @@ theorem warm_meter_back_to_back_single_spawn (keepaliveMs gapMs steps : Nat)
       simp only [runBackToBackSteps, hfirst]
     | succ j =>
       simp only [runBackToBackSteps, hfirst]
-      have hadv :
-          ({ state := .warmIdle 0, spawns := 1, keepaliveMs := keepaliveMs } :
-            MeterTracker).advanceIdle gapMs =
-            { state := .warmIdle gapMs, spawns := 1, keepaliveMs := keepaliveMs } := by
-        unfold MeterTracker.advanceIdle
-        dsimp only
-        have hlt : ¬ (0 + gapMs ≥ keepaliveMs) := by omega
-        rw [ite_eq_right hlt, Nat.zero_add]
-      rw [hadv]
+      rw [advanceIdle_from_warm_zero
+        { state := .warmIdle 0, spawns := 1, keepaliveMs := keepaliveMs } gapMs rfl hgap]
       exact (runBackToBack_from_warm
         { state := .warmIdle gapMs, spawns := 1, keepaliveMs := keepaliveMs }
         gapMs (j + 1) ⟨gapMs, rfl⟩ hgap (by omega)).1

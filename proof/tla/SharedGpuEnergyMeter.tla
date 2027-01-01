@@ -187,6 +187,24 @@ MidIntervalLeave(j) ==
         stoppedOnExpiry, sawStrangerExcluded, sawMidJoin, sawCounterReset
        >>
 
+CloseIntervalUpdate(delta, totalW, sW, charged, nextStranger, nextMidJoin, nextReset) ==
+    /\ intervalOpen' = FALSE
+    /\ intervalsClosed' = intervalsClosed + 1
+    /\ lastDeviceDelta' = delta
+    /\ lastTotalWeight' = totalW
+    /\ lastStrangerWeight' = sW
+    /\ lastCharged' = charged
+    /\ meterState' = "WarmIdle"
+    /\ idleTicks' = 0
+    /\ sawStrangerExcluded' = nextStranger
+    /\ sawMidJoin' = nextMidJoin
+    /\ sawCounterReset' = nextReset
+    /\ UNCHANGED <<
+        nvmlCounter, baselineCounter, runsStarted, advancedInInterval,
+        presentAtStart, presentAtEnd, strangerWeight, resetOccurred,
+        spawnCount, warmReused, stoppedOnExpiry
+       >>
+
 \* Closes an interval and computes safe proportional energy charges.
 CloseInterval ==
     /\ intervalOpen
@@ -198,22 +216,11 @@ CloseInterval ==
                IF j \in managedStart /\ totalW > 0
                THEN delta \div totalW
                ELSE 0]
-       IN  /\ intervalOpen' = FALSE
-           /\ intervalsClosed' = intervalsClosed + 1
-           /\ lastDeviceDelta' = delta
-           /\ lastTotalWeight' = totalW
-           /\ lastStrangerWeight' = strangerWeight
-           /\ lastCharged' = charged
-           /\ meterState' = "WarmIdle"
-           /\ idleTicks' = 0
-           /\ sawStrangerExcluded' = (sawStrangerExcluded \/ (strangerWeight > 0 /\ delta > 0))
-           /\ sawMidJoin' = (sawMidJoin \/ \E j \in Jobs : (~presentAtStart[j] /\ presentAtEnd[j]))
-           /\ sawCounterReset' = (sawCounterReset \/ isReset)
-    /\ UNCHANGED <<
-        nvmlCounter, baselineCounter, runsStarted, advancedInInterval,
-        presentAtStart, presentAtEnd, strangerWeight, resetOccurred,
-        spawnCount, warmReused, stoppedOnExpiry
-       >>
+       IN  CloseIntervalUpdate(
+               delta, totalW, strangerWeight, charged,
+               sawStrangerExcluded \/ (strangerWeight > 0 /\ delta > 0),
+               sawMidJoin \/ \E j \in Jobs : (~presentAtStart[j] /\ presentAtEnd[j]),
+               sawCounterReset \/ isReset)
 
 \* Mutant Overbill: charges each present job the full device delta when no stranger runs.
 MutantCloseOverbill ==
@@ -227,21 +234,11 @@ MutantCloseOverbill ==
            managedStart == {j \in Jobs : presentAtStart[j]}
            totalW == Cardinality(managedStart)
            charged == [j \in Jobs |-> delta]
-       IN  /\ intervalOpen' = FALSE
-           /\ intervalsClosed' = intervalsClosed + 1
-           /\ lastDeviceDelta' = delta
-           /\ lastTotalWeight' = totalW
-           /\ lastStrangerWeight' = 0
-           /\ lastCharged' = charged
-           /\ meterState' = "WarmIdle"
-           /\ idleTicks' = 0
-           /\ sawMidJoin' = (sawMidJoin \/ \E j \in Jobs : (~presentAtStart[j] /\ presentAtEnd[j]))
-    /\ UNCHANGED <<
-        nvmlCounter, baselineCounter, runsStarted, advancedInInterval,
-        presentAtStart, presentAtEnd, strangerWeight, resetOccurred,
-        spawnCount, warmReused, stoppedOnExpiry,
-        sawStrangerExcluded, sawCounterReset
-       >>
+       IN  CloseIntervalUpdate(
+               delta, totalW, 0, charged,
+               sawStrangerExcluded,
+               sawMidJoin \/ \E j \in Jobs : (~presentAtStart[j] /\ presentAtEnd[j]),
+               sawCounterReset)
 
 \* Mutant BillStranger: omits strangerWeight from the denominator while floor-dividing.
 MutantCloseBillStranger ==
@@ -258,21 +255,11 @@ MutantCloseBillStranger ==
                IF j \in managedStart /\ managedW > 0
                THEN delta \div managedW
                ELSE 0]
-       IN  /\ intervalOpen' = FALSE
-           /\ intervalsClosed' = intervalsClosed + 1
-           /\ lastDeviceDelta' = delta
-           /\ lastTotalWeight' = totalW
-           /\ lastStrangerWeight' = strangerWeight
-           /\ lastCharged' = charged
-           /\ meterState' = "WarmIdle"
-           /\ idleTicks' = 0
-           /\ sawStrangerExcluded' = (sawStrangerExcluded \/ delta > 0)
-           /\ sawMidJoin' = (sawMidJoin \/ \E j \in Jobs : (~presentAtStart[j] /\ presentAtEnd[j]))
-    /\ UNCHANGED <<
-        nvmlCounter, baselineCounter, runsStarted, advancedInInterval,
-        presentAtStart, presentAtEnd, strangerWeight, resetOccurred,
-        spawnCount, warmReused, stoppedOnExpiry, sawCounterReset
-       >>
+       IN  CloseIntervalUpdate(
+               delta, totalW, strangerWeight, charged,
+               sawStrangerExcluded \/ delta > 0,
+               sawMidJoin \/ \E j \in Jobs : (~presentAtStart[j] /\ presentAtEnd[j]),
+               sawCounterReset)
 
 \* Mutant ChargePreArrival: bills using presentAtEnd instead of presentAtStart.
 MutantCloseChargePreArrival ==
@@ -291,21 +278,11 @@ MutantCloseChargePreArrival ==
                IF j \in managedEnd /\ endW > 0
                THEN delta \div endW
                ELSE 0]
-       IN  /\ intervalOpen' = FALSE
-           /\ intervalsClosed' = intervalsClosed + 1
-           /\ lastDeviceDelta' = delta
-           /\ lastTotalWeight' = startW
-           /\ lastStrangerWeight' = 0
-           /\ lastCharged' = charged
-           /\ meterState' = "WarmIdle"
-           /\ idleTicks' = 0
-           /\ sawMidJoin' = TRUE
-    /\ UNCHANGED <<
-        nvmlCounter, baselineCounter, runsStarted, advancedInInterval,
-        presentAtStart, presentAtEnd, strangerWeight, resetOccurred,
-        spawnCount, warmReused, stoppedOnExpiry,
-        sawStrangerExcluded, sawCounterReset
-       >>
+       IN  CloseIntervalUpdate(
+               delta, startW, 0, charged,
+               sawStrangerExcluded,
+               TRUE,
+               sawCounterReset)
 
 \* Advances warm-meter keepalive idle timer and shuts down cleanly at MaxIdleTicks.
 TickIdle ==

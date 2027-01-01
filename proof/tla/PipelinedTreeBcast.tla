@@ -178,10 +178,7 @@ MutantClientDuplicateToDescendant(d, c) ==
         sawRootWave, sawRelayWave
        >>
 
-\* Atomically renames staged payload to dest[n] once all chunks verify present.
-PublishComplete(n) ==
-    /\ nodeState[n] = "Staging"
-    /\ stagedChunks[n] = Chunks
+ApplyNodePublish(n) ==
     /\ publishedChunks' = [publishedChunks EXCEPT ![n] = stagedChunks[n]]
     /\ stagedChunks' = [stagedChunks EXCEPT ![n] = {}]
     /\ stagingExists' = [stagingExists EXCEPT ![n] = FALSE]
@@ -191,20 +188,19 @@ PublishComplete(n) ==
         deliveryCount, recvSources, faultsUsed, sawRootWave, sawRelayWave
        >>
 
+\* Atomically renames staged payload to dest[n] once all chunks verify present.
+PublishComplete(n) ==
+    /\ nodeState[n] = "Staging"
+    /\ stagedChunks[n] = Chunks
+    /\ ApplyNodePublish(n)
+
 \* Mutant PublishPartial: publishes incomplete staging file before all chunks arrive.
 MutantPublishPartial(n) ==
     /\ "PublishPartial" \in Mutations
     /\ nodeState[n] = "Staging"
     /\ stagedChunks[n] # {}
     /\ stagedChunks[n] # Chunks
-    /\ publishedChunks' = [publishedChunks EXCEPT ![n] = stagedChunks[n]]
-    /\ stagedChunks' = [stagedChunks EXCEPT ![n] = {}]
-    /\ stagingExists' = [stagingExists EXCEPT ![n] = FALSE]
-    /\ nodeState' = [nodeState EXCEPT ![n] = "Published"]
-    /\ UNCHANGED <<
-        clientReady, encodedRoots, clientEncodeCount, sentMsgs, inFlight,
-        deliveryCount, recvSources, faultsUsed, sawRootWave, sawRelayWave
-       >>
+    /\ ApplyNodePublish(n)
 
 \* Bounded link/writer fault fails one non-terminal node and drops inbound frames to it.
 InjectFault(n) ==

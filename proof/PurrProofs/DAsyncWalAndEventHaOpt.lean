@@ -161,27 +161,6 @@ theorem pwriteDsync_batch_syscalls_halved (st : DiskState) (offset : Nat)
       dsimp only [writeThenFdatasyncDisk, pwriteOnlyStep, fdatasyncStep]
       omega
 
-private theorem set_append_cons_slot (xs ys : List WalSlot) (slot value : WalSlot) :
-    (xs ++ slot :: ys).set xs.length value = xs ++ value :: ys := by
-  induction xs with
-  | nil => rfl
-  | cons a rest ih =>
-    simp only [List.length_cons, List.cons_append]
-    exact congrArg (List.cons a) ih
-
-private theorem recoverPrefix_map_valid (frames : List SealedFrame)
-    (hvalid : ∀ f ∈ frames, f.crcValid = true) :
-    recoverPrefix (frames.map .written) = frames := by
-  induction frames with
-  | nil => rfl
-  | cons f rest ih =>
-    have hf : f.crcValid = true := hvalid f List.mem_cons_self
-    have hrest : ∀ g ∈ rest, g.crcValid = true :=
-      fun g hg => hvalid g (List.mem_cons_of_mem f hg)
-    simp only [List.map_cons, recoverPrefix]
-    rw [ite_eq_left hf]
-    exact congrArg (List.cons f) (ih hrest)
-
 /-- Recovery equivalence across clean and torn-tail crashes on a pre-zeroed `FS_NOCOW_FL`
 segment: `pwriteDsyncCrash` and `writeThenFdatasyncCrash` yield identical recovered prefixes,
 yielding `committed ++ [frame]` on clean completion and `committed` on torn overwrite or
@@ -206,7 +185,7 @@ theorem pwriteDsync_recovery_eq_clean_and_torn (committed : List SealedFrame)
       (committed.map WalSlot.written ++ List.replicate (remZero + 1) WalSlot.zeroSlot).set
         committed.length (WalSlot.written frame) =
       (committed ++ [frame]).map WalSlot.written ++ List.replicate remZero WalSlot.zeroSlot := by
-    rw [List.replicate_succ, ← hlen, set_append_cons_slot]
+    rw [List.replicate_succ, ← hlen, set_append_cons]
     simp only [List.map_append, List.map_cons, List.map_nil, List.append_assoc,
       List.cons_append, List.nil_append]
   have htornSeg :
@@ -214,54 +193,34 @@ theorem pwriteDsync_recovery_eq_clean_and_torn (committed : List SealedFrame)
         committed.length (WalSlot.written torn) =
       committed.map WalSlot.written ++
         WalSlot.written torn :: List.replicate remZero WalSlot.zeroSlot := by
-    rw [List.replicate_succ, ← hlen, set_append_cons_slot]
+    rw [List.replicate_succ, ← hlen, set_append_cons]
   have hcleanRec :
       recoverPrefix (pwriteDsyncCrash
         (committed.map WalSlot.written ++ List.replicate (remZero + 1) WalSlot.zeroSlot)
         committed.length frame .cleanComplete) = committed ++ [frame] := by
     dsimp only [pwriteDsyncCrash, applyCrashOutcome]
     rw [hcleanSeg]
-    cases remZero with
-    | zero =>
-      simp only [List.replicate_zero, List.append_nil]
-      refine recoverPrefix_map_valid (committed ++ [frame]) ?_
-      intro g hg
-      cases List.mem_append.mp hg with
-      | inl hc => exact hvalid g hc
-      | inr hn =>
-        simp only [List.mem_cons, List.not_mem_nil, or_false] at hn
-        subst hn
-        exact hframeValid
-    | succ m =>
-      rw [List.replicate_succ]
-      rw [(prezeroed_tail_never_valid_frame ((committed ++ [frame]).map WalSlot.written)
-        (List.replicate m WalSlot.zeroSlot) torn htornInvalid).1]
-      refine recoverPrefix_map_valid (committed ++ [frame]) ?_
-      intro g hg
-      cases List.mem_append.mp hg with
-      | inl hc => exact hvalid g hc
-      | inr hn =>
-        simp only [List.mem_cons, List.not_mem_nil, or_false] at hn
-        subst hn
-        exact hframeValid
+    refine recoverPrefix_append_replicate_zero (committed ++ [frame]) remZero ?_
+    intro g hg
+    cases List.mem_append.mp hg with
+    | inl hc => exact hvalid g hc
+    | inr hn =>
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hn
+      subst hn
+      exact hframeValid
   have htornRec :
       recoverPrefix (pwriteDsyncCrash
         (committed.map WalSlot.written ++ List.replicate (remZero + 1) WalSlot.zeroSlot)
         committed.length frame (.tornPartial torn)) = committed := by
     dsimp only [pwriteDsyncCrash, applyCrashOutcome]
     rw [htornSeg]
-    rw [(prezeroed_tail_never_valid_frame (committed.map WalSlot.written)
-      (List.replicate remZero WalSlot.zeroSlot) torn htornInvalid).2]
-    exact recoverPrefix_map_valid committed hvalid
+    exact recoverPrefix_append_torn_zero committed torn remZero hvalid htornInvalid
   have hbeforeRec :
       recoverPrefix (pwriteDsyncCrash
         (committed.map WalSlot.written ++ List.replicate (remZero + 1) WalSlot.zeroSlot)
         committed.length frame .beforeWrite) = committed := by
     dsimp only [pwriteDsyncCrash, applyCrashOutcome]
-    rw [List.replicate_succ]
-    rw [(prezeroed_tail_never_valid_frame (committed.map WalSlot.written)
-      (List.replicate remZero WalSlot.zeroSlot) torn htornInvalid).1]
-    exact recoverPrefix_map_valid committed hvalid
+    exact recoverPrefix_append_replicate_zero committed (remZero + 1) hvalid
   exact ⟨rfl, hcleanRec, htornRec, hbeforeRec⟩
 
 /-- Negative witness: bare `pwrite` without `fdatasync` or `RWF_DSYNC` leaves `durable` unchanged,
