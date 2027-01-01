@@ -1,17 +1,116 @@
 # Performance
 
-The tables and figures here describe 0.1.0. See [development checks](development-checks.md)
-for the later paired scheduler comparison.
+## Format 7 measurements
 
-Everything on this page was measured on one machine with [scripts](../bench/README.md) that anybody
-can run: a private Slurm and purr by turns, each with one node, two rounds of everything. The
-[tables](../bench/results) behind the figures are in the repository.
+On a single Linux workstation, purr launched `srun true` in **2.40 ms** and listed
+10,000 waiting jobs in **7.19 ms**. The corresponding medians for tuned Slurm 25.11.2
+were **26.80 ms** and **32.13 ms**. Slurm returned sooner for a single submission on
+NVMe, brought up the test cluster faster and took less time to broadcast a file.
+
+These [Format 7 results](../bench/results/format7) come from several development builds
+leading up to 0.2.0. The [comparison tables](benchmarks/slurm-comparison.md) give the
+[builds and conditions](benchmarks/slurm-comparison.md#builds-and-conditions), sample sizes
+and links to individual measurements. Each pair below compares one workload on that host.
+Use the [benchmark guide](../bench/README.md) to run the single-node scenarios or redraw
+the figures from the saved results.
+
+- [Commands and queue traffic](#commands-and-queue-traffic)
+- [Durability on NVMe](#durability-on-nvme)
+- [GPUs](#gpus)
+- [A cluster on one host](#a-cluster-on-one-host)
+- [Archive for 0.1.0](#archive-for-010) and [Format 6](#format-6-measurements-vs-slurm-25112)
+
+### Commands and queue traffic
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/format7/latency-dark.svg">
+  <img src="../.assets/format7/latency-light.svg" width="100%" alt="Median command times. Purr finishes both launches, a 10,000-job listing and a PMI-2 exchange sooner. Slurm finishes the file broadcast and a single NVMe submission sooner.">
+</picture>
+
+The [idle launch test](../bench/results/format7/idle-5round.tsv) alternated the two
+systems for five rounds. The median of the five purr launch medians was 2.40 ms,
+with individual rounds between 2.38 and 2.43 ms. The separate
+[queue test](../bench/results/format7/squeue-columnar-10k.tsv) took 20 samples over
+five rounds with 10,000 pending jobs. Asking for the long listing with `squeue -l`
+took 7.83 ms for purr and 32.37 ms for Slurm.
+
+What happens to a writer when many people watch the queue? With
+[32 clients listing 5,000 jobs](../bench/results/format7/live-replica-scale.tsv),
+purr served 1,160.1 queries/s and Slurm served 635.5. The median `sbatch` during the
+test took 0.96 ms and 161.12 ms respectively. Those timings include the load from
+the readers. For the controller's internal dispatch time, see the
+[separate array experiment](benchmarks/slurm-comparison.md#queue-traffic).
+
+### Durability on NVMe
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/format7/durability-dark.svg">
+  <img src="../.assets/format7/durability-light.svg" width="100%" alt="On Btrfs NVMe, purr took 3.26 ms to acknowledge a single submission and 10.147 s to finish 1,000 jobs. Slurm took 2.01 ms and 22.492 s. After a controller kill purr lost 0 of 200 acknowledged jobs and Slurm lost 200.">
+</picture>
+
+With one submission outstanding, purr waited for `fdatasync` on its write-ahead log.
+Slurm acknowledged the submission in memory. Concurrent submissions can share a sync
+in purr. In the [1,000-job run](../bench/results/format7/nvme-qd1-and-burst.tsv),
+purr accepted 2,891.3 jobs/s and Slurm accepted 2,731.2 jobs/s. The time to finish
+all jobs includes execution as well as submission.
+
+The crash test killed the controller immediately after it acknowledged 200 jobs.
+The machine and storage stayed powered. A different
+[submission trial](benchmarks/slurm-comparison.md#storage-and-recovery) recorded higher
+burst throughput for Slurm. Keep the timing and the acknowledgement policy together
+when comparing your own storage.
+
+### GPUs
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/format7/gpu-dark.svg">
+  <img src="../.assets/format7/gpu-light.svg" width="100%" alt="Four CUDA tasks finished in 1.667 s on purr shards, 2.005 s on Slurm shards and 10.006 s with whole-card reservations. The purr single-step median was slightly lower and its 95th percentile higher.">
+</picture>
+
+On one [RTX PRO 6000 Blackwell](../bench/results/format7/gpu-purr-vs-slurm.tsv),
+the largest difference came from letting four 1 GiB CUDA jobs share a card.
+Both schedulers could place them on shards. Purr also enforced the VRAM limit in
+this test. For a single CUDA step, the median times were close at 305.31 and
+307.54 ms, with a longer p95 for purr at 404.09 versus 334.18 ms.
+
+A [separate lending test](../bench/results/format7/physical-gpu-rtx6000.json)
+measured 3,000.12 kernels/s for the owner alone and 2,980.14 with the guests
+frozen, or **99.33%** of the solo rate. The guests made progress while the owner
+rested. See [Keeping GPUs busy](gpus.md) for the settings and limits.
+
+### A cluster on one host
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/format7/cluster-dark.svg">
+  <img src="../.assets/format7/cluster-light.svg" width="100%" alt="With 64 node daemons, purr used less memory, served more queue reads and finished launches and two-node jobs sooner. Slurm started the cluster and broadcast a 1 MiB file sooner.">
+</picture>
+
+The [64-node run](../bench/results/format7/cluster-64node-vs-slurm.tsv) used real
+daemon processes and TCP connections on the same workstation. Launching one rank
+per node took 136.16 ms on purr and 1,773.71 ms on Slurm at the median.
+A 1 MiB `sbcast` took 134.56 ms on purr and 39.29 ms on Slurm. These results
+include local process and protocol overhead. Physical switches and traffic
+between hosts remain unmeasured here.
+
+With a replicated standby and separate state directories, killing the primary
+controller produced a recorded **180.3 ms** takeover including CLI failover.
+The [recovery tests](../crates/purr/tests/daemon_cli_ha_e2e.rs) also exercise
+the shared-state configuration. The [comparison](benchmarks/slurm-comparison.md#clusters-and-mpi)
+separates the two arrangements and the MPI startup measurements.
+
+## Archive for 0.1.0
+
+The following single-node tables and figures describe **purr 0.1.0**. Later
+development experiments are labelled separately. The [development checks](development-checks.md)
+include a paired scheduler comparison. The [original scripts](../bench/README.md)
+ran a private Slurm and purr by turns for two rounds on one machine. The
+[tables](../bench/results) behind the figures remain in the repository.
 
 - [Waiting](#waiting)
 - [Many short jobs](#many-short-jobs)
 - [While everybody asks](#while-everybody-asks)
 - [The scheduler on large clusters](#the-scheduler-on-large-clusters)
-- [GPUs](#gpus)
+- [GPUs in 0.1.0](#gpus-in-010)
 - [What it costs to have it](#what-it-costs-to-have-it)
 - [After a crash](#after-a-crash)
 - [Conditions](#conditions), and what was not measured
@@ -20,11 +119,11 @@ can run: a private Slurm and purr by turns, each with one node, two rounds of ev
 second instead of every 30, does not batch submissions, and has an epilog so that it looks for the
 next job when one ends.
 
-## Waiting
+### Waiting
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/latency-dark.svg">
-  <img src="assets/latency-light.svg" width="100%" alt="How long six common things take with purr, with Slurm tuned for quick starts and with Slurm as it comes">
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/latency-dark.svg">
+  <img src="../.assets/latency-light.svg" width="100%" alt="How long six common things take with purr, with Slurm tuned for quick starts and with Slurm as it comes">
 </picture>
 
 | Median, in milliseconds | purr | Slurm, tuned | Slurm, default |
@@ -50,11 +149,11 @@ power after a tenth of a second and take some 10 ms to wake up. The first `sbatc
 returns in 11 ms, and the job starts after 13 ms. That is why "a small job starts" takes longer in
 the table than "the next job": there was a pause before each.
 
-## Many short jobs
+### Many short jobs
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/throughput-dark.svg">
-  <img src="assets/throughput-light.svg" width="100%" alt="Jobs per second when a thousand jobs run a program that does nothing">
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/throughput-dark.svg">
+  <img src="../.assets/throughput-light.svg" width="100%" alt="Jobs per second when a thousand jobs run a program that does nothing">
 </picture>
 
 | Until the last of 1,000 jobs is over | purr | Slurm, tuned | Slurm, default |
@@ -65,7 +164,7 @@ the table than "the next job": there was a pause before each.
 
 For Slurm with its default settings, the time was measured with 200 jobs and multiplied by five.
 
-## While everybody asks
+### While everybody asks
 
 Sixteen clients list a queue of 5,000 jobs again and again, as fast as they can, and somebody wants
 to work meanwhile:
@@ -88,7 +187,7 @@ not changed. Responses still wait for their own commit ticket. Socket
 handling and snapshot construction cost controller time, and readers
 and the controller compete for CPU and memory bandwidth.
 
-### Concurrent array queries in development
+#### Concurrent array queries in development
 
 In one [private-controller run](../crates/ctld/tests/query_storm.rs),
 eight concurrent readers completed 50,000 brief queries of a held
@@ -128,7 +227,7 @@ repeat the workload with and without 5,000 unrelated held tasks and compare
 the full scan with a bounded array lookup. They also measure the interval
 from a winning report to receipt of the last cancellation order.
 
-### Reader handoff and reuse
+#### Reader handoff and reuse
 
 A subsequent development run used the same 64-task array with eight
 readers and 64 admission probes per condition. Both builds used optimized
@@ -159,14 +258,14 @@ millisecond starts another view. Run both ignored cases in
 [`query_storm`](../crates/ctld/tests/query_storm.rs) with one test thread
 to collect another sample. See also the [process exit timings](agents.md#race-cancellation-latency).
 
-## The scheduler on large clusters
+### The scheduler on large clusters
 
 No such cluster has run purr yet: this is the real scheduler in a benchmark, `purr-sim bench`, with
 nodes that are all busy and 10,000 jobs waiting.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/scheduler-dark.svg">
-  <img src="assets/scheduler-light.svg" width="100%" alt="Time of one pass over 10,000 waiting jobs against the number of nodes">
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/scheduler-dark.svg">
+  <img src="../.assets/scheduler-light.svg" width="100%" alt="Time of one pass over 10,000 waiting jobs against the number of nodes">
 </picture>
 
 | Milliseconds, 10,000 jobs waiting | 10 nodes | 100 | 1,000 | 10,000 |
@@ -184,11 +283,11 @@ interrupted every few tens of milliseconds to answer commands. In the last hours
 maintenance of all nodes, when every start has to be weighed against its beginning, a pass over
 10,000 jobs takes up to 16 ms on 1,000 nodes and 180 ms on 10,000.
 
-## GPUs
+### GPUs in 0.1.0
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/gpu-dark.svg">
-  <img src="assets/gpu-light.svg" width="100%" alt="A real GPU, second by second: its owner computes a third of the time, and a guest nearly all of the rest">
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/gpu-dark.svg">
+  <img src="../.assets/gpu-light.svg" width="100%" alt="A real GPU, second by second: its owner computes a third of the time, and a guest nearly all of the rest">
 </picture>
 
 A job holds nearly the whole card for six and a half minutes and computes for a third of them, as
@@ -206,11 +305,11 @@ The second table is from [the test on a real card](../tests/README.md#gpus).
 
 [Keeping GPUs busy](gpus.md) explains how to set this up.
 
-## What it costs to have it
+### What it costs to have it
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/footprint-dark.svg">
-  <img src="assets/footprint-light.svg" width="100%" alt="Memory, wakeups, daemons and lines of code of purr and Slurm">
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/footprint-dark.svg">
+  <img src="../.assets/footprint-light.svg" width="100%" alt="Memory, wakeups, daemons and lines of code of purr and Slurm">
 </picture>
 
 | | purr | Slurm |
@@ -226,11 +325,11 @@ Memory and wakeups of Slurm are those of `slurmctld` and `slurmd`, without `mung
 and its database, which it needs to keep accounts. Lines of code are those that are neither empty
 nor comments nor tests; purr also does [less](compatibility.md#not-supported) than Slurm.
 
-## After a crash
+### After a crash
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/durability-dark.svg">
-  <img src="assets/durability-light.svg" width="100%" alt="Of a hundred accepted jobs, how many are left when the controller is killed and started again">
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/durability-dark.svg">
+  <img src="../.assets/durability-light.svg" width="100%" alt="Of a hundred accepted jobs, how many are left when the controller is killed and started again">
 </picture>
 
 | `sbatch` has accepted | and `kill -9` comes | purr loses | Slurm loses |
@@ -246,7 +345,7 @@ It then hands out the same job ids again. purr answers `sbatch` when the job is 
 submissions at the same time share one sync, so eight clients at once still submit 7,600 held jobs a
 second, or 4,900 while the jobs run as they come, where Slurm takes about 3,000 either way.
 
-## Conditions
+### Conditions
 
 | | |
 |---|---|
@@ -262,9 +361,20 @@ The machine was at work with other things meanwhile, which both systems met by t
 somebody who has tuned it for years. If you have any of that, we would like to
 [hear from you](https://github.com/BeeGass/purr/issues).
 
+### Verification totals for 0.1.0
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/checks-dark.svg">
+  <img src="../.assets/checks-light.svg" width="100%" alt="The original series recorded 518 theorems, about 40 million protocol states, 9 million random histories and 924 tests.">
+</picture>
+
+The original [counts](../bench/results/checks.tsv) include individual protocol
+states. The [Format 7 report](correctness.md#format-7-results) counts TLA+
+verdicts, each of which can involve many states.
+
 ## Format-6 measurements vs Slurm 25.11.2
 
-The tables and figures below were collected on `dev` at Format-6 (base commit `0008cef`,
+This archive preserves the tables and figures collected on `dev` at Format-6 (base commit `0008cef`,
 release `purr` SHA-256 `b70c0caf0e591c4f1efa763f7d704217e7bbb2ac321a8d9d49ebdfeab3f57798`)
 inside 16-thread Slurm cgroup leases on Manifold (`AMD` / `Linux 7.0.0-48-generic`, `rustc 1.101.0`,
 `slurm-wlm 25.11.2`), using [raw tables](../bench/results/format6) separate from the pinned
@@ -274,8 +384,8 @@ runs (`storm-*.jsonl`).
 ### Single-node latency and throughput
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/format6/latency-dark.svg">
-  <img src="assets/format6/latency-light.svg" width="100%" alt="Format-6 latency comparison against Slurm 25.11.2">
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/format6/latency-dark.svg">
+  <img src="../.assets/format6/latency-light.svg" width="100%" alt="Format-6 latency comparison against Slurm 25.11.2">
 </picture>
 
 | Metric (median ms, two rounds unless noted) | purr Format-6 | Slurm 25.11.2, tuned | Slurm 25.11.2, default |
@@ -296,8 +406,8 @@ runs (`storm-*.jsonl`).
 | Storm queries/s (16x5,000 jobs, 1 round) | **1,243** | 489 | n/a |
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/format6/throughput-dark.svg">
-  <img src="assets/format6/throughput-light.svg" width="100%" alt="Format-6 1,000-job burst throughput against Slurm 25.11.2">
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/format6/throughput-dark.svg">
+  <img src="../.assets/format6/throughput-light.svg" width="100%" alt="Format-6 1,000-job burst throughput against Slurm 25.11.2">
 </picture>
 
 | Burst (1 round; default Slurm uses 200 jobs) | purr Format-6 | Slurm 25.11.2, tuned | Slurm 25.11.2, default |
@@ -316,13 +426,13 @@ much is host contention vs Format-6 overhead requires an idle isolated rerun.
 ### Footprint, durability, and `query_storm`
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/format6/footprint-dark.svg">
-  <img src="assets/format6/footprint-light.svg" width="100%" alt="Format-6 memory, wakeups, daemons, and LOC against Slurm 25.11.2">
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/format6/footprint-dark.svg">
+  <img src="../.assets/format6/footprint-light.svg" width="100%" alt="Format-6 memory, wakeups, daemons, and LOC against Slurm 25.11.2">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/format6/durability-dark.svg">
-  <img src="assets/format6/durability-light.svg" width="100%" alt="Format-6 kill -9 crash durability against Slurm 25.11.2">
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/format6/durability-dark.svg">
+  <img src="../.assets/format6/durability-light.svg" width="100%" alt="Format-6 kill -9 crash durability against Slurm 25.11.2">
 </picture>
 
 | Footprint / Durability | purr Format-6 | Slurm 25.11.2, tuned | Slurm 25.11.2, default |
@@ -347,13 +457,13 @@ scheduler passes of `3 µs` median / `5 µs` max.
 ### Scheduler scaling and verification totals (Format-6)
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/format6/scheduler-dark.svg">
-  <img src="assets/format6/scheduler-light.svg" width="100%" alt="Format-6 purr-sim scheduler scaling across 10 to 10,000 nodes">
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/format6/scheduler-dark.svg">
+  <img src="../.assets/format6/scheduler-light.svg" width="100%" alt="Format-6 purr-sim scheduler scaling across 10 to 10,000 nodes">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/format6/checks-dark.svg">
-  <img src="assets/format6/checks-light.svg" width="100%" alt="Format-6 verification counts across Lean, TLA+, simulation, and Cargo tests">
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/format6/checks-dark.svg">
+  <img src="../.assets/format6/checks-light.svg" width="100%" alt="Format-6 verification counts across Lean, TLA+, simulation, and Cargo tests">
 </picture>
 
 At 10,000 nodes and 10,000 pending jobs (`purr-sim bench`, [scheduler.tsv](../bench/results/format6/scheduler.tsv)):
@@ -362,30 +472,4 @@ At 10,000 nodes and 10,000 pending jobs (`purr-sim bench`, [scheduler.tsv](../be
 - `many/full`: submit `1.4 µs` (was `225.4 µs`, **161x faster**), full pass `142.339 ms` (`142.604 ms` in `0.1.0`), memory `15 MB` (was `419 MB`, **28x lower**).
 
 See [Format-6 metadata](../bench/results/format6/metadata.json) and the consolidated
-[Purr vs Slurm 25.11.2 scorecard](benchmarks/slurm-comparison.md) for axis-by-axis verdicts and
-unmeasured external gates.
-
-## Format-7 (Revision 12) measurements vs Slurm 25.11.2
-
-Format-7 Revision 12 ([metadata.json](../bench/results/format7/metadata.json),
-[unconditional-gate.json](../bench/results/format7/unconditional-gate.json); stripped
-`purr-daemon` `6,490,120` B / SHA-256
-`d28f5bce948a3ab142f35ea5c74f23ed495a70e96caf6a74962e4b4343e7263c`, stripped `purr`
-`9,851,008` B / SHA-256 `d8e3c5a729f7b7c9afa4182b2009119e0507e5bb42574deda4562e8c16ed3f9b`)
-eliminates the Format-6 binary-size, empty-PSS, 10k `squeue`, and multi-node qualification gaps
-while adding physical NVMe, physical RTX PRO 6000 GPU, 3-distro real MPI, and 64-node Noise-TCP +
-HA head-to-head benchmarks against Slurm `25.11.2`:
-
-| Workload / Axis | Purr Format-7 (Rev 12) | Slurm 25.11.2 (tuned) | Ratio / Outcome | Raw Evidence |
-|---|--:|--:|---|---|
-| Single-node `srun /bin/true` p50 (`tmpfs`) | **1.64–2.40 ms** | 26.80 ms | **11.17x–16.38x faster** | [idle-5round.tsv](../bench/results/format7/idle-5round.tsv), [unconditional-gate.json](../bench/results/format7/unconditional-gate.json) |
-| 10,000-job `squeue` listing p50 (columnar `QueueView`) | **7.19 ms** (`-l` **7.83 ms**) | 32.13 ms (`-l` 32.37 ms) | **4.13x–4.47x faster** | [squeue-columnar-10k.tsv](../bench/results/format7/squeue-columnar-10k.tsv) |
-| Daemon empty PSS / 10,000-job PSS / idle wakeups | **2.36–4.96 MB** / **25.78 MB** / **0.00/s** | 7.87 MB / 76.25 MB / 131.66/s | **1.59x–3.34x / 2.96x less RAM** (`644 kB` `RssAnon`, `6.49 MB` binary) | [footprint-sub5mb.tsv](../bench/results/format7/footprint-sub5mb.tsv) |
-| Physical `btrfs` NVMe `qd=1` `fdatasync` / 1k burst / 1k makespan | **3.26 ms** (p95 **4.87 ms**) / **2,891.3 jobs/s** / **10.147 s** | 1.38 ms (no fsync) / 2,731.2 jobs/s / 22.492 s | **2.22x faster drain**; **0/200 vs 200/200 lost on `SIGKILL`** | [nvme-qd1-and-burst.tsv](../bench/results/format7/nvme-qd1-and-burst.tsv) |
-| 32-client × 5k-job read storm QPS / loaded `sbatch` / loaded `srun` | **1,160.1 q/s** / **0.96 ms** / **2.30 ms** | 635.5 q/s / 161.12 ms / 416.24 ms | **1.83x QPS**, **167.8x / 181.0x faster writers** | [live-replica-scale.tsv](../bench/results/format7/live-replica-scale.tsv) |
-| Physical RTX PRO 6000 `4 × 1 GiB` CUDA makespan & lending | **1.667 s** (`EnforceShards=yes`), **99.33%** owner speed | 10.006 s (whole GPU) / 2.005 s (unenforced shards) | **6.00x / 1.20x faster** + VRAM OOM fence + `821.88 J` NVML energy | [gpu-purr-vs-slurm.tsv](../bench/results/format7/gpu-purr-vs-slurm.tsv), [physical-gpu-rtx6000.json](../bench/results/format7/physical-gpu-rtx6000.json) |
-| 3-distro real MPI (`Debian 12`, `Ubuntu 26.04`, `Rocky 9`) + 4-node 16-rank PMI-2 | **92/92 passed**, **20.95 ms** (p95 **21.79 ms**) | 139.63 ms (p95 142.14 ms) | **6.67x faster collective startup** (`Open MPI`, `MPICH`, `MVAPICH2`, `libpmi2.so`) | [mpi-3distro-real.json](../bench/results/format7/mpi-3distro-real.json), [mpi-purr-vs-slurm.tsv](../bench/results/format7/mpi-purr-vs-slurm.tsv) |
-| 64-node live Noise-TCP + HA cluster (`srun -N64 -n64` / `squeue` / PSS / failover) | **136.16 ms** / **6,084.0 q/s** / **49.28 MB** / **180.3 ms** RTO | 1,773.71 ms / 2,061.1 q/s / 107.89 MB / n/a | **13.03x faster `srun`**, **2.95x `squeue`**, **2.19x less RAM**, **0 lost jobs** | [cluster-64node-vs-slurm.tsv](../bench/results/format7/cluster-64node-vs-slurm.tsv) |
-
-See the full [Purr Format-7 (Revision 12) vs Slurm 25.11.2 Comparison Scorecard](benchmarks/slurm-comparison.md)
-for all axis verdicts, methodology notes, and external multi-rack hardware gates.
+[Purr vs Slurm 25.11.2 scorecard](benchmarks/slurm-comparison.md) for the subsequent measurements and their limits.

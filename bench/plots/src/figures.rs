@@ -3,6 +3,7 @@
 mod checks;
 mod durability;
 mod footprint;
+pub(crate) mod format7;
 mod gpu;
 mod latency;
 mod scheduler;

@@ -57,9 +57,12 @@
     "docs/tenant-isolation.md",
     "README.md",
     "CONTRIBUTING.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "bench/README.md"
   ],
-  "checked_links": 649,
+  "scope": "Local links, Markdown heading fragments, image sources and picture variants in rendered Markdown. External URLs excluded.",
+  "checked_links": 1061,
+  "referenced_svgs": 40,
   "broken_count": 0,
   "broken": [],
   "public_docs_agents_leaks": []

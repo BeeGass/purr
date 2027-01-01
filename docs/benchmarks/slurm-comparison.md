@@ -1,82 +1,221 @@
-# Purr Format-7 (Revision 12) vs Slurm 25.11.2 Comparison Scorecard
+# Purr Format 7 and Slurm 25.11.2
 
-This scorecard summarizes verified head-to-head evidence on branch `dev` (Format-7 Revision 12,
-`opt-level = "z"`, single `Bounded` wire flavor, deduplicated columnar `QueueView`, upfront
-`FS_NOCOW_FL` + `1 MiB` pre-zeroed WAL with adaptive group-commit, Linux `MADV_PAGEOUT` cold-page
-trim, live TCP-replicated `DaemonHaBridge` + transparent CLI failover, pure-safe-Rust LZ4 K-ary
-`sbcast`, pure-safe-Rust RFC 8446 TLS 1.3 with `AES-256-GCM-SHA384` / `ChaCha20-Poly1305` / `RSA-PSS`
-/ `Ed25519` / mTLS + YAML REST, `HetJob` `:` & live `NumNodes=` job resize, sub-node `CoreCnt=`
-reservations, live `PartitionName=` WAL updates, demand-sampled RAPL + NVML energy accounting,
-clean-room `libpmi.so`/`libpmi2.so` C ABI shims, live `srun --x11` step multiplexing, and 5-phase
-out-of-process `plugstack.conf` SPANK hooks).
+Purr returned queue listings and launched short jobs sooner in the paired tests
+below. Slurm started the 64-node test cluster faster, broadcast a file sooner and
+acknowledged a lone NVMe submission sooner. The schedulers also differed in what
+survived a controller crash. Choose the workload that matches your site.
 
-Release binary provenance ([metadata.json](../../bench/results/format7/metadata.json) and
-[unconditional-gate.json](../../bench/results/format7/unconditional-gate.json)):
-- Slim stripped **`purr-daemon`**: **`6,490,120` bytes (`6.49 MB`)**, SHA-256
-  `d28f5bce948a3ab142f35ea5c74f23ed495a70e96caf6a74962e4b4343e7263c`
-- Full stripped CLI + daemon **`purr`**: **`9,851,008` bytes (`9.85 MB`, `< 10 MB`)**, SHA-256
-  `d8e3c5a729f7b7c9afa4182b2009119e0507e5bb42574deda4562e8c16ed3f9b`
-- Toolchains & baseline: `rustc 1.101.0`, Lean `v4.37.1`, TLA+ `v1.8.0`, `slurm-wlm 25.11.2`,
-  32-thread AMD Ryzen 9 9950X3D host (`Manifold`, Linux `7.0.0-48-generic`, NVIDIA RTX PRO 6000
-  Blackwell `97,887 MiB`, driver `595.112.07`, CUDA `13.3`). Historical Format-6 baseline artifacts
-  remain preserved under `bench/results/format6/`.
+[Plots](../performance.md) · [Queue traffic](#queue-traffic) ·
+[Storage](#storage-and-recovery) · [Clusters and MPI](#clusters-and-mpi) ·
+[GPUs](#gpu-sharing) · [CLI compatibility](#cli-compatibility) ·
+[Verification](#verification)
 
-Verdict meanings:
-- **`ahead`**: Verified quantitative or architectural advantage on the stated workload/scope.
-- **`parity`**: Verified equivalent behavior on the stated workload/scope.
-- **`deliberate_diff`**: Intentional divergence with documented rationale in
-  [compatibility.md](../compatibility.md).
-- **`open_gap`**: Missing or regressed capability requiring code or optimization before claiming
-  parity/lead (**`0` items remain**).
-- **`DEFERRED_EXTERNAL`**: Requires physical multi-chassis racks, InfiniBand subnet managers,
-  divided multi-card MIG/CXL hotplug hardware, ARM64 hardware, or hosted CI runners absent from
-  this single-host workstation.
+## Builds and conditions
 
-## Axis-by-Axis Scorecard
+The [measurements](../../bench/results/format7) span several Format 7 development
+builds on 30 December 2026, before the 0.2.0 version change. The table identifies
+the commits that recorded the results and the stripped daemon size in each
+commit's metadata. The standalone check in the last row has no paired Slurm run.
 
-| Axis | Verdict | Evidence & Key Numbers | Limits / Scope Notes |
-|---|---|---|---|
-| **Single-node interactive launch, point queries & 10k `squeue`** | `ahead` (`11.2x–16.4x` `srun`, `4.1x–4.5x` 10k `squeue`, `1.4x–1.9x` point ops) | Post-change `tmpfs` sanity ([unconditional-gate.json](../../bench/results/format7/unconditional-gate.json)) & 5-round alternating `tmpfs` ([idle-5round.tsv](../../bench/results/format7/idle-5round.tsv)): `srun /bin/true` p50 **`1.636 ms`–`2.400 ms`** vs Slurm `25.11.2` tuned **`26.800 ms`** (**`11.17x–16.38x` faster**; p99 **`2.890 ms` vs `35.540 ms`, `12.30x` faster**); empty `squeue` **`0.670 ms` vs `1.250 ms` (`1.87x`)**. 5-round × 4-sample 10,000-job columnar `QueueView` ([squeue-columnar-10k.tsv](../../bench/results/format7/squeue-columnar-10k.tsv)): default `squeue` p50 **`7.19 ms`** (`min = 6.57 ms`) vs Slurm tuned **`32.13 ms` (`4.47x` faster)**; `squeue -l` **`7.83 ms` vs `32.37 ms` (`4.13x`)**; sorted `squeue -S -p,i` **`7.12 ms` vs `30.70 ms` (`4.31x`)**. 10k deep-queue point ops ([deep_queue-purr-daemon.jsonl](../../bench/results/format7/deep_queue-purr-daemon.jsonl) vs [deep_queue-slurm-tuned.jsonl](../../bench/results/format7/deep_queue-slurm-tuned.jsonl)): `queue_fill` **`1.92 s` (`5,200/s`) vs `3.47 s` (`2,879/s`)**; `squeue -j` **`0.75 ms` vs `1.29 ms`**; `scontrol show job` **`0.86 ms` vs `1.27 ms`** (p99 `1.11 ms` vs `32.15 ms`). | Deduplicated `StringPool` + dual-generation `(state_gen, planned_gen)` cached frames serve 10k listings without per-row `JobSpec` cloning. |
-| **Physical `btrfs` NVMe `qd=1`, 1,000-job durable burst & `SIGKILL` durability** | `ahead` (`0/200` lost vs `200/200` lost in Slurm; `2.22x` faster NVMe 1k-job drain; `2,891–3,001 jobs/s` durable burst) | Physical `btrfs` NVMe qualification ([nvme-qd1-and-burst.tsv](../../bench/results/format7/nvme-qd1-and-burst.tsv) & [disk-durability-bench.tsv](../../bench/results/format7/disk-durability-bench.tsv)): upfront `FS_NOCOW_FL` (`ioctl(FS_IOC_GETFLAGS)` verified) + `1 MiB` pre-zeroed WAL segments + adaptive group-commit achieve `qd=1` synchronous `fdatasync` `sbatch` p50 **`3.15–3.26 ms`** / p95 **`4.87 ms`**, 1,000-job durable burst **`2,891.3–3,000.8 jobs/s`** (vs Slurm `2,731.2 jobs/s` non-fsynced RAM ack), 1,000-job NVMe execution makespan **`10.147 s` vs `22.492 s` (`2.22x` faster)**, and **`0 / 200` acknowledged jobs lost under immediate `SIGKILL`** vs **`200 / 200` (`100%`) lost in Slurm `25.11.2`**. On `tmpfs` ([idle-5round.tsv](../../bench/results/format7/idle-5round.tsv)): `separate_idle` **`0.783 s` vs `7.469 s` (`9.54x`)**, `array_idle` **`0.566 s` vs `8.252 s` (`14.59x`)**. | Purr never acknowledges a submission before `fdatasync`, yet beats Slurm's non-durable burst submit rate and drains 1,000 jobs `2.22x` faster on physical NVMe. |
-| **32-client read storm & array `query_storm` tail isolation** | `ahead` (`1.83x–2.95x` read QPS, `167.8x–181.0x` faster loaded writers) | Live 32-client × 5,000-job read storm ([live-replica-scale.tsv](../../bench/results/format7/live-replica-scale.tsv)): **`1,160.1 q/s` vs `635.5 q/s` (`1.83x`)**, with concurrent loaded `sbatch` p50 **`0.96 ms` vs `161.12 ms` (`167.8x` faster)** and loaded `srun` p50 **`2.30 ms` vs `416.24 ms` (`181.0x` faster)**; 64-node 32-client `squeue` storm ([cluster-64node-vs-slurm.tsv](../../bench/results/format7/cluster-64node-vs-slurm.tsv)): **`6,084.0 q/s` vs `2,061.1 q/s` (`2.95x` faster)**. 5-round × 4-variant 50,000-query array `query_storm` ([query-tail-5round.tsv](../../bench/results/format7/query-tail-5round.tsv)): `98.1–98.3%` direct cache hit rate, loaded dispatch p50 **`1.429 ms`**, p99 **`1.757 ms`**, scheduler pass **`15–25 µs`**. | CoW snapshots, zero-copy `OutFrame::Shared`, and causal `ReadReplica` routing isolate admissions and launches from heavy reader concurrency. |
-| **Daemon memory footprint, idle wakeups & binary size** | `ahead` (`2.36–4.96 MB` vs `7.87 MB` empty PSS, `644 kB` `RssAnon`, `2.96x` lower 10k PSS, `0` idle wakeups) | Post-startup `MADV_PAGEOUT` cold-page trim + slim **`purr-daemon` `6.49 MB`** & full **`purr` `9.85 MB` (`< 10 MB`)** ([footprint-sub5mb.tsv](../../bench/results/format7/footprint-sub5mb.tsv) & [unconditional-gate.json](../../bench/results/format7/unconditional-gate.json)): standalone `purr-daemon` empty PSS **`2.36 MB` (`2,416 kB`; `4.955 MB` with warm CLI pages)**, **`RssAnon = 644–812 kB`**, **`3` idle threads**, **`0.00` wakeups/s, `0.00%` CPU** vs Slurm `25.11.2` tuned **`7.87 MB` (`8,060 kB`, `RssAnon = 4,564 kB`, `131.66` wakeups/s)**; **10,000-job queue PSS `25.78 MB` vs `76.25 MB` (`2.96x` less RAM)**; 64-node cluster total PSS **`49.28 MB` (`0.75 MB/daemon`) vs `107.89 MB` (`2.19x` less RAM)**. | Demand-sampled RAPL energy and opt-in `HaBootPlan::Disabled` keep single-node idle thread count at `3` and idle wakeups at `0.00/s`. |
-| **64-node & 16-node live multi-daemon Noise-TCP clusters + live `SIGKILL` HA failover** | `ahead` (`13.03x` faster 64-rank `srun`, `1.62x–4.85x` faster multi-node gang drain, `180.3 ms` replicated HA failover with `0` lost jobs) | Live 66-daemon cluster (`2` HA `purr-daemon ctld` with `PHAR`/`PHSF` TCP WAL replication + `64` `purr-daemon noded`, `256` CPUs over `Noise_IK` TCP) vs 65-daemon Munge-TCP Slurm `25.11.2` ([cluster-64node-vs-slurm.tsv](../../bench/results/format7/cluster-64node-vs-slurm.tsv)): `srun -N64 -n64 /bin/true` p50 **`136.16 ms` vs `1,773.71 ms` (`13.03x` faster; p95 `138.91 ms` vs `1,787.01 ms`, `12.87x` faster)**; `256 × sbatch -N2` gang makespan **`0.457 s` vs `0.738 s` (`1.62x` faster; `4.85x` on 16-node in [multinode-virtual-cluster.tsv](../../bench/results/format7/multinode-virtual-cluster.tsv))**; 32-client `squeue` **`6,084.0 q/s` vs `2,061.1 q/s` (`2.95x`)**; live `SIGKILL` of primary `ctld` promotes standby over separate replicated `state_dir`s + transparent CLI failover in **`180.3 ms` (`6.34 ms` shared-state RTO) with `20/20` pre-failover + post-failover jobs preserved** (`daemon_cli_ha_e2e`). Simulated 10k-node scheduler ([scheduler.tsv](../../bench/results/format6/scheduler.tsv)): `1.0–1.4 µs` submit, `14–18 MB` RAM. | Cold boot of 131 encrypted Purr daemon+tunnel processes + HA standby took `270.8 ms` (vs `172.5 ms` for 65 unencrypted Slurm processes with pre-running `munged`); on shared single-host `/tmp`, 64-node LZ4 `K=8` `sbcast` verified `1 MiB` BLAKE2b-checked atomic delivery in `134.56 ms` (`sbcast_compress_tree`). |
-| **3-distro real MPI (`Open MPI`, `MPICH`, `MVAPICH2`) & `libpmi.so` / `libpmi2.so` C ABI shim** | `ahead` (`92/92` checks across 3 distros, `6.67x` faster 4-node 16-rank collective startup) | Multi-container bridge-network MPI qualification across **Debian 12, Ubuntu 26.04, and Rocky Linux 9** ([mpi-3distro-real.json](../../bench/results/format7/mpi-3distro-real.json)): **`92 / 92` real MPI checks passed (`0` failed)** covering Open MPI (PMIx + direct async modex), MPICH (PMI-2 + native `mpiexec` inside `sbatch`), MVAPICH2 (PMI-2 clean abort without IB), clean-room `packaging/pmi` `libpmi.so` & `libpmi2.so` C ABI shims (`libpmi_shim`), `MPI_Abort`, `-K` crash/early-exit propagation, overlapping concurrent steps, and zero leaked `purr-pmi` processes or `/dev/shm` files on `scancel`. 4-node 16-rank PMI-2 collective `Init + KVS_Put + KVS_Fence + KVS_Get + Finalize` benchmark ([mpi-purr-vs-slurm.tsv](../../bench/results/format7/mpi-purr-vs-slurm.tsv)): Purr p50 **`20.95 ms` vs `139.63 ms` (`6.67x` faster)**, p95 **`21.79 ms` vs `142.14 ms` (`6.52x` faster)**. | Ships zero-dependency MIT `libpmi.so` / `libpmi2.so` shims for legacy C/Fortran MPI binaries alongside native PMIx and PMI-2 wire servers. |
-| **Physical NVIDIA RTX PRO 6000 Blackwell GPU qualification, VRAM-enforced shards, lending & NVML energy** | `ahead` (`4/4` hardware checks green; `6.00x` vs whole-GPU & `1.20x` vs unenforced Slurm shards; `99.33%` owner retention) | Live hardware qualification on **NVIDIA RTX PRO 6000 Blackwell (`97,887 MiB`, driver `595.112.07`, CUDA `13.3`)** ([physical-gpu-rtx6000.json](../../bench/results/format7/physical-gpu-rtx6000.json)): **`all_passed = true` (`4/4`)** — (1) `EnforceShards=yes` per-process NVML VRAM boundary enforcement terminates a 4 GiB over-share job with `OUT_OF_MEMORY` (Slurm `shard` has no VRAM enforcement); (2) `IdleGpuWarn=5s` + `IdleGpuEnd=12s` reclaims idle GPU hogs with `TIMEOUT` / `InactiveLimit`; (3) `Lend=yes` + `Spare=yes` cooperative lending retains **`99.33%` of solo owner kernel throughput** (`2,980.14` vs `3,000.12` kernels/s) while freezing guests to **`0.0` kernels/s** (`1,270.25/s` while owner rests) and evicting guests for a non-lending newcomer in **`211.87 ms`**; (4) `purr meter` records **`821,880 mJ` (`821.88 J`)** live NVML hardware energy delta + `sacct` `GPUMemMaxMiB = 2,598 MiB` / `GPUUtilMax = 98%` while enforcing `UsageAccounting.tla`'s co-resident stranger-PID billing fence. Head-to-head CUDA benchmark ([gpu-purr-vs-slurm.tsv](../../bench/results/format7/gpu-purr-vs-slurm.tsv)): single-GPU CUDA kernel p50 **`305.31 ms` vs `307.54 ms`**; 4-job concurrent `4 × 1 GiB` CUDA makespan **`1.667 s` vs `10.006 s` whole-GPU (`6.00x` faster)** and **`1.667 s` vs `2.005 s` unenforced Slurm shards (`1.20x` faster while enforcing VRAM limits)**. | Combines hardware-enforced fractional VRAM sharding and sub-second cooperative lending with formal no-false-billing energy accounting. |
-| **Enterprise TLS 1.3 / mTLS REST, YAML, `/slurmdb/` writes & SDKs** | `ahead` | Pure-safe-Rust RFC 8446 TLS 1.3 (`purr_net::tls13`) supporting **`TLS_AES_256_GCM_SHA384` + `TLS_CHACHA20_POLY1305_SHA256`**, **`rsa_pss_rsae_sha256` + `Ed25519`**, and **`--tls-ca-client` mutual TLS (mTLS)** client-certificate verification (`rest_enterprise_tls_yaml` verified against real OpenSSL RSA-2048 PKI + `/usr/bin/curl --tlsv1.3 --cert --key`); native `Accept: application/x-yaml` / `Content-Type: application/x-yaml` / `--yaml` serialization; live `/slurmdb/v0.0.41..46/` `POST`/`DELETE` mutations on `accounts`, `users`, `qos`, and `associations`; plus typed Rust `PurrSdkClient` and zero-dependency Python `PurrClient` ([purr_client.py](../../sdk/python/purr_client.py), `sdk_interop`). | Zero OpenSSL/Munge C libraries inside the daemon (`unsafe_code = "forbid"` outside `purr-sys`). |
-| **HetJobs (`:` / `hetjob`), live job resize, `CoreCnt=` reservations, live `PartitionName=` updates, LZ4 `sbcast` & RAPL energy** | `ahead` / `parity` | End-to-end `sbatch :` / `#SBATCH hetjob`, `salloc :`, and `srun :` / `--het-group` atomic heterogeneous placement (`SLURM_HET_SIZE`, `SLURM_HET_OFFSET`, `hetjob_and_resize`); live `scontrol update JobId=<id> NumNodes=<N>` pending + running shrink/expand persisted in Format-7 WAL; sub-node `CoreCnt=` reservations, `Accounts=` ACLs, and comma-separated `--reservation=a,b` fallback lists (`reservations_partitions_energy`); live `scontrol update PartitionName=<p>` durable across restarts; `PriorityWeightTRES=...,license/<name>=<w>` in `sprio`; demand-sampled `/sys/class/powercap` RAPL package energy -> `sacct ConsumedEnergyRaw/ConsumedEnergy`; pure-safe-Rust LZ4 `sbcast --compress --treewidth=K` & `srun --bcast --compress` + `BcastExclude` (`sbcast_compress_tree`). | Closes former heterogeneous-job, live-resize, sub-node reservation, partition-update, compressed tree-broadcast, and CPU energy gaps cleanly in safe Rust. |
-| **Live `srun --x11` step mux, 5-phase `plugstack.conf` SPANK, Format-7 durable ecosystem & `purr top`** | `ahead` (memory-safe & fault-isolated) / `deliberate_diff` (no in-daemon C `dlopen`) | End-to-end `srun --x11[=first|last|all]` multiplexing live X11 TCP/Unix streams over the step protocol with deferred proxy-cookie validation keeping `~/.Xauthority` off compute-node disk (`srun_x11_live_e2e`); live `plugstack.conf` + `--spank-*` 5-phase out-of-process JSON-over-stdio SPANK hooks in `purr-node` shepherd with `SIGKILL` timeout/crash isolation (`spank_live_daemon_e2e`); Format-7 WAL durable `--wckey`, `--bb`/`--bbf` (`StageOutFailed` teardown fence), `scontrol show bbstat|burstbuffer|power`, and `sreport` wckey reports (`ecosystem_live_daemon_e2e`); SSH-friendly `purr top` cluster/GPU/MIG/HA dashboard. | Binary C `libslurm.so` and in-process `dlopen` C `spank.h` `.so` plugins remain intentionally excluded (`libpmi.so` / `libpmi2.so` C ABI shims run solely in user MPI task processes, never inside Purr daemons). |
-| **CLI parity (208-case differential vs Slurm 25.11.2)** | `parity` / `deliberate_diff` (`0` unclassified diffs) | Expanded live Slurm `25.11.2` vs Purr differential CLI harness ([slurm-diff-175.json](../../bench/results/format7/slurm-diff-175.json)): **`208 / 208` cases verified** (**`185 exact_match`**, **`23 deliberate_diff`**, **`0 unclassified_diff`**) across `sbatch` (incl. `:` HetJob, `#SBATCH hetjob`, `--wckey`, `--bb`/`--bbf`), `sbcast` (`--compress`, `--treewidth`), `srun`, `salloc`, `squeue`, `sinfo`, `scontrol` (`reservation`, `partition`, `config`, `bbstat`, `power`), `sacct` (`ConsumedEnergy`, `WCKey`, `AllocTRES`), `sacctmgr`, `sreport`, `sprio`, `sshare`, `scrontab`, and `strigger`. | Every `deliberate_diff` links to an explicit rationale section in [compatibility.md](../compatibility.md). |
-| **Formal proofs (Lean 4), TLA+ model checking, Stage-1 conformance & adversarial fuzzing** | `ahead` (`4,942` Lean theorems, `588/588` TLA+ checks, `2,362` tests, `0` failures) | Lean 4 `v4.37.1` (`-DwarningAsError=true`, zero external packages): **`4,942` theorems / `9,621` declarations across `72` modules** (standard axioms `propext`, `Classical.choice`, `Quot.sound` only; `0 sorry`, `0 native_decide`), adding `Lz4AndTreeBcast.lean`, `HetJobResizeAndResv.lean`, and `MtlsX11AndDaemonHa.lean`; TLA+ `v1.8.0`: **`74` modules / `595` `.cfg` files (`588 / 588` quick + live `Trace_rts*` real-core trace checks green, `0` mismatches)**, adding `StepX11AndSpankLive.tla`, `HetJobResizeAndEcosystem.tla`, and `DaemonHaCliFailover.tla`; full 13-gate assurance receipt ([unconditional-gate.json](../../bench/results/format7/unconditional-gate.json)): **`2,362` workspace tests + `libpmi` + Python SDK tests (`0` failed)** incl. `stage1_unconditional_conformance` (`8/8`), `purr-sim` `50,000` fault + `5,000` fuzz seeds (`0` failures), `cargo deny check` green, and `check_api_guardrails.py --strict` **`1,523` source files, `0` errors, `0` warnings** (`40/40` non-vacuous self-tests) ([API_AND_VERIFICATION.md](../API_AND_VERIFICATION.md)). | Slurm has zero machine-checked deductive proofs or exhaustive TLC protocol models. |
-| **Agent-native capabilities, `GRACE`, `CRON_TZ`, `undo`, `why`, `rerun`** | `ahead` | Format-7 ([format-7.md](../design/format-7.md)): `ShepherdGraceFloor`, zero-I/O `CRON_TZ` DST-safe `scrontab`, `fixture-v1..v6` store upgrade compatibility, preemption/defrag cap `256`, scoped agent budgets & presence leases, idempotent `--key`, content-cached `purr agent run --cache`, `--race-group` / `afterif:` outcome dependencies, `--bundle` / `purr rerun`, `purr undo`, `purr why`, and `sdebug --exact` ([feature-coverage.md](../feature-coverage.md)). | Capabilities with no native Slurm counterpart. |
-| **Root VM qualification (Format-7 Revision 12)** | `ahead` (`22 / 22` passed, `0` failed, `0` skipped) | **`17 / 17` main root VM suites** ([vm-main-r12.json](../../bench/results/format7/vm-main-r12.json): `node.sh` 177/177, `system.sh` 47/47, `ssh.sh` 20/20, `service.sh` 19/19, `hosts.sh` 34/34, `pool.sh` 10/10, `usage.sh`, `rank-shell.sh`, `nic-affinity.sh`, `hybrid.sh`, `cxl.sh`, `tenant-fabric.sh`, `delegated.sh`, `reboot.sh`, `gpu-cleanup.sh`, `mig-layout.sh`, `mail.sh`) + **`5 / 5` optional root VM suites** ([vm-optional-r12.json](../../bench/results/format7/vm-optional-r12.json) & [vm-summary.json](../../bench/results/vm-summary.json): `run-policy.sh` 4/4, `run-gpu-mode.sh`, `run-sockets.sh`, `run-specialization.sh` 1T/2T, `run-oci.sh`) = **`22 / 22` passed (`0` failures)** on `/dev/kvm`. | Re-qualified on the exact Revision-12 release `purr` binary across cgroup v2, eBPF tenant gateways, PAM SSH adoption, rootless OCI, MIG layout, CXL clearance, socket masks, and crash-reboot recovery. |
-| **External multi-chassis racks, IB OpenSM, divided MIG/CXL cards, ARM64 & hosted CI** | `DEFERRED_EXTERNAL` | Physical multi-host InfiniBand/OpenSM fabric switches, physically divided multi-instance MIG boards / CXL hotplug expanders, ARM64 hardware runners, hosted GitHub Actions execution, and optional external tools (`cargo-mutants`, `lean4checker`) require external hardware/runners not attached to this single-socket workstation. | Single-host physical RTX PRO 6000 GPU, physical `btrfs` NVMe, 3-distro multi-container real MPI, 64-node Noise-TCP + HA cluster, and all 22 `/dev/kvm` root-VM hardware-emulation suites are verified green. |
+| Results commit | `purr-daemon` bytes | Measurements first recorded there |
+|---|---:|---|
+| `56c4283` | 5,997,320 | Five idle rounds, deep queue and 16-reader load |
+| `c64547c` | 6,100,360 | Columnar queue listings, 32 readers, memory, initial disk trial and 16 node daemons |
+| `4658890` (revision 12) | 6,490,120 | NVMe, physical GPU, MPI, 64 node daemons, standalone check and verification results |
 
-## Bottom Line
+[Revision 12 metadata](../../bench/results/format7/metadata.json) records the build
+base, SHA-256 digests, `opt-level = "z"`, Rust 1.101.0 and the 9,851,008-byte
+full `purr` binary. The host was a 32-thread Ryzen 9 9950X3D running x86-64 Linux
+7.0.0-48-generic. Daemons and containers shared that host. The physical storage and
+GPU tests used Btrfs on NVMe and one NVIDIA RTX PRO 6000 Blackwell.
 
-Across every single-node, physical-NVMe, physical-GPU (RTX PRO 6000 Blackwell), 3-distro real-MPI
-(`Open MPI` / `MPICH` / `MVAPICH2` / `libpmi2.so`), 64-node multi-daemon Noise-TCP + HA cluster,
-22-suite root-VM, enterprise mTLS/YAML REST, CLI-differential (`208` cases), and formal-verification
-(`4,942` Lean 4 theorems + `588/588` TLA+ checks) axis measurable on this Linux x86_64 + Blackwell
-GPU workstation, **Purr Format-7 Revision 12 outperforms or matches Slurm `25.11.2` with zero
-remaining `open_gap` items**:
+The [single-node harness](../../bench/README.md) uses private daemons. Its tuned
+Slurm profile sets `bf_interval=1,batch_sched_delay=0` and an empty epilog.
+The [adapter](../../bench/adapter-slurm.sh) and the conditions record in each
+JSON Lines file give the settings for those runs. Host load, CPU sets, storage
+and queue sizes vary across experiments. Compare columns within a row. A p50 is
+a median, and p95 and p99 mark the upper tail of the observed samples. Small
+samples give little information about rare delays.
 
-- **Speed & scale**: **`1.64–2.40 ms` vs `26.80 ms`** single-node `srun` (**`11.2x–16.4x` faster**),
-  **`7.19 ms` vs `32.13 ms`** 10k `squeue` (**`4.47x` faster**), **`136.16 ms` vs `1,773.71 ms`**
-  64-node 64-rank `srun` (**`13.03x` faster**), **`20.95 ms` vs `139.63 ms`** 4-node 16-rank MPI
-  PMI-2 collective startup (**`6.67x` faster**), **`6,084.0 vs 2,061.1 q/s`** 64-node 32-client
-  `squeue` throughput (**`2.95x` faster**), and **`167.8x–181.0x` faster** loaded `sbatch`/`srun`
-  under 32-client 5,000-job read storms.
-- **Physical GPU & NVMe superiority**: **`1.667 s` vs `10.006 s` (`6.00x` faster)** than whole-GPU
-  Slurm and **`1.667 s` vs `2.005 s` (`1.20x` faster)** than unenforced Slurm shards on physical
-  RTX PRO 6000 `4 × 1 GiB` CUDA workloads while enforcing per-shard NVML VRAM limits and retaining
-  **`99.33%`** owner kernel speed alongside cooperative guests; **`2,891–3,001 jobs/s`** durable
-  `fdatasync` burst and **`2.22x` faster** 1,000-job makespan on physical `btrfs` NVMe with
-  **`0 / 200` lost jobs on `SIGKILL`** (vs **`200 / 200` lost in Slurm**) and **`180.3 ms`**
-  zero-loss TCP-replicated HA controller failover.
-- **Footprint, parity & machine-checked assurance**: **`6.49 MB`** `purr-daemon` (`644 kB`
-  `RssAnon`, `3` idle threads, `0.00` wakeups/s, `2.36–4.96 MB` empty PSS vs Slurm `7.87 MB`,
-  `49.28 MB` vs `107.89 MB` across 64-node daemons), **`208 / 208`** Slurm `25.11.2` differential
-  CLI cases (`0` unclassified diffs), **`92 / 92`** 3-distro real MPI checks, **`22 / 22`** root VM
-  suites, **`4,942`** Lean 4 theorems, **`588 / 588`** TLA+ checks, and **`2,362 / 2,362`** passing
-  workspace tests (`0` strict API guardrail errors or warnings across `1,523` source files).
+## Queue traffic
+
+| Workload | purr | Slurm, tuned | Data |
+|---|---:|---:|---|
+| `srun /bin/true` p50 | 2.40 ms | 26.80 ms | [Idle](../../bench/results/format7/idle-5round.tsv) |
+| `srun /bin/true` p99 | 2.89 ms | 35.54 ms | [Idle](../../bench/results/format7/idle-5round.tsv) |
+| Empty `squeue` p50 | 0.67 ms | 1.25 ms | [Idle](../../bench/results/format7/idle-5round.tsv) |
+| 1,000 separate jobs, elapsed | 0.783 s | 7.469 s | [Idle](../../bench/results/format7/idle-5round.tsv) |
+| 1,000 tasks in an array, elapsed | 0.566 s | 8.252 s | [Idle](../../bench/results/format7/idle-5round.tsv) |
+| 10,000 pending jobs, `squeue` p50 | 7.19 ms | 32.13 ms | [Columnar](../../bench/results/format7/squeue-columnar-10k.tsv) |
+| Same queue, `squeue -l` p50 | 7.83 ms | 32.37 ms | [Columnar](../../bench/results/format7/squeue-columnar-10k.tsv) |
+| Same queue, sorted listing p50 | 7.12 ms | 30.70 ms | [Columnar](../../bench/results/format7/squeue-columnar-10k.tsv) |
+| 32 clients reading 5,000 jobs | 1,160.1 queries/s | 635.5 queries/s | [Load](../../bench/results/format7/live-replica-scale.tsv) |
+| `sbatch` p50 during those reads | 0.96 ms | 161.12 ms | [Load](../../bench/results/format7/live-replica-scale.tsv) |
+| `srun` p50 during those reads | 2.30 ms | 416.24 ms | [Load](../../bench/results/format7/live-replica-scale.tsv) |
+
+The idle rows report medians across five alternating rounds on `tmpfs`. The
+columnar run used 20 samples over five rounds with non-array jobs. The 32-client
+test reports 15 samples. A [16-client run](../../bench/results/format7/read-replica-storm.tsv)
+used an earlier build and recorded 552 versus 254 queries/s for live daemons.
+The in-process row in that file excludes the cost of a client and transport.
+
+The earlier [purr](../../bench/results/format7/deep_queue-purr-daemon.jsonl)
+and [Slurm](../../bench/results/format7/deep_queue-slurm-tuned.jsonl) deep-queue
+logs show why the listing format matters. Filling the queue took 1.92 and 3.47 s
+respectively. Requesting one job with `squeue -j` took 0.75 and 1.29 ms at p50,
+and `scontrol show job` took 0.86 and 1.27 ms. Listing all 10,000 jobs took
+**36.94 versus 26.97 ms** in those runs. The later columnar format shares repeated
+strings across rows. Both systems' timings changed between runs.
+
+The [array experiment](../../bench/results/format7/query-tail-5round.tsv)
+measured a different interval. The [probe](../../crates/ctld/tests/query_storm.rs)
+starts before submitting a job and stops when a mock node receives the launch.
+Across five rounds and four variants, the recorded dispatch p50 was 1.429 ms,
+p99 was 1.757 ms and maximum was 21.115 ms. Direct cache hits accounted for
+98.1–98.3% of reads. Starting the user's process falls outside this measurement.
+
+### Memory
+
+| [Paired footprint run](../../bench/results/format7/footprint-sub5mb.tsv) | `purr-daemon` | Slurm, tuned |
+|---|---:|---:|
+| Empty queue, proportional set size | 2.36 MiB | 7.87 MiB |
+| 10,000 jobs, proportional set size | 25.78 MiB | 76.25 MiB |
+| Idle wakeups per second | 0.00 | 131.66 |
+
+Proportional set size (PSS) counts each process's share of shared pages.
+The table converts the Linux `kB` values to MiB by dividing by 1,024.
+The later [revision 12 standalone run](../../bench/results/format7/unconditional-gate.json)
+recorded 5,074 KiB of empty PSS (4.96 MiB), 644 KiB of anonymous resident memory,
+three idle threads and a 1.636 ms `srun` p50. Its binary differs from the one
+used for both the paired footprint and the five idle rounds.
+
+## Storage and recovery
+
+On physical Btrfs NVMe, purr synchronized its write-ahead log with `fdatasync`
+before acknowledging submissions. It used pre-zeroed 1 MiB log segments with
+copy-on-write disabled and could group concurrent submissions into a single
+sync. Slurm acknowledged submissions in memory in these tests.
+
+| [Revision 12 NVMe trial](../../bench/results/format7/nvme-qd1-and-burst.tsv) | purr | Slurm |
+|---|---:|---:|
+| One `sbatch` outstanding, p50 | 3.26 ms | 2.01 ms |
+| One `sbatch` outstanding, p95 | 4.87 ms | 2.43 ms |
+| 1,000 jobs, submission rate | 2,891.3 jobs/s | 2,731.2 jobs/s |
+| 1,000 jobs, time to completion | 10.147 s | 22.492 s |
+| Acknowledged jobs lost after immediate `SIGKILL` | 0 of 200 | 200 of 200 |
+
+An [earlier disk trial](../../bench/results/format7/disk-durability-bench.tsv)
+recorded the opposite ordering for burst submission rate, at 3,000.8 jobs/s
+for purr and 4,408.3 for Slurm. Its crash trial lost 0 of 200 jobs for purr
+and 100 of 100 for Slurm. Each trial killed a controller process. Power loss,
+disk failure and destruction of the state directory require separate tests.
+
+## Clusters and MPI
+
+The [64-node test](../../bench/results/format7/cluster-64node-vs-slurm.tsv) ran
+64 node daemons with a primary and standby controller for purr, and 64 node
+daemons and one controller for Slurm. The two setups used Noise over TCP and
+Munge authentication respectively. They shared one physical host.
+
+| Workload | purr | Slurm |
+|---|---:|---:|
+| Cold start until all nodes were idle | 270.8 ms | 172.5 ms |
+| Total daemon PSS, reported MB | 49.28 | 107.89 |
+| `srun -N64 -n64 /bin/true` p50 | 136.16 ms | 1,773.71 ms |
+| Same launch, p95 | 138.91 ms | 1,787.01 ms |
+| 256 two-node jobs, time to completion | 0.457 s | 0.738 s |
+| 1 MiB `sbcast` p50 | 134.56 ms | 39.29 ms |
+| 32 concurrent `squeue` clients | 6,084.0 queries/s | 2,061.1 queries/s |
+
+Cold startup included the purr standby and tunnels. Slurm used an already
+running `munged`. The [broadcast](../../crates/purr/tests/sbcast_compress_tree.rs)
+used LZ4 with a fan-out of eight on purr and a tree width of 16 on Slurm.
+Local file delivery cannot predict performance across physical network links.
+
+The 64-node result records a **180.3 ms** primary-to-standby failover with
+separate replicated state directories, CLI recovery and 20 of 20 jobs preserved.
+The [16-node trial](../../bench/results/format7/multinode-virtual-cluster.tsv)
+recorded 6.34 ms for shared-state recovery and zero lost commits. The
+[failover tests](../../crates/purr/tests/daemon_cli_ha_e2e.rs) exercise both
+configurations. Each timing describes the observed setup.
+
+The [PMI-2 test](../../bench/results/format7/mpi-purr-vs-slurm.tsv) timed
+initialization, key exchange, a fence and finalization across 16 ranks on four
+logical nodes. Over 15 rounds, p50 was **20.95 versus 139.63 ms** and p95 was
+21.79 versus 142.14 ms. Application compute and sustained network throughput
+fall outside this interval.
+
+The [MPI compatibility run](../../bench/results/format7/mpi-3distro-real.json)
+passed 29 checks on Debian 12, 29 on Ubuntu 26.04 and 34 on Rocky Linux 9.
+Those 92 container checks include Open MPI, MPICH, the `libpmi2.so` shim and
+cleanup after cancellation. The Rocky Linux MVAPICH2 cases cover abort and
+cleanup without InfiniBand. See [MPI](../mpi.md) for setup and limits.
+
+## GPU sharing
+
+The [CUDA timing run](../../bench/results/format7/gpu-purr-vs-slurm.tsv) used
+one RTX PRO 6000. A step allocated memory, ran a kernel and synchronized.
+The single-step percentiles cover 15 rounds.
+
+| Workload | purr | Slurm |
+|---|---:|---:|
+| Single CUDA step, p50 | 305.31 ms | 307.54 ms |
+| Single CUDA step, p95 | 404.09 ms | 334.18 ms |
+| Four 1 GiB jobs, `shard:16` on both | 1.667 s | 2.005 s |
+| Same purr run compared with whole-card Slurm jobs | 1.667 s | 10.006 s |
+
+Purr enforced a per-job VRAM limit for the shard test. The Slurm shard run
+used no VRAM enforcement. Whole-card reservations serialized the four jobs.
+
+The [hardware checks](../../bench/results/format7/physical-gpu-rtx6000.json)
+record a VRAM overrun ending in `OUT_OF_MEMORY` and an idle job timing out
+after a warning. With guests frozen the owner retained 99.33% of its solo
+kernel rate. The recorded time to make room for a newcomer was 211.87 ms.
+The NVML meter advanced by 821.88 J while unrelated processes were present.
+The job's recorded energy charge was **0 J**. See [GPU lending](../gpus.md)
+for the policy and the limits of sampling.
+
+## CLI compatibility
+
+The [208-case report](../../bench/results/format7/slurm-diff-175.json) covers
+13 commands. The [runner](../../tests/slurm-diff/run.py) evaluates each case
+according to its [comparison settings](../../tests/slurm-diff/cases).
+
+| Compared fields | Matches | Documented differences | Total |
+|---|---:|---:|---:|
+| Exit status only | 98 | 17 | 115 |
+| Exit status and normalized standard output | 87 | 6 | 93 |
+| **Total** | **185** | **23** | **208** |
+
+No case requested comparison of standard error. The run left zero unclassified
+differences. A match can include two commands rejecting the same input.
+[Compatibility](../compatibility.md) explains differences and partial support.
+
+Separate integration tests cover behavior beyond the fields compared above.
+
+| Area | What the tests exercise |
+|---|---|
+| Job placement | [Heterogeneous jobs and resizing](../../crates/purr/tests/hetjob_and_resize.rs), [core reservations, partition updates and simulated RAPL readings](../../crates/purr/tests/reservations_partitions_energy.rs) |
+| Steps and policy | [X11 forwarding to a mock server](../../crates/purr/tests/srun_x11_live_e2e.rs), [out-of-process SPANK hooks](../../crates/purr/tests/spank_live_daemon_e2e.rs), [workload keys and burst buffers across restart](../../crates/purr/tests/ecosystem_live_daemon_e2e.rs) |
+| Programmatic access | [TLS, client certificates, YAML and accounting writes](../../crates/purr/tests/rest_enterprise_tls_yaml.rs), [Rust client over a Unix socket](../../crates/purr/tests/sdk_interop.rs) and [Python client](../../sdk/python) |
+
+## Verification
+
+The [revision 12 run](../../bench/results/format7/unconditional-gate.json)
+records the commands and exit codes. These are results for the recorded build.
+The [correctness guide](../correctness.md) describes the models and their limits.
+
+| Check | Recorded result |
+|---|---|
+| Rust workspace | 2,362 tests passed, 0 failed, 29 ignored. The PMI shim and Python SDK ran separately. |
+| [Lean](../../proof/README.md) | 4,942 theorems among 9,621 declarations. The audit reported only `propext`, `Classical.choice` and `Quot.sound`. |
+| [TLA+](../../proof/tla/README.md) | 588 checks in the quick and trace run, 0 mismatches against expected outcomes, including negative cases. |
+| Simulator | 50,000 fault seeds and 5,000 fuzz seeds completed. |
+| [API checks](../API_AND_VERIFICATION.md) | 1,523 source files scanned with 0 errors and 0 warnings. |
+| Root VM | [17 main](../../bench/results/format7/vm-main-r12.json) and [5 optional](../../bench/results/format7/vm-optional-r12.json) suites passed. |
+
+The virtual machines cover kernel integration, restart, device isolation and
+recovery. Physical multi-host racks, InfiniBand fabrics, partitioned MIG
+hardware, CXL hotplug devices and ARM64 performance remain outside these
+measurements. The [feature register](../feature-coverage.md) separates
+implemented behavior from deployment evidence.

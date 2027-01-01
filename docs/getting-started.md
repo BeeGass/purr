@@ -1,7 +1,8 @@
 # Getting started
 
-This takes two minutes and does not need root. Nothing here touches an installed Slurm: purr keeps
-everything in one directory and answers on a socket of its own.
+This trial runs without root. It uses a private socket, state directory and
+command links. If another scheduler is running, keep the trial small because
+both schedulers can allocate the same hardware.
 
 You need Linux with systemd and cgroup v2, as every current distribution has them, and
 [Rust](https://rustup.rs) to build it.
@@ -9,8 +10,8 @@ You need Linux with systemd and cgroup v2, as every current distribution has the
 ## Start a cluster of one machine
 
 ```bash
-git clone https://github.com/BeeGass/purr && cd purr
-cargo build --release -p purr
+git clone --branch v0.2.0 --depth 1 https://github.com/BeeGass/purr && cd purr
+cargo build --locked --release -p purr
 
 export PURR_RUN_DIR=$XDG_RUNTIME_DIR/purr-trial
 systemd-run --user --unit=purr-trial -p Delegate=yes -p KillMode=process -E PURR_RUN_DIR \
@@ -18,6 +19,8 @@ systemd-run --user --unit=purr-trial -p Delegate=yes -p KillMode=process -E PURR
 
 target/release/purr links ~/.local/lib/purr-trial     # purr, sbatch, srun, squeue, ...
 export PATH=~/.local/lib/purr-trial:$PATH             # in this shell only
+purr version
+sinfo
 ```
 
 It is one program. `purr links` makes links to it that are named after the commands of Slurm, and
@@ -46,7 +49,7 @@ Or use the commands of Slurm, which work on the same jobs:
 srun -c2 --mem=1G hostname
 sbatch -c1 --mem=1G --wrap 'sleep 30; echo done'
 squeue
-scontrol show job 2
+scontrol show job "$job"
 sacct
 ```
 
@@ -79,8 +82,8 @@ runs when a job is over. Only those that run as the user around each task stay. 
 use the site's log and directories. All that holds unless root or the file's `SlurmUser` starts the
 daemon, or the file is your own.
 
-Two schedulers on one machine both believe that they own it. Keep trial jobs small while real
-ones are running.
+To generate a new configuration and inspect the machine, see
+[`purr init` and `purr doctor`](installation.md#check-a-host-and-prepare-configuration).
 
 ## Clean up
 
