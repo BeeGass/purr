@@ -1,0 +1,60 @@
+{
+  "format_version": 7,
+  "revision": 13,
+  "git_base": "67049915f772011854a1e249e6e8c68a2bf56bb6",
+  "purr_binary": "target/release/purr",
+  "purr_bytes": 10038680,
+  "purr_sha256": "9033c7e6287f993393ee7a82c19603cb2a3d74e4999643257dc92cecdf9f2044",
+  "purr_daemon_binary": "target/release/purr-daemon",
+  "purr_daemon_bytes": 6579536,
+  "purr_daemon_sha256": "c023ca8a863274760400fc8417c218b303fd590c548c96240eb842af117fea87",
+  "cgroup_cpus": 12,
+  "cgroup_mem_gib": 20,
+  "timestamp_utc": "2027-01-01T02:23:45Z",
+  "nvme": {
+    "filesystem": "btrfs",
+    "nvme_qd1_durable_sbatch_p50_ms": 2.956,
+    "nvme_qd1_durable_sbatch_p95_ms": 3.065,
+    "nvme_qd1_durable_sbatch_min_ms": 2.873,
+    "nvme_burst_1000_submit_elapsed_s": 0.3245,
+    "nvme_burst_1000_submit_jobs_per_s": 3082.1,
+    "nvme_burst_1000_makespan_s": 8.744,
+    "nvme_sigkill_200_acked_jobs_lost": 0
+  },
+  "cluster64": {
+    "cluster64_daemons_only_pss_mb": 46.59,
+    "cluster64_total_daemon_pss_mb": 73.51,
+    "cluster64_daemon_and_tunnel_process_count": 131,
+    "cluster64_srun_64rank_p50_ms": 63.16,
+    "cluster64_srun_64rank_p95_ms": 68.86,
+    "cluster64_sbcast_1mib_k8_p50_ms": 26.49,
+    "cluster64_sbcast_1mib_k8_p95_ms": 63.16,
+    "cluster64_sbcast_1mib_k16_p50_ms": 26.16,
+    "cluster64_sbcast_1mib_k16_p95_ms": 32.11,
+    "cluster64_256_multinode_gang_makespan_s": 0.486,
+    "cluster64_32client_squeue_qps": 5919.1,
+    "ha_separate_store_replication_catchup_ms": 0.63,
+    "cluster64_primary_sigkill_ha_failover_ms": 55.05,
+    "cluster64_ha_pre_jobs_survived": 20,
+    "cluster64_ha_post_job_id": "295",
+    "cluster64_cold_boot_samples_ms": [
+      111.23,
+      121.26,
+      133.05,
+      138.35,
+      170.7
+    ],
+    "cluster64_cold_boot_all_idle_ms": 133.0
+  },
+  "gpu_and_quorum_ha": {
+    "physical_cuda_note": "Physical RTX PRO 6000 CUDA kernel timings remain pinned to revision 12 (commit 4658890) pending host reboot to align kernel nvidia.ko 595.112.07 with upgraded userspace libnvidia-ml 595.112.13.",
+    "warm_gpu_meter_spawns_during_15_steps": 0,
+    "warm_gpu_meter_total_spawns": 1,
+    "warm_gpu_step_p50_ms": 10.17,
+    "warm_gpu_step_p95_ms": 11.97,
+    "shared_gpu_sacct_energy_raw": "17|1500000|1251478|1500\n17.batch|||\n17.0|||\n18|1200000|1501775|1200\n18.batch|||\n18.0|||",
+    "quorum_ha_sbatch_p50_ms": 4.56,
+    "quorum_ha_zero_wait_sigkill_and_disk_loss_survived": 20,
+    "quorum_ha_failover_ms": 53.66
+  }
+}

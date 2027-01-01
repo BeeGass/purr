@@ -1,15 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 104" width="880" height="104" role="img" aria-labelledby="t d" font-family="system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
 <title id="t">How it is checked</title>
-<desc id="d">4,942 Lean theorems, axioms audited. 588 TLA+ checks, expected verdicts. 2,362 workspace tests, passed, 29 ignored. 208 CLI cases, 185 matches. 92 MPI checks, three distributions.</desc>
-<text x="0.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#f0f6fc">4,942</text>
+<desc id="d">5,300 Lean theorems, axioms audited. 615 TLA+ checks, expected verdicts. 2,470 workspace tests, passed, 29 ignored. 208 CLI cases, 185 matches. 92 MPI checks, three distributions.</desc>
+<text x="0.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#f0f6fc">5,300</text>
 <text x="0.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">Lean theorems</text>
 <text x="0.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">axioms audited</text>
 <path d="M158.0 8.0L158.0 96.0" stroke="#262c34" stroke-width="1" fill="none"/>
-<text x="176.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#f0f6fc">588</text>
+<text x="176.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#f0f6fc">615</text>
 <text x="176.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">TLA+ checks</text>
 <text x="176.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">expected verdicts</text>
 <path d="M334.0 8.0L334.0 96.0" stroke="#262c34" stroke-width="1" fill="none"/>
-<text x="352.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#f0f6fc">2,362</text>
+<text x="352.0" y="38.0" text-anchor="start" font-size="34" font-weight="600" fill="#f0f6fc">2,470</text>
 <text x="352.0" y="66.0" text-anchor="start" font-size="13.5" font-weight="400" fill="#f0f6fc">workspace tests</text>
 <text x="352.0" y="84.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#9198a1">passed, 29 ignored</text>
 <path d="M510.0 8.0L510.0 96.0" stroke="#262c34" stroke-width="1" fill="none"/>

@@ -1,6 +1,6 @@
 what	more	value
-Lean theorems	axioms audited	4942
-TLA+ checks	expected verdicts	588
-workspace tests	passed, 29 ignored	2362
+Lean theorems	axioms audited	5300
+TLA+ checks	expected verdicts	615
+workspace tests	passed, 29 ignored	2470
 CLI cases	185 matches	208
 MPI checks	three distributions	92

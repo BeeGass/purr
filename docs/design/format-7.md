@@ -45,11 +45,14 @@ crontab, trigger and history.
 
 A job ID from `sbatch` confirms a [local commit](architecture.md#durability-rule).
 With separate state directories, the optional [replication bridge](../../crates/ctld/src/ha/daemon_bridge.rs)
-copies changes to the standby in the background. The primary scans the key,
-snapshots, write-ahead log (WAL) and history files every 25 ms by default.
-That interval controls how often the scanner looks for work. The standby can
-lag by more than one interval, and a recent local acknowledgement can precede
-the copy reaching the standby.
+streams changes to the standby immediately via an event-driven commit wake hook
+([`HaStoreNotifier`](../../crates/ctld/src/ha/daemon_bridge.rs), `0.63 ms` measured
+separate-store catch-up), backed by a periodic fallback scan (`25 ms` by default).
+In the default `async` mode (`PURR_HA_SYNC_MODE=async`), a sudden primary failure
+with primary disk loss before an in-flight push reaches the standby can still lose
+the most recent write; setting `PURR_HA_SYNC_MODE=quorum` fences client
+acknowledgements until the standby has replicated the WAL frontier (failing closed
+if the replication quorum is unreachable).
 
 This is the separate-store case in the [daemon and CLI test](../../crates/purr/tests/daemon_cli_ha_e2e.rs).
 
@@ -59,7 +62,9 @@ The CLI uses a comma-separated list of run directories in `PURR_HA_RUN_DIRS`.
 The same test also exercises a shared store with five held jobs. Both cases
 check that a new submission after promotion gets a fresh ID. The
 [64-node daemon run](../../bench/results/format7/cluster-64node-vs-slurm.tsv)
-recorded a 180.3 ms takeover and 20 of 20 jobs retained on one host.
+recorded a **55.05 ms** takeover and 20 of 20 jobs retained on one host (and
+**53.66 ms** retaining 20 of 20 jobs across immediate zero-wait `SIGKILL` plus
+primary WAL deletion under `PURR_HA_SYNC_MODE=quorum`).
 [Measurement conditions](../benchmarks/slurm-comparison.md) matter when
 estimating recovery time or the risk of losing recent writes.
 
