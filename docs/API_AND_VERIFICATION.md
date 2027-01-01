@@ -99,6 +99,47 @@ to two hours. `VERIFY_SHARDS` sets the shard count on Manifold.
 `VERIFY_MIN_FREE_GB` sets the build and temporary directory space check,
 which defaults to 5 GiB.
 
+### How push CI works
+
+Run the complete **CI** suite before merging to `dev`. A promotion to `main`
+can reuse that result after GitHub verifies the public files. The `scope` job
+records the decision in its summary. A separate push checks each squash.
+
+| Event | What runs |
+|---|---|
+| PR to `dev`, manual **CI** dispatch, or Wednesday at 01:17 UTC on the default branch | `full` runs both Linux architectures, macOS, Windows, WSL, Lean, the PR model suite, simulations and the other required checks. |
+| Exact public promotion PR | `promotion` runs release integrity, current dependency and licence checks, a Linux build, CLI and private-controller smoke tests. The title, ancestry and excluded-path checks remain mandatory. |
+| Proven squash on `dev` or `main` | `verified` runs release integrity, the Linux build and smoke tests, and fresh simulations. |
+| All other cases, including changes to workflows or the verification policy | `full`. An unexpected skip or an invalid mode fails `green`. |
+
+For either shorter run, `scripts/ci_scope.py` must find one merged `dev` PR
+in this repository, one successful CI run for its head and all 18 successful
+jobs from the same attempt. The merge SHA in the run name identifies the
+tested tree. Its parents must be the previous `dev` tip and the PR head. Its
+tree must match the squash exactly.
+
+On `main`, the promotion commit must name the current `dev` tip in exactly
+one full-length `Promoted-Dev-Commit` trailer. Its parent must be the previous
+`main` tip. The PR head and proposed merge must have the same tree. The
+verifier compares raw Git entries including names, modes and object IDs.
+Only the five existing top-level development paths can be omitted for reuse.
+Directory IDs cover all nested content. The push repeats the comparison on
+the actual squash and independently looks up the original full `dev` run.
+A moved tip, missing metadata, partial rerun, timeout or content change
+requires full CI. An invalid promotion still fails the independent policy checks.
+
+Each simulation shard runs 12,500 fault histories and 750 fuzz histories.
+Ordinary runs use four shards. A verified promotion moves its four shards
+off the merge path. Every `main` push runs eight shards with fresh ranges,
+including on fallback. A normal PR, `dev` push, promotion and `main` push
+therefore cover 200,000 fault histories and 12,000 fuzz histories in total.
+The independent **Models** workflow retains its Sunday 03:17 UTC schedule
+and manual pre-release checks.
+
+Open `scope` to inspect the PR, run, attempt and tree. Use **Actions → CI →
+Run workflow** on either branch to force full CI. Run the offline fixtures
+with `python3 -B scripts/test_ci_scope.py`.
+
 ## External Gates
 
 Optional external verifiers that are absent from a given host environment are reported explicitly

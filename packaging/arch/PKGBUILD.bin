@@ -1,7 +1,7 @@
 # Maintainer: BeeGass <BeeGass@users.noreply.github.com>
 # Arch Linux AUR prebuilt binary PKGBUILD (`makepkg -p PKGBUILD.bin -si`)
 pkgname=purr-bin
-pkgver=0.2.1
+pkgver=0.2.2
 pkgrel=1
 pkgdesc="Small, fast workload manager compatible with Slurm commands (prebuilt binary)"
 arch=('x86_64' 'aarch64')
@@ -12,8 +12,8 @@ provides=('purr')
 conflicts=('purr')
 source_x86_64=("https://github.com/BeeGass/purr/releases/download/v${pkgver}/purr-${pkgver}-linux-x86_64.tar.gz")
 source_aarch64=("https://github.com/BeeGass/purr/releases/download/v${pkgver}/purr-${pkgver}-linux-aarch64.tar.gz")
-sha256sums_x86_64=('4baa2ae13b649d4ebe8eb78c0277267875a9de52214ec1e68813858e2783183d') # PIN:purr-linux-x86_64.tar.gz
-sha256sums_aarch64=('a5b9278f7e225519ed93bbd8cec45db2fe3a8e3e772fcab2f10db66a85b9c65c') # PIN:purr-linux-aarch64.tar.gz
+sha256sums_x86_64=('0e1cc88b39c3650b6dc0ffdd80942b3027440eac8bbba512516f19b168ef9500') # PIN:purr-linux-x86_64.tar.gz
+sha256sums_aarch64=('890a8d7bb4c985ff07a81145f8f5624bc46ee763dd36ba083bafd4c856ccded9') # PIN:purr-linux-aarch64.tar.gz
 
 package() {
   cd "purr-${pkgver}-linux-${CARCH}"

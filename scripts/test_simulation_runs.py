@@ -18,6 +18,7 @@ class SimulationRuns(unittest.TestCase):
     def test_exact_coverage(self) -> None:
         for nightly, shards, faults, fuzz in (
             (False, 4, 50_000, 3_000),
+            (False, 8, 100_000, 6_000),
             (True, 8, 1_000_000, 50_000),
         ):
             for mode, total in ((False, faults), (True, fuzz), (False, 17), (True, 1)):

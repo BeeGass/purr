@@ -1,7 +1,7 @@
 # Maintainer: BeeGass <BeeGass@users.noreply.github.com>
-# Alpine Linux APKBUILD for purr (or install the release purr_0.2.1_<arch>.apk directly)
+# Alpine Linux APKBUILD for purr (or install the release purr_0.2.2_<arch>.apk directly)
 pkgname=purr
-pkgver=0.2.1
+pkgver=0.2.2
 pkgrel=0
 pkgdesc="Small, fast workload manager compatible with Slurm commands"
 url="https://github.com/BeeGass/purr"
@@ -38,5 +38,5 @@ package() {
 }
 
 sha512sums="
-027443a62347e6f2c15b069064b487275e1b84d16ed322bf134514291a176134dfaa4ad51eff3f1c1760dc30ed64e46e3673d3a812e44856b351e07f99d3d9dc  purr-0.2.1.tar.gz
+d11d23c03069202974e63a7ea4c130fe6f8c66c12bdca923935cb22cc6633ff637be9f07fdff8fd64c785171232a1d71e9a24f375cdd1dfd033a0e08b56ea03d  purr-0.2.2.tar.gz
 "
