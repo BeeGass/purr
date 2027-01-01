@@ -1,0 +1,22 @@
+# Experimental replay tools are never linked into a controller or a client.
+[package]
+name = "purr-controllers"
+edition = "2024"
+version = "0.1.0"
+rust-version = "1.96"
+publish = false
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+arc-swap = "=1.9.5"
+libm = "=0.2.16"
+purr-core = { path = "../../crates/core", features = ["reservation-experiment"] }
+purr-sim = { path = "../../crates/sim" }
+
+[profile.test]
+opt-level = 1
+
+[lints.rust]
+unsafe_code = "forbid"
