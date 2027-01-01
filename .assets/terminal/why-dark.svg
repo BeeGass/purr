@@ -1,32 +1,30 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 461" width="880" height="461" role="img" aria-labelledby="t" font-family="ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace" font-size="13">
 <title id="t">A job waits. purr why says what would let it start now: a time limit below two hours. With that, it runs at once.</title>
 <style>
-text { fill: #f0f6fc; white-space: pre; animation: appear .15s ease-out backwards }
+text { fill: #f0f6fc; white-space: pre }
 .c { font-weight: 700 }
 .r { fill: #9198a1 }
 .p { fill: #ee7433; font-weight: 700 }
-@keyframes appear { from { opacity: 0 } }
-@media (prefers-reduced-motion: reduce) { text { animation: none } }
 </style>
 <rect x=".5" y=".5" width="879" height="460" rx="8" fill="#161b22" stroke="#30363d"/>
-<text class="c" x="18" y="30.0" xml:space="preserve" style="animation-delay:0.40s">$ purr queue</text>
-<text class="r" x="18" y="49.5" xml:space="preserve" style="animation-delay:0.75s">JOB  NAME   STATE    TIME  LIMIT  CPUS  MEMORY  GPU  WHERE</text>
-<text class="o" x="18" y="69.0" xml:space="preserve" style="animation-delay:0.79s">  1  train  RUNNING  0:01     2h     6      4G       node1</text>
-<text class="o" x="18" y="88.5" xml:space="preserve" style="animation-delay:0.83s">  2  sweep  PENDING     -     8h     8      6G       (Resources) within 2h</text>
-<text class="o" x="18" y="108.0" xml:space="preserve" style="animation-delay:0.87s">  3  eval   PENDING     -     3h     2      1G       (Priority) within 10h</text>
-<text class="c" x="18" y="147.0" xml:space="preserve" style="animation-delay:1.91s">$ purr why 3</text>
-<text class="o" x="18" y="166.5" xml:space="preserve" style="animation-delay:2.26s">Job 3 (eval, alice) is waiting.</text>
-<text class="o" x="18" y="186.0" xml:space="preserve" style="animation-delay:2.30s">  It waits for room in partition main.</text>
-<text class="o" x="18" y="205.5" xml:space="preserve" style="animation-delay:2.34s">  1 waiting job is considered before it.</text>
-<text class="o" x="18" y="225.0" xml:space="preserve" style="animation-delay:2.38s">  It is expected to start at 2027-01-01T22:06:06 (in 09:59:58) on node1, if nobody submits anything</text>
-<text class="o" x="18" y="244.5" xml:space="preserve" style="animation-delay:2.42s">  more important and every job takes as long as it may.</text>
-<text class="o" x="18" y="264.0" xml:space="preserve" style="animation-delay:2.46s">  That becomes possible when job 2 (sweep, alice) ends.</text>
-<text class="o" x="18" y="283.5" xml:space="preserve" style="animation-delay:2.50s">  Any one of these would let it start now:</text>
-<text class="p" x="18" y="303.0" xml:space="preserve" style="animation-delay:2.54s">    - a time limit of at most 01:59:00 (it asks for 03:00:00)</text>
-<text class="c" x="18" y="342.0" xml:space="preserve" style="animation-delay:3.58s">$ scontrol update job=3 timelimit=1:30:00</text>
-<text class="c" x="18" y="361.5" xml:space="preserve" style="animation-delay:4.93s">$ purr queue</text>
-<text class="r" x="18" y="381.0" xml:space="preserve" style="animation-delay:5.28s">JOB  NAME   STATE    TIME  LIMIT  CPUS  MEMORY  GPU  WHERE</text>
-<text class="o" x="18" y="400.5" xml:space="preserve" style="animation-delay:5.32s">  1  train  RUNNING  0:01     2h     6      4G       node1</text>
-<text class="p" x="18" y="420.0" xml:space="preserve" style="animation-delay:5.36s">  3  eval   RUNNING  0:00  1h30m     2      1G       node1</text>
-<text class="o" x="18" y="439.5" xml:space="preserve" style="animation-delay:5.40s">  2  sweep  PENDING     -     8h     8      6G       (Resources) within 2h</text>
+<text class="c" x="18" y="30.0" xml:space="preserve">$ purr queue</text>
+<text class="r" x="18" y="49.5" xml:space="preserve">JOB  NAME   STATE    TIME  LIMIT  CPUS  MEMORY  GPU  WHERE</text>
+<text class="o" x="18" y="69.0" xml:space="preserve">  1  train  RUNNING  0:01     2h     6      4G       node1</text>
+<text class="o" x="18" y="88.5" xml:space="preserve">  2  sweep  PENDING     -     8h     8      6G       (Resources) within 2h</text>
+<text class="o" x="18" y="108.0" xml:space="preserve">  3  eval   PENDING     -     3h     2      1G       (Priority) within 10h</text>
+<text class="c" x="18" y="147.0" xml:space="preserve">$ purr why 3</text>
+<text class="o" x="18" y="166.5" xml:space="preserve">Job 3 (eval, alice) is waiting.</text>
+<text class="o" x="18" y="186.0" xml:space="preserve">  It waits for room in partition main.</text>
+<text class="o" x="18" y="205.5" xml:space="preserve">  1 waiting job is considered before it.</text>
+<text class="o" x="18" y="225.0" xml:space="preserve">  It is expected to start at 2027-01-01T22:06:06 (in 09:59:58) on node1, if nobody submits anything</text>
+<text class="o" x="18" y="244.5" xml:space="preserve">  more important and every job takes as long as it may.</text>
+<text class="o" x="18" y="264.0" xml:space="preserve">  That becomes possible when job 2 (sweep, alice) ends.</text>
+<text class="o" x="18" y="283.5" xml:space="preserve">  Any one of these would let it start now:</text>
+<text class="p" x="18" y="303.0" xml:space="preserve">    - a time limit of at most 01:59:00 (it asks for 03:00:00)</text>
+<text class="c" x="18" y="342.0" xml:space="preserve">$ scontrol update job=3 timelimit=1:30:00</text>
+<text class="c" x="18" y="361.5" xml:space="preserve">$ purr queue</text>
+<text class="r" x="18" y="381.0" xml:space="preserve">JOB  NAME   STATE    TIME  LIMIT  CPUS  MEMORY  GPU  WHERE</text>
+<text class="o" x="18" y="400.5" xml:space="preserve">  1  train  RUNNING  0:01     2h     6      4G       node1</text>
+<text class="p" x="18" y="420.0" xml:space="preserve">  3  eval   RUNNING  0:00  1h30m     2      1G       node1</text>
+<text class="o" x="18" y="439.5" xml:space="preserve">  2  sweep  PENDING     -     8h     8      6G       (Resources) within 2h</text>
 </svg>
