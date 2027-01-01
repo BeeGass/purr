@@ -33,6 +33,8 @@ jobs:
           python3 -B scripts/check_main_promotion.py --self-test
           python3 -B scripts/pin_release_manifests.py --self-test
           python3 -B scripts/pin_release_manifests.py --verify-no-unpinned
+          python3 -B scripts/test_release_notes.py
+          python3 -B scripts/release_notes.py --output "$RUNNER_TEMP/release.md"
           for installer in install.sh install-transition.sh install-coexist.sh; do
             sh -n "$installer"
             bash -n "$installer"
@@ -116,15 +118,33 @@ jobs:
           sh install-transition.sh --help >/dev/null
           sh install-coexist.sh --help >/dev/null
 
-  # Other histories every time, so that the rare ones are met as well.
+  # Each run covers 50,000 fault and 3,000 fuzz histories across these runners.
   simulation:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+      - name: Verify simulation ranges and error reporting
+        if: matrix.shard == 0
+        run: python3 -B -m unittest discover -s scripts -p test_simulation_runs.py
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo build --release -p purr-sim
-      - run: target/release/purr-sim faults --seeds 50000 --from "${GITHUB_RUN_NUMBER}000000"
-      - run: target/release/purr-sim fuzz --seeds 3000 --from "${GITHUB_RUN_NUMBER}000000"
+      - run: cargo build --release --locked -p purr-sim
+      - name: Run both simulation modes
+        id: sweep
+        run: |
+          python3 -B scripts/simulation_runs.py ci --run "$GITHUB_RUN_NUMBER" \
+            --shard ${{ matrix.shard }} --shards ${{ strategy.job-total }} --logs "$RUNNER_TEMP/ci-sim"
+      - name: Save failing ranges and simulator output
+        if: failure() && steps.sweep.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-sim-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/ci-sim/
+          retention-days: 14
 
   licences:
     runs-on: ubuntu-24.04
@@ -383,6 +403,11 @@ jobs:
     needs: [test, linux-bin, macos, simulation, licences, proofs, models, root, extras, windows, windows-wsl]
     runs-on: ubuntu-slim
     steps:
-      - run: |
-          echo '${{ toJSON(needs) }}'
-          ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+      - name: Require every job to pass, including the entire simulation matrix
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          printf '%s\n' "$RESULTS"
+          python3 -c 'import json, os, sys
+          results = json.loads(os.environ["RESULTS"])
+          sys.exit(0 if results and all(job["result"] == "success" for job in results.values()) else 1)'

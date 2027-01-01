@@ -1074,7 +1074,7 @@ that is described in [Coding agents](agents.md).
 |---|---|
 | `purr off`, `purr on` | Have this machine for oneself for a while, and give it back, see [Operations](operations.md#having-a-machine-for-oneself) |
 | `purr check [--config FILE]` | Which settings are not honoured, and what follows from that |
-| [`purr import-slurm --state-dir=DIR --sacct=FILE`](migration-from-slurm.md#rehearse-the-history-import) | Linux source builds after 0.2.0. Import terminal jobs and steps from a headed `sacct -P` export while the target controller is stopped. |
+| [`purr import-slurm --state-dir=DIR --sacct=FILE`](migration-from-slurm.md#rehearse-the-history-import) | On Linux, import completed jobs and steps from a `sacct -P` export with headers while the target controller is stopped. Available since 0.2.1. |
 | `purr plugin test NAME [--config FILE]` | Try a [plugin](plugins.md) with one JSON question on standard input |
 | `purr daemon` | Controller and node in one process, for a single machine |
 | `purr ctld`, `purr noded`, `purr login` | The controller, a compute node, and a host that only submits |

@@ -12,6 +12,7 @@ use purr_core::ids::{BlobId, ConnId, JobId};
 use purr_core::job::{EndCause, Exit, Job, JobState};
 use purr_core::machine::Core;
 use purr_core::msg::{JobChange, JobEvent, Reply, Request};
+use purr_core::outcome::{self, Condition};
 use purr_core::scope::{Cost, End, Limits, Race, is_within, outwards};
 use purr_core::spec::Per;
 use purr_core::state::State;
@@ -86,6 +87,8 @@ pub(super) struct Books {
     started: Time,
     /// The time limit each job asked for: at first, and in every change since.
     asked: BTreeMap<JobId, Span>,
+    /// Successful attempts replaced by a requeue, with the first job ID yet to be submitted.
+    outcomes: BTreeMap<JobId, Vec<(u32, outcome::Entries)>>,
 }
 
 /// Whether a job that ends like this ran to an end of its own.
@@ -198,6 +201,35 @@ impl Books {
     }
 
     // --- what the log says ------------------------------------------------------------
+
+    /// Requeue clears the producer's labels. A consumer already queued on a successful
+    /// outcome can still start after the next attempt has ended and been purged.
+    pub(super) fn before_requeue(&mut self, st: &State, event: &Event) {
+        if let Event::Requeued { run, .. } = event
+            && let Some(job) = st.jobs.get(run.job)
+            && job.state == JobState::Completed
+            && job.end.is_some()
+            && outcome::of(&job.spec.labels).next().is_some()
+        {
+            self.outcomes
+                .entry(run.job)
+                .or_default()
+                .push((st.next_job, job.spec.labels.clone()));
+        }
+    }
+
+    pub(super) fn previously_met(
+        &self,
+        producer: JobId,
+        consumer: JobId,
+        conditions: &[Condition],
+    ) -> bool {
+        self.outcomes.get(&producer).is_some_and(|attempts| {
+            attempts.iter().any(|(next, labels)| {
+                consumer.0 < *next && conditions.iter().all(|c| c.holds(labels))
+            })
+        })
+    }
 
     /// Writes an event down. `is_over` says whether all of a job has ended by itself, which its
     /// nodes may not have been able to tell yet.

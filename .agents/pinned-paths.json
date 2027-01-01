@@ -47,16 +47,17 @@
     "crates/store/tests/store/fixture-v1/**",
     "crates/store/tests/store/fixture-v2/**",
     "crates/store/tests/store/fixture-v3/**",
-    "crates/store/tests/store/fixture-v4/**"
+    "crates/store/tests/store/fixture-v4/**",
+    "packaging/pmi/Cargo.lock"
   ],
   "sha256_pins": {
-    "Cargo.lock": "868b0285d37abf784be7c29abf9d7f34837af89e470d4a9a02f31c128ca6b10f",
+    "Cargo.lock": "ce52f2293a31db504a79ec92453940ddba30614c69b0f8ac87df5f5725f1467d",
     "proof/lake-manifest.json": "f2a6eb093745304a9c72aed1f4bd03f9129ec3111deef27b20b8af5077d0624f",
-    "bench/plots/Cargo.lock": "cc29e3fa8475cc72d49bbc513a833c5b3b2a426011eeed306c3e7a56a1d18794",
-    "packaging/lua/Cargo.lock": "4940fadb08fa87f3d4782b830c04bfb621fd54bdb23f1d03c9bf2ee4cf195814",
-    "packaging/windows/Cargo.lock": "9e2c033f0983c16adbf44b513909b613443a4c751299c2b5a02c57cf3518e0ec",
-    "policy/Cargo.lock": "7196361aed877376774e07d4117c0e734438486fc952c7b00b01145a4064b7f1",
-    "proof/tla/tools/Cargo.lock": "d7166df323ebc7941a2900890309b5ffbd7000787b2fb650afae422917f5c660",
+    "bench/plots/Cargo.lock": "bd1d2fc589470b657c5a17edf69141f7d4729f6c0f4f55aaf8d547cce14e4e43",
+    "packaging/lua/Cargo.lock": "2e8a4f80b0c6bde8bff1fb697c48f7481a737897143acd08e5c80b4af31b3e68",
+    "packaging/windows/Cargo.lock": "cbebcb6c3a8d72f735024674b4b4a7bf345056189b24b83bd8cf6faafa1c41a1",
+    "policy/Cargo.lock": "9ecd191e4d17c0ace74e390387fa3229b6173da3b22905a65f22180c3c29fd7f",
+    "proof/tla/tools/Cargo.lock": "33fe2502446066197991cd66e863d089398753d0c14e0eb1ef716b2d683efb05",
     "crates/cli/src/rerun/fixture-v1.bundle": "839a3642743cb1b811f36ec54c4df369752a49333182aaf1bf90552a2b90ed9f",
     "crates/cli/src/rerun/fixture-v2.bundle": "bb62c5bc70f639e67081a9398b68b7cb9c8ee728dc355c0838581011aa6261f0",
     "bench/results/burst.tsv": "c1f5f9dece0368ea6cdafa425bd67fed1455b644a6b5f1fcdc0e703dc184221f",
@@ -92,6 +93,7 @@
     ".assets/scheduler-dark.svg": "41e06212a8058684656bf6f32d5eb25fc553db335b2a250e993f5a909a696ce0",
     ".assets/scheduler-light.svg": "7a36c6cf6f9ccaf7388ec48b057fa705d9de8614b33fa63efaf4c4fd453c48f7",
     ".assets/throughput-dark.svg": "c89c7cf2102bd703776d22a5e034f57b79451bdf83ea9b4a194b4347c5c2bb95",
-    ".assets/throughput-light.svg": "d19f45e6ff2664793b9c3948d369d9d1b1f9c54ae538805ed3605a68de870f2b"
+    ".assets/throughput-light.svg": "d19f45e6ff2664793b9c3948d369d9d1b1f9c54ae538805ed3605a68de870f2b",
+    "packaging/pmi/Cargo.lock": "b57347b558ea951d885a47cd9db832c2061a84905104e0888f84332bfa28a9cd"
   }
 }

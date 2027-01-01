@@ -7,8 +7,8 @@ authors:
 repository-code: "https://github.com/BeeGass/purr"
 url: "https://github.com/BeeGass/purr"
 license: MIT
-version: "0.2.0"
-date-released: "2026-12-30"
+version: "0.2.1"
+date-released: "2026-12-31"
 keywords:
   - hpc
   - workload-manager

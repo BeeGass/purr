@@ -127,12 +127,24 @@ rules that keep the design sound.
 
 ## Releases
 
-1. Set the version in `Cargo.toml`, `packaging/windows/` and both `Cargo.lock` files, and the heading in
-   `CHANGELOG.md`, in a pull request of its own. Run the workflow *Models*, which checks what is too
-   slow for every change.
-2. Tag the merged commit `vX.Y.Z` and push the tag. The release workflow builds everything, tries
-   each package on the distributions that it is for, and publishes only if all of that worked.
-3. Put the new version and checksum into `HomebrewFormula/purr.rb`.
+1. On a branch from `dev`, update the workspace and standalone Cargo manifests and locks,
+   Lean package, Python SDK, Windows installer, citation and man page. Keep the last published
+   package checksums until the new downloads exist.
+2. Start the newest entry in `CHANGELOG.md` with `## X.Y.Z (YYYY-MM-DD) — Short release title`.
+   Give a concrete first action, upgrade requirements, compatibility, recovery steps and
+   the scope of the tests. Use third-level headings within the entry. The
+   [release template](packaging/release-notes.md) supplies the versioned downloads,
+   verification commands and comparison link. Preview it with
+   `python3 -B scripts/release_notes.py` and run `python3 -B scripts/test_release_notes.py`.
+3. Run the *Models* workflow on the candidate. Dispatch *Release* on the same branch
+   to test the installers and inspect the complete release page without publishing.
+   Merge through `dev` and the normal filtered promotion to `main`.
+4. Sign a new `vX.Y.Z` tag on the verified `main` commit and push only that tag.
+   The release workflow checks the tag, ancestry, file set and package tests before
+   attestation and publication. Verify the downloaded files against `SHA256SUMS`.
+5. In a follow-up PR, run `scripts/pin_release_manifests.py` with the published version,
+   checksum file and the SHA-256 and SHA-512 of GitHub's exact tag source archive.
+   Verify the pins, then promote that PR through the same process.
 
 ## Security
 
