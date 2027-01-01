@@ -11,31 +11,31 @@ usage() {
   exit 2
 }
 
+# Consume complete paths, including embedded newlines. With pipefail, a failed
+# inventory command cannot be mistaken for a successful empty inventory.
+check_paths() {
+  local path status=0
+  while IFS= read -r -d '' path; do
+    if [[ $path =~ $HARNESS_REGEX ]]; then
+      printf 'ERROR: forbidden path %q\n' "$path" >&2
+      status=1
+    fi
+  done
+  return "$status"
+}
+
 check_ref() {
-  local ref="$1"
-  local matches
-  matches="$(git ls-tree -r --name-only "$ref" | grep -E "$HARNESS_REGEX" || true)"
-  if [[ -n "$matches" ]]; then
-    echo "ERROR: forbidden LLM harness paths found in ref '$ref':" >&2
-    printf '%s\n' "$matches" >&2
-    return 1
-  fi
-  echo "OK: ref '$ref' contains no forbidden LLM harness paths"
+  git ls-tree -rz --name-only "$1" | check_paths
+  echo "OK: ref '$1' contains no forbidden paths"
 }
 
 check_worktree() {
-  local matches
   if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    matches="$(git ls-files --cached --others --exclude-standard | grep -E "$HARNESS_REGEX" || true)"
+    git ls-files -z --cached --others --exclude-standard | check_paths
   else
-    matches="$(find . -path './.git' -prune -o -print | sed 's|^\./||' | grep -E "$HARNESS_REGEX" || true)"
+    find . -path './.git' -prune -o -print0 | check_paths
   fi
-  if [[ -n "$matches" ]]; then
-    echo "ERROR: forbidden LLM harness paths found in working tree:" >&2
-    printf '%s\n' "$matches" >&2
-    return 1
-  fi
-  echo "OK: working tree contains no forbidden LLM harness paths"
+  echo "OK: working tree contains no forbidden paths"
 }
 
 _SELFTEST_TMP=""
@@ -64,6 +64,10 @@ run_self_test() {
     echo "SELFTEST FAIL: clean tree was rejected" >&2
     exit 1
   fi
+  if (cd "$_SELFTEST_TMP" && bash "$script_path" --ref refs/heads/missing >/dev/null 2>&1); then
+    echo "SELFTEST FAIL: missing ref was accepted" >&2
+    exit 1
+  fi
 
   local -a bad_paths=(
     "AGENTS.md"
@@ -76,6 +80,7 @@ run_self_test() {
     ".muse/hooks.json"
     "nested/dir/AGENTS.md"
     "sub/.agents/note.md"
+    $'two\nlines/AGENTS.md'
   )
 
   for case_name in "${bad_paths[@]}"; do
@@ -95,7 +100,7 @@ run_self_test() {
     fi
   done
 
-  echo "SELF-TEST OK: clean tree accepted and all ${#bad_paths[@]} forbidden root/nested cases rejected"
+  echo "SELF-TEST OK: clean tree accepted, missing ref and ${#bad_paths[@]} forbidden paths rejected"
 }
 
 case "${1-}" in

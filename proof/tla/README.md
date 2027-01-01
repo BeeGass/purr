@@ -5,7 +5,7 @@ crashes, lost messages, requeues and faults, checked with TLC, and a check that
 the real controller (`crates/core`) behaves as the model says.
 
 ```
-just model                   # or proof/tla/check.sh: everything, some 15 minutes on 8 CPUs
+just model                   # or proof/tla/check.sh for the complete suite
 proof/tla/check.sh quick    # without the largest: what every change has to pass on GitHub
 proof/tla/check.sh NAME     # one configuration, NAME.cfg
 ```
@@ -18,6 +18,39 @@ and `crates/core` for trace checks) under `TLA_CACHE_DIR` (default
 `~/.cache/purr-tla`; pass `TLA_NO_CACHE=1` for a cold run or `TLA_CACHE_DIR=`
 to disable caching). Needs Java and `tla2tools.jar` (`TLA2TOOLS`), and cargo
 for the traces.
+
+## Full Models workflow
+
+The weekly and manual **Models** run starts from the same `.cfg` files as
+`just model`. It runs TLC afresh, including all ten configurations marked
+`\* slow` on line two. The regular pull request suite still uses `quick`.
+
+| Work | Execution |
+|---|---|
+| 10 slow configurations | One runner per configuration, with four TLC workers for exhaustive positive searches. Each gets 3 GiB of heap and 9,000 seconds, except `Purr_3node` which gets 8 GiB and 18,000 seconds. |
+| 585 other configurations | Four runners start the longest measured cases first. Each runs up to four single-worker TLC processes. The weights come from previous CI timings and only affect placement. |
+| 15 trace checks | A separate runner uses the existing trace driver. It checks three real controller settings and twelve deliberately broken builds, with 300 traces per setting and the same seeds. |
+
+`Purr_3node` can have more than eleven million pending states. TLC compresses
+its disk queue and keeps removing consumed queue files by disabling periodic
+checkpoints for this search. The runner discards its scratch directory after
+each search and never resumes it. The workflow prints the end of the TLC log
+to distinguish timeouts from counterexamples and show the final statistics.
+
+The 595 configurations include 419 mutants. Each mutant and its unmodified
+control stay together, and both must return the expected verdict. The aggregate
+job reads every runner's saved output, reconstructs the expected names from the
+checkout, and rejects missing or repeated results, wrong counterexamples and
+missing or failed controls. It also requires every runner to have succeeded.
+The verdict files remain available as workflow artifacts for 30 days.
+
+To inspect the plan, run `python3 -B scripts/model_shards.py matrix` at the
+repository root. After downloading the verdict artifacts into one directory,
+run `python3 -B scripts/model_shards.py verify DIRECTORY` on the same revision.
+For local comparisons, `TLC_WORKERS` accepts one through four, defaulting to one.
+It applies only to slow exhaustive configurations expected to pass. The cache
+key includes the number of workers actually used. Simulation depth, walk
+counts, mutant controls and trace generation remain unchanged.
 
 | File | What it is |
 |---|---|
@@ -265,12 +298,12 @@ Each invariant and property is violated by at least one mutant.
 
 ## Bounds
 
-At most two jobs and two nodes, one run per node unless said, attempts bounded by
-the fault budgets. Every configuration is separate, so each names the faults it
-combines. No symmetry is used. `check.sh` runs eight at a time on eight threads;
-the largest configurations take about twelve minutes there and everything about
-fifteen. GitHub checks everything once a week, and on every change what is not
-marked as slow.
+The configurations below use at most two jobs and two nodes, one run per node
+unless stated, and attempts bounded by the fault budgets. `Purr_3node` also
+checks two jobs on three nodes with a controller crash and a broken link.
+Every configuration names the faults it combines. No symmetry is used.
+`check.sh` runs up to eight configurations at once by default. Set `TLC_JOBS`
+to match local CPU and memory limits, accounting for each JVM's heap and workers.
 
 | Configuration | Jobs / nodes | Faults and requests | Distinct states |
 |---|---|---|---|

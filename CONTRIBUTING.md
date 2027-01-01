@@ -38,7 +38,9 @@ receives filtered promotion pull requests from `dev` once all required checks ar
 1. For anything larger than a repair, open an issue first, so that nobody works for nothing.
 2. Fork the repository, branch from `dev`, and keep it to one thing.
 3. Run [the checks](#checks) that your change is concerned with.
-4. Open a pull request targeting `dev` and say what changes for whoever uses purr, and why.
+4. Open a pull request targeting `dev`. Use the [PR template](.github/pull_request_template.md)
+   to explain what changes for users, where to review it, how to reproduce the result and
+   what to do if deployment fails. Remove sections that do not apply.
 5. All checks have to be green, a maintainer has to agree, and open questions have to be answered.
    A push after a review needs another look.
 6. The pull request becomes one commit on `dev`, with its title as the first line. The title follows
@@ -47,7 +49,26 @@ receives filtered promotion pull requests from `dev` once all required checks ar
    `chore`, `ci`, `build` and `revert`, the scope is a crate or a directory, and `!` before the colon
    marks what breaks something for people who use purr.
 
-Nobody can push to `main`, rewrite it or delete it, and only maintainers can make version tags.
+### Branch checks
+
+Keep PRs to `dev` and `main` up to date with their base before merging. Both branches
+require pull requests, linear history, resolved discussions and squash merges.
+Force pushes and branch deletion are blocked. The code-owner review rule
+is separate from the required checks. An owner exception for a self-authored PR
+still requires the checks to pass.
+
+| Check | Applies to | What it establishes |
+|---|---|---|
+| `title` | Both branches | The PR title follows the commit convention above. |
+| `release-integrity` | Both branches | Workflow syntax and action pins, API guardrails, release metadata, distribution checksums, installer syntax and local dispatch fixtures. |
+| `green` | Both branches | All required CI jobs succeeded, including the full simulation matrix. |
+| `no-harness` | `main` | The public tree excludes development-only paths. |
+| `dev-ancestry` | `main` | Both the PR head and the proposed merge tree match a filtered commit on `dev`. |
+
+The promotion checks use the policy scripts from the base revision. A PR changing
+those scripts must therefore satisfy the current public rules too. See
+[local verification](docs/API_AND_VERIFICATION.md#verification-commands) for the
+equivalent checks you can run before opening a PR.
 
 ### Promoting `dev` to `main` (harness-free rule)
 
@@ -65,22 +86,23 @@ of these eight paths (at the repository root or in any subdirectory):
 
 To promote a verified `dev` commit into `main`:
 
-1. Create a temporary promotion branch from the target `dev` commit (never commit filtered deletions
-   back to `dev`).
-2. Strip every excluded harness path from the promotion branch (e.g., `git rm -rf --ignore-unmatch
-   AGENTS.md CLAUDE.md .agents .agent .codex .grok .muse .claude`, plus any nested matches).
+1. Record the exact verified `dev` SHA. Create the promotion in a separate worktree or
+   temporary Git index. Leave the integration branch intact.
+2. Copy the tree at that SHA, excluding each of the paths above at every depth.
+   Use the current `main` commit as the parent to keep the PR diff focused on the
+   public changes. Sign the promotion and add a `Promoted-Dev-Commit: <full SHA>` trailer.
 3. Verify zero matches before pushing or opening the PR:
 
    ```bash
    bash scripts/check_no_harness.sh --self-test
    bash scripts/check_no_harness.sh --ref HEAD
+   python3 -B scripts/check_main_promotion.py --head HEAD --dev origin/dev
    ```
 
 4. Open the promotion PR against `main`, confirm all required checks pass (including the
    `no-harness-on-main` workflow), and wait for explicit repository-owner approval before merging.
-5. Prior PR tracking note: PR #8 (`fix/far-begin-overdue-loop`, `85b0714`) and PR #1
-   (`setup-qemu-action` 4.4.0, `4f47681`) were merged into `dev` and closed against `main`; stale
-   PR #7 (based on closed #5) was closed.
+5. Compare the merged public tree to the verified promotion. Check the new push workflows
+   independently of the PR run.
 
 ## Checks
 
