@@ -279,8 +279,17 @@ def _check_metrics(scenario, workload, rows, system):
     return axes
 
 
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    _require(len(fields) == len(pairs), "duplicate JSON field")
+    return fields
+
+
 def _read(path, scenario, system, i, rounds, candidate):
-    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    rows = [
+        json.loads(line, object_pairs_hook=_unique_fields)
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
     _require(rows and rows[0]["metric"] == "conditions", "missing run conditions")
     meta = rows[0]
     profile = system if system in ("tuned", "contain") else "default"

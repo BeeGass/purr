@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -334,6 +335,19 @@ class GateTests(unittest.TestCase):
         yield rows
         self.write(file, rows)
 
+    def test_local_and_hosted_runs_keep_every_required_scenario(self):
+        launcher = (_HERE / "qualify.sh").read_text()
+        workflow = (_HERE.parent / ".github/workflows/slurm-performance.yml").read_text()
+        cases = re.search(r"^cases=\(([^)]+)\)$", launcher, re.MULTILINE)
+        self.assertIsNotNone(cases)
+        self.assertCountEqual(cases.group(1).split(), _SCENARIOS)
+        matrix = workflow.split("        scenario:\n", 1)[1].split("    steps:", 1)[0]
+        self.assertCountEqual(re.findall(r"^ +- (\w+)$", matrix, re.MULTILINE), _SCENARIOS)
+        self.assertIn("fail-fast: false", workflow)
+        self.assertNotIn("continue-on-error:", workflow)
+        for path in ("crates/core", "crates/ctld", "crates/store", "crates/node", "bench"):
+            self.assertIn(f"'{path}/**'", workflow)
+
     def test_matching_inventory_for_each_scenario(self):
         for scenario in _SCENARIOS:
             with self.subTest(scenario=scenario):
@@ -497,7 +511,8 @@ class GateTests(unittest.TestCase):
             self.check(2, "--qualify", self.scenario)
         receipt.write_text(token)
         original = file.read_text()
-        for text in ("", original + "{", original + original, original + original.splitlines()[1]):
+        duplicate = original.replace("{", '{"mode":"fast",', 1)
+        for text in ("", duplicate, original + "{", original + original, original + original.splitlines()[1]):
             file.write_text(text)
             self.check(2, "--qualify", self.scenario)
         file.write_text(original)

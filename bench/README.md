@@ -35,7 +35,11 @@ bench/gate.sh /path/to/results --qualify srun_true
 ```
 
 The [Slurm performance workflow](../.github/workflows/slurm-performance.yml)
-builds one checksummed candidate and runs each scenario on its own hosted
+runs automatically on pull requests to `dev` and `main` that touch the
+scheduler, controller, store, node, daemon startup or benchmarks, as well
+as the workspace manifest, lockfile or workflow itself. It also supports
+manual runs. A new revision cancels the stale run for that PR.
+It builds one checksummed candidate and runs each scenario on its own hosted
 runner. Each runner measures all three systems in rotation. A failure in one
 scenario leaves the others running. Download its artifact for the JSONL
 measurements, completion receipts, log and verdict. Use the named scenario
