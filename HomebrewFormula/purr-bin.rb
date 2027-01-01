@@ -4,30 +4,30 @@
 class PurrBin < Formula
   desc "Small, fast workload manager with the commands of Slurm (prebuilt binary)"
   homepage "https://github.com/BeeGass/purr"
-  version "0.2.0"
+  version "0.2.1"
   license "MIT"
 
   conflicts_with "purr", because: "both install `purr` binaries"
 
   on_macos do
     on_arm do
-      url "https://github.com/BeeGass/purr/releases/download/v0.2.0/purr-0.2.0-macos-arm64.tar.gz"
-      sha256 "98f9656852b79eec5a94123b0f286470635deebc32ea30794d1c6fc87db5b059" # PIN:purr-macos-arm64.tar.gz
+      url "https://github.com/BeeGass/purr/releases/download/v0.2.1/purr-0.2.1-macos-arm64.tar.gz"
+      sha256 "363e8f523f40050109870404d8ae6725969c11d71d6c093692b3237482be33ad" # PIN:purr-macos-arm64.tar.gz
     end
     on_intel do
-      url "https://github.com/BeeGass/purr/releases/download/v0.2.0/purr-0.2.0-macos-x86_64.tar.gz"
-      sha256 "0d80f3d978c3325391ed9df062829d26d5fdf6224fdccd5c3e96ad7efaf3a40b" # PIN:purr-macos-x86_64.tar.gz
+      url "https://github.com/BeeGass/purr/releases/download/v0.2.1/purr-0.2.1-macos-x86_64.tar.gz"
+      sha256 "dff5ba72c307aaee71f4b9a94d146140cf7770f687d9361b4a7a1122ca219ee8" # PIN:purr-macos-x86_64.tar.gz
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/BeeGass/purr/releases/download/v0.2.0/purr-0.2.0-linux-aarch64.tar.gz"
-      sha256 "d5b9bc50c756f2c811542bf11f3e365f48cdddbb4942ec51a85387efeb821d5b" # PIN:purr-linux-aarch64.tar.gz
+      url "https://github.com/BeeGass/purr/releases/download/v0.2.1/purr-0.2.1-linux-aarch64.tar.gz"
+      sha256 "a5b9278f7e225519ed93bbd8cec45db2fe3a8e3e772fcab2f10db66a85b9c65c" # PIN:purr-linux-aarch64.tar.gz
     end
     on_intel do
-      url "https://github.com/BeeGass/purr/releases/download/v0.2.0/purr-0.2.0-linux-x86_64.tar.gz"
-      sha256 "8e2516e5df8b9dfedf44d780e14ed84e2178650d3b08998c8c27b3958734ce4e" # PIN:purr-linux-x86_64.tar.gz
+      url "https://github.com/BeeGass/purr/releases/download/v0.2.1/purr-0.2.1-linux-x86_64.tar.gz"
+      sha256 "4baa2ae13b649d4ebe8eb78c0277267875a9de52214ec1e68813858e2783183d" # PIN:purr-linux-x86_64.tar.gz
     end
   end
 

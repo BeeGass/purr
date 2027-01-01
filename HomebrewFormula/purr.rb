@@ -3,8 +3,8 @@
 class Purr < Formula
   desc "Small, fast workload manager with the commands of Slurm"
   homepage "https://github.com/BeeGass/purr"
-  url "https://github.com/BeeGass/purr/archive/refs/tags/v0.2.0.tar.gz"
-  sha256 "4940e4361f403b03f6fb7439f031f3319e28e5aa446b18114d193d5a7cd6224c"
+  url "https://github.com/BeeGass/purr/archive/refs/tags/v0.2.1.tar.gz"
+  sha256 "b92d91bb22a552b96b36a13be820bf8c5c7f9b4dc8ffff25b5843757579ff487"
   license "MIT"
   head "https://github.com/BeeGass/purr.git", branch: "main"
 
