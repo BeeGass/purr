@@ -1,0 +1,9 @@
+event,samples,mean_ns,p50_ns,p99_ns,max_ns,advice_available
+startup_to_publish,1,185111.00,185111,185111,185111,true
+try_send,128,1289.09,420,1541,108001,
+submit_to_read,128,93545.96,88971,124670,165661,true
+expired_lookup,1,50.00,50,50,50,false
+full_mailbox_to_fallback,1,800.00,800,800,800,false
+new_epoch_to_publish,1,82191.00,82191,82191,82191,true
+sequence_gap_to_fallback,1,140.00,140,140,140,false
+fresh_worker_to_publish,1,108500.00,108500,108500,108500,true
