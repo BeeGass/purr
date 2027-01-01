@@ -142,6 +142,7 @@ impl Daemon {
             | Knock::Watch { job, .. }
             | Knock::Adopt { job, .. } => self.latest_run(*job),
             Knock::File(file) => self.latest_run(file.job),
+            Knock::FileRelay(relay) => self.latest_run(relay.spec.job),
             // The daemon answers these itself.
             Knock::Usage
             | Knock::Residents(_)

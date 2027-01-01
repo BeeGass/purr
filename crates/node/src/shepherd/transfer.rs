@@ -1,15 +1,22 @@
-//! Files on their way to this node, for `sbcast` and `srun --bcast`. A process that is the
-//! job's user writes each one, fed with what the client sends; what was sent only for the time
-//! of the job is removed when it ends. The shepherd itself never touches the files.
+//! Files on their way to this node, for `sbcast` and `srun --bcast`. When running as root,
+//! with a throwaway mount view, or verifying a SHA-256 layer digest, a `purr receive` helper
+//! writes the file. Unprivileged shepherds already running as the job owner stream directly
+//! via [`files::DirectFileWriter`], avoiding `fork+execve`. Incoming `Knock::FileRelay`
+//! streams are also fanned out concurrently across K-ary child subtrees without re-compressing.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::time::Duration;
 
 use purr_core::job::{Exit, NodeEnd};
-use purr_core::step::{FileSpec, FromStep, ToStep};
-use purr_net::poll::Ready;
+use purr_core::step::{FileRelaySpec, FileSpec, FromStep, Knock, ToStep, partition_relay_targets};
+use purr_net::Conn;
+use purr_net::poll::{Ready, Waker};
 use purr_sys::process::Exited;
 use purr_sys::spawn::{self, Command, Identity, Stream};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -19,10 +26,16 @@ use rustix::pipe::{PipeFlags, pipe_with};
 use super::client::{Client, PATIENCE};
 use super::{Shepherd, Source, Watcher, log, reason};
 use crate::cgroup::Group;
-use crate::files;
+use crate::files::{self, DirectFileWriter};
 
-/// The client is not read while this much waits to be written.
+/// The client is not read while this much waits to be written to a helper subprocess.
 const BACKLOG: usize = 1 << 20;
+/// Bounded frame queue depth per child relay thread.
+const RELAY_CHANNEL_DEPTH: usize = 32;
+/// Pending-frame threshold that triggers client read backpressure for a slow relay child.
+const RELAY_BACKLOG_FRAMES: usize = 16;
+/// How long each relayed child connection may wait for reads or writes.
+const RELAY_TIMEOUT: Duration = Duration::from_mins(1);
 /// Most files on their way at a time.
 const MOST: usize = 64;
 /// How long removing what was sent may take.
@@ -35,11 +48,8 @@ pub(super) struct Sent {
     directories: BTreeSet<String>,
 }
 
-/// One file on its way.
-pub(super) struct Transfer {
-    serial: u32,
-    client: Option<Client>,
-    spec: FileSpec,
+/// Subprocess writer state (`purr receive`).
+struct HelperWriter {
     pid: u32,
     /// The token and descriptor that tell of the process's end.
     ended: (u64, OwnedFd),
@@ -47,31 +57,18 @@ pub(super) struct Transfer {
     input: Option<(u64, OwnedFd)>,
     watched: bool,
     queue: VecDeque<u8>,
-    /// All of the content has come.
-    complete: bool,
     /// What the process says went wrong.
     errors: OwnedFd,
 }
 
-impl Transfer {
-    /// True if its sender is not being read.
-    pub(super) fn held_back(&self) -> bool {
-        self.client.as_ref().is_some_and(|c| c.input_full)
-    }
-
+impl HelperWriter {
     fn drop_input(&mut self, watcher: &mut Watcher) {
         if let Some((token, pipe)) = self.input.take() {
             watcher.remove(token, &pipe);
         }
         self.queue.clear();
-        // What still comes is read and thrown away, so that the sender is not held up.
-        if let Some(client) = &mut self.client {
-            client.input_full = false;
-            client.watch(watcher);
-        }
     }
 
-    /// Writes what waits as far as the process takes it, and tells it the end once all has.
     fn pump(&mut self, watcher: &mut Watcher) {
         let Some((token, pipe)) = &self.input else {
             return;
@@ -86,56 +83,483 @@ impl Transfer {
                 Err(_) => return self.drop_input(watcher),
             }
         }
-        if self.queue.is_empty() && self.complete {
-            return self.drop_input(watcher);
-        }
         let want = !self.queue.is_empty();
         if want != self.watched {
             let (was, now) = ((false, self.watched), (false, want));
             let changed = watcher.poller.change(pipe, *token, was, now);
             self.watched = changed.is_ok() && want;
         }
+    }
+
+    fn held_back(&self) -> bool {
+        self.queue.len() > BACKLOG
+    }
+}
+
+/// Local write backend for one transfer.
+enum Writer {
+    /// Fast in-process writer for unprivileged shepherds matching the job owner.
+    Direct(DirectFileWriter),
+    /// Isolated `purr receive` subprocess (root, mount view, or layer digest verification).
+    Helper(HelperWriter),
+    /// Local write completed (or aborted/failed) with the recorded outcome.
+    Done(Result<(), String>),
+}
+
+/// One downstream child leg of a [`RelayFanout`].
+struct ChildRelay {
+    tx: SyncSender<Arc<ToStep>>,
+    pending: VecDeque<Arc<ToStep>>,
+    wake_when_room: Arc<AtomicBool>,
+    disconnected: bool,
+}
+
+impl ChildRelay {
+    fn enqueue(&mut self, frame: Arc<ToStep>) {
+        if self.disconnected {
+            return;
+        }
+        if !self.pending.is_empty() {
+            self.pending.push_back(frame);
+            return;
+        }
+        match self.tx.try_send(frame) {
+            Ok(()) => {}
+            Err(TrySendError::Disconnected(_)) => self.disconnected = true,
+            Err(TrySendError::Full(returned)) => {
+                // Store-then-retry prevents losing a wakeup if the worker drained concurrently.
+                self.wake_when_room.store(true, Ordering::Release);
+                match self.tx.try_send(returned) {
+                    Ok(()) => self.wake_when_room.store(false, Ordering::Release),
+                    Err(TrySendError::Disconnected(_)) => {
+                        self.wake_when_room.store(false, Ordering::Release);
+                        self.disconnected = true;
+                    }
+                    Err(TrySendError::Full(still_full)) => self.pending.push_back(still_full),
+                }
+            }
+        }
+    }
+
+    fn drain_pending(&mut self) {
+        if self.disconnected {
+            self.pending.clear();
+            return;
+        }
+        while let Some(frame) = self.pending.pop_front() {
+            match self.tx.try_send(frame) {
+                Ok(()) => {}
+                Err(TrySendError::Disconnected(_)) => {
+                    self.disconnected = true;
+                    self.pending.clear();
+                    return;
+                }
+                Err(TrySendError::Full(returned)) => {
+                    self.wake_when_room.store(true, Ordering::Release);
+                    match self.tx.try_send(returned) {
+                        Ok(()) => self.wake_when_room.store(false, Ordering::Release),
+                        Err(TrySendError::Disconnected(_)) => {
+                            self.wake_when_room.store(false, Ordering::Release);
+                            self.disconnected = true;
+                            self.pending.clear();
+                            return;
+                        }
+                        Err(TrySendError::Full(still_full)) => {
+                            self.pending.push_front(still_full);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn held_back(&self) -> bool {
+        !self.disconnected && self.pending.len() >= RELAY_BACKLOG_FRAMES
+    }
+}
+
+/// Non-blocking K-ary subtree relay fan-out sharing `Arc<ToStep>` frames across child legs.
+struct RelayFanout {
+    done: Waker,
+    done_token: u64,
+    closed: bool,
+    children: Vec<ChildRelay>,
+    results_rx: mpsc::Receiver<Result<(), String>>,
+    remaining: usize,
+    errors: Vec<String>,
+}
+
+impl RelayFanout {
+    fn start(
+        watcher: &mut Watcher,
+        serial: u32,
+        gate: PathBuf,
+        spec: &FileSpec,
+        treewidth: u16,
+        targets: &[String],
+    ) -> io::Result<Self> {
+        let groups = partition_relay_targets(targets, treewidth);
+        let done = Waker::new()?;
+        let done_token = watcher.add(&done, Source::Transfer(serial))?;
+        let (results_tx, results_rx) = mpsc::channel();
+        let remaining_atomic = Arc::new(AtomicUsize::new(groups.len()));
+        let mut children = Vec::with_capacity(groups.len().min(1024));
+
+        for (child_node, grand_targets) in groups {
+            let (tx, rx) = mpsc::sync_channel::<Arc<ToStep>>(RELAY_CHANNEL_DEPTH);
+            let wake_when_room = Arc::new(AtomicBool::new(false));
+            let worker_wake = Arc::clone(&wake_when_room);
+            let worker_done = done.clone();
+            let worker_remaining = Arc::clone(&remaining_atomic);
+            let worker_results = results_tx.clone();
+            let worker_gate = gate.clone();
+            let child_knock = if grand_targets.is_empty() {
+                Knock::File(Box::new(spec.clone()))
+            } else {
+                Knock::FileRelay(Box::new(FileRelaySpec {
+                    spec: spec.clone(),
+                    treewidth: treewidth.max(1),
+                    targets: grand_targets,
+                }))
+            };
+            let spawn_res = std::thread::Builder::new()
+                .name("sbcast-relay".into())
+                .spawn(move || {
+                    let result = run_relay_leg(
+                        &worker_gate,
+                        &child_node,
+                        &child_knock,
+                        &rx,
+                        &worker_wake,
+                        &worker_done,
+                    );
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=receiver may already be dropped when parent aborted
+                    let _ = worker_results.send(result);
+                    if worker_remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        worker_done.wake();
+                    }
+                });
+            if let Err(err) = spawn_res {
+                // Clean up already-spawned children and watcher token before returning error.
+                drop(children);
+                watcher.remove(done_token, &done);
+                return Err(err);
+            }
+            children.push(ChildRelay {
+                tx,
+                pending: VecDeque::new(),
+                wake_when_room,
+                disconnected: false,
+            });
+        }
+
+        Ok(Self {
+            done,
+            done_token,
+            closed: false,
+            remaining: children.len(),
+            children,
+            results_rx,
+            errors: Vec::new(),
+        })
+    }
+
+    fn send_frame(&mut self, frame: Arc<ToStep>) {
+        for child in &mut self.children {
+            child.enqueue(Arc::clone(&frame));
+        }
+    }
+
+    fn poll(&mut self) {
+        self.done.clear();
+        for child in &mut self.children {
+            child.drain_pending();
+        }
+        while let Ok(result) = self.results_rx.try_recv() {
+            self.remaining = self.remaining.saturating_sub(1);
+            if let Err(why) = result {
+                self.errors.push(why);
+            }
+        }
+    }
+
+    fn held_back(&self) -> bool {
+        self.children.iter().any(ChildRelay::held_back)
+    }
+
+    fn is_finished(&self) -> bool {
+        self.remaining == 0
+    }
+
+    fn outcome(&mut self) -> Result<(), String> {
+        if self.errors.is_empty() {
+            Ok(())
+        } else {
+            Err(self.errors.join("; "))
+        }
+    }
+
+    fn close(&mut self, watcher: &mut Watcher) {
+        self.children.clear();
+        if !self.closed {
+            self.closed = true;
+            watcher.remove(self.done_token, &self.done);
+        }
+    }
+}
+
+/// Runs one downstream child relay leg through the local `gate.sock` tunnel.
+fn run_relay_leg(
+    gate: &Path,
+    child_node: &str,
+    knock: &Knock,
+    rx: &mpsc::Receiver<Arc<ToStep>>,
+    wake_when_room: &AtomicBool,
+    done: &Waker,
+) -> Result<(), String> {
+    let mut conn = Conn::connect(gate).map_err(|e| format!("{child_node}: {}", reason(&e)))?;
+    let stream = conn.stream();
+    stream
+        .set_read_timeout(Some(RELAY_TIMEOUT))
+        .and_then(|()| stream.set_write_timeout(Some(RELAY_TIMEOUT)))
+        .map_err(|e| format!("{child_node}: {}", reason(&e)))?;
+    conn.queue(child_node);
+    conn.send(knock)
+        .map_err(|e| format!("{child_node}: {}", reason(&e)))?;
+
+    let mut send_err: Option<io::Error> = None;
+    loop {
+        let Ok(frame) = rx.recv() else {
+            // Parent aborted before `StdinEnd`; drop connection so child unlinks its temp file.
+            return Err(format!("{child_node}: relay aborted"));
+        };
+        if wake_when_room.swap(false, Ordering::AcqRel) {
+            done.wake();
+        }
+        let is_end = matches!(*frame, ToStep::StdinEnd);
+        if let Err(err) = conn.send(&*frame) {
+            send_err = Some(err);
+            break;
+        }
+        if is_end {
+            break;
+        }
+    }
+
+    match conn.recv::<FromStep>() {
+        Ok(Some(FromStep::Ended { .. })) => Ok(()),
+        Ok(Some(FromStep::Refused(why))) => Err(format!("{child_node}: {why}")),
+        Ok(_) => Err(format!(
+            "{child_node}: {}",
+            send_err.map_or_else(|| "the node hung up".to_owned(), |e| reason(&e))
+        )),
+        Err(err) => Err(format!("{child_node}: {}", reason(&err))),
+    }
+}
+
+/// One file on its way (with optional K-ary subtree relay fan-out).
+pub(super) struct Transfer {
+    serial: u32,
+    client: Option<Client>,
+    spec: FileSpec,
+    writer: Writer,
+    relay: Option<RelayFanout>,
+    /// All of the content has come (or transfer terminated locally).
+    complete: bool,
+}
+
+impl Transfer {
+    /// True if its sender is not being read.
+    pub(super) fn held_back(&self) -> bool {
+        self.client.as_ref().is_some_and(|c| c.input_full)
+    }
+
+    fn helper_pid(&self) -> Option<u32> {
+        match &self.writer {
+            Writer::Helper(helper) => Some(helper.pid),
+            Writer::Direct(_) | Writer::Done(_) => None,
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        matches!(self.writer, Writer::Done(_))
+            && self.relay.as_ref().is_none_or(RelayFanout::is_finished)
+    }
+
+    fn update_backpressure(&mut self, watcher: &mut Watcher) {
+        let helper_full = matches!(&self.writer, Writer::Helper(h) if h.held_back());
+        let relay_full = self.relay.as_ref().is_some_and(RelayFanout::held_back);
         if let Some(client) = &mut self.client {
-            client.input_full = self.queue.len() > BACKLOG;
+            client.input_full = helper_full || relay_full;
             client.watch(watcher);
         }
     }
 
+    fn abort(&mut self, watcher: &mut Watcher, why: &str) {
+        self.complete = true;
+        if let Some(mut relay) = self.relay.take() {
+            relay.close(watcher);
+        }
+        match &mut self.writer {
+            Writer::Direct(_) => {
+                self.writer = Writer::Done(Err(why.to_owned()));
+            }
+            Writer::Helper(helper) => {
+                helper.drop_input(watcher);
+            }
+            Writer::Done(_) => {}
+        }
+        self.update_backpressure(watcher);
+    }
+
+    fn fail_malformed(&mut self, watcher: &mut Watcher, why: String) {
+        self.complete = true;
+        if let Some(mut relay) = self.relay.take() {
+            relay.close(watcher);
+        }
+        match &mut self.writer {
+            Writer::Direct(_) => {
+                self.writer = Writer::Done(Err(why));
+            }
+            Writer::Helper(helper) => {
+                helper.drop_input(watcher);
+                if let Some(mut client) = self.client.take() {
+                    client.end.queue(&FromStep::Refused(why));
+                    // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort flush of Refused reply before dropping malformed sender
+                    let _ = client.end.flush();
+                    watcher.remove(client.token, &client.end);
+                }
+            }
+            Writer::Done(_) => {}
+        }
+    }
+
+    fn pump(&mut self, watcher: &mut Watcher) {
+        if let Writer::Helper(helper) = &mut self.writer {
+            helper.pump(watcher);
+            if helper.queue.is_empty() && self.complete {
+                helper.drop_input(watcher);
+            }
+        }
+        if let Some(relay) = &mut self.relay {
+            relay.poll();
+        }
+        self.update_backpressure(watcher);
+    }
+
     /// Takes what the client has sent.
     fn hear(&mut self, watcher: &mut Watcher) {
-        let Some(client) = &mut self.client else {
-            return;
-        };
         loop {
-            match client.end.take::<ToStep>() {
-                Ok(Some(ToStep::Stdin(data))) if self.input.is_some() => self.queue.extend(data),
-                Ok(Some(ToStep::StdinLz4 { raw_len, data })) if self.input.is_some() => {
-                    match crate::daemon::file_bcast::decode_lz4_chunk(raw_len, &data) {
-                        Ok(decoded) => self.queue.extend(decoded),
+            let next = match &mut self.client {
+                Some(client) => client.end.take::<ToStep>(),
+                None => return,
+            };
+            match next {
+                Ok(Some(ToStep::Stdin(data))) => {
+                    if self.complete {
+                        continue;
+                    }
+                    match &mut self.writer {
+                        Writer::Direct(direct) => {
+                            if let Err(err) = direct.write_chunk(&data) {
+                                let why = reason(&err);
+                                self.abort(watcher, &why);
+                                return;
+                            }
+                        }
+                        Writer::Helper(helper) if helper.input.is_some() => {
+                            helper.queue.extend(data.iter().copied());
+                        }
+                        Writer::Helper(_) | Writer::Done(_) => {}
+                    }
+                    if let Some(relay) = &mut self.relay {
+                        relay.send_frame(Arc::new(ToStep::Stdin(data)));
+                    }
+                }
+                Ok(Some(ToStep::StdinLz4 { raw_len, data })) => {
+                    if self.complete {
+                        continue;
+                    }
+                    // Validate and decompress locally before relaying the original compressed
+                    // frame onward, ensuring malformed LZ4 never amplifies across the tree.
+                    let decoded = match crate::daemon::file_bcast::decode_lz4_chunk(raw_len, &data)
+                    {
+                        Ok(bytes) => bytes,
                         Err(e) => {
                             let why = format!("malformed LZ4 block: {e}");
                             log(format!("a file's sender sent a {why}"));
-                            client.end.queue(&FromStep::Refused(why));
-                            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort flush of Refused reply before dropping malformed sender
-                            let _ = client.end.flush();
-                            watcher.remove(client.token, &client.end);
-                            self.client = None;
-                            return self.drop_input(watcher);
+                            self.fail_malformed(watcher, why);
+                            return;
                         }
+                    };
+                    match &mut self.writer {
+                        Writer::Direct(direct) => {
+                            if let Err(err) = direct.write_chunk(&decoded) {
+                                let why = reason(&err);
+                                self.abort(watcher, &why);
+                                return;
+                            }
+                        }
+                        Writer::Helper(helper) if helper.input.is_some() => {
+                            helper.queue.extend(decoded);
+                        }
+                        Writer::Helper(_) | Writer::Done(_) => {}
+                    }
+                    if let Some(relay) = &mut self.relay {
+                        relay.send_frame(Arc::new(ToStep::StdinLz4 { raw_len, data }));
                     }
                 }
-                Ok(Some(ToStep::StdinEnd)) => self.complete = true,
+                Ok(Some(ToStep::StdinEnd)) => {
+                    if self.complete {
+                        continue;
+                    }
+                    self.complete = true;
+                    if matches!(self.writer, Writer::Direct(_)) {
+                        let prev = std::mem::replace(&mut self.writer, Writer::Done(Ok(())));
+                        if let Writer::Direct(direct) = prev {
+                            match direct.finish() {
+                                Ok(()) => {
+                                    self.writer = Writer::Done(Ok(()));
+                                    if let Some(relay) = &mut self.relay {
+                                        relay.send_frame(Arc::new(ToStep::StdinEnd));
+                                    }
+                                }
+                                Err(err) => {
+                                    self.writer = Writer::Done(Err(reason(&err)));
+                                    if let Some(mut relay) = self.relay.take() {
+                                        relay.close(watcher);
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(relay) = &mut self.relay {
+                        relay.send_frame(Arc::new(ToStep::StdinEnd));
+                    }
+                }
                 Ok(Some(_)) => {}
                 Ok(None) => break,
                 Err(e) => {
                     log(format!("a file's sender sent something unknown: {e}"));
-                    watcher.remove(client.token, &client.end);
-                    self.client = None;
-                    return self.drop_input(watcher);
+                    if let Some(client) = self.client.take() {
+                        watcher.remove(client.token, &client.end);
+                    }
+                    self.abort(watcher, "the transfer was cut short");
+                    return;
                 }
             }
         }
         self.pump(watcher);
+    }
+
+    fn close_resources(&mut self, watcher: &mut Watcher) {
+        if let Writer::Helper(helper) = &mut self.writer {
+            helper.drop_input(watcher);
+            watcher.remove(helper.ended.0, &helper.ended.1);
+        }
+        if let Some(mut relay) = self.relay.take() {
+            relay.close(watcher);
+        }
     }
 }
 
@@ -216,13 +640,27 @@ impl Shepherd {
         })
     }
 
-    /// Takes a file from a client.
+    fn sanitize_relay_targets(&self, raw: Vec<String>) -> Vec<String> {
+        let own = self.info.peers.get(self.rank).map(|p| p.name.as_str());
+        let peers: HashSet<&str> = self.info.peers.iter().map(|p| p.name.as_str()).collect();
+        let mut seen = HashSet::with_capacity(raw.len());
+        raw.into_iter()
+            .filter(|name| {
+                own != Some(name.as_str())
+                    && peers.contains(name.as_str())
+                    && seen.insert(name.clone())
+            })
+            .collect()
+    }
+
+    /// Takes a file from a client, optionally relaying frames onward to a K-ary subtree.
     pub(super) fn receive(
         &mut self,
         serial: u32,
         client: Client,
         spec: FileSpec,
         digest: Option<[u8; 32]>,
+        relay_req: Option<(u16, Vec<String>)>,
     ) {
         if self.ending.is_some() {
             return self.turn_away(client, "Job/step already completing or completed");
@@ -233,25 +671,85 @@ impl Shepherd {
         if self.transfers.len() >= MOST {
             return self.turn_away(client, "too many files are on their way");
         }
-        match self.start_transfer(serial, spec, digest) {
-            Ok(mut transfer) => {
-                transfer.client = Some(client);
-                transfer.hear(&mut self.watcher);
-                self.transfers.push(transfer);
+        let relay_plan = relay_req.and_then(|(treewidth, raw_targets)| {
+            let targets = self.sanitize_relay_targets(raw_targets);
+            (!targets.is_empty()).then_some((treewidth, targets))
+        });
+        let gate = purr_net::paths::gate(&self.order.run_dir);
+        if relay_plan.is_some() && !gate.exists() {
+            return self.turn_away(client, "relay gate unavailable");
+        }
+        let use_direct = !self.root
+            && rustix::process::geteuid().as_raw() == self.info.spec.cred.uid
+            && self.view.is_none()
+            && digest.is_none();
+        let writer = if use_direct {
+            match DirectFileWriter::open(spec.clone()) {
+                Ok(direct) => Writer::Direct(direct),
+                Err(err) => return self.turn_away(client, &reason(&err)),
             }
-            Err(e) => {
-                let why = format!("cannot start the writer: {}", reason(&e));
-                self.turn_away(client, &why);
+        } else {
+            match self.start_helper_writer(serial, &spec, digest) {
+                Ok(helper) => Writer::Helper(helper),
+                Err(err) => {
+                    let why = format!("cannot start the writer: {}", reason(&err));
+                    return self.turn_away(client, &why);
+                }
             }
+        };
+        let relay = match relay_plan {
+            Some((treewidth, targets)) => {
+                match RelayFanout::start(
+                    &mut self.watcher,
+                    serial,
+                    gate,
+                    &spec,
+                    treewidth,
+                    &targets,
+                ) {
+                    Ok(fanout) => Some(fanout),
+                    Err(err) => {
+                        let mut failed = Transfer {
+                            serial,
+                            client: Some(client),
+                            spec,
+                            writer,
+                            relay: None,
+                            complete: true,
+                        };
+                        failed.close_resources(&mut self.watcher);
+                        let why = format!("cannot start relay: {}", reason(&err));
+                        if let Some(client) = failed.client.take() {
+                            self.turn_away(client, &why);
+                        }
+                        return;
+                    }
+                }
+            }
+            None => None,
+        };
+        let mut transfer = Transfer {
+            serial,
+            client: Some(client),
+            spec,
+            writer,
+            relay,
+            complete: false,
+        };
+        transfer.hear(&mut self.watcher);
+        if transfer.is_finished() {
+            self.complete_transfer(transfer);
+        } else {
+            self.transfers.push(transfer);
         }
     }
 
-    fn start_transfer(
+    fn start_helper_writer(
         &mut self,
         serial: u32,
-        spec: FileSpec,
+        spec: &FileSpec,
         digest: Option<[u8; 32]>,
-    ) -> io::Result<Transfer> {
+    ) -> io::Result<HelperWriter> {
         let (input, their_input) = pipe(1)?;
         let (errors, their_errors) = pipe(0)?;
         // In the job's cgroup, where its memory is counted; beside the steps.
@@ -259,7 +757,7 @@ impl Shepherd {
         let group = group.transpose()?;
         let group = group.as_ref().map(Group::dir).transpose()?;
         let mut words = vec!["receive".to_owned()];
-        words.extend(files::arguments(&spec));
+        words.extend(files::arguments(spec));
         if let Some(digest) = digest {
             words.push(purr_net::layer::hex(&digest));
         }
@@ -269,62 +767,24 @@ impl Shepherd {
         let ended = self.watcher.add(&child.pidfd, Source::Exit)?;
         // Watched once something waits to be written.
         let token = self.watcher.reserve(Source::Transfer(serial));
-        Ok(Transfer {
-            serial,
-            client: None,
-            spec,
+        Ok(HelperWriter {
             pid: child.pid,
             ended: (ended, child.pidfd),
             input: Some((token, input)),
             watched: false,
             queue: VecDeque::new(),
-            complete: false,
             errors,
         })
     }
 
-    /// The pipe to a writer takes more.
-    pub(super) fn transfer_ready(&mut self, serial: u32) {
-        if let Some(transfer) = self.transfers.iter_mut().find(|t| t.serial == serial) {
-            transfer.pump(&mut self.watcher);
-        }
-    }
-
-    /// Something happened on the connection of a file's sender. False if `serial` is none.
-    pub(super) fn sender_ready(&mut self, serial: u32, event: Ready) -> bool {
-        let Some(transfer) = self.transfers.iter_mut().find(|t| t.serial == serial) else {
-            return false;
+    fn complete_transfer(&mut self, mut transfer: Transfer) {
+        transfer.close_resources(&mut self.watcher);
+        let local_result = match &transfer.writer {
+            Writer::Done(Ok(())) => Ok(()),
+            Writer::Done(Err(why)) => Err(why.clone()),
+            Writer::Direct(_) | Writer::Helper(_) => Err("the writer was stopped".to_owned()),
         };
-        let Some(client) = &mut transfer.client else {
-            return true;
-        };
-        if event.writable {
-            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort writable flush; disconnect is detected on read
-            let _ = client.end.flush();
-            client.watch(&mut self.watcher);
-        }
-        let open = !event.readable || matches!(client.end.fill(), Ok(true));
-        transfer.hear(&mut self.watcher);
-        if !open && let Some(client) = transfer.client.take() {
-            self.watcher.remove(client.token, &client.end);
-            // What has not all come is not written.
-            if !transfer.complete {
-                transfer.drop_input(&mut self.watcher);
-            }
-        }
-        true
-    }
-
-    /// A process has ended: true if it was a writer. Its file is there or it says why not.
-    pub(super) fn transfer_exited(&mut self, pid: u32, exited: &Exited) -> bool {
-        let Some(at) = self.transfers.iter().position(|t| t.pid == pid) else {
-            return false;
-        };
-        let mut transfer = self.transfers.swap_remove(at);
-        transfer.drop_input(&mut self.watcher);
-        self.watcher.remove(transfer.ended.0, &transfer.ended.1);
-        let done = exited.code == 0 && exited.signal == 0;
-        if done && transfer.spec.remove {
+        if local_result.is_ok() && transfer.spec.remove {
             let path = transfer.spec.path.clone();
             if transfer.spec.make_dir
                 && let Some((dir, _)) = path.rsplit_once('/')
@@ -333,48 +793,148 @@ impl Shepherd {
             }
             self.sent.files.insert(path);
         }
-        if let Some(client) = transfer.client.take() {
-            let answer = if done {
-                FromStep::Ended {
+        let relay_result = transfer.relay.as_mut().map_or(Ok(()), RelayFanout::outcome);
+        if let Some(mut client) = transfer.client.take() {
+            let answer = match (local_result, relay_result) {
+                (Ok(()), Ok(())) => FromStep::Ended {
                     exit: Exit::default(),
                     end: NodeEnd::Ended,
                     note: None,
-                }
-            } else {
-                let said = drained(&transfer.errors);
-                let why = if said.is_empty() {
-                    "the writer was stopped".to_owned()
-                } else {
-                    said
-                };
-                FromStep::Refused(why)
+                },
+                (Err(why), _) | (Ok(()), Err(why)) => FromStep::Refused(why),
             };
-            let mut client = client;
             client.end.queue(&answer);
             self.dismiss(transfer.serial, client, PATIENCE);
+        }
+    }
+
+    /// The pipe to a writer takes more, or a relay child finished or freed queue space.
+    pub(super) fn transfer_ready(&mut self, serial: u32) {
+        let Some(at) = self.transfers.iter().position(|t| t.serial == serial) else {
+            return;
+        };
+        self.transfers[at].pump(&mut self.watcher);
+        if self.transfers[at].is_finished() {
+            let transfer = self.transfers.swap_remove(at);
+            self.complete_transfer(transfer);
+        }
+    }
+
+    /// Something happened on the connection of a file's sender. False if `serial` is none.
+    pub(super) fn sender_ready(&mut self, serial: u32, event: Ready) -> bool {
+        let Some(at) = self.transfers.iter().position(|t| t.serial == serial) else {
+            return false;
+        };
+        let open = {
+            let transfer = &mut self.transfers[at];
+            let Some(client) = &mut transfer.client else {
+                return true;
+            };
+            if event.writable {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort writable flush; disconnect is detected on read
+                let _ = client.end.flush();
+                client.watch(&mut self.watcher);
+            }
+            let open = !event.readable || matches!(client.end.fill(), Ok(true));
+            transfer.hear(&mut self.watcher);
+            open
+        };
+        if !open {
+            let transfer = &mut self.transfers[at];
+            if let Some(client) = transfer.client.take() {
+                self.watcher.remove(client.token, &client.end);
+            }
+            if !transfer.complete {
+                transfer.abort(&mut self.watcher, "the transfer was cut short");
+            }
+        }
+        if self.transfers[at].is_finished() {
+            let transfer = self.transfers.swap_remove(at);
+            self.complete_transfer(transfer);
+        }
+        true
+    }
+
+    /// A process has ended: true if it was a writer. Its file is there or it says why not.
+    pub(super) fn transfer_exited(&mut self, pid: u32, exited: &Exited) -> bool {
+        let Some(at) = self
+            .transfers
+            .iter()
+            .position(|t| t.helper_pid() == Some(pid))
+        else {
+            return false;
+        };
+        let done = exited.code == 0 && exited.signal == 0;
+        let outcome = {
+            let transfer = &mut self.transfers[at];
+            if let Writer::Helper(helper) = &mut transfer.writer {
+                helper.drop_input(&mut self.watcher);
+                self.watcher.remove(helper.ended.0, &helper.ended.1);
+                if done {
+                    Ok(())
+                } else {
+                    let said = drained(&helper.errors);
+                    Err(if said.is_empty() {
+                        "the writer was stopped".to_owned()
+                    } else {
+                        said
+                    })
+                }
+            } else {
+                Ok(())
+            }
+        };
+        if outcome.is_err()
+            && let Some(mut relay) = self.transfers[at].relay.take()
+        {
+            relay.close(&mut self.watcher);
+        }
+        self.transfers[at].writer = Writer::Done(outcome);
+        if self.transfers[at].is_finished() {
+            let transfer = self.transfers.swap_remove(at);
+            self.complete_transfer(transfer);
         }
         true
     }
 
     /// The job is over: what has not all come is not written.
     pub(super) fn stop_transfers(&mut self) {
-        for transfer in &mut self.transfers {
-            if !transfer.complete {
-                transfer.drop_input(&mut self.watcher);
+        let mut idx = 0;
+        while idx < self.transfers.len() {
+            if !self.transfers[idx].complete {
+                self.transfers[idx].abort(
+                    &mut self.watcher,
+                    "Job/step already completing or completed",
+                );
+            }
+            if self.transfers[idx].is_finished() {
+                let transfer = self.transfers.swap_remove(idx);
+                self.complete_transfer(transfer);
+            } else {
+                idx += 1;
             }
         }
     }
 
     /// Drops the senders that went away while they were not read.
     pub(super) fn drop_silent_senders(&mut self) {
-        for transfer in &mut self.transfers {
-            let gone = transfer
+        let mut idx = 0;
+        while idx < self.transfers.len() {
+            let gone = self.transfers[idx]
                 .client
                 .as_ref()
                 .is_some_and(|c| c.input_full && c.hung_up());
-            if gone && let Some(client) = transfer.client.take() {
-                self.watcher.remove(client.token, &client.end);
-                transfer.drop_input(&mut self.watcher);
+            if gone {
+                if let Some(client) = self.transfers[idx].client.take() {
+                    self.watcher.remove(client.token, &client.end);
+                }
+                self.transfers[idx].abort(&mut self.watcher, "the transfer was cut short");
+            }
+            if self.transfers[idx].is_finished() {
+                let transfer = self.transfers.swap_remove(idx);
+                self.complete_transfer(transfer);
+            } else {
+                idx += 1;
             }
         }
     }

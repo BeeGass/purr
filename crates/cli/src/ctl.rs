@@ -768,10 +768,12 @@ impl Target {
         let candidates = ctl_failover::failover_sockets_for(&self.socket, self.is_own());
         if candidates.len() <= 1 {
             let asked = Instant::now();
+            let mut retry_delay = Duration::from_millis(2);
             loop {
                 match self.try_connect() {
                     Err(why) if asked.elapsed() < patience(&why) => {
-                        std::thread::sleep(Duration::from_millis(20));
+                        std::thread::sleep(retry_delay);
+                        retry_delay = retry_delay.saturating_mul(2).min(Duration::from_millis(20));
                     }
                     connected => {
                         if let Err(error) = &connected {
@@ -831,6 +833,7 @@ impl Target {
     ) -> Result<Controller, CtlError> {
         let asked = Instant::now();
         let mut round = 0_usize;
+        let mut retry_delay = Duration::from_millis(2);
         loop {
             let mut last_err = None;
             let ordered = candidates
@@ -849,7 +852,8 @@ impl Target {
                 return Err(err);
             }
             round = round.saturating_add(1);
-            std::thread::sleep(ctl_failover::DEFAULT_RETRY_BACKOFF);
+            std::thread::sleep(retry_delay);
+            retry_delay = retry_delay.saturating_mul(2).min(Duration::from_millis(20));
         }
     }
 
@@ -1017,9 +1021,21 @@ impl Target {
     /// # Errors
     /// Returns an `io::Error` if connecting to the gate or controller or sending `name` fails.
     pub fn node(&self, name: &str) -> io::Result<Conn> {
+        let mut conn = self.node_queued(name)?;
+        conn.flush()?;
+        Ok(conn)
+    }
+
+    /// Connects to the node daemon of `name` with the target node name queued in the outbound
+    /// frame buffer so the caller's opening `Knock` flushes in the same write and piggybacks
+    /// directly onto the tunnel handshake's initial sealed payload.
+    pub(crate) fn node_queued(&self, name: &str) -> io::Result<Conn> {
         if self.is_own() {
             match Conn::connect(&paths::gate(&paths::find_run_dir())) {
-                Ok(mut conn) => return conn.send(name).map(|()| conn),
+                Ok(mut conn) => {
+                    conn.queue(name);
+                    return Ok(conn);
+                }
                 Err(e) if absent(&e) => {}
                 Err(e) => return Err(e),
             }
@@ -1028,7 +1044,10 @@ impl Target {
                 let mut last_err = None;
                 for sock in &candidates {
                     match Self::greet_at(sock, Role::Step) {
-                        Ok(mut conn) => return conn.send(name).map(|()| conn),
+                        Ok(mut conn) => {
+                            conn.queue(name);
+                            return Ok(conn);
+                        }
                         Err(e) if absent(&e) => last_err = Some(e),
                         Err(e) => return Err(e),
                     }
@@ -1037,7 +1056,7 @@ impl Target {
             }
         }
         let mut conn = self.greet(Role::Step)?;
-        conn.send(name)?;
+        conn.queue(name);
         Ok(conn)
     }
 

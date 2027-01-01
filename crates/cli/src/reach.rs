@@ -22,9 +22,20 @@ pub(crate) fn connect(home: &Target, node: &str) -> io::Result<Conn> {
     }
 }
 
+/// Connects to `node` while keeping any gate routing header queued for coalescing with the
+/// caller's opening `Knock` frame.
+pub(crate) fn connect_queued(home: &Target, node: &str) -> io::Result<Conn> {
+    let run_dir = paths::find_run_dir();
+    if home.is_own() && paths::local_node(&run_dir).as_deref() == Some(node) {
+        Conn::connect(&paths::node(&run_dir))
+    } else {
+        home.node_queued(node)
+    }
+}
+
 /// Knocks on a node and returns what it answers first.
 pub(crate) fn ask(home: &Target, node: &str, knock: &Knock) -> io::Result<FromStep> {
-    let mut conn = connect(home, node)?;
+    let mut conn = connect_queued(home, node)?;
     conn.stream().set_read_timeout(Some(PATIENCE))?;
     conn.send(knock)?;
     conn.recv()?
