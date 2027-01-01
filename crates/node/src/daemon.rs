@@ -50,7 +50,7 @@ const HEALTH: u64 = 4;
 const FIRST: u64 = 8;
 
 /// Shortest and longest pause between attempts to reach the controller.
-const RETRY: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(5));
+const RETRY: (Duration, Duration) = (Duration::from_millis(2), Duration::from_secs(5));
 
 const VITALS: Duration = Duration::from_secs(30);
 /// How long a client may take to say what it wants.
@@ -288,10 +288,14 @@ impl Daemon {
             cgroup::end_unknown(&options.spool_dir);
         }
         let cgroups = cgroup::delegate(&options.name, &options.spool_dir);
-        let mut topology = hardware::own_topology();
+        let skip_gpu_probe = hardware::take_no_gpu_probe(&options.spool_dir);
+        let (mut topology, found, slices, io_topology) = if skip_gpu_probe {
+            hardware::own_hardware_without_gpus()
+        } else {
+            // The site's own meter is only known once the controller has spoken; ours is asked.
+            hardware::own_hardware(None)
+        };
         let mut hardware = hardware::describe(&topology);
-        // The site's own meter is only known once the controller has spoken; ours is asked.
-        let (found, slices, io_topology) = hardware::found_gpus(&topology, None);
         topology.io = std::sync::Arc::new(io_topology);
         hardware.io_topology = std::sync::Arc::clone(&topology.io);
         topology.note_gpus(&found);
@@ -524,6 +528,7 @@ impl Daemon {
         if let Some(run) = self.tenant_owner {
             self.stop_tenant(run);
         }
+        self.tenants.stop(&self.poller);
         self.health.stop();
         let idle = self.runs.values().all(|r| r.report.is_some());
         if let Some(cgroups) = &mut self.cgroups {

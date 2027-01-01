@@ -60,14 +60,28 @@ pub(super) struct Reading {
     mj: u64,
 }
 
+/// Baseline for conservation-bounded proportional energy attribution on shared/shard cards.
+#[derive(Debug)]
+pub(super) struct SharedBaseline {
+    at: Instant,
+    mj: u64,
+    /// Eligible runs observed on the device at `at`, with unambiguous step congruence.
+    pub(super) eligible_runs: BTreeMap<Run, Option<StepId>>,
+}
+
 type Deltas = BTreeMap<Run, Vec<(Option<StepId>, Energy)>>;
 
 impl Tenants {
+    fn valid_energy_device(&self, device: u16) -> bool {
+        let Some(file) = self.files.get(&device) else {
+            return false;
+        };
+        !file.starts_with("/dev/nvidia-caps")
+            && self.files.values().filter(|f| f == &file).count() == 1
+    }
+
     fn reading(&self, now: Instant, sample: &Sample, device: u16, mj: u64) -> Option<Reading> {
-        let file = self.files.get(&device)?;
-        if file.starts_with("/dev/nvidia-caps")
-            || self.files.values().filter(|f| f == &file).count() != 1
-        {
+        if !self.valid_energy_device(device) {
             return None;
         }
         let mut owners = self.runs.iter().flat_map(|(&run, h)| {
@@ -133,6 +147,118 @@ impl Tenants {
                 }
             }
             self.energy.insert(device, next);
+        }
+        out
+    }
+
+    /// Computes conservation-bounded, stranger-discounted proportional energy
+    /// deltas for cards that do not qualify for exclusive whole-card attribution.
+    pub(super) fn shared_deltas(&mut self, now: Instant, sample: &Sample) -> Deltas {
+        let mut out = Deltas::new();
+        let prev_shared = std::mem::take(&mut self.shared_energy);
+        for (i, card) in sample.cards.iter().enumerate() {
+            let Some(card) = card else {
+                continue;
+            };
+            let Some(mj) = card.energy_mj else {
+                continue;
+            };
+            let Ok(device) = u16::try_from(i) else {
+                continue;
+            };
+            if !self.valid_energy_device(device) {
+                continue;
+            }
+            // Exclusive whole-device attribution owns this card; never double-bill.
+            if self.reading(now, sample, device, mj).is_some() {
+                continue;
+            }
+            let all_on_device: Vec<_> = sample.uses.iter().filter(|u| u.card == device).collect();
+            let mut eligible_runs: BTreeMap<Run, Option<StepId>> = BTreeMap::new();
+            for p in &all_on_device {
+                let Some(run) = p.run else { continue };
+                let Some(holder) = self.runs.get(&run) else {
+                    continue;
+                };
+                if holder.guest
+                    || holder.leaving
+                    || !holder.watching.measured
+                    || !holder.units.iter().any(|&(d, u)| d == device && u > 0)
+                {
+                    continue;
+                }
+                eligible_runs
+                    .entry(run)
+                    .and_modify(|step| {
+                        if *step != p.step {
+                            *step = None;
+                        }
+                    })
+                    .or_insert(p.step);
+            }
+            if let Some(before) = prev_shared.get(&device)
+                && let Ok(us) = u64::try_from(now.saturating_duration_since(before.at).as_micros())
+                && (1..=5_000_000).contains(&us)
+                && let Some(delta_mj) = mj.checked_sub(before.mj)
+            {
+                let all_busy_known =
+                    card.by_process && all_on_device.iter().all(|p| p.busy.is_some());
+                let sum_busy: u128 = if all_busy_known {
+                    all_on_device.iter().fold(0_u128, |acc, p| {
+                        acc.saturating_add(u128::from(p.busy.unwrap_or(0)))
+                    })
+                } else {
+                    0
+                };
+                let sum_mem: u128 = all_on_device
+                    .iter()
+                    .fold(0_u128, |acc, p| acc.saturating_add(u128::from(p.used_mb)));
+                let weight_of = |p: &&super::Use| -> u128 {
+                    if sum_busy > 0 {
+                        u128::from(p.busy.unwrap_or(0))
+                    } else if sum_mem > 0 {
+                        u128::from(p.used_mb)
+                    } else {
+                        1
+                    }
+                };
+                let total_weight: u128 = all_on_device
+                    .iter()
+                    .fold(0_u128, |acc, p| acc.saturating_add(weight_of(p)));
+                if total_weight > 0 {
+                    for (&run, &now_step) in &eligible_runs {
+                        let Some(&before_step) = before.eligible_runs.get(&run) else {
+                            continue;
+                        };
+                        let run_weight: u128 = all_on_device
+                            .iter()
+                            .filter(|p| p.run == Some(run))
+                            .fold(0_u128, |acc, p| acc.saturating_add(weight_of(p)));
+                        let share = u128::from(delta_mj)
+                            .saturating_mul(run_weight)
+                            .checked_div(total_weight)
+                            .unwrap_or(0)
+                            .min(u128::from(delta_mj));
+                        let attributed_mj = u64::try_from(share).unwrap_or(delta_mj);
+                        let step = now_step.filter(|s| Some(*s) == before_step);
+                        out.entry(run).or_default().push((
+                            step,
+                            Energy {
+                                mj: attributed_mj,
+                                observed_us: us,
+                            },
+                        ));
+                    }
+                }
+            }
+            self.shared_energy.insert(
+                device,
+                SharedBaseline {
+                    at: now,
+                    mj,
+                    eligible_runs,
+                },
+            );
         }
         out
     }

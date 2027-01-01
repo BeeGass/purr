@@ -4,11 +4,15 @@
 //! and nothing is assumed about how the kernel numbers CPUs: sockets, SMT, caches and which
 //! CPUs may be used all come from the kernel.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
-use purr_core::affinity::{Endpoint, IoTopology};
+use purr_core::affinity::{Endpoint, Hca, IoTopology};
 use purr_core::bits::BitSet;
 use purr_core::cluster::SelectBy;
 use purr_core::msg::{FoundGpu, Hardware};
@@ -22,6 +26,207 @@ pub(crate) mod rdma;
 
 /// How long the meter may take to say what the drivers know.
 const DESCRIBE: Duration = Duration::from_secs(10);
+/// Format version for the per-boot hardware cache file.
+const HARDWARE_CACHE_VERSION: u32 = 1;
+/// Upper bound on bytes read from the per-boot hardware cache file.
+const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+/// Directory holding the per-boot UID-scoped hardware cache and lock files.
+const CACHE_DIR: &str = "/tmp";
+/// Directory holding NVIDIA MIG capability device nodes.
+const NVIDIA_CAPS_DIR: &str = "/dev/nvidia-caps";
+
+/// Spool directories whose configured node has zero GPU/shard GRES devices.
+static NO_GPU_PROBE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Marks `spool_dir` as belonging to a configured node with zero GPU/shard GRES
+/// devices so the next node daemon startup skips spawning `purr meter --describe`.
+pub fn set_no_gpu_probe(spool_dir: &Path) {
+    let mut guard = NO_GPU_PROBE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.insert(spool_dir.to_owned());
+}
+
+/// Consumes the zero-GPU probe hint for `spool_dir`, returning `true` if set.
+pub(crate) fn take_no_gpu_probe(spool_dir: &Path) -> bool {
+    let mut guard = NO_GPU_PROBE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.remove(spool_dir)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct HardwareCache {
+    version: u32,
+    boot_id: String,
+    affinity: Vec<usize>,
+    gpu_files: Vec<PathBuf>,
+    nvidia_caps: Vec<(String, u64, u64)>,
+    topology: Topology,
+    ports: Vec<Hca>,
+    gpus_probed: bool,
+    found_gpus: Vec<FoundGpu>,
+    slices: Vec<Slice>,
+    io_topology: IoTopology,
+}
+
+impl HardwareCache {
+    fn matches_topology(&self, boot_id: &str, affinity: &[usize]) -> bool {
+        self.version == HARDWARE_CACHE_VERSION
+            && !boot_id.is_empty()
+            && self.boot_id == boot_id
+            && self.affinity == affinity
+    }
+
+    fn matches_gpus(
+        &self,
+        boot_id: &str,
+        affinity: &[usize],
+        gpu_files: &[PathBuf],
+        nvidia_caps: &[(String, u64, u64)],
+    ) -> bool {
+        self.gpus_probed
+            && self.matches_topology(boot_id, affinity)
+            && self.gpu_files == gpu_files
+            && self.nvidia_caps == nvidia_caps
+    }
+}
+
+fn current_boot_id() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+fn nvidia_caps_in(caps_dir: &Path) -> Vec<(String, u64, u64)> {
+    let Ok(entries) = std::fs::read_dir(caps_dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, u64, u64)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let meta = std::fs::symlink_metadata(e.path()).ok()?;
+            Some((name, meta.ino(), meta.rdev()))
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+fn cache_path(dir: &Path, uid: u32) -> PathBuf {
+    dir.join(format!("purr-hw-v1-{uid}.cache"))
+}
+
+fn cache_lock_path(dir: &Path, uid: u32) -> PathBuf {
+    dir.join(format!("purr-hw-v1-{uid}.lock"))
+}
+
+fn is_safe_private_file(meta: &std::fs::Metadata, uid: u32) -> bool {
+    meta.file_type().is_file() && meta.uid() == uid && meta.mode().trailing_zeros() >= 6
+}
+
+fn read_cache_in(dir: &Path, uid: u32) -> Option<HardwareCache> {
+    let path = cache_path(dir, uid);
+    let lmeta = std::fs::symlink_metadata(&path).ok()?;
+    if !is_safe_private_file(&lmeta, uid) {
+        return None;
+    }
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !is_safe_private_file(&fmeta, uid)
+        || fmeta.ino() != lmeta.ino()
+        || fmeta.dev() != lmeta.dev()
+    {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_CACHE_BYTES + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_CACHE_BYTES {
+        return None;
+    }
+    let cache: HardwareCache = postcard::from_bytes(&buf).ok()?;
+    (cache.version == HARDWARE_CACHE_VERSION).then_some(cache)
+}
+
+fn open_cache_lock_in(dir: &Path, uid: u32) -> Option<File> {
+    let path = cache_lock_path(dir, uid);
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !is_safe_private_file(&meta, uid) {
+        return None;
+    }
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).ok()?;
+    Some(file)
+}
+
+fn write_cache_in(dir: &Path, uid: u32, cache: &HardwareCache) -> io::Result<()> {
+    let path = cache_path(dir, uid);
+    if let Ok(existing) = std::fs::symlink_metadata(&path)
+        && !is_safe_private_file(&existing, uid)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "hardware cache path is not a private regular file owned by current user",
+        ));
+    }
+    let mut nonce = [0_u8; 8];
+    let got = rustix::rand::getrandom(&mut nonce, rustix::rand::GetRandomFlags::empty())?;
+    if got != nonce.len() {
+        return Err(io::Error::other("short random nonce for hardware cache"));
+    }
+    let mut hex = String::with_capacity(16);
+    for byte in nonce {
+        hex.push(char::from(b"0123456789abcdef"[usize::from(byte >> 4)]));
+        hex.push(char::from(b"0123456789abcdef"[usize::from(byte & 0xf)]));
+    }
+    let tmp = dir.join(format!(
+        ".purr-hw-v1-{uid}.{}.{hex}.tmp",
+        std::process::id()
+    ));
+    let bytes = postcard::to_stdvec(cache).map_err(|e| io::Error::other(e.to_string()))?;
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp)?;
+    let write_res = (|| -> io::Result<()> {
+        let meta = file.metadata()?;
+        if !is_safe_private_file(&meta, uid) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "hardware cache temp file permissions check failed",
+            ));
+        }
+        file.write_all(&bytes)?;
+        file.flush()
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort cleanup of temp cache file on write failure
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort cleanup of temp cache file on rename failure
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
 
 /// Kernel CPU IDs grouped by a physical socket or NUMA node ID. IDs can be sparse.
 pub(crate) type Domains = BTreeMap<usize, Vec<usize>>;
@@ -506,11 +711,219 @@ pub(crate) fn found_gpus(
     program: Option<&str>,
 ) -> (Vec<FoundGpu>, Vec<Slice>, IoTopology) {
     let files = gpus();
-    if files.is_empty() {
-        return found_in(Path::new("/sys"), &files, &[], topology);
+    if program.is_some() {
+        if files.is_empty() {
+            return found_in(Path::new("/sys"), &files, &[], topology);
+        }
+        let described = meter::describe(program, DESCRIBE);
+        return found_in(Path::new("/sys"), &files, &described, topology);
     }
-    let described = meter::describe(program, DESCRIBE);
-    found_in(Path::new("/sys"), &files, &described, topology)
+    let boot_id = current_boot_id();
+    let affinity = purr_sys::process::affinity();
+    let caps = nvidia_caps_in(Path::new(NVIDIA_CAPS_DIR));
+    let uid = rustix::process::geteuid().as_raw();
+    let dir = Path::new(CACHE_DIR);
+    if !boot_id.is_empty()
+        && let Some(cached) = read_cache_in(dir, uid)
+        && cached.matches_gpus(&boot_id, &affinity, &files, &caps)
+        && cached.topology == *topology
+    {
+        return (cached.found_gpus, cached.slices, cached.io_topology);
+    }
+    let lock = (!boot_id.is_empty())
+        .then(|| open_cache_lock_in(dir, uid))
+        .flatten();
+    if !boot_id.is_empty()
+        && let Some(cached) = read_cache_in(dir, uid)
+        && cached.matches_gpus(&boot_id, &affinity, &files, &caps)
+        && cached.topology == *topology
+    {
+        return (cached.found_gpus, cached.slices, cached.io_topology);
+    }
+    let described = if files.is_empty() {
+        Vec::new()
+    } else {
+        meter::describe(None, DESCRIBE)
+    };
+    let probe_ok = files.is_empty() || !described.is_empty();
+    let (found, slices, io_topology) = found_in(Path::new("/sys"), &files, &described, topology);
+    if !boot_id.is_empty() && lock.is_some() {
+        let existing = read_cache_in(dir, uid);
+        let preserve_gpu_entry = !probe_ok
+            && existing
+                .as_ref()
+                .is_some_and(|c| c.matches_gpus(&boot_id, &affinity, &files, &caps));
+        if !preserve_gpu_entry {
+            let entry = HardwareCache {
+                version: HARDWARE_CACHE_VERSION,
+                boot_id,
+                affinity,
+                gpu_files: files,
+                nvidia_caps: caps,
+                topology: topology.clone(),
+                ports: io_topology.ports.clone(),
+                gpus_probed: probe_ok,
+                found_gpus: found.clone(),
+                slices: slices.clone(),
+                io_topology: io_topology.clone(),
+            };
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort per-boot hardware cache write; next startup falls back to live probe
+            let _ = write_cache_in(dir, uid, &entry);
+        }
+    }
+    (found, slices, io_topology)
+}
+
+/// Reads this machine's CPU topology and RDMA ports without probing GPU drivers.
+pub(crate) fn own_hardware_without_gpus() -> (Topology, Vec<FoundGpu>, Vec<Slice>, IoTopology) {
+    let boot_id = current_boot_id();
+    let affinity = purr_sys::process::affinity();
+    let uid = rustix::process::geteuid().as_raw();
+    let dir = Path::new(CACHE_DIR);
+    if !boot_id.is_empty()
+        && let Some(cached) = read_cache_in(dir, uid)
+        && cached.matches_topology(&boot_id, &affinity)
+    {
+        return (
+            cached.topology,
+            Vec::new(),
+            Vec::new(),
+            IoTopology {
+                gpus: BTreeMap::new(),
+                ports: cached.ports,
+            },
+        );
+    }
+    let lock = (!boot_id.is_empty())
+        .then(|| open_cache_lock_in(dir, uid))
+        .flatten();
+    if !boot_id.is_empty()
+        && let Some(cached) = read_cache_in(dir, uid)
+        && cached.matches_topology(&boot_id, &affinity)
+    {
+        return (
+            cached.topology,
+            Vec::new(),
+            Vec::new(),
+            IoTopology {
+                gpus: BTreeMap::new(),
+                ports: cached.ports,
+            },
+        );
+    }
+    let topo = topology(Path::new("/sys"), &affinity);
+    let ports = rdma::ports(Path::new("/sys"), &topo);
+    if !boot_id.is_empty() && lock.is_some() {
+        let files = gpus();
+        let caps = nvidia_caps_in(Path::new(NVIDIA_CAPS_DIR));
+        let keep_existing = read_cache_in(dir, uid)
+            .is_some_and(|c| c.matches_gpus(&boot_id, &affinity, &files, &caps));
+        if !keep_existing {
+            let entry = HardwareCache {
+                version: HARDWARE_CACHE_VERSION,
+                boot_id,
+                affinity,
+                gpu_files: files,
+                nvidia_caps: caps,
+                topology: topo.clone(),
+                ports: ports.clone(),
+                gpus_probed: false,
+                found_gpus: Vec::new(),
+                slices: Vec::new(),
+                io_topology: IoTopology {
+                    gpus: BTreeMap::new(),
+                    ports: ports.clone(),
+                },
+            };
+            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort per-boot hardware cache write; next startup falls back to live probe
+            let _ = write_cache_in(dir, uid, &entry);
+        }
+    }
+    (
+        topo,
+        Vec::new(),
+        Vec::new(),
+        IoTopology {
+            gpus: BTreeMap::new(),
+            ports,
+        },
+    )
+}
+
+/// Reads this machine's CPU topology, GPU descriptions, MIG slices, and I/O topology,
+/// sharing one per-boot cache lookup and lock across concurrent node daemons.
+pub(crate) fn own_hardware(
+    program: Option<&str>,
+) -> (Topology, Vec<FoundGpu>, Vec<Slice>, IoTopology) {
+    if program.is_some() {
+        let topo = own_topology();
+        let (found, slices, io_topology) = found_gpus(&topo, program);
+        return (topo, found, slices, io_topology);
+    }
+    let boot_id = current_boot_id();
+    let affinity = purr_sys::process::affinity();
+    let files = gpus();
+    let caps = nvidia_caps_in(Path::new(NVIDIA_CAPS_DIR));
+    let uid = rustix::process::geteuid().as_raw();
+    let dir = Path::new(CACHE_DIR);
+    if !boot_id.is_empty()
+        && let Some(cached) = read_cache_in(dir, uid)
+        && cached.matches_gpus(&boot_id, &affinity, &files, &caps)
+    {
+        return (
+            cached.topology,
+            cached.found_gpus,
+            cached.slices,
+            cached.io_topology,
+        );
+    }
+    let lock = (!boot_id.is_empty())
+        .then(|| open_cache_lock_in(dir, uid))
+        .flatten();
+    if !boot_id.is_empty()
+        && let Some(cached) = read_cache_in(dir, uid)
+        && cached.matches_gpus(&boot_id, &affinity, &files, &caps)
+    {
+        return (
+            cached.topology,
+            cached.found_gpus,
+            cached.slices,
+            cached.io_topology,
+        );
+    }
+    let topo = if !boot_id.is_empty()
+        && let Some(cached) = read_cache_in(dir, uid)
+        && cached.matches_topology(&boot_id, &affinity)
+    {
+        cached.topology
+    } else {
+        topology(Path::new("/sys"), &affinity)
+    };
+    let described = if files.is_empty() {
+        Vec::new()
+    } else {
+        meter::describe(None, DESCRIBE)
+    };
+    let probe_ok = files.is_empty() || !described.is_empty();
+    let (found, slices, io_topology) = found_in(Path::new("/sys"), &files, &described, &topo);
+    if !boot_id.is_empty() && lock.is_some() {
+        let entry = HardwareCache {
+            version: HARDWARE_CACHE_VERSION,
+            boot_id,
+            affinity,
+            gpu_files: files,
+            nvidia_caps: caps,
+            topology: topo.clone(),
+            ports: io_topology.ports.clone(),
+            gpus_probed: probe_ok,
+            found_gpus: found.clone(),
+            slices: slices.clone(),
+            io_topology: io_topology.clone(),
+        };
+        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort per-boot hardware cache write; next startup falls back to live probe
+        let _ = write_cache_in(dir, uid, &entry);
+    }
+    (topo, found, slices, io_topology)
 }
 
 /// The lines of `gres.conf` for these slices, as `slurmd -G` prints them.
@@ -631,7 +1044,17 @@ pub(crate) fn describe(topology: &Topology) -> Hardware {
 
 /// The topology of the CPUs this process may use.
 pub(crate) fn own_topology() -> Topology {
-    topology(Path::new("/sys"), &purr_sys::process::affinity())
+    let boot_id = current_boot_id();
+    let affinity = purr_sys::process::affinity();
+    if !boot_id.is_empty() {
+        let uid = rustix::process::geteuid().as_raw();
+        if let Some(cached) = read_cache_in(Path::new(CACHE_DIR), uid)
+            && cached.matches_topology(&boot_id, &affinity)
+        {
+            return cached.topology;
+        }
+    }
+    topology(Path::new("/sys"), &affinity)
 }
 
 /// What this machine looks like. What can be enforced is only known to a running daemon.
@@ -642,3 +1065,136 @@ pub fn detect() -> Hardware {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cache_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    fn sample_cache(boot_id: &str, gpus_probed: bool) -> HardwareCache {
+        HardwareCache {
+            version: HARDWARE_CACHE_VERSION,
+            boot_id: boot_id.to_owned(),
+            affinity: vec![0, 1],
+            gpu_files: vec![PathBuf::from("/dev/nvidia0")],
+            nvidia_caps: vec![("nvidia-cap1".to_owned(), 10, 20)],
+            topology: Topology {
+                sockets: 1,
+                cores_per_socket: 2,
+                threads: 1,
+                cores: vec![vec![0], vec![1]],
+                verified_packages: true,
+                ..Topology::default()
+            },
+            ports: Vec::new(),
+            gpus_probed,
+            found_gpus: vec![FoundGpu {
+                file: "/dev/nvidia0".to_owned(),
+                model: "RTX".to_owned(),
+                mem_mb: 24_576,
+                ..FoundGpu::default()
+            }],
+            slices: Vec::new(),
+            io_topology: IoTopology::default(),
+        }
+    }
+
+    #[test]
+    fn no_gpu_probe_hint_is_per_spool_and_consumed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("node-a");
+        let b = dir.path().join("node-b");
+        assert!(!take_no_gpu_probe(&a));
+        set_no_gpu_probe(&a);
+        assert!(!take_no_gpu_probe(&b));
+        assert!(take_no_gpu_probe(&a));
+        assert!(!take_no_gpu_probe(&a));
+    }
+
+    #[test]
+    fn cache_round_trips_with_0600_and_validates_key_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let entry = sample_cache("boot-1", true);
+        write_cache_in(dir.path(), uid, &entry).unwrap();
+        let path = cache_path(dir.path(), uid);
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.mode() & 0o077, 0);
+        let loaded = read_cache_in(dir.path(), uid).unwrap();
+        assert_eq!(loaded, entry);
+        assert!(loaded.matches_gpus(
+            "boot-1",
+            &[0, 1],
+            &[PathBuf::from("/dev/nvidia0")],
+            &[("nvidia-cap1".to_owned(), 10, 20)]
+        ));
+        assert!(!loaded.matches_gpus(
+            "boot-2",
+            &[0, 1],
+            &[PathBuf::from("/dev/nvidia0")],
+            &[("nvidia-cap1".to_owned(), 10, 20)]
+        ));
+        assert!(!loaded.matches_gpus(
+            "boot-1",
+            &[0],
+            &[PathBuf::from("/dev/nvidia0")],
+            &[("nvidia-cap1".to_owned(), 10, 20)]
+        ));
+        assert!(!loaded.matches_gpus(
+            "boot-1",
+            &[0, 1],
+            &[PathBuf::from("/dev/nvidia0"), PathBuf::from("/dev/nvidia1")],
+            &[("nvidia-cap1".to_owned(), 10, 20)]
+        ));
+        assert!(!loaded.matches_gpus(
+            "boot-1",
+            &[0, 1],
+            &[PathBuf::from("/dev/nvidia0")],
+            &[("nvidia-cap1".to_owned(), 10, 21)]
+        ));
+        let topo_only = sample_cache("boot-1", false);
+        assert!(topo_only.matches_topology("boot-1", &[0, 1]));
+        assert!(!topo_only.matches_gpus(
+            "boot-1",
+            &[0, 1],
+            &[PathBuf::from("/dev/nvidia0")],
+            &[("nvidia-cap1".to_owned(), 10, 20)]
+        ));
+    }
+
+    #[test]
+    fn cache_rejects_symlink_and_group_or_world_readable_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let entry = sample_cache("boot-1", true);
+        let real = dir.path().join("real.cache");
+        write_cache_in(dir.path(), uid, &entry).unwrap();
+        let path = cache_path(dir.path(), uid);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_cache_in(dir.path(), uid).is_none());
+        assert!(write_cache_in(dir.path(), uid, &entry).is_err());
+
+        std::fs::rename(&path, &real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        assert!(read_cache_in(dir.path(), uid).is_none());
+        assert!(write_cache_in(dir.path(), uid, &entry).is_err());
+    }
+
+    #[test]
+    fn nvidia_caps_fingerprint_changes_when_files_change() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(nvidia_caps_in(dir.path()), []);
+        let cap1 = dir.path().join("nvidia-cap1");
+        let cap2 = dir.path().join("nvidia-cap2");
+        std::fs::write(&cap1, b"").unwrap();
+        let first = nvidia_caps_in(dir.path());
+        assert_eq!(first.len(), 1);
+        std::fs::write(&cap2, b"").unwrap();
+        let second = nvidia_caps_in(dir.path());
+        assert_eq!(second.len(), 2);
+        assert_ne!(first, second);
+    }
+}
