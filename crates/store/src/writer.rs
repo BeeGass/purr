@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Write};
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -265,6 +265,15 @@ pub(crate) struct Segment {
     pub len: u64,
     /// There are zeros up to here.
     pub filled: u64,
+}
+
+// The writer uses an open descriptor, while the replication scanner opens the
+// segment by name. A replacement file at that path cannot vouch for this write.
+fn still_named(log: &OpenFile, end: u64) -> bool {
+    let (Ok(open), Ok(named)) = (log.file.metadata(), std::fs::symlink_metadata(&log.path)) else {
+        return false;
+    };
+    named.is_file() && named.len() >= end && (open.dev(), open.ino()) == (named.dev(), named.ino())
 }
 
 impl Segment {
@@ -547,14 +556,16 @@ impl Writer {
         let progress = &self.progress;
         progress.batches.fetch_add(1, Ordering::Relaxed);
         progress.bytes.fetch_add(bytes, Ordering::Relaxed);
-        let quorum_ok = self.quorum_gate.as_ref().is_none_or(|gate| gate());
+        let quorum_ok = self.quorum_gate.as_ref().is_none_or(|gate| {
+            still_named(log, self.log.len) && gate() && still_named(log, self.log.len)
+        });
         if quorum_ok {
             progress.record_flushed(last, urgent);
             progress.durable.store(last, Ordering::Release);
             (self.notify)();
         } else {
             note(format_args!(
-                "quorum replication timed out; fencing ticket {last}"
+                "quorum replication not confirmed, fencing ticket {last}"
             ));
         }
     }
@@ -608,6 +619,44 @@ mod tests {
         let mut batch = Batch::default();
         batch.buf.extend_from_slice(payload);
         batch
+    }
+
+    #[test]
+    fn quorum_must_confirm_the_writers_own_segment() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let progress = Arc::new(Progress::default());
+        let (tx, rx) = mpsc::channel();
+        let mut writer = test_writer(dir.path(), true, Arc::clone(&progress), move || {
+            tx.send(()).unwrap();
+        });
+        let path = writer.log.file.path.clone();
+        let actual = dir.path().join("original");
+        let stale = dir.path().join("stale");
+        std::fs::copy(&path, &stale)?;
+        let replace = {
+            let actual = actual.clone();
+            let path = path.clone();
+            move || {
+                std::fs::rename(&path, &actual).unwrap();
+                std::fs::rename(&stale, &path).unwrap();
+                true
+            }
+        };
+        writer.quorum_gate = Some(Arc::new(replace));
+        writer.write(test_batch(b"swapped-during-scan"), 1, false);
+        assert_eq!(progress.durable.load(Ordering::Acquire), 0);
+        assert!(rx.try_recv().is_err());
+        writer.quorum_gate = Some(Arc::new(|| panic!("wrong segment reached the gate")));
+        writer.write(test_batch(b"already-replaced"), 2, false);
+        assert_eq!(progress.durable.load(Ordering::Acquire), 0);
+        assert!(rx.try_recv().is_err());
+        std::fs::rename(&actual, &path)?;
+        writer.quorum_gate = Some(Arc::new(|| true));
+        writer.write(test_batch(b"confirmed"), 3, false);
+        assert_eq!(progress.durable.load(Ordering::Acquire), 3);
+        rx.try_recv().unwrap();
+        assert_eq!(count_wal_frames(&path)?, 3);
+        Ok(())
     }
 
     fn test_writer(

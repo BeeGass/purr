@@ -76,6 +76,7 @@ import PurrProofs.HetJobResizeAndResv
 import PurrProofs.MtlsX11AndDaemonHa
 import PurrProofs.PipelinedTreeBcastOpt
 import PurrProofs.DAsyncWalAndEventHaOpt
+import PurrProofs.QuorumScan
 import PurrProofs.SharedGpuAndFastBootOpt
 
 /-!
