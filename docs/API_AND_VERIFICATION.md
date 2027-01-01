@@ -74,6 +74,8 @@ It cannot establish the provenance of the checksum files themselves.
 | `just verify 2` | A local inventory of optional tools. Availability alone gives no proof, model or hardware result. |
 | `just test-modes` | Run the Linux package suite serially with disk, crash and fast requested. A missing user systemd session or a filtered suite fails this check. HA still uses disk. |
 | `just bench-slurm` | Build and compare with stock and tuned Slurm in Docker. By default the allocation is eight CPUs, 14 GiB and eight hours. Add a scenario name to select one workload. |
+| `just controllers` | Run six candidate policies on 50 seeds with six CPUs, 12 GiB and a one-hour limit. `just controllers full` and `quick` run the full or smoke version of the earlier 19-policy study. |
+| `just controller-gate` | Re-evaluate the [deployment criteria](controller-confirmation.md). The archived study correctly returns 1 because both candidates missed the gate. |
 
 Without `just`, pass the same stage number to `scripts/verify_fast.sh --stage`.
 For the full Lean, TLA+, simulation and VM checks, use `just prove`, `just model`,

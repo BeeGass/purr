@@ -10,6 +10,8 @@
     "docs/compatibility.md",
     "docs/configuration.md",
     "docs/correctness.md",
+    "docs/controller-experiments.md",
+    "docs/controller-confirmation.md",
     "docs/cpu-specialization.md",
     "docs/credits.md",
     "docs/design/access.md",
@@ -60,11 +62,12 @@
     "README.md",
     "CONTRIBUTING.md",
     "CHANGELOG.md",
-    "bench/README.md"
+    "bench/README.md",
+    "bench/controllers/README.md"
   ],
   "scope": "Local links, Markdown heading fragments, image sources and picture variants in rendered Markdown. External URLs excluded.",
-  "checked_links": 1191,
-  "referenced_svgs": 66,
+  "checked_links": 1245,
+  "referenced_svgs": 70,
   "broken_count": 0,
   "broken": [],
   "public_docs_agents_leaks": []

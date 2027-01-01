@@ -73,6 +73,8 @@ what stays as it is.
 |---|---|
 | **[Architecture](design/architecture.md)** | How it works, and why |
 | **[Performance](performance.md)** | How fast it is next to Slurm, where it is not, and how that was measured |
+| **[Controller experiments](controller-experiments.md)** | Compare 19 policies on queue latency, efficiency, estimation errors, and recovery after failures |
+| **[Wide-job protection](controller-confirmation.md)** | See which jobs benefit, which wait longer, and why neither guarded policy passed the deployment gate |
 | **[Correctness](correctness.md)** | Proofs, models, simulation and tests: what each of them covers, and what none does |
 | **[Compatibility](compatibility.md)** | Every deliberate difference from Slurm, and everything that is missing |
 | **[Contributing](../CONTRIBUTING.md)** | Please read it before you read any of Slurm's source code |

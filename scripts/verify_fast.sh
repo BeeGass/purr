@@ -108,7 +108,7 @@ run_stage0() {
   cargo clippy --workspace --all-targets --locked --offline -- -D warnings
   cargo check --workspace --no-default-features --locked --offline
 
-  for each in bench/plots packaging/windows proof/tla/tools policy packaging/lua packaging/pmi; do
+  for each in bench/plots bench/controllers packaging/windows proof/tla/tools policy packaging/lua packaging/pmi; do
     cargo fmt --manifest-path "$each/Cargo.toml" -- --check
     cargo clippy --locked --offline --manifest-path "$each/Cargo.toml" --all-targets -- -D warnings
   done
@@ -133,9 +133,10 @@ run_stage1() {
   CARGO_PROFILE_RELEASE_LTO=thin cargo test -p purr-net --test wire_and_token_security --release --locked --offline
   CARGO_PROFILE_RELEASE_LTO=thin cargo test -p purr-store --test layout_and_wire_bounds --release --locked --offline
 
-  for each in bench/plots packaging/windows policy packaging/lua packaging/pmi; do
+  for each in bench/plots bench/controllers packaging/windows policy packaging/lua packaging/pmi; do
     cargo test --locked --offline --manifest-path "$each/Cargo.toml"
   done
+  bash bench/controllers/check.sh
   python3 -B -m unittest discover -s sdk/python -p 'test_*.py' -v
   (
     sdk_dist=$(mktemp -d)

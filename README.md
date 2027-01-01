@@ -99,6 +99,12 @@ resource use and how to repeat the measurements. On Linux with Docker,
 `just bench-slurm` runs the [strict comparison](bench/README.md#test-against-stock-and-tuned-slurm).
 One slower observation in any paired round fails the test.
 
+We also [compared 19 ways to schedule the same work](docs/controller-experiments.md).
+On the mixed synthetic workload, one feedback policy cut mean wait by 8.8%.
+The [six-policy follow-up](docs/controller-confirmation.md) protected wide
+jobs but increased overall tail wait. Neither candidate qualified for
+deployment. Run the experiments offline with `just controllers`.
+
 ## GPUs that do not sit idle
 
 A notebook holds a GPU all day and computes for an hour of it. Mark a partition as spare, and its

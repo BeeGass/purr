@@ -15,6 +15,10 @@ and match the container CPU set and memory limit to the allocation.
 For a quick offline check with synthetic clients and no cluster, run
 `python3 -B bench/test_gate.py`. This also runs in `just verify 0`.
 
+Use `just controllers quick` for the [offline advice experiment](controllers/README.md).
+Its [results](../docs/controller-experiments.md) come from replay and
+numerical tests. A replay cannot qualify a binary against live Slurm.
+
 ## Test against stock and tuned Slurm
 
 On a Linux host with Docker and Cargo, run `just bench-slurm` from a clean

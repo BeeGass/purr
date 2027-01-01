@@ -10,6 +10,10 @@ with `just bench-slurm`. The test uses identical workload sizes and checks
 individual rounds and latency ranks. The historical release tables below
 use different sample counts and cannot establish a pass for a new build.
 
+The [controller experiments](controller-experiments.md) replay identical
+arrivals through alternative queue policies. They measure scheduling
+outcomes and estimator costs separately from these live client timings.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../.assets/figures/latency-dark.svg">
   <img src="../.assets/figures/latency-light.svg" width="100%" alt="How long six everyday things take with purr, with Slurm tuned for quick starts and with Slurm as it comes. The first table below has the numbers.">
