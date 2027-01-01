@@ -99,6 +99,33 @@ to two hours. `VERIFY_SHARDS` sets the shard count on Manifold.
 `VERIFY_MIN_FREE_GB` sets the build and temporary directory space check,
 which defaults to 5 GiB.
 
+### How push CI works
+
+Every PR to `dev` and every filtered promotion to `main` runs the full **CI**
+workflow. The two trees differ because the promotion removes private development
+files. A separate push run checks the result of each squash.
+
+| Event | What runs |
+|---|---|
+| PR, manual **CI** dispatch, or Wednesday at 01:17 UTC on the default branch | Full CI, including both Linux architectures, macOS, Windows, WSL, Lean, the PR model suite and all four simulation shards. |
+| Push matching the exact tested merge | Release integrity, Linux build, CLI and private-controller smoke tests, all four simulation shards and the final `green` check. |
+| Any other push to `dev` or `main` | Full CI. This includes changes to the workflow or the decision code. |
+
+The `scope` job records `full` or `verified` in its summary. For a shorter
+run, `scripts/ci_scope.py` must find one merged PR in this repository, one
+successful CI run for its head and all 18 successful jobs from the same
+attempt. GitHub puts the tested merge SHA in the PR run name. Its parents
+must be the previous branch tip and the PR head. Its tree must equal the
+single pushed commit's tree. A timeout, a partial rerun or missing metadata
+selects full CI. The `green` check rejects unexpected skips in either mode.
+
+Each run still covers 50,000 fault histories and 3,000 fuzz histories with
+fresh ranges. The separate **Models** workflow keeps its Sunday 03:17 UTC
+schedule and manual pre-release checks. To investigate a push, open `scope`
+and compare its PR, run and tree with the merge. Use **Actions → CI → Run
+workflow** on the branch to force the full suite, or run the offline fixtures
+with `python3 -B scripts/test_ci_scope.py`.
+
 ## External Gates
 
 Optional external verifiers that are absent from a given host environment are reported explicitly
