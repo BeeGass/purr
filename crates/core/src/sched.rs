@@ -210,6 +210,8 @@ pub struct Scheduler {
     parts: Vec<Option<Part>>,
     select_memory: bool,
     reserve_depth: u32,
+    #[cfg(feature = "reservation-experiment")]
+    extra_reservations: Vec<JobId>,
     shapes: Vec<Shape>,
     shape_ids: HashMap<Shape, u32>,
     /// What requests seen before come to; working it out looks at every node.
@@ -357,6 +359,8 @@ impl Scheduler {
             parts,
             select_memory,
             reserve_depth: reserve_depth.max(1),
+            #[cfg(feature = "reservation-experiment")]
+            extra_reservations: Vec::new(),
             compare_above: COMPARE_ABOVE,
             nodes_state: 1,
             pass: Pass {
@@ -585,6 +589,18 @@ impl Scheduler {
     pub fn look_again(&mut self) {
         self.pass.valid = false;
         self.guests.look_again();
+    }
+
+    /// For replay only, allow up to three named jobs to be planned after the
+    /// usual depth is exhausted. Unused slots do not transfer to other jobs.
+    #[cfg(feature = "reservation-experiment")]
+    pub fn set_extra_reservations(&mut self, selected: &[JobId]) {
+        let selected = &selected[..selected.len().min(3)];
+        if self.extra_reservations != selected {
+            self.extra_reservations.clear();
+            self.extra_reservations.extend_from_slice(selected);
+            self.look_again();
+        }
     }
 
     // --- queue ----------------------------------------------------------------------
