@@ -18,6 +18,7 @@ import PurrProofs.Sizing
 import PurrProofs.RankShell
 import PurrProofs.BatchNodes
 import PurrProofs.Accrual
+import PurrProofs.AccountingBounds
 import PurrProofs.DeviceAffinity
 import PurrProofs.Selectors
 import PurrProofs.Reorder
@@ -263,8 +264,41 @@ def rebuild (ses : Session) (usable : List Bool) (now : Nat) : Sched :=
   Sched.new (ses.configs.zip usable) ses.parts ses.selectCore ses.selectMemory ses.depth
     ses.gresIndex now
 
+def guestReport : Parse GuestReports.Report := do
+  match ← tok with
+  | "E" => pure .exitTwo
+  | "Y" => pure .yielded
+  | "T" => pure .timeLimit
+  | t => throw s!"unknown guest report {t}"
+
 def command (ses : Session) : Parse (Session × String) := do
   match ← tok with
+  | "cpu-bounds" =>
+    let r : AccountingBounds.Request :=
+      ⟨← nat, ← opt nat, ← opt nat, ← opt nat, ← nat, ← flag, ← many nat, ← many nat⟩
+    let answer := AccountingBounds.cpuBounds r
+    pure (ses, answer.elim "-" fun p => s!"{p.1} {p.2}")
+  | "history-window" =>
+    let submitted ← nat
+    let upper ← nat
+    let observed ← nat
+    let clock : Accrual.Clock := ⟨← nat, ← opt nat, none⟩
+    pure (ses, (AccountingBounds.historyRow submitted upper observed clock).elim "-" toString)
+  | "guest-reports" =>
+    let order := [← guestReport, ← guestReport, ← guestReport]
+    unless order.Perm GuestReports.reports do throw "expected each of E, Y and T once"
+    pure (ses, match order.foldl GuestReports.receive .waiting with
+      | .timeout => "TIMEOUT"
+      | .preempted => "PREEMPTED"
+      | .failed => "FAILED"
+      | .waiting => "WAITING")
+  | "client-reports" =>
+    let ordered ← nat
+    unless ordered ≤ 1 do throw "expected 0 or 1"
+    pure (ses, match ClientReports.classify (ordered == 1) with
+      | .cancelled => "CANCELLED"
+      | .timeout => "TIMEOUT"
+      | .waiting => "WAITING")
   | "read-window" =>
     let action := ReadBarrier.next (← nat) (← nat) (← nat) (← nat)
     pure (ses, match action with
