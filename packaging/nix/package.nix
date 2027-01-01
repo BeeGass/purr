@@ -5,23 +5,23 @@
 { lib, stdenvNoCC, fetchurl, installShellFiles }:
 
 let
-  version = "0.2.0";
+  version = "0.2.1";
   sources = {
     x86_64-linux = {
       url = "https://github.com/BeeGass/purr/releases/download/v${version}/purr-${version}-linux-x86_64-musl.tar.gz";
-      sha256 = "6baaad6b1eb3419454d0828e5cd17c15a65e1ebd72cd4d64ebb652b248643d14"; # PIN:purr-linux-x86_64-musl.tar.gz
+      sha256 = "cdd0bcb1ffda30415d2126aef7a5fb46fa4477eb383d55c8e056d47e28ec4fdb"; # PIN:purr-linux-x86_64-musl.tar.gz
     };
     aarch64-linux = {
       url = "https://github.com/BeeGass/purr/releases/download/v${version}/purr-${version}-linux-aarch64-musl.tar.gz";
-      sha256 = "8e0a161cdd75c147534f89a2719b9dee66b9759abfaf3c164cb4df24cd06ee9d"; # PIN:purr-linux-aarch64-musl.tar.gz
+      sha256 = "bfbcdd6b5b507b8320f60e48337aedb54060ef1393dbff9f270a87846ae496bf"; # PIN:purr-linux-aarch64-musl.tar.gz
     };
     aarch64-darwin = {
       url = "https://github.com/BeeGass/purr/releases/download/v${version}/purr-${version}-macos-arm64.tar.gz";
-      sha256 = "98f9656852b79eec5a94123b0f286470635deebc32ea30794d1c6fc87db5b059"; # PIN:purr-macos-arm64.tar.gz
+      sha256 = "363e8f523f40050109870404d8ae6725969c11d71d6c093692b3237482be33ad"; # PIN:purr-macos-arm64.tar.gz
     };
     x86_64-darwin = {
       url = "https://github.com/BeeGass/purr/releases/download/v${version}/purr-${version}-macos-x86_64.tar.gz";
-      sha256 = "0d80f3d978c3325391ed9df062829d26d5fdf6224fdccd5c3e96ad7efaf3a40b"; # PIN:purr-macos-x86_64.tar.gz
+      sha256 = "dff5ba72c307aaee71f4b9a94d146140cf7770f687d9361b4a7a1122ca219ee8"; # PIN:purr-macos-x86_64.tar.gz
     };
   };
   selected = sources.${stdenvNoCC.hostPlatform.system}

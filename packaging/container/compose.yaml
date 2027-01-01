@@ -6,7 +6,7 @@ name: purr-cluster
 
 services:
   keygen:
-    image: ghcr.io/beegass/purr:0.2.0
+    image: ghcr.io/beegass/purr:0.2.1
     entrypoint: ["/bin/sh", "-euc"]
     command:
       - |
@@ -32,7 +32,7 @@ services:
       - purr-etc:/etc/purr
 
   ctld:
-    image: ghcr.io/beegass/purr:0.2.0
+    image: ghcr.io/beegass/purr:0.2.1
     hostname: ctld
     depends_on:
       keygen:
@@ -43,7 +43,7 @@ services:
       - purr-state:/var/lib/purr
 
   node1:
-    image: ghcr.io/beegass/purr:0.2.0
+    image: ghcr.io/beegass/purr:0.2.1
     hostname: node1
     depends_on:
       - ctld
@@ -52,7 +52,7 @@ services:
       - purr-etc:/etc/purr:ro
 
   node2:
-    image: ghcr.io/beegass/purr:0.2.0
+    image: ghcr.io/beegass/purr:0.2.1
     hostname: node2
     depends_on:
       - ctld

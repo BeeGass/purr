@@ -7,10 +7,23 @@ use common::{Site, until};
 use rustix::process::Signal;
 
 fn seconds(site: &Site, task: &str) -> i64 {
-    site.text("sacct", &["-XnP", "-j", task, "-o", "AccruedSeconds"])
-        .trim()
+    // The history window excludes submissions at its end. The first poll can
+    // share a millisecond with sbatch. Age still uses the controller's clock.
+    let row = site.text(
+        "sacct",
+        &[
+            "-XnP",
+            "-j",
+            task,
+            "-E",
+            "now+1second",
+            "-o",
+            "AccruedSeconds",
+        ],
+    );
+    row.trim()
         .parse()
-        .unwrap()
+        .unwrap_or_else(|err| panic!("invalid AccruedSeconds for task {task} in {row:?}: {err}"))
 }
 
 #[test]

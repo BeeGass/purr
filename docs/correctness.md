@@ -29,6 +29,35 @@ The [run record](../bench/results/format7/unconditional-gate.json) includes the
 Lean audit and TLA+ summaries alongside the test results. For a new checkout,
 [run the relevant checks](#running-the-checks) to establish its own results.
 
+## Accounting regressions after v0.2.1
+
+The results above describe the recorded run. The following cases were added
+to the source tree after v0.2.1. The published release keeps its original
+controller. The updated tests exercise both the intended result and a version
+of the rule that gives the wrong answer.
+
+| Case | Failure and correction | How to check it |
+|---|---|---|
+| Guest job, seed `70047331` | A yield acknowledgement arrived before another node's timeout and the script's exit code 2. The old controller recorded `FAILED`. Acknowledging a controller order no longer masks a natural timeout. | Try all six orders. The final state must be `TIMEOUT` on attempt zero, with one history record. |
+| Interactive client | A node can report a lost client on its own, or acknowledge an order from the controller. Treating both as acknowledgements can turn a cancellation into a timeout. | Deliver client loss and a peer timeout in either order, with and without a prior controller order. An unsolicited client loss that arrives first stays `CANCELLED`. |
+| Placement, seed `75003619` | The simulator overlooked a two-node preference. One two-thread core on each node can cost four CPUs against a group cap of three. The ordinary placement needed only two CPUs but was unavailable. | Calculate a separate bound for each feasible alternative. Compare the larger total with the group cap and the per-node charge with the node cap. The scheduler still checks each actual allocation. |
+| Array accounting | The first poll can share the submission millisecond. A query ending at that instant excludes the new task. | Move only the selection endpoint forward one second. Verify a missing row, a row with zero credit and a task that has earned a full second separately. |
+
+Run `just prove` to build and audit Lean and compare the executable model with
+Rust. Run `just model` for the full TLA+ suite. To replay the two fault histories
+from a release build of the current source, run the following commands.
+
+```bash
+cargo build --locked --release -p purr-sim
+target/release/purr-sim faults --seed 70047331 --trace
+target/release/purr-sim faults --seed 75003619 --trace
+```
+
+The four small TLA+ models explore the stated event orders and resource bounds.
+The Lean proofs cover the arithmetic and report rules under their stated
+assumptions. The Rust comparisons connect those models to the implementation.
+None of these checks establishes that every possible cluster history is safe.
+
 ## What the development checks establish
 
 The [scheduling model](../proof/README.md#what-the-model-covers) proves that

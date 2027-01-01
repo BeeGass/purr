@@ -1,11 +1,11 @@
 Name:           purr
-Version:        0.2.0
+Version:        0.2.1
 Release:        1%{?dist}
 Summary:        Small, fast workload manager compatible with Slurm commands
 License:        MIT
 URL:            https://github.com/BeeGass/purr
 Source0:        https://github.com/BeeGass/purr/archive/refs/tags/v%{version}.tar.gz#/%{name}-%{version}.tar.gz
-# Source0 SHA-256: 4940e4361f403b03f6fb7439f031f3319e28e5aa446b18114d193d5a7cd6224c # PIN:source-tarball
+# Source0 SHA-256: b92d91bb22a552b96b36a13be820bf8c5c7f9b4dc8ffff25b5843757579ff487 # PIN:source-tarball
 
 BuildRequires:  cargo >= 1.96
 BuildRequires:  rust >= 1.96
@@ -71,5 +71,8 @@ install -D -m 0644 packaging/systemd/purr-user.service %{buildroot}%{_userunitdi
 %{_userunitdir}/purr.service
 
 %changelog
+* Thu Dec 31 2026 BeeGass <BeeGass@users.noreply.github.com> - 0.2.1-1
+- Add offline Slurm history import and update migration documentation
+
 * Wed Dec 30 2026 BeeGass <BeeGass@users.noreply.github.com> - 0.2.0-1
 - Release purr 0.2.0 with HA failover, HetJobs, TLS 1.3/mTLS REST, libpmi shims, and completions

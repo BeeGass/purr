@@ -17,11 +17,15 @@ jobs:
   dev-ancestry:
     runs-on: ubuntu-slim
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - name: Verify PR promotes a commit from dev with zero harness files
+      - name: Verify the proposed head and merge tree against dev using the base policy
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           git fetch --no-tags origin dev:refs/remotes/origin/dev
-          python3 -B scripts/check_main_promotion.py --self-test
-          python3 -B scripts/check_main_promotion.py --head HEAD --dev refs/remotes/origin/dev
+          git show "$BASE:scripts/check_main_promotion.py" > "$RUNNER_TEMP/check_promotion.py"
+          python3 -B "$RUNNER_TEMP/check_promotion.py" --head "$HEAD_SHA" --dev refs/remotes/origin/dev
+          python3 -B "$RUNNER_TEMP/check_promotion.py" --head HEAD --dev refs/remotes/origin/dev
