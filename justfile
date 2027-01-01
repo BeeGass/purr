@@ -4,9 +4,27 @@
 ci:
     scripts/verify_fast.sh --stage all
 
+# Complete each commit mode before starting the next. Requires Linux with a user systemd session.
+test-modes:
+    scripts/verify_fast.sh -- bash scripts/test_commit_modes.sh
+
+# Compare the release build with stock and tuned Slurm in a private Linux container.
+bench-slurm scenario="full":
+    VERIFY_CPUS="${VERIFY_CPUS:-8}" VERIFY_MEM="${VERIFY_MEM:-14G}" VERIFY_TIME="${VERIFY_TIME:-8h}" \
+        scripts/verify_fast.sh -- bash bench/slurm/run.sh --build {{quote(scenario)}}
+
 # Select one part of local CI.
 verify stage="all":
     scripts/verify_fast.sh --stage {{quote(stage)}}
+
+# Six-policy candidates by default. Use "full" or "quick" for the 19 reference policies.
+controllers campaign="candidate":
+    VERIFY_CPUS="${VERIFY_CPUS:-6}" VERIFY_MEM="${VERIFY_MEM:-12G}" VERIFY_TIME="${VERIFY_TIME:-1h}" \
+        scripts/verify_fast.sh -- bash bench/controllers/run.sh {{quote(campaign)}}
+
+# Return the operational verdict, including any unmet or unobserved requirements.
+controller-gate:
+    scripts/verify_fast.sh -- bash bench/controllers/verdict.sh
 
 fmt-check:
     scripts/verify_fast.sh -- cargo fmt --all --check

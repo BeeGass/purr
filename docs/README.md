@@ -1,73 +1,91 @@
 # Documentation
 
-Start with a [private queue](getting-started.md), [install 0.2.2](installation.md) or
-[check a Slurm site before migrating](migration-from-slurm.md). For an existing purr
-deployment, read the [Format 7 upgrade and rollback guide](design/format-7.md).
+New here? [Getting started](getting-started.md) takes you to a first job in two minutes, without root
+and next to an installed Slurm. Know Slurm already? [Coming from Slurm](migration-from-slurm.md) says
+what stays as it is.
 
-### Use it
+## Run jobs
 
 | | |
 |---|---|
-| **[Getting started](getting-started.md)** | Two minutes to a first job, without root and next to an installed Slurm |
-| **[Commands](commands.md)** | `purr run` and the other plain commands, and what there is beyond Slurm: why a job waits, what GPUs really do, what happens in the cluster |
-| **[Coding agents](agents.md)** | Scopes, budgets and JSON for programs that submit jobs |
+| **[Commands](commands.md)** | `purr run` and the other plain commands, and what you can ask: why a job waits, what GPUs really do, where a job hangs |
+| **[Slurm commands in depth](slurm-commands.md)** | Steps, array tasks, sockets, files for every node, and what a job used |
+| **[Checking a request](request-checks.md)** | Find out before you submit: does it fit, do the paths exist, what did earlier jobs need? |
+| **[Placement](placement.md)** | Say where a job may run: constraints, licences, deadlines, shorter runs that start earlier |
+| **[Saving work](preemption.md)** | Jobs that make room when asked, and go on from their checkpoint |
+| **[Pinned inputs](job-bundles.md)** | Run a job again with exactly the files it had |
+| **[Job mail](job-mail.md)** | Be told when something starts, ends or fails |
+
+### Many tasks, or several parts
+
+| | |
+|---|---|
+| **[Parameter sweeps](sweeps.md)** | Workers that fetch the next task themselves |
+| **[Warm workers](pools.md)** | Short requests without the start of a job for each |
+| **[Services](services.md)** | Replicas that are kept running, with spares and batch work between requests |
+| **[Heterogeneous jobs](groups.md)** | Different parts that start together, and jobs that grow and shrink |
 | **[MPI programs](mpi.md)** | Which `--mpi` for which library, and what happens when a rank fails |
-| **[Parameter sweeps](sweeps.md)** | Distribute independent work across workers with expiring leases |
-| **[Warm workers](pools.md)** | Run short requests in disposable jobs or a trusted reusable backend |
-| **[Elastic services](services.md)** | Start replicas, reserve spares, recover checkpoints and split batches |
-| **[Heterogeneous jobs](groups.md)** | Place components together with `sbatch :`, target a component with `srun` and resize an allocation |
-| **[Job mail](job-mail.md)** | Choose which events send mail and configure delivery |
-| **[Request checks](request-checks.md)** | Check paths, resource shape and historical memory sizing |
-| **[Pinned inputs](job-bundles.md)** | Capture and verify files, image manifests and reruns |
-| **[Command JSON](command-json.md)** | Read versioned records and handle command and RPC errors |
-| **[Scheduling credits](credits.md)** | Quote and limit spending on ordinary and spot work |
-| **[Federation](federation.md)** | Route a submission to one site and reconcile retries |
+| **[Containers](oci.md)** and **[their images](image-staging.md)** | Rootless OCI bundles, and layers checked and spread before a step starts |
 
-### Run it
+### From a program
 
 | | |
 |---|---|
-| **[Installation](installation.md)** | Packages, `purr init`, `purr doctor`, service units and upgrades |
-| **[Migration from Slurm](migration-from-slurm.md)** | Check existing scripts and configuration, plan cutover and preserve rollback options |
-| **[Slurm data transfer](migration-from-slurm.md#transfer-a-slurm-site)** | Rehearse `purr import-slurm` on Linux and reconcile IDs, accounting, logs and schedules |
+| **[Coding agents](agents.md)** | Budgets, one-call runs, races between candidates, and what to write into an agent's instructions |
+| **[JSON](command-json.md)** | The output of every command as versioned records |
+| **[REST](rest.md)** | Slurm's paths, with TLS, tokens and client certificates |
+
+## Use GPUs well
+
+| | |
+|---|---|
+| **[Keeping GPUs busy](gpus.md)** | Start here: measuring them, sharing a card, lending what is idle, ending jobs that only hold them |
+| **[Pairing](gpu-pairing.md)** | Find two jobs that get along on one card |
+| **[Managed pools](gpu-pools.md)** | MPS and MIG for jobs that ask for them, with a [broker for MPS](mps-broker.md) and [layouts for MIG](mig-layout.md) |
+| **[Clearing a card](gpu-scrub.md)** | Nothing of one job is left for the next |
+
+## Look after a cluster
+
+| | |
+|---|---|
+| **[Installation](installation.md)** | Packages for every system, several machines, a laptop, upgrades |
+| **[Coming from Slurm](migration-from-slurm.md)** | Check, try side by side, switch with jobs and history, and go back if you must |
 | **[Configuration](configuration.md)** | Which settings of `slurm.conf` count, and what `purr.conf` adds |
-| **[Hardware profiles](hardware-profiles.md)** | Daily power limits, dynamic GPU layouts, memory attachment and recovery |
-| **[Managed GPU pools](gpu-pools.md)** | Require explicit consent for managed MPS or MIG placements |
-| **[MPS broker](mps-broker.md) and [MIG layouts](mig-layout.md)** | Lease shared compute capacity or change the slice layout of a supported GPU |
-| **[GPU clearance](gpu-scrub.md)** | Check a dedicated device before it returns to the queue |
-| **[Pairing](gpu-pairing.md)** | Compare compatible workloads on shared devices |
-| **[Node qualification](soak.md)** | Test and quarantine new or repaired nodes |
-| **[Phase tracing](phase-tracing.md)** | Locate startup delays, waits and sustained low clocks |
-| **[Policy workers](policy.md)** | Configure isolated submission checks, placement filters and accounting notifications |
-| **[Image staging](image-staging.md)** | Distribute and check OCI content on participating nodes |
-| **[OCI jobs](oci.md)** | Run a step in a rootless container bundle |
-| **[CPU specialization](cpu-specialization.md)** | Set aside cores or threads on a compute node |
-| **[Tenant isolation](tenant-isolation.md)** | Protected partitions, temporary identities, mutual TLS and fabric policy |
-| **[Keeping GPUs busy](gpus.md)** | Measuring them, lending what is idle, ending jobs that only hold them |
-| **[Placement](placement.md)** | Licences, and what a job may ask about where it runs |
-| **[Preemption](preemption.md)** | Save and resume jobs, detect stalls and configure partition or QOS preemption |
-| **[Operations](operations.md)** | Day to day: nodes, reservations, logging in with ssh, backups, and what happens when something fails |
-| **[REST](rest.md)** | TLS, client certificates, tokens, accounting writes, YAML, events and clients |
-| **[Controller failover](design/format-7.md#what-survives-a-controller-failure)** | See when a local write becomes durable and how a standby catches up |
-| **[Compatibility](compatibility.md)** | Every deliberate difference from Slurm, and everything that is missing |
+| **[Operations](operations.md)** | Day to day: nodes, reservations, ssh, backups, and what happens when something fails |
+| **[A second controller](design/format-7.md#what-survives-a-controller-failure)** | What a standby protects, and how it takes over |
+| **[Several sites](federation.md)** | One submission, placed at one of several clusters |
+| **[Plugins](plugins.md)** and **[policies](policy.md)** | Your own rules for submissions and placement, in programs that cannot take the controller down |
 
-### Look inside
+### When you need it
 
 | | |
 |---|---|
-| **[Feature coverage](feature-coverage.md)** | Release behavior, development work, open requirements and acceptance criteria |
-| **[Development checks](development-checks.md)** | Scheduler measurements, verification scope and remaining qualification work |
-| **[Performance](performance.md)** | Format 7 plots, earlier results and measurement conditions |
-| **[Slurm 25.11.2 comparison](benchmarks/slurm-comparison.md)** | Paired timings, CLI differences and links to the raw measurements |
-| **[Correctness](correctness.md)** | Proofs, models, simulation and tests: what each of them covers and what it does not |
-| **[API and verification](API_AND_VERIFICATION.md)** | Layered lint policy, API/layout/security contracts, guardrails, and external gates |
+| **[Credits](credits.md)** | Prices, budgets and cheaper hours |
+| **[Tenants](tenant-isolation.md)** | Groups that must not see each other |
+| **[Testing nodes](soak.md)** | New and repaired machines prove themselves before they get work |
+| **[Hardware profiles](hardware-profiles.md)** | Power limits, GPU layouts and attached memory for the time of a job |
+| **[Cores for the system](cpu-specialization.md)** | Keep some for everything that is not a job |
+| **[Phase tracing](phase-tracing.md)** | Where the time goes between submission and the first line of output |
+
+## Look inside
+
+| | |
+|---|---|
 | **[Architecture](design/architecture.md)** | How it works, and why |
-| **[Spare capacity](design/spare-capacity.md)** | The rules for using what is reserved but idle |
-| **[Agent mode](design/agent-mode.md)** | The rules for scopes, keys and answers for programs |
-| **[Accounts](design/accounts.md)** | What is kept, how limits hold jobs, and how usage and fair share are computed |
-| **[Undo](design/undo.md)** | What a taken back cancellation brings back, and what it does not |
-| **[Outcomes](design/outcomes.md)** | What a job records about its results, and waiting for it |
-| **[Access](design/access.md)** | What the REST server, tokens and ssh logins allow, and what they do not |
-| **[Plugins](plugins.md)** | Try site policies and command options without a running cluster |
-| **[Slurm interfaces](design/slurm-bridge-adr.md)** | Forward X11 and port SPANK hooks to executables |
+| **[Performance](performance.md)** | How fast it is next to Slurm, where it is not, and how that was measured |
+| **[Controller experiments](controller-experiments.md)** | Compare 19 policies on queue latency, efficiency, estimation errors, and recovery after failures |
+| **[Wide-job protection](controller-confirmation.md)** | See which jobs benefit, which wait longer, and why neither guarded policy passed the deployment gate |
+| **[Correctness](correctness.md)** | Proofs, models, simulation and tests: what each of them covers, and what none does |
+| **[Compatibility](compatibility.md)** | Every deliberate difference from Slurm, and everything that is missing |
 | **[Contributing](../CONTRIBUTING.md)** | Please read it before you read any of Slurm's source code |
+
+The reasons behind single parts: [spare capacity](design/spare-capacity.md),
+[agent mode](design/agent-mode.md), [accounts](design/accounts.md), [access](design/access.md),
+[outcomes](design/outcomes.md), [undo](design/undo.md), [plugins](design/plugins.md),
+[what is stored](design/format-7.md), and [X11 and SPANK](design/slurm-bridge-adr.md).
+
+For maintainers: [feature coverage](feature-coverage.md), the
+[rules for interfaces and how CI works](API_AND_VERIFICATION.md), the
+[comparison of the development builds](benchmarks/slurm-comparison.md), the
+[archive of measurements](benchmarks/archive.md), and the checks of
+[format 4](development-checks.md) and [format 5](format-5-checks.md).

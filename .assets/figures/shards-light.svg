@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 196" width="880" height="196" role="img" aria-labelledby="t d" font-family="system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title id="t">Four small jobs on one large card</title>
+<desc id="d">purr, shards, memory limits enforced: 1.7 s. Slurm, shards, counted, not enforced: 2.0 s. Slurm, whole card, one job after another: 10.0 s.</desc>
+<text x="0.0" y="20.0" text-anchor="start" font-size="17" font-weight="600" fill="#1f2328">Four small jobs on one large card</text>
+<text x="0.0" y="41.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">Seconds until all four CUDA jobs of 1 GiB are over, on an RTX PRO 6000.</text>
+<path d="M170.0 60.0L170.0 188.0" stroke="#c2c9d1" stroke-width="1" fill="none"/>
+<text x="158.0" y="77.0" text-anchor="end" font-size="13.5" font-weight="400" fill="#1f2328">purr, shards</text>
+<text x="158.0" y="93.0" text-anchor="end" font-size="12.5" font-weight="400" fill="#59636e">memory limits enforced</text>
+<path d="M170.0 69.0h97.6a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-97.6z" fill="#dd5b1c"/>
+<text x="281.6" y="84.5" text-anchor="start" font-size="13.5" font-weight="600" fill="#1f2328">1.7 s</text>
+<text x="158.0" y="119.0" text-anchor="end" font-size="13.5" font-weight="400" fill="#1f2328">Slurm, shards</text>
+<text x="158.0" y="135.0" text-anchor="end" font-size="12.5" font-weight="400" fill="#59636e">counted, not enforced</text>
+<path d="M170.0 111.0h118.2a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-118.2z" fill="#8b949e"/>
+<text x="302.2" y="126.5" text-anchor="start" font-size="13.5" font-weight="600" fill="#1f2328">2.0 s</text>
+<text x="158.0" y="161.0" text-anchor="end" font-size="13.5" font-weight="400" fill="#1f2328">Slurm, whole card</text>
+<text x="158.0" y="177.0" text-anchor="end" font-size="12.5" font-weight="400" fill="#59636e">one job after another</text>
+<path d="M170.0 153.0h606.0a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-606.0z" fill="#8b949e"/>
+<text x="790.0" y="168.5" text-anchor="start" font-size="13.5" font-weight="600" fill="#1f2328">10.0 s</text>
+</svg>

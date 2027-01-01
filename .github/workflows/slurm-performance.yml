@@ -1,0 +1,102 @@
+name: Slurm performance
+
+on:
+  pull_request:
+    branches: [dev, main]
+    paths:
+      - 'crates/core/**'
+      - 'crates/ctld/**'
+      - 'crates/store/**'
+      - 'crates/node/**'
+      - 'crates/purr/src/daemons/**'
+      - 'bench/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/slurm-performance.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: slurm-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release --locked -p purr --bin purr
+      - name: Record the candidate shared by all nine scenarios
+        run: cd target/release && sha256sum purr > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: slurm-candidate
+          path: |
+            target/release/purr
+            target/release/SHA256SUMS
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+  compare:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 320
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario:
+          - srun_true
+          - sbatch_submit
+          - burst
+          - array_boundary
+          - storm
+          - footprint
+          - deep_queue
+          - crash_durability
+          - backfill_latency
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: slurm-candidate
+          path: ${{ runner.temp }}/candidate
+      - name: Run each paired comparison on a single runner
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          (cd "$RUNNER_TEMP/candidate" && sha256sum --check SHA256SUMS && chmod +x purr)
+          bash bench/slurm/run.sh "$RUNNER_TEMP/candidate/purr" "$RUNNER_TEMP/results" "$SCENARIO"
+      - name: Show the verdict and losing comparisons
+        if: always()
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          report="$RUNNER_TEMP/results/$SCENARIO.report"
+          {
+            echo "## $SCENARIO"
+            if [[ -s $report ]]; then
+              echo '~~~text'
+              tail -1 "$report"
+              awk -F '\t' '$1 == "verdict" || $1 == "BEHIND"' "$report"
+              echo '~~~'
+            else
+              echo "No complete verdict. Inspect the measurement log in the artifact."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve the report and raw evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: slurm-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30

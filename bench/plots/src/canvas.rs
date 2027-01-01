@@ -245,7 +245,7 @@ fn path(points: &[(f64, f64)]) -> String {
     d
 }
 
-fn escaped(text: &str) -> String {
+pub(crate) fn escaped(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

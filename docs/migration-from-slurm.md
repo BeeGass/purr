@@ -85,7 +85,10 @@ the live controller. A separate submission pass gives waiting work new job IDs.
 Preserve the original database, output files and raw exports until you have
 reconciled all three.
 
-![Slurm data destinations. Completed jobs enter history, live commands recreate policies and schedules, pending jobs get new IDs, and log indexes still depend on the original files.](../.assets/slurm-migration.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/diagrams/slurm-migration-dark.svg">
+  <img src="../.assets/diagrams/slurm-migration-light.svg" width="100%" alt="Finished jobs go through purr import-slurm into the accounting history. Accounts, reservations and schedules are set up with live commands. Waiting batch jobs are submitted again and get new ids. Output files are linked, and exports are kept as an archive.">
+</picture>
 
 ### Before draining
 

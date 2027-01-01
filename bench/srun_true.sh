@@ -5,7 +5,7 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib.sh"
 N=${N:-100}
 
 up
-emit_conditions
+emit_conditions n="$N"
 
 # Cost of starting one trivial process from this shell, for scale.
 f=$WORK/exec.us
@@ -33,13 +33,12 @@ for i in 1 2 3; do c_srun -n1 -c1 --mem=64M -t1 true; done
 
 f=$WORK/srun.us
 : >"$f"
-fail=0
 for ((i = 0; i < N; i++)); do
   t0=${EPOCHREALTIME/./}
-  c_srun -n1 -c1 --mem=64M -t1 true || fail=$((fail + 1))
+  c_srun -n1 -c1 --mem=64M -t1 true
   t1=${EPOCHREALTIME/./}
   echo $((t1 - t0)) >>"$f"
 done
-emit srun_true_latency "$(stats_ms "$f" | jq -c --argjson f "$fail" '. + {failures: $f}')"
+emit srun_true_latency "$(stats_ms "$f")"
 # Raw samples for the latency distribution.
 awk '{printf "%.2f\n", $1 / 1000}' "$f" >"$RESULTS_DIR/$RUN_TAG.samples_ms"

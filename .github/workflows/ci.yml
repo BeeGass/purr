@@ -81,6 +81,7 @@ jobs:
           python3 -B scripts/test_pin_release_manifests.py
           python3 -B scripts/test_model_shards.py
           python3 -B scripts/test_ci_scope.py
+          python3 -B bench/test_gate.py
           python3 -B scripts/pin_release_manifests.py --self-test
           python3 -B scripts/pin_release_manifests.py --verify-no-unpinned
           python3 -B scripts/test_release_notes.py
@@ -335,10 +336,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: git ls-files '*.sh' | xargs shellcheck -x -S warning
       - run: |
-          for each in bench/plots packaging/windows proof/tla/tools policy packaging/lua packaging/pmi; do
+          for each in bench/plots bench/controllers packaging/windows proof/tla/tools policy packaging/lua packaging/pmi; do
             cargo fmt --manifest-path "$each/Cargo.toml" --check
             cargo clippy --locked --manifest-path "$each/Cargo.toml" --all-targets -- -D warnings
           done
+          cargo test --locked --manifest-path bench/plots/Cargo.toml
+          cargo test --locked --manifest-path bench/controllers/Cargo.toml
+          bash bench/controllers/check.sh
           cargo test --locked --manifest-path packaging/windows/Cargo.toml
           cargo test --locked --manifest-path policy/Cargo.toml
       - name: Test the optional Lua adapter on both sides of a submission

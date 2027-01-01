@@ -1,6 +1,6 @@
-//! Draws the figures of the README and of the documentation from the measurements in
-//! `bench/results`, each once for light and once for dark pages. Run it from the root of the
-//! repository:
+//! Draws the figures of the README and of the documentation, each once for light and once for dark
+//! pages: the charts from the measurements in `bench/results`, the diagrams and the terminal
+//! sessions from the files beside this program. Run it from the root of the repository:
 //!
 //! ```text
 //! cargo run --manifest-path bench/plots/Cargo.toml
@@ -8,19 +8,39 @@
 
 mod canvas;
 mod data;
+mod diagrams;
 mod figures;
+mod terminal;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use canvas::{DARK, LIGHT, Theme};
 use data::{Problem, Results};
+use figures::release;
 
 type Figure = fn(&Results, &'static Theme) -> Result<String, Problem>;
 
-const FIGURES: [(&str, Figure); 7] = [
+/// What the documentation shows, and where its measurements are. What only changes with the
+/// hardware, or takes a cluster, is not measured again for each release.
+const CURRENT: [(&str, &str, Figure); 11] = [
+    ("latency", "0.2.2", release::latency),
+    ("throughput", "0.2.2", figures::throughput),
+    ("load", "0.2.2", release::load),
+    ("storage", "0.2.2", release::storage),
+    ("durability", "0.2.2", figures::durability),
+    ("footprint", "0.2.2", release::footprint),
+    ("scheduler", "0.2.2", figures::scheduler),
+    ("checks", "0.2.2", figures::checks),
+    ("cluster", "format7", release::cluster),
+    ("shards", "format7", release::shards),
+    ("lending", ".", figures::gpu),
+];
+
+/// The figures of 0.1.0, which stay as they were.
+const FIRST: [(&str, Figure); 7] = [
     ("latency", figures::latency),
-    ("throughput", figures::throughput),
+    ("throughput", figures::archived_throughput),
     ("scheduler", figures::scheduler),
     ("gpu", figures::gpu),
     ("footprint", figures::footprint),
@@ -28,50 +48,88 @@ const FIGURES: [(&str, Figure); 7] = [
     ("checks", figures::checks),
 ];
 
-const FORMAT7: [(&str, Figure); 5] = [
-    ("latency", figures::format7::latency),
-    ("cluster", figures::format7::cluster),
-    ("gpu", figures::format7::gpu),
-    ("durability", figures::format7::durability),
-    ("checks", figures::checks),
-];
+const ASSETS: &str = ".assets";
+const DIAGRAMS: &str = "bench/plots/diagrams";
+const SESSIONS: &str = "bench/plots/terminal";
 
 fn draw_all() -> Result<(), Problem> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.as_slice() {
-        [] => {
-            draw("bench/results", ".assets", &FIGURES, false)?;
-            draw("bench/results/format7", ".assets/format7", &FORMAT7, false)
+    let (results, assets) = match args.as_slice() {
+        [] => return draw_documentation(),
+        // For a look at what a new run of the benchmarks says.
+        [results, assets] => (results, assets),
+        _ => {
+            let usage = "usage: purr-plots [RESULTS_DIR ASSETS_DIR]";
+            return Err(Problem(usage.to_owned()));
         }
-        [results, assets] => draw(results, assets, &FIGURES, true),
-        [flag, results, assets] if flag == "--format7" => draw(results, assets, &FORMAT7, false),
-        _ => Err(Problem(
-            "usage: purr-plots [[--format7] RESULTS_DIR ASSETS_DIR]".to_owned(),
-        )),
-    }
-}
-
-fn draw(
-    results_dir: &str,
-    assets_dir: &str,
-    figures: &[(&str, Figure)],
-    skip_missing: bool,
-) -> Result<(), Problem> {
-    let results = Results::new(results_dir.into());
-    let assets = Path::new(assets_dir);
-    std::fs::create_dir_all(assets).map_err(|e| Problem(format!("{}: {e}", assets.display())))?;
-    for &(name, render) in figures {
-        for theme in [&LIGHT, &DARK] {
-            let svg = match render(&results, theme) {
-                Ok(svg) => svg,
-                Err(_) if skip_missing => continue,
-                Err(err) => return Err(err),
-            };
-            let path = assets.join(format!("{name}-{}.svg", theme.name));
-            std::fs::write(&path, svg).map_err(|e| Problem(format!("{}: {e}", path.display())))?;
+    };
+    let new = CURRENT.into_iter().map(|(name, _, draw)| (name, draw));
+    for (name, draw) in new {
+        if let Err(Problem(why)) = figure(&Results::new(results.into()), assets, name, draw) {
+            eprintln!("{name} is left out: {why}");
         }
     }
     Ok(())
+}
+
+fn draw_documentation() -> Result<(), Problem> {
+    for (name, source) in files(DIAGRAMS, "svg")? {
+        for theme in [&LIGHT, &DARK] {
+            let svg = diagrams::themed(&source, theme)?;
+            write(&format!("{ASSETS}/diagrams"), &name, theme, &svg)?;
+        }
+    }
+    for (name, source) in files(SESSIONS, "txt")? {
+        let (title, session) = source.split_once('\n').unwrap_or_default();
+        if let Some(long) = session
+            .lines()
+            .find(|l| l.chars().count() > terminal::COLUMNS)
+        {
+            return Err(Problem(format!("{name}: too long for a line: {long}")));
+        }
+        for theme in [&LIGHT, &DARK] {
+            let svg = terminal::draw(title, session, theme);
+            write(&format!("{ASSETS}/terminal"), &name, theme, &svg)?;
+        }
+    }
+    let measured = Path::new("bench/results");
+    for (name, draw) in FIRST {
+        figure(&Results::new(measured.into()), ASSETS, name, draw)?;
+    }
+    for (name, from, draw) in CURRENT {
+        let assets = format!("{ASSETS}/figures");
+        figure(&Results::new(measured.join(from)), &assets, name, draw)?;
+    }
+    Ok(())
+}
+
+fn figure(results: &Results, assets: &str, name: &str, draw: Figure) -> Result<(), Problem> {
+    for theme in [&LIGHT, &DARK] {
+        write(assets, name, theme, &draw(results, theme)?)?;
+    }
+    Ok(())
+}
+
+/// The files of a directory that end like this: their names without the end, and what is in them.
+fn files(dir: &str, end: &str) -> Result<Vec<(String, String)>, Problem> {
+    let bad = |path: &Path, e: std::io::Error| Problem(format!("{}: {e}", path.display()));
+    let entries = std::fs::read_dir(dir).map_err(|e| bad(Path::new(dir), e))?;
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.retain(|path| path.extension().is_some_and(|e| e == end));
+    paths.sort();
+    let read = |path: &PathBuf| {
+        let text = std::fs::read_to_string(path).map_err(|e| bad(path, e))?;
+        let name = path.file_stem().unwrap_or_default();
+        Ok((name.to_string_lossy().into_owned(), text))
+    };
+    paths.iter().map(read).collect()
+}
+
+fn write(assets: &str, name: &str, theme: &Theme, svg: &str) -> Result<(), Problem> {
+    let path = Path::new(assets).join(format!("{name}-{}.svg", theme.name));
+    std::fs::create_dir_all(assets)
+        .and_then(|()| std::fs::write(&path, svg))
+        .map_err(|e| Problem(format!("{}: {e}", path.display())))
 }
 
 fn main() -> ExitCode {

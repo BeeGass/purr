@@ -90,7 +90,7 @@ the archive. Leave `--purge-slurm` off while you verify the cutover.
 
 ### Documentation and measurements
 
-The [new plots](docs/performance.md#format-7-measurements) compare launch times,
+The [new plots](docs/benchmarks/slurm-comparison.md) compare launch times,
 queue reads, GPU sharing and storage durability with Slurm 25.11.2. They use
 the previously recorded Format 7 runs. The [comparison](docs/benchmarks/slurm-comparison.md)
 identifies the builds and sample sizes, including the 64 node daemons on one host.
@@ -339,7 +339,7 @@ and [Slurm data transfer](docs/migration-from-slurm.md#transfer-a-slurm-site).
   timed packet rules and session withdrawal.
 - Added [core and thread reservations](docs/cpu-specialization.md),
   [rootless OCI bundles](docs/oci.md), [job mail](docs/job-mail.md),
-  [delegated batch identity](docs/commands.md#submit-for-another-identity),
+  [delegated batch identity](docs/slurm-commands.md#submit-for-another-identity),
   [configuration export](docs/commands.md#export-the-accepted-configuration)
   and [controlled node restart](docs/commands.md#controlled-node-restarts).
 - Snapshot readers limit retained replies. Winning reports can begin a
@@ -360,11 +360,11 @@ and [Slurm data transfer](docs/migration-from-slurm.md#transfer-a-slurm-site).
   snapshots on disconnect. Cancelling a stopped subtree no longer repeats
   its stop notification for every losing job.
 
-- [`scontrol top`](docs/commands.md#reorder-pending-jobs) moves an ordered
+- [`scontrol top`](docs/slurm-commands.md#reorder-pending-jobs) moves an ordered
   list of jobs to the front of their owner's matching queue. Operators can
   use it by default. A site may opt in to owner requests.
 
-- [Physical socket placement](docs/commands.md#physical-socket-placement)
+- [Physical socket placement](docs/slurm-commands.md#physical-socket-placement)
   supports per-package rank limits and equal typed GPU groups, with
   measured locality checks before scheduling and task launch.
 
@@ -445,7 +445,7 @@ and [Slurm data transfer](docs/migration-from-slurm.md#transfer-a-slurm-site).
   now govern waiting jobs by association, job QOS, user and account.
   Earned time survives a hold or controller restart and resets on requeue.
 
-- [Batch and step selection](docs/commands.md#select-array-tasks-and-running-steps)
+- [Batch and step selection](docs/slurm-commands.md#select-array-tasks-and-running-steps)
   keeps array task lists intact, checks per-node topology and disk minima,
   and lets `scontrol wait_job` confirm readiness on every node.
 
@@ -509,7 +509,7 @@ and [Slurm data transfer](docs/migration-from-slurm.md#transfer-a-slurm-site).
   with optional timing metrics and bounded program and machine provenance.
 - Outcomes: `purr outcome NAME=VALUE`, or lines in the file of `PURR_OUTCOME`, recorded with a job,
   and `--dependency=afterif:JOB:NAME.lt.VALUE` to wait for them.
-- [Array task ranges](docs/commands.md#wait-for-array-tasks) in `--dependency` and `--after`
+- [Array task ranges](docs/slurm-commands.md#wait-for-array-tasks) in `--dependency` and `--after`
   let a job wait for just the tasks it needs, as in `afterok:12_[1-3,7]`.
 
 

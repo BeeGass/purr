@@ -16,10 +16,11 @@ pub(crate) fn durability(results: &Results, theme: &'static Theme) -> Result<Str
     );
     for (i, (system, name)) in [("purr", "purr"), ("slurm", "Slurm")].iter().enumerate() {
         let wanted = [("system", *system), ("variant", "burst")];
-        let accepted = table.mean(&wanted, "acknowledged")?;
-        let missing = table.mean(&wanted, "missing")?;
-        let kept = (accepted - missing).round().max(0.0) as usize;
-        let all = accepted.round().max(0.0) as usize;
+        let all = table.uniform_count(&wanted, "acknowledged")?;
+        let missing = table.uniform_count(&wanted, "missing")?;
+        let kept = all
+            .checked_sub(missing)
+            .ok_or_else(|| Problem(format!("{system} lost more jobs than it acknowledged")))?;
         let left = i as f64 * (WIDTH / 2.0 + 10.0);
         let color = if i == 0 { theme.accent } else { theme.gray };
         canvas.text(left, 76.0, Align::Start, Look::Label, name);

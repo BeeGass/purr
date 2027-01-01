@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 502" width="880" height="502" role="img" aria-labelledby="title desc" font-family="system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+  <title id="title">Controller failover with separate stores</title>
+  <desc id="desc">For each of three held jobs the primary returns a job ID after syncing its own log. Replication runs independently. The test waits for the key and log on both controllers to match, then kills the primary. The standby detects the socket failure, opens its store and returns all three IDs to the CLI.</desc>
+  <style>
+    .surface { fill: #ffffff }
+    text { fill: #1f2328; font-size: 15px; font-weight: 600 }
+    .heading { font-size: 18px }
+    .label { font-size: 14px; font-weight: 400 }
+    .note { fill: #59636e; font-size: 13.5px; font-weight: 400 }
+    .rule { fill: none; stroke: #c2c9d1; stroke-width: 1.4 }
+    .line { fill: none; stroke: #59636e; stroke-width: 1.8; stroke-linejoin: round }
+    .commit { stroke: #dd5b1c }
+    .copy { stroke: #257de0; stroke-dasharray: 6 5 }
+    .arrow { fill: #59636e }
+    .orange { fill: #dd5b1c }
+    .blue { fill: #257de0 }
+  </style>
+  <rect class="surface" width="880" height="502"/>
+  <text class="heading" x="2" y="23">Controller failover with separate stores</text>
+  <text class="note" x="2" y="46">This test kills the primary only after the standby has caught up. Read from top to bottom.</text>
+
+  <g text-anchor="middle">
+    <text x="84" y="86">Local CLI</text>
+    <text x="304" y="86">Primary</text>
+    <text x="544" y="86">Primary WAL</text>
+    <text x="796" y="86">Standby</text>
+  </g>
+  <path class="rule" d="M84 99V489 M304 99V381 M544 99V327 M796 99V489"/>
+  <circle class="arrow" cx="84" cy="99" r="3.5"/>
+  <circle class="orange" cx="304" cy="99" r="3.5"/>
+  <circle class="orange" cx="544" cy="99" r="3.5"/>
+  <circle class="blue" cx="796" cy="99" r="3.5"/>
+
+  <rect class="orange" x="47" y="115" width="533" height="161" rx="8" opacity=".065"/>
+  <path class="line" d="M84 146H295 M304 184H535"/>
+  <path class="arrow" d="M303 146l-10 -5v10z M543 184l-10 -5v10z"/>
+  <path class="line commit" d="M544 222H313 M304 260H93"/>
+  <path class="orange" d="M305 222l10 -5v10z M85 260l10 -5v10z"/>
+  <g text-anchor="middle">
+    <text class="label" x="194" y="137">Submit a held job</text>
+    <text class="label" x="424" y="175">Append events and sync</text>
+    <text class="label" x="424" y="213">Confirm local commit</text>
+    <text class="label" x="194" y="251">Return job ID</text>
+  </g>
+  <path class="line commit" d="M589 116H596V275H589"/>
+  <text x="610" y="180">Repeat for each</text>
+  <text x="610" y="201">of three held jobs</text>
+  <text class="note" x="610" y="228">Replication runs</text>
+  <text class="note" x="610" y="247">independently.</text>
+
+  <rect class="surface" x="367" y="284" width="366" height="22"/>
+  <text class="label" x="550" y="300" text-anchor="middle">Copy store changes over authenticated TCP</text>
+  <path class="line copy" d="M304 309H787"/>
+  <path class="blue" d="M795 309l-10 -5v10z"/>
+  <rect class="surface" x="1" y="328" width="878" height="35"/>
+  <rect class="blue" x="1" y="328" width="878" height="35" rx="5" opacity=".09"/>
+  <text x="440" y="351" text-anchor="middle">The test waits for both copies of the key and WAL to match.</text>
+
+  <path class="line commit" d="M297 376l14 14 M297 390l14 -14" style="stroke-width:3"/>
+  <text class="label" x="283" y="388" text-anchor="end">Kill the primary</text>
+  <path class="line" d="M796 376H838V402H805"/>
+  <path class="arrow" d="M797 402l10 -5v10z"/>
+  <text class="label" x="779" y="394" text-anchor="end">Detect socket loss and open the replicated store</text>
+
+  <path class="line" d="M84 438H787 M796 477H93"/>
+  <path class="arrow" d="M795 438l-10 -5v10z M85 477l10 -5v10z"/>
+  <text class="label" x="440" y="429" text-anchor="middle">List jobs through the next local socket</text>
+  <text x="440" y="468" text-anchor="middle">Return all three held job IDs</text>
+</svg>

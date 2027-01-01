@@ -3,7 +3,7 @@
 use std::os::unix::process::ExitStatusExt;
 use std::time::{Duration, Instant};
 
-use crate::harness::{Cluster, Plan, can_run, is_running, reserve_port};
+use crate::harness::{Cluster, Plan, can_run, reserve_port};
 
 #[test]
 fn live_process_listing_and_notices_follow_the_running_attempt() {
@@ -220,8 +220,11 @@ fn what_a_job_exceeds_ends_it() {
     });
     let eats = "head -c 400000000 /dev/zero | tail | wc -c";
     let big = c.sbatch(&["--mem=100M", "-o", "big"], eats);
-    let long = c.sbatch(&["-o", "long"], "echo start; sleep 300.25; echo end");
-    c.wait_file("long", "start");
+    let long = c.sbatch(
+        &["-o", "long"],
+        "sleep 300 & echo $! > child; wait; echo end",
+    );
+    let child = c.process("child");
     c.limit(long, 1);
     assert_eq!(
         c.wait_state(big, &["OUT_OF_MEMORY", "FAILED", "COMPLETED"]),
@@ -232,7 +235,7 @@ fn what_a_job_exceeds_ends_it() {
         "TIMEOUT"
     );
     assert!(!c.read("long").contains("end"));
-    assert!(!is_running("sleep 300.25"));
+    assert!(!child.running());
     let elapsed: u32 = c.sacct(long, "ElapsedRaw").parse().unwrap();
     assert!(elapsed <= 3, "{elapsed} s");
 }
@@ -243,10 +246,11 @@ fn cancelling_leaves_nothing_behind() {
         return;
     }
     let c = Cluster::single();
-    let stubborn = "trap '' TERM; echo ready; setsid sleep 301.25 & sleep 302.25; wait";
+    let stubborn = "trap '' TERM; setsid sh -c 'echo $$ > orphan; exec sleep 300' & sleep 300 & echo $! > child; wait";
     let running = c.sbatch(&["-c4", "-o", "stubborn"], stubborn);
     let waiting = c.sbatch(&["-c4"], "true");
-    c.wait_file("stubborn", "ready");
+    let orphan = c.process("orphan");
+    let child = c.process("child");
     assert_eq!(c.shown(waiting, "Reason"), "Resources");
     c.run("scancel", &[&waiting.to_string()]).ok();
     assert!(c.sacct(waiting, "State").starts_with("CANCELLED"));
@@ -254,16 +258,22 @@ fn cancelling_leaves_nothing_behind() {
     c.wait("the node is free", |c| {
         c.run("sinfo", &["-h", "-o", "%C"]).line() == "0/4/0/4"
     });
-    assert!(!is_running("sleep 301.25") && !is_running("sleep 302.25"));
+    assert!(!orphan.running() && !child.running());
     assert!(c.sacct(running, "State").starts_with("CANCELLED"));
 
     // An interactive job goes with its client, however that ends.
-    let mut client = c.command("srun", &["sleep", "303.25"]).spawn().unwrap();
-    c.wait("the job runs", |_| is_running("sleep 303.25"));
+    let mut client = c
+        .command(
+            "srun",
+            &["sh", "-c", "echo $$ > interactive; exec sleep 300"],
+        )
+        .spawn()
+        .unwrap();
+    let interactive = c.process("interactive");
     client.kill().unwrap();
     assert_eq!(client.wait().unwrap().signal(), Some(9));
     c.wait("its job is gone", |c| {
-        !is_running("sleep 303.25") && c.run("squeue", &["-h"]).ok().is_empty()
+        !interactive.running() && c.run("squeue", &["-h"]).ok().is_empty()
     });
 }
 

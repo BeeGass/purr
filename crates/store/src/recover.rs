@@ -19,8 +19,10 @@ use crate::blobs::{Place, Source};
 use crate::bundles::Bundles;
 use crate::format::{
     BLOB, EVENT, Frames, HEAD, HEADER, HISTORY, Kind, NODE_HISTORY, Next, OpenFile, VERSION,
-    create, decode_as, encode, frame, le64, note, random, split_record, sync_dir, sync_parent,
+    create, decode_as, encode, frame, le64, note, random, seal, split_record, sync_dir,
+    sync_parent,
 };
+use crate::front::Left;
 use crate::history::{Appender, Keys};
 use crate::node_history::{NodeAppender, NodeKeys};
 use crate::snapshot::{self, Loaded};
@@ -40,6 +42,8 @@ pub(crate) struct Recovered {
     /// Bytes of log that the snapshot does not cover.
     pub log_bytes: u64,
     pub snapshot_len: u64,
+    /// What the log had not been given yet when its last controller ended. It has it now.
+    pub left: Left,
     pub lock: File,
 }
 
@@ -87,6 +91,7 @@ pub(crate) fn recover(
         node_spans: Vec::new(),
         bundles: Vec::new(),
         log_bytes: 0,
+        left: Left::read(dir).map_err(&io)?,
     };
     let logs: Vec<u64> = files
         .logs
@@ -162,6 +167,7 @@ pub(crate) fn recover(
         node_history,
         log_bytes: replay.log_bytes,
         snapshot_len: snapshot.len,
+        left: replay.left,
         lock,
     })
 }
@@ -179,6 +185,7 @@ struct Replay {
     /// The blobs to keep with them.
     bundles: Vec<BlobId>,
     log_bytes: u64,
+    left: Left,
 }
 
 impl Replay {
@@ -223,6 +230,9 @@ impl Replay {
                     Next::End => break,
                 }
             }
+            if i + 1 == logs.len() {
+                filled = filled.max(self.catch_up(&mut frames, &file, sync)?);
+            }
             self.log_bytes += frames.pos - HEADER as u64;
             // A segment of an earlier version is read, but never appended to.
             newest = (frames.version == VERSION).then(|| Segment {
@@ -234,6 +244,33 @@ impl Replay {
             });
         }
         Ok(newest)
+    }
+
+    /// Adds to the end of the log what was kept elsewhere and never got there. Returns where it
+    /// ends then.
+    fn catch_up(
+        &mut self,
+        frames: &mut Frames,
+        file: &Arc<OpenFile>,
+        sync: bool,
+    ) -> Result<u64, StoreError> {
+        if let Some(body) = self
+            .left
+            .recoverable(self.last, frames.version)
+            .map_err(StoreError::io(&file.path))?
+        {
+            let at = frames.pos;
+            let mut frame = vec![0; HEAD];
+            frame.extend_from_slice(&body);
+            seal(&mut frame, frames.salt);
+            file.append(at, &frame)
+                .and_then(|()| if sync { file.file.sync_data() } else { Ok(()) })
+                .map_err(StoreError::io(&file.path))?;
+            self.frame(frames.version, &body, at + HEAD as u64, file)
+                .map_err(|what| StoreError::damaged(&file.path, at, what))?;
+            frames.pos = at + frame.len() as u64;
+        }
+        Ok(frames.pos)
     }
 
     /// Applies the body of one log frame written by `version`, which is at `at` in `file`.
@@ -250,6 +287,7 @@ impl Replay {
             return Err(format!("expected commit {expected}"));
         }
         let mut rest = body.get(16..).unwrap_or_default();
+        self.left.compare(first, upto, rest);
         while !rest.is_empty() {
             let (tag, payload, next) = split_record(rest).ok_or("a record is cut short")?;
             match tag {
@@ -303,7 +341,7 @@ impl Replay {
 
 /// Whether an intact frame starts anywhere behind `at`. A write that was cut short has
 /// nothing intact behind it; if something is there, the file is damaged.
-fn intact_after(file: &OpenFile, at: u64, salt: u32) -> io::Result<bool> {
+pub(crate) fn intact_after(file: &OpenFile, at: u64, salt: u32) -> io::Result<bool> {
     let mut rest = Vec::new();
     (&file.file).seek(SeekFrom::Start(at + 1))?;
     (&file.file).read_to_end(&mut rest)?;
@@ -414,7 +452,7 @@ fn list(dir: &Path) -> io::Result<Files> {
             Some((Kind::Snapshot, number)) => files.snapshots.insert(number),
             Some((Kind::History, number)) => files.history.insert(number),
             Some((Kind::NodeHistory, number)) => files.node_history.insert(number),
-            Some((Kind::Index, _)) | None => false,
+            Some((Kind::Index | Kind::Front, _)) | None => false,
         };
     }
     Ok(files)

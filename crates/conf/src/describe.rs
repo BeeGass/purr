@@ -339,6 +339,7 @@ pub fn describe(cluster: &ClusterConfig, daemon: Option<&DaemonConfig>) -> Vec<(
         set("SlurmdPort", node.port.to_string());
     }
     if let Some(d) = daemon {
+        set("CommitMode", d.commit_mode.name().into());
         let path = |p: &std::path::PathBuf| p.display().to_string();
         let addr = d.controller_addr.as_ref().map(|a| format!("({a})"));
         let host = format!("{}{}", d.controller_host, addr.unwrap_or_default());

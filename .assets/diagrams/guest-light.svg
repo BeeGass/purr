@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 330" width="880" height="330" role="img" aria-labelledby="title desc" font-family="system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+  <title id="title">What happens to a guest</title>
+  <desc id="desc">A job in a spare partition is a guest. It waits in the queue, runs while the owners of a GPU rest, is frozen within about a second when an owner computes and keeps its memory, and goes on afterwards. When an owner needs the memory it holds, the guest gets a signal and its grace time to save, then goes back to the queue.</desc>
+  <style>
+    .surface { fill: #ffffff }
+    text { fill: #1f2328; font-size: 15px; font-weight: 600 }
+    .heading { font-size: 18px }
+    .note { fill: #59636e; font-size: 13.5px; font-weight: 400 }
+    .code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace; font-size: 13px; font-weight: 400 }
+    .area { fill: #ffffff; stroke: #c2c9d1 }
+    .box { fill: #ffffff; stroke: #8b949e }
+    .hot { fill: #dd5b1c; fill-opacity: .07; stroke: #dd5b1c }
+    .cool { fill: #257de0; fill-opacity: .06; stroke: #257de0 }
+    .wire { fill: none; stroke: #59636e; stroke-width: 1.8; stroke-linejoin: round }
+    .thin { fill: none; stroke: #c2c9d1; stroke-width: 1.4 }
+    .hotwire { stroke: #dd5b1c }
+    .coolwire { stroke: #257de0 }
+    .dash { stroke-dasharray: 6 5 }
+    .tip { fill: #59636e }
+    .orange { fill: #dd5b1c }
+    .blue { fill: #257de0 }
+  </style>
+  <rect class="surface" width="880" height="330"/>
+  <text class="heading" x="2" y="23">What happens to a guest</text>
+  <text class="note" x="2" y="46">A job of a spare partition, on a GPU that somebody else has reserved.</text>
+  <rect class="box" x="2" y="104" width="176" height="66" rx="8"/>
+  <text x="90" y="132" text-anchor="middle">Waits</text>
+  <text class="note" x="90" y="153" text-anchor="middle">in the queue</text>
+  <rect class="hot" x="340" y="104" width="200" height="66" rx="8"/>
+  <text x="440" y="132" text-anchor="middle">Computes</text>
+  <text class="note" x="440" y="153" text-anchor="middle">while the owners rest</text>
+  <rect class="cool" x="690" y="104" width="188" height="66" rx="8"/>
+  <text x="784" y="132" text-anchor="middle">Stands still</text>
+  <text class="note" x="784" y="153" text-anchor="middle">frozen, keeps its memory</text>
+  <rect class="box" x="340" y="248" width="200" height="66" rx="8"/>
+  <text x="440" y="276" text-anchor="middle">Saves its work</text>
+  <text class="note" x="440" y="297" text-anchor="middle">SIGTERM, then GraceTime</text>
+  <path class="wire hotwire" d="M178 137H331"/>
+  <path class="orange" d="M339 137l-10 -5v10z"/>
+  <text class="note" x="259" y="126" text-anchor="middle">a GPU is idle</text>
+  <path class="wire coolwire" d="M540 124H681"/>
+  <path class="blue" d="M689 124l-10 -5v10z"/>
+  <text class="note" x="615" y="98" text-anchor="middle">an owner computes:</text>
+  <text class="note" x="615" y="115" text-anchor="middle">within about a second</text>
+  <path class="wire hotwire" d="M690 152H549"/>
+  <path class="orange" d="M541 152l10 -5v10z"/>
+  <text class="note" x="615" y="172" text-anchor="middle">the owners rest again</text>
+  <path class="wire" d="M440 170V239 M784 170V281H549"/>
+  <path class="tip" d="M440 247l-5 -10h10z M541 281l10 -5v10z"/>
+  <text class="note" x="452" y="211">somebody needs the memory it holds</text>
+  <path class="wire" d="M340 281H90V179"/>
+  <path class="tip" d="M90 171l-5 10h10z"/>
+  <text class="note" x="215" y="271" text-anchor="middle">back into the queue,</text>
+  <text class="note" x="215" y="301" text-anchor="middle">and later on from what it saved</text>
+</svg>

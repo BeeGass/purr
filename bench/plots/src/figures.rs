@@ -3,9 +3,9 @@
 mod checks;
 mod durability;
 mod footprint;
-pub(crate) mod format7;
 mod gpu;
 mod latency;
+pub(crate) mod release;
 mod scheduler;
 mod throughput;
 
@@ -15,7 +15,7 @@ pub(crate) use footprint::footprint;
 pub(crate) use gpu::gpu;
 pub(crate) use latency::latency;
 pub(crate) use scheduler::scheduler;
-pub(crate) use throughput::throughput;
+pub(crate) use throughput::{archived_throughput, throughput};
 
 const WIDTH: f64 = 880.0;
 

@@ -6,252 +6,222 @@
 </p>
 
 <p align="center">
-  <b>A Rust workload manager for a workstation or a cluster.</b><br>
-  Run jobs with <code>purr</code> or its Slurm-compatible commands. Both use the same queue.
+  <b>A small, fast workload manager that tells you what it is doing.</b><br>
+  For one workstation or a whole cluster. Your Slurm scripts run as they are.
 </p>
 
 <p align="center">
-  <a href="https://github.com/BeeGass/purr/releases/tag/v0.2.2">Download v0.2.2</a> ·
-  <a href="#try-it">Try it</a> ·
-  <a href="docs/README.md">Documentation</a> ·
-  <a href="docs/migration-from-slurm.md">Moving from Slurm</a> ·
-  <a href="docs/performance.md">Benchmarks</a> ·
-  <a href="https://github.com/BeeGass/purr/actions/workflows/ci.yml">CI</a> ·
-  <a href="LICENSE">MIT</a>
+  <a href="https://github.com/BeeGass/purr/actions/workflows/ci.yml"><img src="https://github.com/BeeGass/purr/actions/workflows/ci.yml/badge.svg?branch=main" alt="State of the checks"></a>
+  <a href="https://github.com/BeeGass/purr/releases/latest"><img src="https://img.shields.io/github/v/release/BeeGass/purr?color=dd5b1c" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-dd5b1c" alt="MIT licence"></a>
 </p>
 
----
+<p align="center">
+  <a href="#try-it-in-a-minute">Try it</a> ·
+  <a href="#install-it">Install</a> ·
+  <a href="docs/README.md">Documentation</a> ·
+  <a href="docs/migration-from-slurm.md">Coming from Slurm</a> ·
+  <a href="docs/performance.md">Measurements</a>
+</p>
 
-A single Linux machine can run purr with one binary, one daemon and no external database.
-Submit a `#SBATCH` script, ask `purr why` what is holding it up, then follow its output
-with `purr logs`. On a cluster, the same binary can run the controller, compute nodes
-and login services separately.
+Several people, or several programs, want the same CPUs and GPUs. purr decides who gets what and
+when, holds every job to what it asked for, and starts the next one as soon as there is room. When
+something has to wait, you can ask why, and the answer is one you can act on:
 
-## Install purr 0.2.2
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".assets/terminal/why-dark.svg">
+  <img src=".assets/terminal/why-light.svg" width="100%" alt="A session in a terminal. Job 3 waits. purr why 3 says that it would start now with a time limit of at most 01:59:00. After scontrol update job=3 timelimit=1:30:00 the queue shows it running at once.">
+</picture>
 
-| Platform | Installation | What runs there |
-|---|---|---|
-| [Ubuntu](docs/installation.md#ubuntu) | Download the [amd64](https://github.com/BeeGass/purr/releases/download/v0.2.2/purr_0.2.2_amd64.deb) or [arm64](https://github.com/BeeGass/purr/releases/download/v0.2.2/purr_0.2.2_arm64.deb) DEB, verify it, then run `sudo apt install ./purr_0.2.2_$(dpkg --print-architecture).deb`. | Controller, worker and client. Debian packages also cover ppc64el and riscv64. |
-| [NixOS](docs/installation.md#nixos) | `nix profile add 'github:BeeGass/purr/main?dir=packaging/nix#purr'` | Static Linux binaries for x86-64 and Arm64. The guide also covers declarative installation. |
-| [macOS](docs/installation.md#macos) | `brew tap beegass/purr https://github.com/BeeGass/purr` then `brew install beegass/purr/purr-bin` | Apple Silicon and Intel clients submit jobs to Linux. A [Universal2 archive](https://github.com/BeeGass/purr/releases/download/v0.2.2/purr-0.2.2-macos.tar.gz) is also available. |
-| [Windows](docs/installation.md#windows) | Extract the [x64](https://github.com/BeeGass/purr/releases/download/v0.2.2/purr-0.2.2-windows-x86_64.zip) or [Arm64](https://github.com/BeeGass/purr/releases/download/v0.2.2/purr-0.2.2-windows-arm64.zip) ZIP and run `.\install.ps1` from its folder in PowerShell. | Windows commands call purr inside WSL 2. |
-| [Docker](docs/installation.md#docker) | `docker pull ghcr.io/beegass/purr:0.2.2` | A disposable Linux cluster for amd64 and arm64. |
+- **It starts short jobs quickly.** In the [0.2.2 single-host run](docs/performance.md#waiting),
+  `srun true` took 5 ms. For jobs submitted back to back, the time from submission
+  to the first command in the job script was about 4 ms.
+- **It explains itself.** Why a job waits, what would let it start, where its processes hang, who
+  holds a GPU and does nothing with it.
+- **It keeps GPUs busy.** Jobs can share a card, and guests can use one while its owner is away.
+- **It records jobs before answering by default.** The released controller retained all acknowledged
+  jobs across [24 process-crash trials](docs/performance.md#after-a-crash).
+- **It is one program.** No database, no second daemon for accounts, 7 MiB of idle memory in our test. On a single
+  machine it needs no configuration.
+- **Programs can use it too.** JSON everywhere, a REST interface, and budgets for coding agents.
 
-Check `purr version` after installing. The [release page](https://github.com/BeeGass/purr/releases/tag/v0.2.2)
-has the versioned downloads and checksums. Package managers follow the latest published pins.
+## Try it in a minute
 
-## Try it
-
-For a disposable single-node queue, start a shell in the [container](packaging/container/Dockerfile).
+With Docker, and nothing to clean up afterwards:
 
 ```bash
-docker pull ghcr.io/beegass/purr:0.2.2
 docker run -it --rm ghcr.io/beegass/purr:0.2.2
 ```
 
-Inside the container, run a foreground job and then follow a batch job by its ID.
+You are now on a cluster of one machine. Say what a command needs, and run it:
 
 ```bash
-purr run --cpus 1 --mem 256M --time 1m -- hostname
-job=$(purr batch --cpus 1 --mem 256M --time 1m -- sh -c 'sleep 5 && echo done')
-squeue -j "$job"
-purr wait "$job"
-purr logs "$job"
+purr run --cpus 2 --mem 512M --time 1m -- echo hello   # waits, and shows the output
+job=$(purr batch --cpus 1 --mem 256M --time 5m -- sh -c 'sleep 20; echo done')
+purr queue            # what runs, and what waits
+purr logs -f "$job"   # what it prints, until it is over
 ```
 
-The default container demonstrates scheduling without enforcing host cgroup limits.
-For a private Linux trial, follow [Getting started](docs/getting-started.md).
-[Installation](docs/installation.md) covers Linux packages, the macOS client, Windows
-through WSL 2, and a [Compose cluster](packaging/container/compose.yaml) with two compute nodes.
+Know Slurm already? Then you know the rest. `sbatch`, `srun`, `squeue`, `scancel`, `sinfo` and
+`sacct` work on the same jobs, and so do `#SBATCH` lines. To try purr on your own machine, without
+root and next to an installed Slurm, follow [Getting started](docs/getting-started.md).
 
-## What's new in 0.2.2
+## Ask it anything
 
-- **File distribution.** `sbcast` can prepare chunks once and relay them to
-  the rest of an allocation. During a rolling upgrade, use `--treewidth=off`
-  until all forwarding nodes and job shepherds support the new operation.
-- **Controller recovery.** With replication configured, an operator can choose
-  local or quorum acknowledgement. An incomplete scan cannot confirm a quorum
-  write. The default remains asynchronous replication.
-- **Job results and GPU accounting.** A yielding guest retains a peer's
-  timeout regardless of report order. Shared GPU accounting keeps the sum of
-  the attributed energy within the measured device total.
-
-The release also includes the tools to [try purr alongside Slurm or switch schedulers](#bringing-slurm-history-with-you)
-and import completed jobs and steps into an offline purr store.
-
-## Run jobs and manage a cluster
-
-| Task | Where to start |
+| | |
 |---|---|
-| Check a host or prepare a cluster | [`purr doctor` and `purr init`](docs/installation.md#check-a-host-and-prepare-configuration) report readiness and generate starter files. |
-| Run different components together | [Heterogeneous jobs](docs/groups.md) reserve all components in one decision. Change a job's node count with [`scontrol update`](docs/groups.md#changing-the-node-count). |
-| Launch distributed programs | [PMI-2 and PMIx](docs/mpi.md) connect MPI ranks. [Step commands](docs/commands.md#run-and-watch-a-step) can broadcast files with LZ4 or forward X11. |
-| Keep work running | [Services](docs/services.md) can keep spare workers. [Checkpoint and yield](docs/preemption.md) lets a job save progress and give back capacity. |
-| Automate jobs and accounting | Use [versioned JSON Lines](docs/command-json.md), [REST over TLS with optional client certificates](docs/rest.md), or the [Python client](sdk/python/purr_client.py). |
-| Operate several controllers or sites | [Controller failover](docs/design/format-7.md#what-survives-a-controller-failure) protects one queue. [Federation](docs/federation.md) routes work across independent clusters. |
+| [`purr why 42`](docs/commands.md#purr-why) | Why a job waits and what would let it start now, or how it ended |
+| [`purr top`](docs/commands.md#purr-top) | The queue, the GPUs and the nodes on one screen |
+| [`purr gpus`](docs/commands.md#purr-gpus) | Every GPU, who holds it, and since when it has been idle |
+| [`purr fit`](docs/commands.md#purr-fit) | Who asks for much more than they use, and what would have been enough |
+| [`purr stacks 42`](docs/commands.md#purr-stacks) | Where every process of a hanging job stands |
+| [`purr shell 42`](docs/commands.md#purr-shell) | A shell inside a running job |
+| [`purr undo 42`](docs/commands.md#purr-undo) | The job you cancelled by mistake, back where it was in the queue |
+| [`purr rerun 42`](docs/commands.md#purr-rerun) | A job again exactly as it was, with [its input files](docs/job-bundles.md) if you kept them |
+| [`purr replay`](docs/commands.md#purr-replay) | What another configuration would have done with last month's jobs |
 
-**Upgrading an existing queue?** Back up the whole state directory first.
-Like 0.2.0 and 0.2.1, purr 0.2.2 writes [store format 7](docs/design/format-7.md) and uses
-[protocol 6](docs/installation.md#older-local-clients). It reads formats 1–6.
-Rolling back to one of those formats requires the old backup.
+There is more: [parameter sweeps](docs/sweeps.md) whose workers fetch the next task themselves,
+[warm workers](docs/pools.md) for short requests, [services](docs/services.md) that are kept running,
+and [jobs that save their work](docs/preemption.md) when asked to make room.
 
-Moving from Slurm starts with `purr check --config /etc/slurm/slurm.conf`.
-The [command comparison](docs/benchmarks/slurm-comparison.md#cli-compatibility) recorded
-185 matches and 23 deliberate differences in 208 cases. See [compatibility](docs/compatibility.md)
-for the limits on flags, plugins and protocols.
-
-## Bringing Slurm history with you
-
-[Download and verify the installers](docs/installation.md#side-by-side-trials-and-automated-cutover)
-or use the scripts in the v0.2.2 source tree. Preview either option on Linux.
-
-```sh
-sh install-coexist.sh --version 0.2.2 --user --cpus 8 --mem 16G --gpus 0 --dry-run
-sh install-transition.sh --version 0.2.2 --dry-run
-```
-
-[`install-coexist.sh`](install-coexist.sh) sets up a separate queue. Use
-`with-purr sbatch train.sh` to opt in while `sbatch` still targets Slurm.
-[`install-transition.sh`](install-transition.sh) can drain Slurm, export
-accounting, restore accounts, reservations and schedules, and resubmit waiting
-batches with new IDs. The [migration guide](docs/migration-from-slurm.md#transfer-a-slurm-site)
-maps the source database, job records and logs to their destinations.
-
-For history alone, `purr import-slurm` reads a `sacct -P` export and keeps
-the original job IDs. Stop the controller that owns the destination store
-before importing. Keep the original output files accessible for `purr logs`.
-
-**Before switching**, verify the backups, check the controller's actual state
-directory and rehearse the [history import](docs/migration-from-slurm.md#rehearse-the-history-import)
-on a private store. Leave `--purge-slurm` off while you verify the new queue.
-
-## What a job waits for
-
-purr schedules when resources or requests change. It reserves the cores and memory
-a waiting job needs, so a smaller job can use the rest of the node without moving the
-first job's planned start.
+## Fast where you notice it
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".assets/format7/latency-dark.svg">
-  <img src=".assets/format7/latency-light.svg" width="100%" alt="Median command times. Running true took 2.40 ms with purr and 26.80 ms with Slurm. Listing 10,000 jobs took 7.19 and 32.13 ms, and broadcasting 1 MiB to 64 nodes took 26.16 and 39.29 ms. Slurm acknowledged a single NVMe submission in memory sooner.">
+  <source media="(prefers-color-scheme: dark)" srcset=".assets/figures/latency-dark.svg">
+  <img src=".assets/figures/latency-light.svg" width="100%" alt="How long six everyday things take with purr 0.2.2, with Slurm 25.11.2 tuned for quick starts, and with Slurm as it comes. The table on the performance page has the numbers.">
 </picture>
 
-The [Format 7 measurements](docs/performance.md#format-7-measurements) compare
-development builds through Revision 13 with Slurm 25.11.2. All 64 node daemons
-ran on **one host**.
-The [full comparison](docs/benchmarks/slurm-comparison.md) includes tail latency, memory,
-startup time and the raw tables.
+We ran the released 0.2.2 and Slurm 25.11.2 on the same eight hardware threads and XFS volume.
+Each point averages two or three round medians. [Changing the storage setup](docs/performance.md#your-disk-decides)
+reversed the submission result. With Btrfs on a different drive, `sbatch` took 4.66 ms with purr
+and 1.26 ms with tuned Slurm. [Performance](docs/performance.md) covers admission, completion,
+resource use and how to repeat the measurements. On Linux with Docker,
+`just bench-slurm` runs the [strict comparison](bench/README.md#test-against-stock-and-tuned-slurm).
+One slower observation in any paired round fails the test.
 
-### Ask the scheduler
+We also [compared 19 ways to schedule the same work](docs/controller-experiments.md).
+On the mixed synthetic workload, one feedback policy cut mean wait by 8.8%.
+The [six-policy follow-up](docs/controller-confirmation.md) protected wide
+jobs but increased overall tail wait. Neither candidate qualified for
+deployment. Run the experiments offline with `just controllers`.
 
-```console
-$ purr why 3
-Job 3 (prep, alice) is waiting.
-  It waits for room in partition main.
-  1 waiting job is considered before it.
-  It is expected to start at 2027-01-11T22:24:32 (in 06:59:58) on n1, if nobody submits anything
-  more important and every job takes as long as it may.
-  That becomes possible when job 2 (report, alice) ends.
-  Any one of these would let it start now:
-    - a time limit of at most 05:59:00 (it asks for 08:00:00)
-```
+## GPUs that do not sit idle
 
-| Command | What it tells you or does |
-|---|---|
-| `purr top` | The queue, the GPUs and the nodes on one screen |
-| `purr undo` | The job you cancelled by mistake, back where it was |
-| `purr why JOBID` | Find the blocker and a change that would let the job start now, or see how a finished job ended. |
-| `purr gpus` | Every GPU, who holds it, and since when it has been idle |
-| `purr fit` | Who asks for much more than they use |
-| `purr events --follow` | Everything that happens, as lines of JSON |
-| `purr shell JOBID` | A shell inside a running job |
-| `purr stacks JOBID` | Where every process of a hanging job stands |
-| `purr rerun JOBID` | Run a [saved bundle](docs/job-bundles.md) again with its pinned inputs |
-| `purr replay` | What another configuration would have done with last month's jobs |
+A notebook holds a GPU all day and computes for an hour of it. Mark a partition as spare, and its
+jobs become guests: they compute while the owner rests, stop within about a second when the owner is
+back, and go on later.
 
-[More about these commands](docs/commands.md)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".assets/figures/lending-dark.svg">
+  <img src=".assets/figures/lending-light.svg" width="100%" alt="A real GPU, second by second. Its owner computes a third of the time, and a guest most of the rest.">
+</picture>
 
-## Sharing a GPU
-
-A shard reserves a fraction of a GPU. On a card configured with 96 shards, this
-request asks for a quarter of the card.
+Nothing is lent unless an administrator says so. To share a card on purpose, ask for a part
+of it, here a quarter of 96 shards:
 
 ```bash
 purr run --cpus 4 --mem 8G --time 30m --shards 24 -- python train.py
 ```
 
-With `EnforceShards=yes`, purr monitors memory use and ends jobs that exceed their
-share. Separately, a partition can [lend idle capacity](docs/gpus.md#fill-what-is-idle)
-to guest jobs. A guest can be frozen while the owner computes or asked to release
-memory. Leave headroom for owners whose allocations grow suddenly.
+purr can also [end jobs that exceed their part](docs/gpus.md#share-a-card), which Slurm only counts.
+[Keeping GPUs busy](docs/gpus.md) explains all of it, and what an owner may notice.
+
+## How it works
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".assets/format7/gpu-dark.svg">
-  <img src=".assets/format7/gpu-light.svg" width="100%" alt="Four CUDA jobs finished in 1.667 s on purr shards, 2.005 s on Slurm shards and 10.006 s with sequential whole-card access. Slurm had lower single-step p95 latency.">
+  <source media="(prefers-color-scheme: dark)" srcset=".assets/diagrams/overview-dark.svg">
+  <img src=".assets/diagrams/overview-light.svg" width="100%" alt="Commands and programs ask the controller. By default it syncs its log before answering. It plans and sends orders to nodes, which run jobs in control groups. An optional standby holds a copy of the log.">
 </picture>
 
-In a [separate lending test](docs/performance.md#gpus) on the same RTX PRO 6000,
-the owner kept 99.33% of its solo kernel rate while guests were frozen.
+The scheduler is a pure function of what has happened: no clock, no threads, no input or output. That
+makes it quick, and it makes it testable. Everything else in the program writes events to its log and
+acts on them. [Architecture](docs/design/architecture.md) tells the whole story.
 
-## What survives a restart
+Each job has a small process of its own that looks after it, so jobs go on while the controller is
+restarted or [upgraded](docs/installation.md#upgrades). If one controller is not enough, a
+[standby](docs/design/format-7.md#what-survives-a-controller-failure) keeps a copy and takes over.
 
-<img src=".assets/architecture.svg" width="100%" alt="Commands and REST share a controller. Its scheduler records events locally before dispatching work. A shepherd on the compute node supervises the job. An optional standby receives a background copy.">
+## For programs, and for coding agents
 
-The controller syncs the local write-ahead log before `sbatch` returns a job ID.
-That adds work to a single submission. Under load, several submissions can share one sync.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".assets/format7/durability-dark.svg">
-  <img src=".assets/format7/durability-light.svg" width="100%" alt="The paired NVMe test measured 2.96 ms per single durable submission for purr and 2.01 ms in memory for Slurm. After a controller kill purr recovered 200 of 200 acknowledged jobs and Slurm recovered zero.">
-</picture>
-
-The [crash test](docs/performance.md#durability-on-nvme) restarted the controller on
-its original disk. A [standby with its own disk](docs/design/format-7.md) receives
-event-driven commit pushes (`PURR_HA_SYNC_MODE=async`) or synchronous quorum-fenced
-writes (`PURR_HA_SYNC_MODE=quorum`).
-
-## Workflows and coding agents
-
-Use a [sweep](docs/sweeps.md) to let workers claim tasks as they finish, or a
-[warm pool](docs/pools.md) for repeated short requests. An [agent scope](docs/agents.md)
-limits a session's budget and cleans up jobs when its lease expires. Repeating the
-same request with the same key lets the caller recover from an interrupted reply.
+Every command can [answer in JSON](docs/command-json.md), and there is a [REST interface](docs/rest.md)
+that speaks Slurm's paths, with TLS and tokens. For a coding agent, open a scope. It has a budget, and
+ends with whoever opened it, together with all of its jobs:
 
 ```bash
 eval "$(purr agent start fix-issue-7 --gpu-hours 4 --jobs 20 --lease 5m --while $$)"
-purr agent run -c 8 --mem 16G --time 10m --key test-1f3a -- cargo test
+purr agent run --cpus-per-task 8 --mem 16G --time 10m --key test-1f3a -- cargo test
 ```
 
-## How it is checked
+The answer is one JSON object with the result, what the job used and the end of its output. Asking
+again with the same key waits for the same job instead of starting another.
+[Coding agents](docs/agents.md) has a paragraph to paste into your agent's instructions.
+
+## How do we know that it works?
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".assets/format7/checks-dark.svg">
-  <img src=".assets/format7/checks-light.svg" width="100%" alt="Recorded Format 7 results include 5,298 Lean theorems, 615 expected TLA+ verdicts, 2,404 workspace tests passed with 29 ignored, 208 CLI comparisons and 92 MPI checks.">
+  <source media="(prefers-color-scheme: dark)" srcset=".assets/figures/checks-dark.svg">
+  <img src=".assets/figures/checks-light.svg" width="100%" alt="0.2.2 verification included 5,386 Lean theorems, 287 million states in 661 TLA+ checks, 2,595 workspace tests on each Linux architecture, 50,000 fault histories per dev PR and 208 command comparisons with Slurm.">
 </picture>
 
-[Lean proofs](proof/README.md) cover scheduling rules under stated assumptions.
-[TLA+ models](proof/tla/README.md) explore bounded failure scenarios. Tests compare
-the models with Rust, and a simulator drives the controller through failures.
-[Correctness](docs/correctness.md) explains the recorded results, including 22 VM
-suites and the limits of tests on a single physical GPU.
+A scheduler that loses jobs, or hands out the same GPU twice, is worse than none. So the rules are
+[proved in Lean](proof/README.md), the protocol between controller and nodes is
+[explored in TLA+](proof/tla/README.md), and a simulator drives the real controller through crashes,
+lost messages and restarts. Most of the models contain a planted mistake and have to find it.
+[Correctness](docs/correctness.md) says what each of these covers, and what none of them does.
 
-The 0.2.2 checks also cover a failure found after v0.2.1. If a guest job
-is yielding when another node reaches its time limit, the order of the three
-node reports should not change the timeout into a script failure. CI tries
-all six orders, compares the controller with Lean and makes TLC reproduce
-the old behaviour. A separate model checks that an incomplete replication
-scan cannot advance a quorum acknowledgement.
+## Install it
+
+| | |
+|---|---|
+| **[Debian, Ubuntu](docs/installation.md#ubuntu)** | `sudo apt install ./purr_0.2.2_amd64.deb`, from the [release](https://github.com/BeeGass/purr/releases/latest) |
+| **[Fedora, Rocky, openSUSE, Arch, Alpine](docs/installation.md#get-it)** | Packages for each, for x86-64 and Arm; most also for POWER and RISC-V |
+| **[Nix](docs/installation.md#nixos)** | `nix profile add 'github:BeeGass/purr/main?dir=packaging/nix#purr'` |
+| **[macOS](docs/installation.md#macos)**, to use a cluster from there | `brew tap beegass/purr https://github.com/BeeGass/purr && brew install beegass/purr/purr-bin` |
+| **[Windows](docs/installation.md#windows)**, by way of WSL 2 | Unpack the [ZIP](https://github.com/BeeGass/purr/releases/latest) and run `.\install.ps1` |
+
+Then start it, and let it look at the machine:
+
+```bash
+sudo systemctl enable --now purr
+purr doctor
+```
+
+[Installation](docs/installation.md) goes on with several machines, checksums and upgrades.
+
+## Coming from Slurm
+
+Ask first what would become of your configuration. Nothing is changed:
+
+```bash
+purr check --config /etc/slurm/slurm.conf
+```
+
+You can run both [side by side](docs/installation.md#side-by-side-trials-and-automated-cutover), and
+when you are ready, a script drains Slurm, takes waiting jobs, accounts and history along, and
+[says how to go back](docs/installation.md#going-back). Of 208 command lines that we ran against both,
+185 gave the same result, and [the other 23 are explained](docs/compatibility.md). The
+[migration guide](docs/migration-from-slurm.md) leads you through it.
+
+## Before you rely on it
+
+purr is young. It runs a real workstation with a real GPU, and has been tried with 64 node daemons
+on one machine, but nobody has told us yet about a large cluster of real ones. MIG, AMD cards and
+InfiniBand are built from documentation and simulated tests. purr does not load Slurm's C plugins and
+does not speak its network protocol, so the two cannot form one cluster.
+[Compatibility](docs/compatibility.md) lists what is missing. If you try it on something bigger, please
+[tell us](https://github.com/BeeGass/purr/issues) how it went.
 
 ## Documentation
 
 | Use it | Run it | Look inside |
 |---|---|---|
-| [Getting started](docs/getting-started.md) | [Installation](docs/installation.md) | [Performance](docs/performance.md) |
-| [Commands](docs/commands.md) | [Configuration](docs/configuration.md) | [Correctness](docs/correctness.md) |
-| [Coding agents](docs/agents.md) | [Keeping GPUs busy](docs/gpus.md) | [Architecture](docs/design/architecture.md) |
-| [Compatibility](docs/compatibility.md) | [Operations](docs/operations.md) | [Contributing](CONTRIBUTING.md) |
-| [API & verification](docs/API_AND_VERIFICATION.md) | [Development checks](docs/development-checks.md) | [Slurm 25.11.2 comparison](docs/benchmarks/slurm-comparison.md) |
-| [Feature coverage](docs/feature-coverage.md) | [Changelog](CHANGELOG.md) | [Security](SECURITY.md) |
+| [Getting started](docs/getting-started.md) | [Installation](docs/installation.md) | [Architecture](docs/design/architecture.md) |
+| [Commands](docs/commands.md) | [Configuration](docs/configuration.md) | [Performance](docs/performance.md) |
+| [Keeping GPUs busy](docs/gpus.md) | [Operations](docs/operations.md) | [Correctness](docs/correctness.md) |
+| [MPI programs](docs/mpi.md) | [Accounts and fair share](docs/configuration.md#accounts-and-fair-share) | [Changelog](CHANGELOG.md) |
+| [Coding agents](docs/agents.md) | [Coming from Slurm](docs/migration-from-slurm.md) | [Contributing](CONTRIBUTING.md) |
+
+[All guides](docs/README.md), sorted by what you want to do.
 
 ## The name
 
@@ -262,4 +232,6 @@ really used.)
 
 ## Licence
 
-[MIT](LICENSE). purr contains no code of Slurm and is not affiliated with its makers.
+[MIT](LICENSE). purr contains no code of Slurm and is not affiliated with its makers. Please read
+[how we keep it that way](CONTRIBUTING.md#do-not-read-slurms-source-code) before you contribute.
+Found a security problem? [Tell us privately](SECURITY.md).

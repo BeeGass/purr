@@ -91,6 +91,8 @@ pub struct DaemonConfig {
     pub slurm_user: Option<String>,
     /// `KeyFile` in `purr.conf`: the cluster key.
     pub key_file: Option<PathBuf>,
+    /// `CommitMode` in `purr.conf`: what the controller waits for before it answers.
+    pub commit_mode: purr_core::cluster::CommitMode,
     /// `PeerCluster` lines in `purr.conf`: the other clusters of this installation.
     pub peers: Vec<PeerCluster>,
     /// `AuthAltTypes=auth/jwt` with its `AuthAltParameters`; tokens are not used without it.
@@ -114,6 +116,7 @@ impl Default for DaemonConfig {
             node_log: None,
             slurm_user: None,
             key_file: None,
+            commit_mode: purr_core::cluster::CommitMode::Disk,
             peers: Vec::new(),
             jwt: None,
             federation_key: None,

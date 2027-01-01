@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 460" width="880" height="460" role="img" aria-labelledby="title desc" font-family="system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+  <title id="title">Where Slurm records go during a transition</title>
+  <desc id="desc">The offline importer adds supported finished jobs and steps to accounting history. Live administration commands restore supported settings, reservations and schedules. Resubmitted batches receive new IDs. Symlinks and log reads depend on the original output files. Replay traces and optional SQL dumps remain separate archives.</desc>
+  <style>
+    .surface { fill: #ffffff }
+    text { fill: #1f2328; font-size: 15px; font-weight: 600 }
+    .heading { font-size: 18px }
+    .note { fill: #59636e; font-size: 13.5px; font-weight: 400 }
+    .column { fill: #59636e; font-size: 13.5px }
+    .rule { fill: none; stroke: #e4e8ec }
+    .edge { stroke: #c2c9d1 }
+    .live { color: #dd5b1c }
+    .files { color: #257de0 }
+    .icon { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
+    .wire { fill: none; stroke: currentColor; stroke-width: 1.8 }
+    .tip { fill: currentColor }
+    .files .wire { stroke-dasharray: 5 3 }
+    .surface { fill: #0d1117 }
+    text { fill: #f0f6fc }
+    .note, .column { fill: #9198a1 }
+    .rule { stroke: #262c34 }
+    .edge { stroke: #444c56 }
+    .live { color: #ee7433 }
+    .files { color: #338ced }
+  </style>
+  <rect class="surface" width="880" height="460"/>
+  <text class="heading" x="2" y="23">Where Slurm records go</text>
+  <text class="note" x="2" y="46">Each transfer depends on the exports and commands available at the site. Check each result after cutover.</text>
+
+  <text class="column" x="48" y="82">Slurm source</text>
+  <text class="column" x="314" y="82">Transfer step</text>
+  <text class="column" x="580" y="82">Destination</text>
+  <path class="rule edge" d="M2 94H878 M2 310H878"/>
+  <path class="rule" d="M2 166H878 M2 238H878 M2 382H878 M2 454H878"/>
+
+  <g class="live">
+    <g class="icon" transform="translate(7 118)">
+      <path d="M2 12a10 10 0 1 0 3-7L2 8 M2 2V8H8 M12 6V12L16 15"/>
+    </g>
+    <g class="icon" transform="translate(7 190)">
+      <path d="M2 5H7 M13 5H22 M2 12H13 M19 12H22 M2 19H5 M11 19H22"/>
+      <circle cx="10" cy="5" r="3"/><circle cx="16" cy="12" r="3"/><circle cx="8" cy="19" r="3"/>
+    </g>
+    <g class="icon" transform="translate(7 262)">
+      <path d="M3 5H21 M3 12H15 M3 19H10 M17 15L22 19L17 23Z"/>
+    </g>
+    <path class="wire" d="M254 130H287 M520 130H553 M254 202H287 M520 202H553 M254 274H287 M520 274H553"/>
+    <path class="tip" d="M295 130l-10 -5v10z M561 130l-10 -5v10z M295 202l-10 -5v10z M561 202l-10 -5v10z M295 274l-10 -5v10z M561 274l-10 -5v10z"/>
+  </g>
+  <g class="files">
+    <g class="icon" transform="translate(7 334)">
+      <path d="M10 6L13 3a5.7 5.7 0 0 1 8 8l-4 4a5.7 5.7 0 0 1-8 0 M14 18l-3 3a5.7 5.7 0 0 1-8-8l4-4a5.7 5.7 0 0 1 8 0"/>
+    </g>
+    <g class="icon" transform="translate(7 406)">
+      <path d="M2 3H22V8H2Z M4 8V21H20V8 M9 13H15"/>
+    </g>
+    <path class="wire" d="M254 346H287 M520 346H553 M254 418H287 M520 418H553"/>
+    <path class="tip" d="M295 346l-10 -5v10z M561 346l-10 -5v10z M295 418l-10 -5v10z M561 418l-10 -5v10z"/>
+  </g>
+
+  <text x="48" y="125">Finished jobs and steps</text>
+  <text class="note" x="48" y="146">sacct-full.psv</text>
+  <text x="314" y="125">purr import-slurm</text>
+  <text class="note" x="314" y="146">With the controller stopped</text>
+  <text x="580" y="125">Accounting history</text>
+  <text class="note" x="580" y="146">Selected fields and estimated allocations</text>
+
+  <text x="48" y="197">Accounts and policies</text>
+  <text class="note" x="48" y="218">Reservations and schedules</text>
+  <text x="314" y="197">Live admin commands</text>
+  <text class="note" x="314" y="218">sacctmgr, scontrol, scrontab</text>
+  <text x="580" y="197">Active site settings</text>
+  <text class="note" x="580" y="218">Review skipped or unsupported entries</text>
+
+  <text x="48" y="269">Waiting batch jobs</text>
+  <text class="note" x="48" y="290">Pending and held scripts</text>
+  <text x="314" y="269">Resubmit with sbatch</text>
+  <text class="note" x="314" y="290">Stage jobs on hold</text>
+  <text x="580" y="269">New IDs in the purr queue</text>
+  <text class="note" x="580" y="290">The “ids” file maps old IDs to new ones</text>
+
+  <text x="48" y="341">Job output and errors</text>
+  <text class="note" x="48" y="362">Original stdout and stderr</text>
+  <text x="314" y="341">Create symlinks</text>
+  <text class="note" x="314" y="362">For files found on disk</text>
+  <text x="580" y="341">Local log access</text>
+  <text class="note" x="580" y="362">purr logs needs the original files</text>
+
+  <text x="48" y="413">Replay and SQL exports</text>
+  <text class="note" x="48" y="434">replay-jobs.psv and .sql.gz</text>
+  <text x="314" y="413">Keep separate copies</text>
+  <text class="note" x="314" y="434">When export succeeds</text>
+  <text x="580" y="413">Offline archives</text>
+  <text class="note" x="580" y="434">Input for purr replay and a SQL backup</text>
+</svg>

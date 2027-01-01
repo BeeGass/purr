@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 178" width="880" height="178" role="img" aria-labelledby="t d" font-family="system-ui,-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title id="t">Completed jobs per second</title>
+<desc id="d">purr measured 1,000 jobs × 3 rounds. purr: 487 jobs per second. Slurm, tuned measured 1,000 jobs × 3 rounds. Slurm, tuned: 297 jobs per second. Slurm, default measured 200 jobs × 1 round. Slurm, default: 2.9 jobs per second.</desc>
+<text x="0.0" y="20.0" text-anchor="start" font-size="17" font-weight="600" fill="#1f2328">Completed jobs per second</text>
+<text x="0.0" y="41.0" text-anchor="start" font-size="12.5" font-weight="400" fill="#59636e">Mean rates from first submission to last completion. Each job has its own sbatch. Batch sizes and rounds are shown below.</text>
+<path d="M295.0 62.0L295.0 170.0" stroke="#c2c9d1" stroke-width="1" fill="none"/>
+<text x="118.0" y="84.5" text-anchor="end" font-size="13.5" font-weight="400" fill="#1f2328">purr</text>
+<text x="283.0" y="84.5" text-anchor="end" font-size="12.5" font-weight="400" fill="#59636e">1,000 jobs × 3 rounds</text>
+<path d="M295.0 70.0h471.0a4.0 4.0 0 0 1 4.0 4.0v12.0a4.0 4.0 0 0 1 -4.0 4.0h-471.0z" fill="#dd5b1c"/>
+<text x="780.0" y="84.5" text-anchor="start" font-size="13.5" font-weight="600" fill="#1f2328">487</text>
+<text x="118.0" y="120.5" text-anchor="end" font-size="13.5" font-weight="400" fill="#1f2328">Slurm, tuned</text>
+<text x="283.0" y="120.5" text-anchor="end" font-size="12.5" font-weight="400" fill="#59636e">1,000 jobs × 3 rounds</text>
+<path d="M295.0 106.0h285.3a4.0 4.0 0 0 1 4.0 4.0v12.0a4.0 4.0 0 0 1 -4.0 4.0h-285.3z" fill="#8b949e"/>
+<text x="594.3" y="120.5" text-anchor="start" font-size="13.5" font-weight="600" fill="#1f2328">297</text>
+<text x="118.0" y="156.5" text-anchor="end" font-size="13.5" font-weight="400" fill="#1f2328">Slurm, default</text>
+<text x="283.0" y="156.5" text-anchor="end" font-size="12.5" font-weight="400" fill="#59636e">200 jobs × 1 round</text>
+<path d="M295.0 142.0h1.4a1.4 1.4 0 0 1 1.4 1.4v17.2a1.4 1.4 0 0 1 -1.4 1.4h-1.4z" fill="#8b949e"/>
+<text x="307.8" y="156.5" text-anchor="start" font-size="13.5" font-weight="600" fill="#1f2328">2.9</text>
+</svg>

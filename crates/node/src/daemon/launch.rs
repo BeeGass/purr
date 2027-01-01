@@ -76,6 +76,7 @@ impl Daemon {
             shepherd: None,
             process: None,
             report: None,
+            retry_report_at: None,
             dir,
         };
         if let Err((end, why)) = self.start_run(run, launch, &mut record) {
@@ -95,7 +96,7 @@ impl Daemon {
                 note: Some(why),
                 ..Report::default()
             };
-            keep(&record.dir, &report);
+            record.retry_report_at = keep(&record.dir, &report);
             if record.managed {
                 // The supervisor could have started before its control
                 // connection failed. Settle its cgroup and durable intent
@@ -415,8 +416,8 @@ impl Daemon {
 
     fn start_shepherd(&mut self, run: Run, order: &[u8], record: &mut Record) -> io::Result<()> {
         let dir = record.dir.clone();
-        spool::write(&dir.join(spool::RECORD), record.facts.write().as_bytes())?;
-        spool::write(&dir.join(spool::LAUNCH), order)?;
+        spool::note(&dir, spool::RECORD, record.facts.write().as_bytes())?;
+        spool::note(&dir, spool::LAUNCH, order)?;
         // We make the socket, so that connecting to it works from the start and fails only
         // once the shepherd is gone.
         let socket = spool::socket_path(&dir.join(spool::SOCKET))?;

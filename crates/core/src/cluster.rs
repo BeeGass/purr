@@ -759,6 +759,42 @@ impl PriorityWeights {
     }
 }
 
+/// `CommitMode` in `purr.conf`: what the controller waits for before it speaks.
+///
+/// A crash of the controller loses nothing that anybody was told in any of them. They differ in
+/// what a power cut can take, which is at most what was decided in the last few milliseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CommitMode {
+    /// Answers and orders wait for the disk. A power cut loses nothing that anybody was told.
+    #[default]
+    Disk,
+    /// Answers wait until the kernel has what they say, orders to nodes for the disk. A power
+    /// cut can take the newest submissions with it, but never one that a node has started.
+    Crash,
+    /// The launch of a job does not wait for the disk either. After a power cut of the
+    /// controller, a job that had just been started can be started once more, as a new attempt.
+    Fast,
+}
+
+impl CommitMode {
+    /// Its name in the configuration.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Disk => "disk",
+            Self::Crash => "crash",
+            Self::Fast => "fast",
+        }
+    }
+
+    /// The mode of this name.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        let modes = [Self::Disk, Self::Crash, Self::Fast];
+        (modes.into_iter()).find(|mode| mode.name().eq_ignore_ascii_case(name))
+    }
+}
+
 /// Cluster-wide settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 // GUARDRAIL-ALLOW(DESIGN-BOOL-STATE-MATRIX): owner=API-DESIGN reason=orthogonal flags (keep_events, requeue, select_memory, kill_invalid_dep, allow_zero_lic, lln, pack_nodes, one_task_per_core, enable_user_top, allow_spec_resources_usage, spec_cores_first, scron_enabled, reclaim_licenses, preempt_gang)

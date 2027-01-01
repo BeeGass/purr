@@ -1,6 +1,8 @@
 //! Admission to the reader completion queue and the durable release gate.
 //! A frame is never split. Its full size counts before taking another.
 
+use purr_core::msg::{JobEvent, Reply};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
     /// Wait for the writer to advance a pending ticket.
@@ -13,6 +15,17 @@ pub(super) enum Action {
 
 pub(super) const fn ready(ticket: u64, durable: u64) -> bool {
     ticket <= durable
+}
+
+/// True if an answer waits for the disk in every `CommitMode`, or for the launch it is about, so
+/// that nobody looks for a job where it is not yet.
+pub(super) fn waits(reply: &Reply, launches: bool) -> bool {
+    match reply {
+        // Another cluster acts on it.
+        Reply::Dispatch(_) => true,
+        Reply::Event(JobEvent::Started(info)) => !launches || info.run.attempt > 0,
+        _ => false, // exhaustive-ok: what is told to people
+    }
 }
 
 pub(super) const fn next(pending: usize, held: usize, count: usize, bytes: usize) -> Action {

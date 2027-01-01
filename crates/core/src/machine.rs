@@ -341,6 +341,11 @@ pub struct Core {
     /// Nodes whose jobs hold something that the present configuration does not have, or not
     /// in the same place, and since when. They get no new jobs until that is over.
     unsettled: BTreeMap<NodeIdx, Time>,
+    /// At most one client submission can await its first readiness pass.
+    unseen: Option<(JobId, u32)>,
+    /// Jobs may run somewhere that the log says nothing of. None is started until every node
+    /// has said what it runs and has ended what it should not.
+    doubt: bool,
     /// In-flight rounds only. On recovery the durable SOAK state starts over.
     soaks: BTreeMap<u64, soak::Cohort>,
     /// Avoid a fleet scan in the ordinary scheduler pass.
@@ -450,6 +455,8 @@ impl Core {
             links: Vec::new(),
             on_node: Vec::new(),
             unsettled: BTreeMap::new(),
+            unseen: None,
+            doubt: false,
             soaks: BTreeMap::new(),
             soaking: BTreeSet::new(),
             dependents: HashMap::new(),
@@ -571,7 +578,7 @@ impl Core {
 
     /// When [`Self::settle`] must be called next even if nothing happens.
     pub fn next_deadline(&self) -> Option<Time> {
-        if self.sched.is_stale() {
+        if self.has_unseen() || self.sched.is_stale() {
             return Some(self.now);
         }
         self.timers.first().map(|(t, _)| *t)
@@ -599,6 +606,7 @@ impl Core {
 
     /// Processes one input.
     pub fn handle(&mut self, now: Time, input: Input) {
+        self.look_at_new();
         self.tick(now);
         match input {
             Input::Request {
@@ -698,6 +706,7 @@ impl Core {
         mut observe: Option<&mut PassObserver<'_>>,
         mut clock: Option<&mut dyn FnMut() -> u64>,
     ) {
+        self.look_at_new();
         self.tick(now);
         while let Some(&(at, timer)) = self.timers.first() {
             if at > self.now {
@@ -705,7 +714,9 @@ impl Core {
             }
             self.timers.pop_first();
             self.fire(timer);
+            self.look_at_new();
         }
+        self.clear_up();
         self.advance_reboots();
         self.feed_soaks();
         self.sync_accrual();
@@ -824,8 +835,10 @@ impl Core {
                 first, tasks, spec, ..
             } => {
                 self.content.submit(*first, spec);
-                for id in first.0..first.0 + tasks.len().max(1) as u32 {
-                    self.track_scope(JobId(id));
+                if spec.scope.is_some() {
+                    for id in first.0..first.0 + tasks.len().max(1) as u32 {
+                        self.track_scope(JobId(id));
+                    }
                 }
             }
             Event::Started { run, .. }

@@ -68,6 +68,30 @@ impl Table {
         }
         Ok(values.iter().sum::<f64>() / values.len() as f64)
     }
+
+    /// A single count may represent multiple trials only when every trial agrees.
+    pub(crate) fn uniform_count(
+        &self,
+        wanted: &[(&str, &str)],
+        column: &str,
+    ) -> Result<usize, Problem> {
+        let mut values = self
+            .matching(wanted)
+            .map(|row| row.text(column).parse::<usize>());
+        let Some(Ok(first)) = values.next() else {
+            return Err(Problem(format!(
+                "{}: missing or invalid {column} for {wanted:?}",
+                self.file
+            )));
+        };
+        if values.any(|value| value != Ok(first)) {
+            return Err(Problem(format!(
+                "{}: inconsistent {column} for {wanted:?}",
+                self.file
+            )));
+        }
+        Ok(first)
+    }
 }
 
 impl<'a> Row<'a> {
@@ -81,5 +105,25 @@ impl<'a> Row<'a> {
         let text = self.text(name);
         text.parse()
             .map_err(|_| Problem(format!("{}: {name} is '{text}'", self.table.file)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_missing_job_cannot_round_to_zero() {
+        let mut table = Table {
+            file: "crash.tsv".to_owned(),
+            names: vec!["missing".to_owned()],
+            rows: vec![vec!["0".to_owned()]; 3],
+        };
+        assert_eq!(table.uniform_count(&[], "missing").ok(), Some(0));
+        table.rows[1][0] = "1".to_owned();
+        assert!(table.uniform_count(&[], "missing").is_err());
+        assert!(table.uniform_count(&[], "completed").is_err());
+        table.rows.clear();
+        assert!(table.uniform_count(&[], "missing").is_err());
     }
 }

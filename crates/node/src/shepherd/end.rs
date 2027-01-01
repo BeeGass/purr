@@ -322,12 +322,13 @@ impl Shepherd {
             steps: std::mem::take(&mut self.records),
             tail,
         };
-        let path = self.dir.join(spool::REPORT);
         let report = proto::encode_report(&report);
-        // A run without a report counts as lost, and a job that counts as lost may be run
-        // again, over what it has done. So room on the disk is waited for.
+        // A lost completion can cause another execution over the first job's side effects.
+        // Retry storage errors until both directory entries are durable. A refused
+        // path before publication instead follows the daemon's lost-run handling.
         write_report_with(
-            || spool::write(&path, &report),
+            &self.dir,
+            || spool::report(&self.dir, &report),
             || std::thread::sleep(Duration::from_secs(1)),
             |e| log(format!("cannot write the report: {e}")),
         );
@@ -345,6 +346,7 @@ fn effective_grace(kill_wait: Duration, floor: Option<purr_core::time::Span>) ->
 }
 
 fn write_report_with(
+    dir: &std::path::Path,
     mut write: impl FnMut() -> io::Result<()>,
     mut wait: impl FnMut(),
     mut on_first_error: impl FnMut(&io::Error),
@@ -354,9 +356,12 @@ fn write_report_with(
         if !std::mem::replace(&mut said, true) {
             on_first_error(&e);
         }
-        let full = [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded];
-        if !full.contains(&e.kind()) {
-            break;
+        // O_NOFOLLOW rejected the temporary file. Do not wait forever or
+        // replace it. After rename, even a failed directory sync must retry.
+        if e.raw_os_error() == Some(libc::ELOOP)
+            && matches!(dir.join(spool::REPORT).try_exists(), Ok(false))
+        {
+            return;
         }
         wait();
     }
@@ -364,7 +369,7 @@ fn write_report_with(
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_grace, write_report_with};
+    use super::{effective_grace, spool, write_report_with};
     use purr_core::time::Span;
     use std::io;
     use std::time::Duration;
@@ -394,35 +399,52 @@ mod tests {
     }
 
     #[test]
-    fn write_report_retries_disk_full_and_stops_on_other_errors() {
+    fn write_report_waits_for_space_and_retries_io_failures_before_notifying() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
         let mut attempts = 0_usize;
         let mut waits = 0_usize;
         let mut logs = 0_usize;
         write_report_with(
+            dir.path(),
             || {
                 attempts += 1;
                 match attempts {
                     1 => Err(io::Error::from(io::ErrorKind::StorageFull)),
                     2 => Err(io::Error::from(io::ErrorKind::QuotaExceeded)),
+                    3 => Err(io::Error::from_raw_os_error(libc::EIO)),
+                    4 => {
+                        std::fs::write(dir.path().join(spool::REPORT), b"published")?;
+                        Err(io::Error::from_raw_os_error(libc::ELOOP))
+                    }
                     _ => Ok(()),
                 }
             },
             || waits += 1,
             |_| logs += 1,
         );
-        assert_eq!((attempts, waits, logs), (3, 2, 1));
+        assert_eq!((attempts, waits, logs), (5, 4, 1));
+        Ok(())
+    }
 
-        let mut attempts = 0_usize;
-        let mut waits = 0_usize;
-        let mut logs = 0_usize;
+    #[test]
+    fn a_refused_temporary_report_never_waits_for_space() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut attempts = 0;
+        let mut waits = 0;
+        let mut logs = 0;
         write_report_with(
+            dir.path(),
             || {
                 attempts += 1;
-                Err(io::Error::from_raw_os_error(libc::ELOOP))
+                if attempts == 1 {
+                    return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                }
+                Ok(())
             },
             || waits += 1,
             |_| logs += 1,
         );
         assert_eq!((attempts, waits, logs), (1, 0, 1));
+        Ok(())
     }
 }

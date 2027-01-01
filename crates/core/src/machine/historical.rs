@@ -126,7 +126,8 @@ impl Historical {
                     priority,
                     at: *at,
                 });
-                c.register_submission(*first, tasks.len().max(1));
+                c.register_submission(*first, tasks.len().max(1) as u32);
+                c.look_at_new();
             }
             Event::NodeSeen { node, .. } | Event::NodeSet { node, .. } => {
                 if node.idx() >= c.nodes.len() {

@@ -10,7 +10,9 @@ IDLE_N=${IDLE_N:-8}
 TIMEOUT=${TIMEOUT:-150}
 
 up
-emit_conditions
+emit_conditions n="$N" idle_n="$IDLE_N" timeout="$TIMEOUT"
+# Identical jitter sequence within a round regardless of the system order.
+RANDOM=$((${BENCH_SEED:-1} + ${BENCH_ROUND:-1}))
 
 declare -A sent
 submit_timed() { # submit_timed TAG
@@ -75,7 +77,7 @@ for ((i = 0; i < N; i++)); do
   submit_timed "s$i"
   tags+=("s$i")
 done
-wait_started "${tags[@]}" || true
+wait_started "${tags[@]}"
 report submit_to_start_behind_blocked_job "${tags[@]}"
 emit sched_stats "$(sdiag_json)"
-[[ $(job_state "$big") == PENDING ]] || emit warning '{"text":"blocked job started during the test"}'
+[[ $(job_state "$big") == PENDING ]] || { echo "blocked job started during the test" >&2; exit 1; }

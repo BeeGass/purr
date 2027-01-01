@@ -50,6 +50,7 @@ import PurrProofs.WarmPool
 import PurrProofs.GpuScrub
 import PurrProofs.Hospitality
 import PurrProofs.Reservations
+import PurrProofs.FrontFiles
 
 /-!
 # The model as a program
@@ -315,6 +316,25 @@ def command (ses : Session) : Parse (Session × String) := do
   | "read-ready" =>
     let ok := ReadBarrier.ready (← nat) (← nat)
     pure (ses, if ok then "1" else "0")
+  | "front-files" =>
+    let limit ← nat
+    let steps := (← many nat).zip (← many nat)
+    let shown := (FrontFiles.trace limit FrontFiles.empty 1 steps).map fun (second, size, last) =>
+      s!"{if second then 1 else 0}:{size}:{last}"
+    pure (ses, " ".intercalate shown)
+  | "front-start" =>
+    let last ← nat
+    let kept ← many nat
+    pure (ses, toString (FrontFiles.continued kept.contains last kept.length))
+  | "front-recovery" =>
+    let owned ← flag
+    let intact ← flag
+    let current ← flag
+    let last ← nat
+    let kept ← many nat
+    let recovered := FrontFiles.recovered owned intact last kept
+    let cleanup := recovered.isSome && FrontFiles.mayDelete owned current
+    pure (ses, recovered.elim "-" toString ++ if cleanup then " 1" else " 0")
   | "site-age" =>
     let age := SiteSummary.age (← nat) (← nat) (← nat)
     pure (ses, age.elim "-" toString)

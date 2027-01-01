@@ -28,7 +28,7 @@ The weekly and manual **Models** run starts from the same `.cfg` files as
 | Work | Execution |
 |---|---|
 | 10 slow configurations | One runner per configuration, with four TLC workers for exhaustive positive searches. Each gets 3 GiB of heap and 9,000 seconds, except `Purr_3node` which gets 8 GiB and 18,000 seconds. |
-| 636 other configurations | Four runners start the longest measured cases first. Each runs up to four single-worker TLC processes. The weights come from previous CI timings and only affect placement. |
+| 668 other configurations | Four runners start the longest measured cases first. Each runs up to four single-worker TLC processes. The weights come from previous CI timings and only affect placement. |
 | 15 trace checks | A separate runner uses the existing trace driver. It checks three real controller settings and twelve deliberately broken builds, with 300 traces per setting and the same seeds. |
 
 `Purr_3node` can have more than eleven million pending states. TLC compresses
@@ -37,14 +37,23 @@ checkpoints for this search. The runner discards its scratch directory after
 each search and never resumes it. The workflow prints the end of the TLC log
 to distinguish timeouts from counterexamples and show the final statistics.
 
-The 646 configurations include 452 mutants. Each mutant and its unmodified
+The 678 configurations in this checkout include 472 mutants. Each mutant and its unmodified
 control stay together, and both must return the expected verdict. The aggregate
 job reads every runner's saved output, reconstructs the expected names from the
 checkout, and rejects missing or repeated results, wrong counterexamples and
 missing or failed controls. It also requires every runner to have succeeded.
 The verdict files remain available as workflow artifacts for 30 days.
-There are 661 named results and 1,113 TLC invocations including the controls.
-The quick suite omits only the ten slow searches, leaving 651 named results.
+There are 693 named results and 1,165 TLC invocations including the controls.
+The quick suite omits only the ten slow searches, leaving 683 named results.
+These are inventory counts. The released 0.2.2 evidence covers the earlier
+646 configurations and 15 traces.
+
+[RecoveryGuard](RecoveryGuard.tla) models a backup made before another
+commit, a same-boot restart, a stale generation, broken runtime files, and a
+two-worker launch barrier. Its five mutants must each fail the named property.
+The reachability check requires a healthy launch. StoreFiles retains separate
+turn-early controls with zero and one intervening foreign writer, exercising
+both the missing-commit and mixed-history counterexamples.
 
 To inspect the plan, run `python3 -B scripts/model_shards.py matrix` at the
 repository root. After downloading the verdict artifacts into one directory,
@@ -143,6 +152,8 @@ in both the quick and full suites. The separate controller trace tests target
 | [Memory scheduling](MemoryFabric.tla) · [bounds](MemoryFabric_safe.cfg) | Two jobs share three units, a shrink and a possible offline owner. | Width, debt, lost member, early capacity release and forgotten allocation. |
 | [Node restart](Reboot.tla) · [bounds](Reboot_safe.cfg) | One ticket, duplicate delivery, receipt sync, independent kernel boot, one crash and a health result. Fair idle, durable sync and deadline handling eventually reach a decision. | Busy issuance, premature delivery, replay, delayed execution, same boot, superseded success, stale ticket and expired result. A lost command can end blocked. |
 | [Reader publication](ReadBarrier.tla) · [bounds](ReadBarrier_safe.cfg) | A winner and loser, continuous readers, a possible restart and reconnect. | Early order or reply, stale cache and progress under eventual storage and transport service. |
+| [Commit modes](CommitModes.tla) · [disk](CommitModes_disk.cfg), [crash](CommitModes_crash.cfg), [fast](CommitModes_fast.cfg) | Two submissions on two nodes, one crash of the controller and one power cut, in each `CommitMode`. A node keeps what it runs and what it has to report. | A number given to two jobs, an answer that the kernel does not have, an early order or confirmation, an attempt started twice after a power cut or a requeue, and a start before every node was heard. |
+| [Files of the store](StoreFiles.tla) · [kept in memory](StoreFiles_early.cfg), [synced](StoreFiles_synced.cfg) | Five commits through the front files, the log, history files and a snapshot, with two crashes at any step, also of the recovery, one power cut, failed writes and an older program in between. | A file emptied too early or removed before the log has it, commits kept behind a gap or mixed with those of another program, and a snapshot that names history which is not synced. |
 | [CPU reservations](Specialization.tla) · [bounds](Specialization_safe.cfg) | Two cores with SMT, a site reservation, override, a nested step and a competing allocation. | Check mask, accounting, interference and recovery after configuration change. |
 | [Network lease](TenantNetwork.tla) · [bounds](TenantNetwork_safe.cfg) | Two generations of one UID with timed rules, a retained TCP session and a failed withdrawal. | Opening early, obsolete withdrawals, persistent sockets, established traffic after expiry and reuse before cleanup. |
 | [Job notifications](Mail.tla) · [bounds](Mail_safe.cfg) | One durable message with three attempts. | A crash after delivery can lose the receipt. Provider idempotence is a separate assumption. |
@@ -480,6 +491,15 @@ or was lost before reporting (`unrun_guest_completes`, `yield_lost_too_late`).
 The held launches that `ctld` sent after their runs were over are dropped now, a
 job that is suspended while its launch is held stands still when it starts, and a
 node whose spool was cleared ends what it still runs before it registers.
+
+### Commits kept behind a gap
+
+The first version of the front files kept a commit whether or not the one before it could be
+kept. `StoreFiles` then reached a log with two pasts in six steps: the write of commit 1 fails,
+commit 2 is kept, the controller crashes, an older program makes its own commit 1, and the next
+start puts commit 2 behind that. A commit is now only kept if nothing before it is missing
+(`StoreFiles_mutant_gap`, `a_gap_mixes_two_pasts` in
+[FrontFiles.lean](../PurrProofs/FrontFiles.lean)).
 
 ## Not checked
 

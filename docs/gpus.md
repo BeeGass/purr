@@ -4,14 +4,12 @@ A cluster that is fully allocated is often far from busy. A notebook holds a GPU
 five minutes an hour; an evaluation asked for the whole card and uses a tenth of its memory. purr
 measures that, lets other jobs use it, and gives it back when it is wanted.
 
-The original [0.1.0 timeline](performance.md#gpus-in-010) shows the handoff
-between an owner and a guest. The [Format 7 tests](performance.md#gpus)
-measure CUDA completion times and guest eviction on an RTX PRO 6000.
-
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../.assets/gpu-dark.svg">
-  <img src="../.assets/gpu-light.svg" alt="A reserved GPU, second by second: its owner computes a third of the time, and a guest nearly all of the rest">
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/figures/lending-dark.svg">
+  <img src="../.assets/figures/lending-light.svg" width="100%" alt="A reserved GPU, second by second: its owner computes a third of the time, and a guest most of the rest">
 </picture>
+
+Measured on an RTX PRO 6000. [Performance](performance.md#sharing-a-card) has more numbers.
 
 **Nothing here happens unless you ask for it.** What a job was given stays its own, unless the
 administrator says otherwise for its partition.
@@ -71,7 +69,7 @@ and [step](../crates/node/src/shepherd.rs) paths add it to the same energy recor
 that [`sacct`](../crates/cli/src/sacct/measurements.rs) reads. Even columns
 named `GPUEnergyMJ` and `GPUEnergyObservedUS` can include that contribution.
 Check which meters are active before using the
-[accounting columns](commands.md#resource-counters-in-sacct). No device power is
+[accounting columns](slurm-commands.md#resource-counters-in-sacct). No device power is
 imputed from a reservation or an operator's budget. The board counter
 includes background device consumption. Short activity between samples
 can be missed. Driver resets, MIG slices, unobservable processes and cards
@@ -179,6 +177,11 @@ sbatch -p sweep --gres=shard:40 --requeue sweep.sh
 | GPU memory | what nobody holds, and what owners **lend** | when somebody needs it: it is told to stop, has `GraceTime` to save its state, and goes back into the queue |
 | Cores | the same | at once: the kernel runs a guest there only while the owner leaves the core idle |
 | Memory and everything else | only what nobody holds | the same |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../.assets/diagrams/guest-dark.svg">
+  <img src="../.assets/diagrams/guest-light.svg" width="100%" alt="A guest waits in the queue and computes while the owners of a GPU rest. When an owner computes it stands still within about a second and keeps its memory. When somebody needs that memory it gets SIGTERM and its grace time to save, and goes back into the queue.">
+</picture>
 
 An owner that starts does not wait in line behind guests: it takes its place at once, and the guests
 that are in its way leave. The jobs of a partition that does not lend are never touched, except that

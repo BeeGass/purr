@@ -7,6 +7,70 @@ use crate::lean;
 const WAL: &str = "wal-000000000001.log";
 
 #[test]
+fn replication_preserves_reserved_ids_before_replay_and_keeps_runtime_files_local()
+-> Result<(), Box<dyn std::error::Error>> {
+    let source = tempdir()?;
+    let standby = tempdir()?;
+    // Drive the scan manually, independent of the bridge's background source.
+    let idle = tempdir()?;
+    let (primary, _peer) = start_bridge_pair(
+        idle.path(),
+        standby.path(),
+        b"quorum-scan-test-key-00000000001",
+        25,
+        HaSyncMode::Quorum,
+    )?;
+    let stop = AtomicBool::new(false);
+    let mut cache = ReplicatorCache::new();
+    let mut scan =
+        || scan_and_replicate_once(&primary.node, source.path(), &mut cache, true, &stop);
+    let ids = source.path().join("ids");
+    let copy = standby.path().join("ids");
+    let owner = purr_store::runtime_owner(source.path())?;
+    assert_ne!(owner, purr_store::runtime_owner(standby.path())?);
+    fs::write(&ids, [])?;
+    fs::write(source.path().join(WAL), b"header")?;
+    fs::write(source.path().join("snap-1.bin"), b"snapshot")?;
+    let local = ["ids.tmp", "front", "front-000000000001.log"];
+    for name in local {
+        fs::write(source.path().join(name), b"local")?;
+    }
+    assert!(
+        !scan(),
+        "a missing reservation value cannot confirm the WAL"
+    );
+    assert!(!standby.path().join(WAL).exists());
+    assert!(!standby.path().join("snap-1.bin").exists());
+
+    let first = format!("{owner} 7 1007 fast\n");
+    let raised = format!("{owner} 7 2007 fast\n");
+    fs::write(&ids, &first)?;
+    assert!(scan());
+    let old = File::open(&copy)?;
+    fs::write(&ids, &raised)?;
+    assert!(scan());
+    assert_eq!(io::read_to_string(old)?, first, "replaced atomically");
+    assert_eq!(fs::read_to_string(&copy)?, raised);
+    assert_eq!(fs::read(standby.path().join(WAL))?, b"header");
+    for name in local {
+        assert!(!standby.path().join(name).exists());
+    }
+
+    let frame = StoreSyncFrame {
+        flags: FLAG_ATOMIC_SINGLE,
+        file_name: "ids".into(),
+        offset: 0,
+        file_len: first.len() as u64,
+        data: first.into_bytes(),
+    };
+    let mut encoded = frame.encode()?;
+    encoded[4] = FLAG_POSITIONAL;
+    assert!(apply_store_sync_frame(standby.path(), &encoded).is_err());
+    assert_eq!(fs::read_to_string(copy)?, raised);
+    Ok(())
+}
+
+#[test]
 fn accounting_contract_quorum_scans() -> io::Result<()> {
     let generations = [0, 1, 2, u64::MAX - 1, u64::MAX];
     let mut cases = Vec::new();

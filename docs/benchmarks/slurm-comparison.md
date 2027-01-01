@@ -1,4 +1,9 @@
-# Purr Format 7 and Slurm 25.11.2
+# Development builds of 0.2 and Slurm 25.11.2
+
+**For the released 0.2.2, see [Performance](../performance.md).** This page is the record of the builds
+that led to it, and of what is not measured again for each release: MPI, failover, 64 nodes, GPUs, and
+208 commands compared one by one. Most of the short latencies here were taken with the state in
+memory (`tmpfs`), so they are lower than on a disk.
 
 Purr returned queue listings, launched short jobs, started the 64-node test cluster
 and broadcast a 1 MiB file across 64 nodes sooner in the paired tests below. Slurm
@@ -7,7 +12,7 @@ waiting for `pwritev2(..., RWF_DSYNC)` on physical Btrfs NVMe), while losing `20
 `200` acknowledged jobs on immediate `SIGKILL` versus `0` of `200` for purr. Choose the
 workload and durability policy that match your site.
 
-[Plots](../performance.md) · [Queue traffic](#queue-traffic) ·
+[Queue traffic](#queue-traffic) ·
 [Storage](#storage-and-recovery) · [Clusters and MPI](#clusters-and-mpi) ·
 [GPUs](#gpu-sharing) · [CLI compatibility](#cli-compatibility) ·
 [Verification](#verification)
@@ -131,7 +136,8 @@ Munge authentication respectively. They shared one physical host.
 | Workload | purr | Slurm |
 |---|---:|---:|
 | Cold start until all nodes were idle | 133.0 ms | 172.5 ms |
-| Total daemon PSS, reported MB | 46.59 | 107.89 |
+| Controller and node daemon PSS, reported MB | 46.59 | 107.89 |
+| PSS with 65 purr tunnels, same Slurm baseline excluding `munged`, MB | 73.51 | 107.89 |
 | `srun -N64 -n64 /bin/true` p50 | 63.16 ms | 1,773.71 ms |
 | Same launch, p95 | 68.86 ms | 1,787.01 ms |
 | 256 two-node jobs, time to completion | 0.486 s | 0.738 s |

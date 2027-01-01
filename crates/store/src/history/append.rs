@@ -13,8 +13,8 @@ use crate::StoreError;
 use crate::blobs::locked;
 use crate::bundles::Bundles;
 use crate::format::{
-    Frames, HEAD, HEADER, Kind, Next, OpenFile, STATE, VERSION, create, header, must, note,
-    patiently, random, seal,
+    Frames, HEAD, HEADER, Kind, Next, OpenFile, STATE, Unsynced, VERSION, create, header, must,
+    note, patiently, random, seal,
 };
 
 use super::index::{Keys, Segment, read_index, scan, write_index};
@@ -24,12 +24,12 @@ use super::{History, Position, Shared, now};
 #[derive(Debug)]
 pub(crate) struct Appender {
     history: History,
-    sync: bool,
     /// Size at which a new segment is started.
     limit: u64,
     /// The newest segment.
     file: Option<Arc<OpenFile>>,
-    unsynced: bool,
+    /// What the next snapshot needs on disk.
+    unsynced: Unsynced,
     /// When segments were last looked over for removal.
     looked: Option<Instant>,
 }
@@ -92,10 +92,9 @@ impl Appender {
         }
         Ok(Self {
             history,
-            sync,
             limit,
             file,
-            unsynced: false,
+            unsynced: Unsynced::default(),
             looked: None,
         })
     }
@@ -124,7 +123,7 @@ impl Appender {
                 added.push(((frames.len() - at) as u64, keys));
             }
             patiently("write", &file.path, || file.append(len, &frames));
-            self.unsynced = true;
+            self.unsynced.written(&file);
             let mut index = locked(&self.history.shared.index);
             for (len, keys) in added {
                 index.note_attempt(keys.id, keys.attempt);
@@ -158,21 +157,23 @@ impl Appender {
         }
         let dir = self.history.shared.dir.clone();
         if let Some((number, ..)) = newest {
-            // Full: sync it and save its index, so that a start need not read it.
-            self.sync();
+            // Full: save its index, so that a start need not read it. One that is damaged is
+            // made again.
             let index = locked(&self.history.shared.index);
             if let Some(segment) = index.segments.last() {
                 let path = Kind::Index.path(&dir, number);
-                patiently("write", &path, || write_index(&dir, self.sync, segment));
+                patiently("write", &path, || write_index(&dir, false, segment));
             }
         }
         let number = newest.map_or(1, |(number, ..)| number + 1);
         let path = Kind::History.path(&dir, number);
         let salt = u32::from_le_bytes(must(random(), "read", Path::new("/dev/urandom")));
         let head = header(Kind::History, number, salt);
+        // Until there is a snapshot that names it, a start makes it anew from the log.
         patiently("create", &path, || {
-            create(&path, self.sync, |f| f.write_all(&head))
+            create(&path, false, |f| f.write_all(&head))
         });
+        self.unsynced.created();
         let file = Arc::new(must(OpenFile::open(path.clone()), "open", &path));
         self.file = Some(Arc::clone(&file));
         locked(&self.history.shared.index).push(Segment::new(number, salt));
@@ -213,16 +214,12 @@ impl Appender {
         }
     }
 
-    /// Makes what was appended durable and says where the history ends.
-    pub(crate) fn sync(&mut self) -> Position {
-        if let Some(file) = &self.file
-            && std::mem::take(&mut self.unsynced)
-            && self.sync
-        {
-            must(file.file.sync_data(), "sync", &file.path);
-        }
+    /// Where the history ends, for a snapshot, and what has to be synced before there is one.
+    pub(crate) fn cut(&mut self) -> (Position, Unsynced) {
+        let unsynced = std::mem::take(&mut self.unsynced);
         let index = locked(&self.history.shared.index);
-        index.segments.last().map_or((0, 0), |s| (s.number, s.len))
+        let end = index.segments.last().map_or((0, 0), |s| (s.number, s.len));
+        (end, unsynced)
     }
 }
 

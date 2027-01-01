@@ -2,9 +2,9 @@
 //! the store that makes its decisions durable, threads that answer large questions from
 //! snapshots, and the controller's hooks.
 //!
-//! Nothing that the state machine asks for is done before the events that justify it are on
-//! disk. Events and effects of a batch are queued together; the effects are carried out in
-//! order once the store says that the commit is durable.
+//! In the default disk mode the controller waits for durability before carrying out effects.
+//! A standalone controller can opt into earlier replies or first launches after a recoverable
+//! runtime write. Effects stay ordered and confirmation of node reports still waits for disk.
 
 use std::io;
 use std::net::TcpListener;
@@ -61,6 +61,8 @@ pub struct Settings {
     pub notices: Vec<String>,
     /// `KeepHistory`: for how long the records of finished jobs are kept, for ever if absent.
     pub keep_history: Option<Duration>,
+    /// `CommitMode`: what is waited for before an answer. It takes a restart to change it.
+    pub commit_mode: purr_core::cluster::CommitMode,
     /// `AuthAltTypes=auth/jwt`: tokens are accepted and made. Without it they are not.
     pub tokens: Option<TokenSettings>,
     /// Read by the controller, never included in the public cluster configuration.
@@ -77,6 +79,7 @@ impl std::fmt::Debug for Settings {
             .field("slurm_user", &self.slurm_user)
             .field("notices", &self.notices)
             .field("keep_history", &self.keep_history)
+            .field("commit_mode", &self.commit_mode)
             .field("tokens", &self.tokens)
             .field(
                 "federation_key",

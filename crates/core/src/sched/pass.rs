@@ -175,7 +175,15 @@ impl Scheduler {
             return Err(reason);
         }
 
-        let may_plan = self.pass.plans < self.reserve_depth
+        let in_depth = self.pass.plans < self.reserve_depth;
+        #[cfg(feature = "reservation-experiment")]
+        let in_depth = in_depth
+            || (self.pass.plans
+                < self
+                    .reserve_depth
+                    .saturating_add(self.extra_reservations.len() as u32)
+                && self.extra_reservations.contains(&entry.job));
+        let may_plan = in_depth
             && (entry.profile == 0 || self.ledger.plans(entry.profile, entry.rank.priority()));
         // Failure of a longer request says nothing about a shorter one.
         let (flexible, has_memory) = match self.shapes[id].extras.as_deref() {

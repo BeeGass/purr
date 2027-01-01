@@ -2,10 +2,13 @@
 
 mod cancellation;
 mod connections;
+mod floor;
 mod flow;
 #[cfg(test)]
 mod latency;
 mod mail;
+#[cfg(test)]
+mod modes;
 mod nodes;
 mod plugins;
 mod sizing;
@@ -17,6 +20,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use purr_core::cluster::CommitMode;
 use purr_core::event::Event;
 use purr_core::ids::NodeIdx;
 use purr_core::machine::{Core, Effect, Input};
@@ -153,6 +157,12 @@ struct Batch {
     ended: Vec<(u32, String)>,
     /// Race-decision timing when this batch contains an `End::Won` scope close.
     race: Option<RaceTiming>,
+    /// The number of the next job after it.
+    next_job: u32,
+    /// What does not wait for the disk has been carried out.
+    early: bool,
+    /// No launch may overtake it: it lets a node in, changes one, or has a prolog to run first.
+    bars: bool,
 }
 
 /// Counters for `sdiag`.
@@ -229,6 +239,8 @@ impl Counters {
 pub(crate) struct Server {
     mailer: mail::Worker,
     pub(crate) core: Core,
+    /// Must drop before the store so the IDs writer finishes under the directory lock.
+    floor: Option<floor::Floor>,
     pub(crate) store: Store,
     poller: Poller,
     listener: Listener,
@@ -263,6 +275,14 @@ pub(crate) struct Server {
     batches: VecDeque<Batch>,
     /// The ticket of the latest commit.
     pub(crate) committed: u64,
+    /// Who waits for the disk, and who does not.
+    commit_mode: CommitMode,
+    /// The number that the first job of this controller could have.
+    first_job: u32,
+    /// Jobs may have been started without a trace before this controller.
+    unsettled: bool,
+    /// Answers from up to this commit may be given.
+    answerable: u64,
     /// Blobs were put since the last commit.
     pub(crate) stored: bool,
     /// Answers of the readers that wait for the log.
@@ -369,6 +389,7 @@ impl Server {
         own_directory(&options.state_dir, uid, 0o700)?;
 
         let active_ha = crate::ha::daemon_bridge::active_notifier(&options.state_dir);
+        let copied = active_ha.is_some();
         let quorum_gate = active_ha.as_ref().and_then(|ha| {
             (ha.sync_mode == crate::ha::daemon_bridge::HaSyncMode::Quorum).then(|| {
                 let notifier = ha.notifier.clone();
@@ -389,17 +410,33 @@ impl Server {
             }
             after_sync();
         };
+        // A standby copies what this disk has, and must not be ahead of it.
+        let commit_mode = if copied {
+            CommitMode::Disk
+        } else {
+            settings.commit_mode
+        };
+        let commits = purr_store::Commits {
+            gate: quorum_gate,
+            front: (commit_mode != CommitMode::Disk).then_some(options.run_dir.as_path()),
+        };
         let store_options = purr_store::Options::default();
         let _nocow = purr_sys::nocow::set_nocow_dir(&options.state_dir).unwrap_or(false);
-        let (store, state) = Store::open_with_events_and_dsync(
+        let (store, mut state) = Store::open_as(
             &options.state_dir,
             store_options,
             settings.cluster.params.keep_events,
             Some(purr_sys::os::pwrite_dsync),
-            quorum_gate,
+            commits,
             notify,
         )
         .map_err(|e| io::Error::other(e.to_string()))?;
+        // Whatever the mode is now: what counts is the one before.
+        let left = floor::left(&options.state_dir)?;
+        let floor = (commit_mode != CommitMode::Disk)
+            .then(|| floor::Floor::new(&options.state_dir, left.first, commit_mode, wake.clone()))
+            .transpose()?;
+        state.next_job = state.next_job.max(left.first);
         if !purr_core::equipment::compatible(&settings.cluster, &state) {
             return Err(io::Error::other(
                 "memory pool policy conflicts with saved allocations",
@@ -440,7 +477,10 @@ impl Server {
         )
         .map_err(io::Error::other)?;
         let feed = Feed::new(store.journal().clone());
-        let core = Core::with_news(operators(settings.cluster, uid, slurm_user), state, now());
+        let mut core = Core::with_news(operators(settings.cluster, uid, slurm_user), state, now());
+        if left.doubt {
+            core.doubt();
+        }
 
         let socket = paths::controller(&options.run_dir);
         let mode = if uid == 0 { 0o666 } else { 0o600 };
@@ -462,7 +502,20 @@ impl Server {
         for notice in &settings.notices {
             log.line(notice);
         }
+        if commit_mode != settings.commit_mode {
+            log.line("warning: with a standby controller, CommitMode is disk");
+        }
+        if left.doubt {
+            log.line(
+                "the machine lost its power: jobs start once all nodes have said what they run",
+            );
+        }
         let mut server = Self {
+            commit_mode,
+            first_job: left.first,
+            unsettled: left.doubt,
+            floor,
+            answerable: 0,
             mailer: mail::Worker::Idle,
             layout: Layout::of(&core),
             sites: sites::Exchange::new(&core, now()),
@@ -585,6 +638,7 @@ impl Server {
         // A completed sync must not wait behind another turn's unrelated
         // socket processing, plugin work, or placement calculations.
         if !self.batches.is_empty() {
+            self.release_early();
             self.release_batches(self.store.durable());
         }
         // Process ready node sockets ahead of client RPCs and queries.
@@ -655,13 +709,18 @@ impl Server {
             self.commit(Vec::new(), Vec::new());
         }
         self.advance_mail();
+        if self.core.has_unseen() {
+            self.answer_first();
+        }
         self.settle();
         self.tick_ecosystem();
         if !self.batches.is_empty() {
+            self.release_early();
             self.release_batches(self.store.durable());
         }
         self.commit(asked, answers);
         self.release();
+        self.store.snapshot_if_quiet(self.core.state());
         self.retry_cancels(Instant::now());
         if self.stopping.is_none() && self.federation_key.is_some() {
             self.sites.tick(
@@ -681,6 +740,16 @@ impl Server {
             self.flush(id);
         }
         self.query_budget = None;
+    }
+
+    /// Stores what was asked for before it is placed. Whoever asked is answered at once if that
+    /// does not have to wait for the disk, and otherwise the disk works in the meantime.
+    fn answer_first(&mut self) {
+        self.commit(Vec::new(), Vec::new());
+        self.release_early();
+        for id in std::mem::take(&mut self.dirty) {
+            self.flush(id);
+        }
     }
 
     fn timeout(&self) -> Option<Duration> {
@@ -755,9 +824,11 @@ impl Server {
         out.effects.extend(eco_out.effects);
         let mut ended = Vec::new();
         let mut has_won_scope = false;
+        let mut bars = false;
         for event in &out.events {
             self.counters.event(event);
             self.store.append(event);
+            bars |= matches!(event, Event::NodeSet { .. } | Event::NodeSeen { .. });
             if let Event::ScopeEnded { uid, path, why, .. } = event {
                 ended.push((*uid, path.clone()));
                 if matches!(why, purr_core::scope::End::Won(_)) {
@@ -793,12 +864,10 @@ impl Server {
                     self.store.append_node_history(entry);
                     wrote = true;
                 }
+                Effect::Accept(..) | Effect::Refuse(..) | Effect::Prolog(_) => bars = true,
                 Effect::Reply(..)
-                | Effect::Accept(..)
-                | Effect::Refuse(..)
                 | Effect::ToNode(..)
                 | Effect::Launch { .. }
-                | Effect::Prolog(_)
                 | Effect::Epilog(_)
                 | Effect::Trigger(_)
                 | Effect::Log(_) => {}
@@ -810,7 +879,7 @@ impl Server {
             } else {
                 self.store.commit()
             };
-            self.store.maybe_snapshot(self.core.state());
+            self.store.snapshot_if_late(self.core.state());
         }
         // Questions are answered from the state with everything of this batch in it, and the
         // answers are given when that is on disk.
@@ -835,15 +904,129 @@ impl Server {
                 answers,
                 ended,
                 race,
+                next_job: self.core.state().next_job,
+                early: false,
+                bars,
             });
+        }
+        self.raise_floor();
+    }
+
+    /// Keeps the floor ahead of the numbers that are given out, once nothing is in doubt.
+    fn raise_floor(&mut self) {
+        if self.unsettled {
+            // What was decided about it has to be on disk before the file forgets it.
+            if self.core.is_in_doubt() || !flow::ready(self.committed, self.store.durable()) {
+                return;
+            }
+            if self.commit_mode == CommitMode::Disk
+                && let Err(e) = floor::settle(&self.options.state_dir, self.first_job)
+            {
+                self.log
+                    .line(format_args!("cannot note what was settled: {e}"));
+                return;
+            }
+            self.unsettled = false;
+        }
+        if let Some(floor) = self.floor.as_mut()
+            && let Err(e) = floor.raise(self.core.state().next_job)
+        {
+            self.log.sparingly(format_args!(
+                "cannot raise job-number fence, waiting for disk beyond the last reservation: {e}"
+            ));
         }
     }
 
     /// Carries out what has waited for the log long enough.
     fn release(&mut self) {
+        self.release_early();
         let durable = self.store.durable();
         self.release_batches(durable);
         self.release_reads(durable);
+    }
+
+    /// Gives what does not have to wait for the disk once the kernel has it: answers, and in
+    /// `CommitMode=fast` the first launch of a job. `CommitModes.tla` has the reasons for what
+    /// stays behind. Nobody gets two messages in another order than they were decided in.
+    fn release_early(&mut self) {
+        if self.unsettled || self.floor.is_none() {
+            return;
+        }
+        let written = self.store.written();
+        let mut launches = self.commit_mode == CommitMode::Fast;
+        let mut behind: HashSet<u64> = HashSet::new();
+        let mut batches = std::mem::take(&mut self.batches);
+        for batch in &mut batches {
+            let covered = self
+                .floor
+                .as_ref()
+                .is_some_and(|f| f.covers(batch.next_job));
+            let counts = covered && flow::ready(batch.ticket, written);
+            if !(batch.early || counts) {
+                break;
+            }
+            launches &= !batch.bars;
+            let (mut now, mut later) = (Vec::new(), Vec::new());
+            let effects = std::mem::take(&mut batch.effects);
+            for effect in effects {
+                let waits = match &effect {
+                    Effect::Reply(conn, reply) => {
+                        let waits = behind.contains(&conn.0)
+                            || self.is_guest(conn.0)
+                            || flow::waits(reply, launches);
+                        if waits {
+                            behind.insert(conn.0);
+                        }
+                        waits
+                    }
+                    Effect::Launch { info, .. } => !launches || info.run.attempt > 0,
+                    Effect::Accept(..)
+                    | Effect::Refuse(..)
+                    | Effect::Prolog(_)
+                    | Effect::ToNode(..)
+                    | Effect::History(_)
+                    | Effect::Epilog(_)
+                    | Effect::Log(_)
+                    | Effect::Trigger(_)
+                    | Effect::NodeHistory(_) => true,
+                };
+                if waits || batch.early {
+                    later.push(effect);
+                } else {
+                    now.push(effect);
+                }
+            }
+            batch.effects = later;
+            if std::mem::replace(&mut batch.early, true) {
+                behind.extend(batch.answers.iter().map(|(id, _)| *id));
+                continue;
+            }
+            self.answerable = batch.ticket;
+            for effect in now {
+                self.perform(effect);
+            }
+            let answers = std::mem::take(&mut batch.answers);
+            let (later, now): (Answers, Answers) = answers
+                .into_iter()
+                .partition(|(id, _)| behind.contains(id) || self.is_guest(*id));
+            behind.extend(later.iter().map(|(id, _)| *id));
+            batch.answers = later;
+            self.deliver_all(now);
+        }
+        self.batches = batches;
+    }
+
+    fn is_guest(&self, id: u64) -> bool {
+        self.peers.get(&id).is_some_and(|p| p.end.is_guest())
+    }
+
+    fn deliver_all(&mut self, answers: Answers) {
+        for (id, frame) in answers {
+            match frame {
+                OutFrame::Owned(bytes) => self.deliver(id, bytes),
+                OutFrame::Shared(bytes) => self.deliver_shared(id, bytes),
+            }
+        }
     }
 
     fn release_batches(&mut self, durable: u64) {
@@ -958,12 +1141,7 @@ impl Server {
             for effect in deferred {
                 self.perform(effect);
             }
-            for (id, frame) in batch.answers {
-                match frame {
-                    OutFrame::Owned(bytes) => self.deliver(id, bytes),
-                    OutFrame::Shared(bytes) => self.deliver_shared(id, bytes),
-                }
-            }
+            self.deliver_all(batch.answers);
             for (uid, path) in batch.ended {
                 self.dismiss(uid, &path);
             }
@@ -1003,7 +1181,12 @@ impl Server {
         if !self.peers.contains_key(&answer.conn) {
             return 0;
         }
-        if !flow::ready(answer.ticket, durable) {
+        let until = if self.is_guest(answer.conn) {
+            durable
+        } else {
+            durable.max(self.answerable)
+        };
+        if !flow::ready(answer.ticket, until) {
             let size = answer.frame.len();
             self.read.push(answer);
             return size;
@@ -1291,6 +1474,14 @@ mod tests {
         epoch: u8,
         after_sync: impl Fn() + Send + 'static,
     ) -> RaceHarness {
+        setup_server(epoch, CommitMode::Disk, after_sync)
+    }
+
+    pub(super) fn setup_server(
+        epoch: u8,
+        mode: CommitMode,
+        after_sync: impl Fn() + Send + 'static,
+    ) -> RaceHarness {
         let dir = tempfile::tempdir().unwrap();
         let options = Options {
             run_dir: dir.path().join("run"),
@@ -1300,7 +1491,10 @@ mod tests {
             tunnel: None,
             port: None,
         };
-        let mut settings = Settings::default();
+        let mut settings = Settings {
+            commit_mode: mode,
+            ..Settings::default()
+        };
         settings.cluster.name = "test".into();
         settings.cluster.nodes = vec![NodeConfig::simple("n", 4, 1, 4000)];
         settings.cluster.partitions = vec![PartitionConfig::simple("main", vec!["n".into()])];
@@ -1359,7 +1553,7 @@ mod tests {
         }
     }
 
-    pub(super) fn submit_race_candidate(harness: &mut RaceHarness, name: &str) -> CtlMsg {
+    pub(super) fn try_submit(server: &mut Server, owner_id: u64, owner: &mut Conn, name: &str) {
         let spec = JobSpec {
             cwd: "/tmp".into(),
             name: name.into(),
@@ -1370,8 +1564,7 @@ mod tests {
             },
             ..JobSpec::default()
         };
-        harness
-            .owner
+        owner
             .send(&ClientMsg::Submit {
                 spec: Box::new(spec),
                 script: Some(b"#!/bin/sh\ntrue\n".to_vec()),
@@ -1380,7 +1573,12 @@ mod tests {
                 strict: true,
             })
             .unwrap();
-        send(&mut harness.server, harness.owner_id);
+        send(server, owner_id);
+    }
+
+    pub(super) fn submit_race_candidate(harness: &mut RaceHarness, name: &str) -> CtlMsg {
+        let (server, owner) = (&mut harness.server, &mut harness.owner);
+        try_submit(server, harness.owner_id, owner, name);
         sync(&mut harness.server);
         let Some(ServerMsg::Reply(Reply::Submitted { job, .. })) = harness.owner.recv().unwrap()
         else {
@@ -1489,6 +1687,9 @@ mod tests {
                 decision_us: 150,
                 committed_at,
             }),
+            next_job: 0,
+            early: false,
+            bars: false,
         });
 
         server.release_batches(server.committed);
@@ -1587,6 +1788,9 @@ mod tests {
             answers: Vec::new(),
             ended: Vec::new(),
             race: None,
+            next_job: 0,
+            early: false,
+            bars: false,
         });
         server.release_batches(server.committed);
         assert!(server.peers.get(&node_id).unwrap().unsent_runs.is_empty());

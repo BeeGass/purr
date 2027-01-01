@@ -82,9 +82,8 @@ impl Shepherd {
             ending: self.ending.is_some(),
             measured: true,
         };
-        let path = self.dir.join(spool::SHEPHERD);
-        if let Err(e) = spool::write(&path, watching.write().as_bytes()) {
-            log(format!("cannot write {}: {e}", path.display()));
+        if let Err(e) = spool::note(&self.dir, spool::SHEPHERD, watching.write().as_bytes()) {
+            log(format!("cannot write down who watches over the run: {e}"));
         }
     }
 

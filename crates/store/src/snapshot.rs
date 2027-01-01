@@ -13,8 +13,8 @@ use purr_core::state::State;
 
 use crate::blobs::{Blobs, Place, Source, locked};
 use crate::format::{
-    BLOB, Frames, HEAD, HEADER, Kind, Next, OpenFile, STATE, create, decode_as, encode, header,
-    is_full, must, note, random, seal, sync_dir,
+    BLOB, Frames, HEAD, HEADER, Kind, Next, OpenFile, STATE, Unsynced, create, decode_as, encode,
+    header, is_full, must, note, random, seal, sync_dir,
 };
 use crate::history::Position;
 use crate::writer::Progress;
@@ -40,13 +40,15 @@ pub(crate) struct Task {
     pub history: Position,
     /// Where the node/reservation history ended then.
     pub node_history: Position,
+    /// What of them has to be on disk before there is a snapshot that says so.
+    pub unsynced: [Unsynced; 2],
     pub cut: Cut,
     pub blobs: Arc<Blobs>,
     pub progress: Arc<Progress>,
 }
 
 impl Task {
-    pub(crate) fn run(self) {
+    pub(crate) fn run(&self) {
         let path = Kind::Snapshot.path(&self.dir, self.last);
         match self.write(&path) {
             // A blob that cannot be read, or no space. Nothing has been removed yet, so the
@@ -82,7 +84,15 @@ impl Task {
             .collect()
     }
 
+    /// No later snapshot does it: each only knows what was written since the one before.
+    pub(crate) fn sync_history(&self) {
+        if self.sync {
+            (self.unsynced.iter()).for_each(|files| files.sync(&self.dir));
+        }
+    }
+
     fn write(&self, path: &Path) -> io::Result<()> {
+        self.sync_history();
         let salt = u32::from_le_bytes(random()?);
         let places = self.live_blobs();
         let mut moved = Vec::with_capacity(places.len());

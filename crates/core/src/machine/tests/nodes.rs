@@ -500,3 +500,70 @@ fn nothing_is_launched_on_a_node_that_rebooted_unexpectedly() {
     assert!(w.launches().is_empty(), "the node is down");
     assert_eq!(w.job(id).attempt, 1, "queued again");
 }
+
+/// Launches could overtake the log, and the log lost its end: nothing starts until every node has
+/// said what it runs and has ended what nobody knows of, and no attempt is used twice.
+#[test]
+fn after_a_cut_nothing_starts_before_every_node_is_heard() {
+    let mut w = World::with(config(3));
+    let held = w.submit(JobSpec {
+        hold: true,
+        ..JobSpec::default()
+    });
+    // What the log still says of a job that runs on the second node.
+    let before = w.core.state().clone();
+    let id = w.submit(JobSpec::default());
+    let lost = w.job(id).run();
+    let mut known = before.clone();
+    for event in &w.log {
+        if let Event::Submitted { first, .. } = event
+            && *first == id
+        {
+            known.apply(event).unwrap();
+        }
+    }
+    let submitted = known.jobs.get(id).unwrap().submit;
+
+    w.now += 1000;
+    w.core = Core::new(config(3), known.clone(), Time(w.now));
+    (w.initial, w.log) = (known, Vec::new());
+    w.core.doubt();
+    w.flush();
+    w.effects.clear();
+    assert!(w.core.is_in_doubt());
+    for job in [held, id] {
+        assert_eq!(w.job(job).attempt, 1);
+    }
+    assert_eq!(w.job(id).submit, submitted, "it keeps its place");
+    assert_eq!(w.state(held), (JobState::Pending, Reason::JobHeldUser));
+
+    w.hello(0, &[], Vec::new());
+    w.hello(1, &[lost], Vec::new());
+    let said = w.said();
+    assert!(
+        (said.iter()).any(
+            |e| matches!(e, Effect::ToNode(NodeIdx(1), CtlMsg::End { run, .. }) if *run == lost)
+        )
+    );
+    assert_eq!(w.launches().len(), 0);
+    // A partition can outlast the ordinary node timeout. Even DOWN is not a fence.
+    w.report_run(1, lost, NodeEnd::Ended, 0, 15);
+    assert_eq!(w.launches().len(), 0);
+    assert!(w.core.is_in_doubt());
+    let timeout = w.core.config().params.node_timeout.0 / 1000;
+    w.wait(timeout + 1);
+    assert!(w.core.is_in_doubt());
+    assert_eq!(w.launches().len(), 0);
+    w.hello(2, &[], Vec::new());
+    assert!(!w.core.is_in_doubt());
+    let launched = w.launches();
+    assert_eq!(launched.len(), 1, "{launched:?}");
+    assert_eq!((launched[0].1.job, launched[0].1.attempt), (id, 1));
+
+    // The next controller has no doubt about attempts that waited for the log.
+    let state = w.core.state().clone();
+    let mut next = Core::new(config(3), state, Time(w.now));
+    next.doubt();
+    let out = next.take();
+    assert!(!(out.events.iter()).any(|e| matches!(e, Event::Requeued { .. })));
+}

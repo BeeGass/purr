@@ -27,6 +27,8 @@ cargo test --locked -p purr-sim -p purr-ctld -p purr-core --lib accounting_contr
 cargo test --locked -p purr-core --test lean_conformance --test scheduler_counterexamples --test lean_format7_opt --test lean_all_axes_opt
 echo "== compare structured command results"
 cargo test --locked -p purr-cli --lib agent::structured
+echo "== compare the commits that are kept in memory"
+cargo test --locked -p purr-store --lib front::
 echo "== compare controller reader and durability barriers"
 cargo test --locked -p purr-ctld --lib server::flow
 echo "== compare Linux cgroup connection programs"

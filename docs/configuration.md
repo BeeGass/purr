@@ -281,6 +281,7 @@ seconds or units such as `1m15s`. Clock notation and unlimited values are refuse
 | `KeyFile=/path` | The key that the hosts of this cluster share | No connections from other hosts |
 | `PeerCluster=name Controller=host[:port] KeyFile=/path` | Another cluster that may be used from here, and may use this one | None |
 | [`Federation=name Home=cluster Sites=a,b KeyFile=/path`](federation.md) | A common batch queue across trusted peer clusters with a controller-only dispatch key | None |
+| [`CommitMode=disk`, `crash` or `fast`](operations.md#what-an-answer-waits-for) | What the controller waits for before it answers and starts jobs. Changing it requires a controller restart. | `disk` |
 | `KeepHistory=6months` | How long the records of finished jobs are kept, in `hours`, `days` or `months`, and with them what `--bundle` keeps | For ever |
 | `TracePhases=yes` | Record [attempt timings and provenance](phase-tracing.md) and set the application trace parent. The exporter is a separate command. | No |
 | `RequireTenant=yes` | Require [tenant execution](tenant-isolation.md#configuration) on every partition and restrict nonoperator job views to the owner. Changing it requires a controller restart. | No |
@@ -328,7 +329,7 @@ The default timezone is UTC. In a user's schedule, `CRON_TZ=America/New_York`
 sets the zone for later entries and `CRON_TZ=` restores UTC. See
 [time changes and migration](migration-from-slurm.md#settings-to-check).
 
-By default only operators can use [`scontrol top`](commands.md#reorder-pending-jobs).
+By default only operators can use [`scontrol top`](slurm-commands.md#reorder-pending-jobs).
 Add [`enable_user_top`](https://slurm.schedmd.com/slurm.conf.html#OPT_enable_user_top)
 to `SchedulerParameters` to allow owners to reorder their pending work.
 The flag takes no value. For example, `SchedulerParameters=bf_max_job_test=100,enable_user_top`

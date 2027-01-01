@@ -1,0 +1,162 @@
+{
+  "capacity": 9856,
+  "selection": "First Monday strictly after each quarter starts, full day and first 256 valid arrivals",
+  "years": {
+    "2024": {
+      "archive_sha256": "5033623c429a03a305e03f9d742fc8a51844c5ca87c7c6cc5d14dad92bc83e03",
+      "rows": 1217397,
+      "status": {
+        "-2": 121292,
+        "1": 918508,
+        "0": 138337,
+        "-1": 39260
+      },
+      "filters": {
+        "other_status": 298889,
+        "boundary_or_invalid_time": 163,
+        "valid": 918336,
+        "invalid_shape": 9
+      },
+      "windows": {
+        "2024-q1": {
+          "date_utc": "2024-01-08",
+          "day_submitted": 1322,
+          "day_valid_jobs": 776,
+          "day_arrival_span_s": 85322,
+          "day_node_seconds": 262789618,
+          "day_offered_load": 0.30859846840803873,
+          "jobs": 256,
+          "max_nodes": 1707,
+          "arrival_span_s": 58375,
+          "node_seconds": 62747395,
+          "offered_load": 0.10906065762396062,
+          "sha256": "aa59d8a2d701f5c46e568b2cb473d17701c9a9fef3f46c77a47d0f9c85dd28db",
+          "day_sha256": "1ac6adc16bc1ac9a77fd65ecd1baa7cae9e9c586601e17c1da24b798aafd2973"
+        },
+        "2024-q2": {
+          "date_utc": "2024-04-08",
+          "day_submitted": 1872,
+          "day_valid_jobs": 1113,
+          "day_arrival_span_s": 85773,
+          "day_node_seconds": 237019957,
+          "day_offered_load": 0.278336702450472,
+          "jobs": 256,
+          "max_nodes": 9400,
+          "arrival_span_s": 54784,
+          "node_seconds": 195268786,
+          "offered_load": 0.3616416089409459,
+          "sha256": "755c90dfcabbe6d14cca17a3e2c48aedc806e607454c5bc1ba1ecb88e0e51750",
+          "day_sha256": "fbf0dbb412e0cb68d4fe3b3315610c4a260a6349e0b93ba2cd9670ee8b45185a"
+        },
+        "2024-q3": {
+          "date_utc": "2024-07-08",
+          "day_submitted": 1483,
+          "day_valid_jobs": 961,
+          "day_arrival_span_s": 86114,
+          "day_node_seconds": 136400164,
+          "day_offered_load": 0.1601771105775012,
+          "jobs": 256,
+          "max_nodes": 2048,
+          "arrival_span_s": 53879,
+          "node_seconds": 48798189,
+          "offered_load": 0.09189322287639234,
+          "sha256": "b87846edd229447804dcf299d018f2da5456f468a3c47dccd892f17737c9183c",
+          "day_sha256": "c53cd8244f7fc389674ee0c1889da074e56293c5379c4673e3fd31915ed5f83e"
+        },
+        "2024-q4": {
+          "date_utc": "2024-10-07",
+          "day_submitted": 3428,
+          "day_valid_jobs": 2895,
+          "day_arrival_span_s": 86382,
+          "day_node_seconds": 618626485,
+          "day_offered_load": 0.7264639571402267,
+          "jobs": 256,
+          "max_nodes": 4096,
+          "arrival_span_s": 10242,
+          "node_seconds": 86687246,
+          "offered_load": 0.8587559113289561,
+          "sha256": "30025ddbf2f3b078a47ac7bd8b0b765d92ccf6d33a1f27ae449f1adc7dcbb09b",
+          "day_sha256": "e82a51803f6964467e274ef7ca39966b09b2d302a8d2fa93173365d82307ae8e"
+        }
+      }
+    },
+    "2025": {
+      "archive_sha256": "b393152f57cabce3220771f21dbfd8679c140a310fdf8029211808eb2a1c1e2f",
+      "rows": 977884,
+      "status": {
+        "-2": 237095,
+        "0": 109862,
+        "1": 574420,
+        "-1": 56507
+      },
+      "filters": {
+        "other_status": 403464,
+        "boundary_or_invalid_time": 444,
+        "valid": 573975,
+        "invalid_shape": 1
+      },
+      "windows": {
+        "2025-q1": {
+          "date_utc": "2025-01-06",
+          "day_submitted": 2911,
+          "day_valid_jobs": 1792,
+          "day_arrival_span_s": 86173,
+          "day_node_seconds": 98145155,
+          "day_offered_load": 0.11525358096403018,
+          "jobs": 256,
+          "max_nodes": 2048,
+          "arrival_span_s": 7719,
+          "node_seconds": 2123028,
+          "offered_load": 0.02790576844453642,
+          "sha256": "04caa3273108f66153801ebf7dd71fc9d726e96321486494fe7750a4d879f43f",
+          "day_sha256": "8255182dc4b0f1c0d772772807f1d58d599c9a9c976d09290a23669d83690eb4"
+        },
+        "2025-q2": {
+          "date_utc": "2025-04-07",
+          "day_submitted": 4192,
+          "day_valid_jobs": 2023,
+          "day_arrival_span_s": 86302,
+          "day_node_seconds": 254507024,
+          "day_offered_load": 0.29887207266113514,
+          "jobs": 256,
+          "max_nodes": 6999,
+          "arrival_span_s": 18720,
+          "node_seconds": 31244382,
+          "offered_load": 0.16934227881493508,
+          "sha256": "e4bb1db68d10e2f7d5b496b3d4c24ad709d00e74096e1d82c3bf34744f4b5024",
+          "day_sha256": "fc8610523ce2ac69bc1ab68264855e2e92c98650c33b6c6e659e24786dbd29f6"
+        },
+        "2025-q3": {
+          "date_utc": "2025-07-07",
+          "day_submitted": 1738,
+          "day_valid_jobs": 838,
+          "day_arrival_span_s": 86351,
+          "day_node_seconds": 265728189,
+          "day_offered_load": 0.3120492839950848,
+          "jobs": 256,
+          "max_nodes": 2520,
+          "arrival_span_s": 54831,
+          "node_seconds": 117274141,
+          "offered_load": 0.2170078274903499,
+          "sha256": "62a3ddb9c12c1fc1b75db5d1dbcc2b3a6ae225c1ef38f75d19189772afc5b080",
+          "day_sha256": "443904ec8f861ac106ec1097957827ad0262e1cb5d1696a2049d5dc86838efff"
+        },
+        "2025-q4": {
+          "date_utc": "2025-10-06",
+          "day_submitted": 2323,
+          "day_valid_jobs": 1454,
+          "day_arrival_span_s": 86323,
+          "day_node_seconds": 196802156,
+          "day_offered_load": 0.23110823168440356,
+          "jobs": 256,
+          "max_nodes": 5760,
+          "arrival_span_s": 34693,
+          "node_seconds": 21831045,
+          "offered_load": 0.06384574719122575,
+          "sha256": "7c335e3a5f20263c99370cad96c2b54548827cb9430486a9409959807b65bd17",
+          "day_sha256": "ae32ceadad0b35acc7a138cee83db0ea63a42f09e8db410b89f608d934971609"
+        }
+      }
+    }
+  }
+}

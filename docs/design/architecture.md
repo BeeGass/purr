@@ -63,7 +63,10 @@ Linux machine. A cluster can run them separately as `purr ctld` and
 binary provides the same daemon roles. Keep `purr` for the user commands.
 Both native and Slurm submissions reach the same queue.
 
-![The controller commits each launch locally before the node starts a job shepherd. Readers use snapshots and an optional standby receives a background copy.](../../.assets/architecture.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../.assets/diagrams/architecture-dark.svg">
+  <img src="../../.assets/diagrams/architecture-light.svg" width="100%" alt="Commands and the REST service reach the controller's I/O loop. The scheduler turns input into events. They are synced to the local store before orders go to node daemons, whose shepherds run the tasks. An optional standby gets a copy.">
+</picture>
 
 The kernel supplies caller credentials on local Unix sockets. Node orders
 and reports travel over a local socket or a Noise tunnel between hosts.
@@ -165,7 +168,7 @@ waits for the writer, while an exhausted turn requests another wake.
 These bounds apply to the reader handoff. Connections and their output
 queues have separate limits. The writer still incurs connection, dispatch
 and snapshot costs. See the
-[concurrency measurement](../performance.md#concurrent-array-queries-in-development).
+[concurrency measurement](../benchmarks/archive.md#concurrent-array-queries-in-development).
 
 ## Scheduling
 
