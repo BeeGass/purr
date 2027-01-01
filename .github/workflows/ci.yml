@@ -17,20 +17,27 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # rust-toolchain.toml says which compiler; rustup installs it when it is first called.
-  test:
-    strategy:
-      matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.os }}
+  release-integrity:
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Verify workflow syntax and immutable action references
+        run: |
+          file=actionlint_1.7.12_linux_amd64.tar.gz
+          curl -fsSL --retry 3 "https://github.com/rhysd/actionlint/releases/download/v1.7.12/$file" -o "$RUNNER_TEMP/$file"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/$file" | sha256sum -c -
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/$file" actionlint
+          python3 -B scripts/check_workflows.py --actionlint "$RUNNER_TEMP/actionlint"
       - name: Static API and hygiene guardrails
         run: |
           python3 -B scripts/check_api_guardrails.py --root . --strict
           python3 -B scripts/test_guardrails_non_vacuous.py scripts/check_api_guardrails.py
           python3 -B scripts/check_main_promotion.py --self-test
+          bash scripts/check_no_harness.sh --self-test
+          python3 -B scripts/test_pin_release_manifests.py
+          python3 -B scripts/test_model_shards.py
           python3 -B scripts/pin_release_manifests.py --self-test
           python3 -B scripts/pin_release_manifests.py --verify-no-unpinned
           python3 -B scripts/test_release_notes.py
@@ -41,11 +48,23 @@ jobs:
           done
           sh install-transition.sh --help >/dev/null
           sh install-coexist.sh --help >/dev/null
-          sh tests/installers.sh
+          bash tests/verify-dispatch.sh
+
+  # rust-toolchain.toml says which compiler; rustup installs it when it is first called.
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Exercise the Linux installers
+        run: sh tests/installers.sh
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       # What needs root or a systemd session of the user is skipped here, see tests/vm.
-      - run: cargo test --workspace
+      - run: cargo test --locked --workspace
       - name: Clean-room libpmi shim and Python SDK on Linux (${{ matrix.os }})
         run: |
           cargo test --locked --manifest-path packaging/pmi/Cargo.toml
@@ -55,10 +74,10 @@ jobs:
   linux-bin:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --locked -p purr --bin purr
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: linux-x86_64-purr
           path: target/debug/purr
@@ -66,17 +85,18 @@ jobs:
   # The commands and `purr login`. Jobs run on Linux, and so does all that starts them.
   macos:
     runs-on: macos-latest
-    env:
-      CLIENT: -p purr-core -p purr-conf -p purr-net -p purr-sys -p purr-cli
-      CROSS: -p purr-store -p purr-plugin -p purr-sim
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      - run: cargo clippy $CLIENT $CROSS -p purr --all-targets -- -D warnings
-      - run: cargo test $CLIENT $CROSS --no-fail-fast
-      - run: cargo test -p purr --bins
-      - run: cargo test -p purr --test ecosystem_end_to_end --test spank_bridge --test stage1_unconditional_conformance --no-fail-fast
+      - name: Check the client and portable crates
+        shell: bash
+        run: |
+          crates=(-p purr-core -p purr-conf -p purr-net -p purr-sys -p purr-cli -p purr-store -p purr-plugin -p purr-sim)
+          cargo clippy --locked "${crates[@]}" -p purr --all-targets -- -D warnings
+          cargo test --locked "${crates[@]}" --no-fail-fast
+      - run: cargo test --locked -p purr --bins
+      - run: cargo test --locked -p purr --test ecosystem_end_to_end --test spank_bridge --test stage1_unconditional_conformance --no-fail-fast
       - name: Build Universal2 (arm64 + x86_64) macOS binary and verify CLI surface
         run: |
           cargo build --locked -p purr --bin purr --target aarch64-apple-darwin --target x86_64-apple-darwin
@@ -103,13 +123,22 @@ jobs:
             "$RUNNER_TEMP/links/$cmd" --help >/dev/null
           done
           "$RUNNER_TEMP/links/squeue" --version
-          ! "$RUNNER_TEMP/links/squeue"
-          ! "$RUNNER_TEMP/purr" daemon
+          if "$RUNNER_TEMP/links/squeue"; then
+            echo "::error::Expected a client without a controller to fail"
+            exit 1
+          fi
+          if "$RUNNER_TEMP/purr" daemon; then
+            echo "::error::The macOS client unexpectedly accepted a daemon command"
+            exit 1
+          fi
           "$RUNNER_TEMP/purr" keygen "$RUNNER_TEMP/cluster.key"
           printf 'ClusterName=maccheck\nSlurmctldHost=localhost\nNodeName=n1 CPUs=4 RealMemory=4096\nPartitionName=main Nodes=ALL Default=YES\n' > "$RUNNER_TEMP/good.conf"
           "$RUNNER_TEMP/purr" check --config="$RUNNER_TEMP/good.conf"
           printf 'ClusterName=bad\nUnknownBogusDirective=1\n' > "$RUNNER_TEMP/bad.conf"
-          ! "$RUNNER_TEMP/purr" check --config="$RUNNER_TEMP/bad.conf"
+          if "$RUNNER_TEMP/purr" check --config="$RUNNER_TEMP/bad.conf"; then
+            echo "::error::The invalid configuration was accepted"
+            exit 1
+          fi
           python3 -m unittest discover -s sdk/python -p "test_*.py" -v
           for installer in install.sh install-transition.sh install-coexist.sh; do
             sh -n "$installer"
@@ -127,7 +156,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Verify simulation ranges and error reporting
         if: matrix.shard == 0
         run: python3 -B -m unittest discover -s scripts -p test_simulation_runs.py
@@ -140,7 +169,7 @@ jobs:
             --shard ${{ matrix.shard }} --shards ${{ strategy.job-total }} --logs "$RUNNER_TEMP/ci-sim"
       - name: Save failing ranges and simulator output
         if: failure() && steps.sweep.outcome == 'failure'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ci-sim-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/ci-sim/
@@ -149,19 +178,22 @@ jobs:
   licences:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
   proofs:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install elan, which installs the Lean named in proof/lean-toolchain
         run: |
-          curl -sSfL -o "$RUNNER_TEMP/elan-init.sh" \
-            https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh
-          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+          file=elan-x86_64-unknown-linux-gnu.tar.gz
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$file" \
+            "https://github.com/leanprover/elan/releases/download/v4.5.0/$file"
+          echo "797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  $RUNNER_TEMP/$file" | sha256sum -c -
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/$file" elan-init
+          "$RUNNER_TEMP/elan-init" -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - run: proof/check.sh
 
@@ -170,19 +202,19 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: 21
       - name: Cache TLA+ v1.8.0 tools jar
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.local/share/tlaplus/v1.8.0
-          key: tla2tools-jar-v1.8.0
+          key: tla2tools-jar-v1.8.0-31fe0a81
       - name: Cache content-addressed TLA+ model and trace verdicts
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/purr-tla
           key: tla-verdicts-v1-${{ hashFiles('proof/tla/*.tla', 'proof/tla/*.cfg', 'proof/tla/check.sh', 'proof/tla/tools/trace.sh', 'proof/tla/tools/Cargo.toml', 'proof/tla/tools/Cargo.lock', 'proof/tla/tools/src/**', 'crates/core/**', 'Cargo.toml', 'rust-toolchain.toml') }}
@@ -195,6 +227,7 @@ jobs:
             curl -sSfL -o "$HOME/.local/share/tlaplus/v1.8.0/tla2tools.jar" \
               https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
           fi
+          echo "31fe0a81bb10c68f42b1a3fbfb9b3134122e866bfe6191869291b4d41a55191c  $HOME/.local/share/tlaplus/v1.8.0/tla2tools.jar" | sha256sum -c -
       - run: proof/tla/check.sh quick
         env:
           TLC_JOBS: 4
@@ -204,7 +237,7 @@ jobs:
   root:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Let everybody use KVM
         run: |
@@ -229,16 +262,15 @@ jobs:
   extras:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: git ls-files '*.sh' | xargs shellcheck -x -S warning
       - run: |
           for each in bench/plots packaging/windows proof/tla/tools policy packaging/lua packaging/pmi; do
             cargo fmt --manifest-path "$each/Cargo.toml" --check
             cargo clippy --locked --manifest-path "$each/Cargo.toml" --all-targets -- -D warnings
           done
-          cargo test --manifest-path packaging/windows/Cargo.toml
+          cargo test --locked --manifest-path packaging/windows/Cargo.toml
           cargo test --locked --manifest-path policy/Cargo.toml
-          cargo test --locked --manifest-path packaging/pmi/Cargo.toml
       - name: Test the optional Lua adapter on both sides of a submission
         run: |
           sudo apt-get update
@@ -249,7 +281,7 @@ jobs:
           PURR_LUA_BIN="$CARGO_TARGET_DIR/debug/purr-lua" cargo test --locked -p purr --test lua -- --ignored
       - name: The figures are what the measurements say
         run: |
-          cargo run --manifest-path bench/plots/Cargo.toml
+          cargo run --locked --manifest-path bench/plots/Cargo.toml
           git diff --exit-code -- .assets
           test -z "$(git ls-files --others --exclude-standard -- .assets)"
 
@@ -259,14 +291,16 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Native Windows verification of purr-core scheduler, state machine, and Lean conformance
         run: |
-          cargo clippy -p purr-core --all-targets -- -D warnings
-          cargo test -p purr-core --no-fail-fast
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo clippy --locked -p purr-core --all-targets -- -D warnings
+          cargo test --locked -p purr-core --no-fail-fast
       - name: Native Windows launcher (x86_64 + arm64), Win32 FFI lints, and PowerShell installer check
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           rustup target add aarch64-pc-windows-msvc
           cargo fmt --manifest-path packaging/windows/Cargo.toml --check
           cargo clippy --locked --manifest-path packaging/windows/Cargo.toml --all-targets -- -D warnings
@@ -292,7 +326,7 @@ jobs:
           }
       - name: Native Windows Python SDK tests
         run: python -m unittest discover -s sdk/python -p "test_*.py" -v
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-x86_64-purr
           path: packaging/windows/target/release/purr.exe
@@ -304,7 +338,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: built
       - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
@@ -314,8 +348,11 @@ jobs:
         run: |
           $linuxBin = (Resolve-Path "built/linux-x86_64-purr/purr").Path.Replace('\', '/')
           $wslSource = (wsl.exe --exec wslpath $linuxBin).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "WSL path conversion failed" }
           wsl.exe --user root --exec install -m 755 $wslSource /usr/local/bin/purr
+          if ($LASTEXITCODE -ne 0) { throw "WSL installation failed" }
           wsl.exe --user root --exec /usr/local/bin/purr links /usr/local/bin
+          if ($LASTEXITCODE -ne 0) { throw "WSL alias setup failed" }
 
           $winBin = Join-Path $env:RUNNER_TEMP "purr-win-bin"
           New-Item -ItemType Directory -Force $winBin | Out-Null
@@ -400,7 +437,7 @@ jobs:
   # What has to be green before anything is merged.
   green:
     if: always()
-    needs: [test, linux-bin, macos, simulation, licences, proofs, models, root, extras, windows, windows-wsl]
+    needs: [release-integrity, test, linux-bin, macos, simulation, licences, proofs, models, root, extras, windows, windows-wsl]
     runs-on: ubuntu-slim
     steps:
       - name: Require every job to pass, including the entire simulation matrix

@@ -1,6 +1,7 @@
 """Build the GitHub release page and check the payload before publication."""
 
 import argparse
+import hashlib
 import re
 import sys
 from pathlib import Path
@@ -93,17 +94,29 @@ def artifacts(v: str) -> set[str]:
 
 
 def verify_dist(directory: Path, v: str) -> None:
-    """Reject incomplete, empty or unexpected release files."""
+    """Reject incomplete payloads and bind a supplied ledger to every file."""
     expected = artifacts(v)
     actual = {p.name for p in directory.iterdir() if p.name != "SHA256SUMS"}
     if expected != actual:
         raise ValueError(
             f"missing {sorted(expected - actual)}, unexpected {sorted(actual - expected)}"
         )
+    ledger = directory / "SHA256SUMS"
+    if ledger.is_symlink() or (ledger.exists() and not ledger.is_file()):
+        raise ValueError("expected a regular SHA256SUMS file")
+    checksums = []
     for name in sorted(expected):
         path = directory / name
         if not path.is_file() or path.is_symlink() or not path.stat().st_size:
             raise ValueError(f"invalid or empty artifact {path}")
+        if ledger.exists():
+            with path.open("rb") as payload:
+                digest = hashlib.file_digest(payload, "sha256").hexdigest()
+            checksums.append(f"{digest}  {name}")
+    if checksums and sorted(ledger.read_text(encoding="utf-8").splitlines()) != sorted(
+        checksums
+    ):
+        raise ValueError("SHA256SUMS must match every release file exactly once")
 
 
 def render(v: str, changelog: str, template: str, run: str) -> str:
