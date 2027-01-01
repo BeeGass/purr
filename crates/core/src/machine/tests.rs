@@ -16,6 +16,8 @@ mod gpu_mode;
 mod group;
 mod guests;
 mod jobs;
+#[path = "../../../../proof/accounting_cases.rs"]
+mod lean;
 mod licenses;
 mod mail;
 mod nodes;

@@ -1,5 +1,8 @@
 //! Jobs still in memory are filtered as the store filters its records.
 
+#[path = "../../../../proof/accounting_cases.rs"]
+mod lean;
+
 use purr_core::event::{Event, NameKind};
 use purr_core::ids::{PartIdx, Run};
 use purr_core::job::{Exit, JobState, Reason};
@@ -62,6 +65,45 @@ fn some_jobs() -> State {
         next += count;
     }
     st
+}
+
+#[test]
+fn accounting_contract_history_window() -> std::io::Result<()> {
+    let mut state = some_jobs();
+    let job = state.jobs.get_mut(JobId(3)).unwrap();
+    assert_eq!(job.state, JobState::Pending);
+    let names = Names::default();
+    let submit = job.submit;
+    let mut cases = Vec::new();
+    for elapsed in [0, 1, 999, 1000, 1001] {
+        let now = submit + Span(elapsed);
+        for banked in [0, 1, 999, 1000] {
+            for since in [None, Some(submit), Some(now)] {
+                job.accrual = Some(Box::new(purr_core::accrual::Clock {
+                    banked: Span(banked),
+                    since,
+                    waiting: Some(submit),
+                }));
+                let age = banked + since.map_or(0, |t| (now - t).0);
+                for end in [submit - Span(1), submit, submit + Span(1), now + Span(1000)] {
+                    let filter = HistoryFilter {
+                        until: Some(end),
+                        ..HistoryFilter::default()
+                    };
+                    let row = recorded(job, &filter, &names).then(|| job.accrued(now).secs());
+                    assert_eq!(row, (submit < end).then_some(age / 1000));
+                    let since = since.map_or_else(|| "-".into(), |t| t.0.to_string());
+                    let question = format!(
+                        "history-window {} {} {} {banked} {since}",
+                        submit.0, end.0, now.0
+                    );
+                    cases.push((question, row.map_or_else(|| "-".into(), |n| n.to_string())));
+                }
+            }
+        }
+    }
+    assert_eq!(cases.len(), 240);
+    lean::compare(&cases)
 }
 
 #[test]
