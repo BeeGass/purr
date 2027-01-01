@@ -69,7 +69,8 @@ before starting a service. On an existing purr host see [Upgrades](#upgrades).
 
 The flake supplies a static client and daemon for Linux x86-64 and Arm64.
 With `nix-command` and `flakes` enabled, try the executable and install it
-in your user profile.
+in your user profile. The repository includes `packaging/nix/flake.lock` so
+Nix can evaluate the read-only GitHub source without writing a new lockfile.
 
 ```sh
 nix run 'github:BeeGass/purr/main?dir=packaging/nix' -- version
@@ -105,6 +106,13 @@ in the release assets.
 
 The Mac package is a client for a Linux cluster. Homebrew selects the
 Apple Silicon or Intel archive.
+
+On an Intel Mac, prefer the Universal2 download below or Homebrew.
+[Nixpkgs 26.11 dropped Intel Mac support](https://nixos.org/manual/nixpkgs/unstable/release-notes#x86_64-darwin-26.11).
+For compatibility, only the `x86_64-darwin` flake output uses the final
+26.05 Darwin package set to install the prebuilt purr client. That package
+set reached end of support in December 2026. Linux and Apple Silicon use
+the current Nixpkgs input.
 
 ```sh
 brew tap beegass/purr https://github.com/BeeGass/purr
