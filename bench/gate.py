@@ -22,7 +22,10 @@ _QUALIFICATION = {
         "variants": "separate_idle array_idle separate_drain array_drain",
     },
     "array_boundary": {"sizes": "255 256 257 1000"},
-    "storm": {"pending": "5000", "askers": "16", "n": "60"},
+    "storm": {
+        "pending": "5000", "askers": "16", "n": "60",
+        "backlog": "held", "progress": "active", "deadline_s": "120",
+    },
     "footprint": {"pending": "10000", "watch": "30"},
     "deep_queue": {"pending": "10000", "submitters": "16", "observe": "75"},
     "crash_durability": {"n": "100", "plan": "burst burst burst single single single paced wait6s"},
@@ -225,6 +228,36 @@ def _check_metrics(scenario, workload, rows, system):
             "incomplete storm or mismatched query counters",
         )
         rate("storm_queries", data, data["queries"], "total_s", "queries_per_s")
+        _require(workload["backlog"] == "held" and workload["progress"] == "active", "wrong backlog")
+        deadline = 1_000_000 * count("deadline_s")
+        for metric, readers in (("blocked_calm", 0), ("blocked_storm", count("askers"))):
+            probe = row(metric)
+            queries = probe["worker_queries"]
+            _require(
+                _count(probe["pending_after"]) == count("pending")
+                and _count(probe["askers"], 0) == readers
+                and isinstance(queries, list)
+                and len(queries) == readers
+                and all(_count(x) for x in queries),
+                "incomplete blocked-queue probe",
+            )
+            pending = probe["outcome"] == "pending"
+            if pending:
+                duration = _count(probe["waited_us"])
+                _require(
+                    duration >= deadline and "elapsed_us" not in probe
+                    and _count(probe["job_id"]) and isinstance(probe["reason"], str)
+                    and probe["reason"].strip(),
+                    "unconfirmed pending job at the deadline",
+                )
+            else:
+                duration = _count(probe["elapsed_us"])
+                _require(
+                    probe["outcome"] == "completed" and duration <= deadline
+                    and "waited_us" not in probe,
+                    "invalid blocked-queue completion",
+                )
+            axes[metric, "progress_us"] = (pending, duration)
     elif scenario == "backfill_latency":
         for name in ("idle_quiet", "idle_back_to_back", "behind_blocked_job"):
             latency("submit_to_start_" + name, count("idle_n" if name.startswith("idle") else "n"))
@@ -408,6 +441,19 @@ def _report(series, systems, rounds):
             _require(len(mine) == len(theirs) == rounds, "incomplete paired measurements")
             for i, (a, b) in enumerate(zip(mine, theirs, strict=True), 1):
                 label = field
+                if field == "progress_us":
+                    a_pending, a = a
+                    b_pending, b = b
+                    _require(not (a_pending and b_pending), "both foreground jobs still pending")
+                    if a_pending or b_pending:
+                        # A verified pending job gives a lower bound, never a completion time.
+                        result = "BEHIND" if a_pending else "ahead"
+                        left = f">={a}" if a_pending else str(a)
+                        right = f">={b}" if b_pending else str(b)
+                        checked += 1
+                        losses += int(a_pending)
+                        print(f"{result}\t{baseline}\t{scenario}\t{metric}\t{label}\t{i}\t{left}\t{right}\t-")
+                        continue
                 if field == "ranks_us":
                     # Match the entire empirical distribution, not two unrelated wall-clock orders.
                     # Report the largest gap, breaking ties at the earliest rank.

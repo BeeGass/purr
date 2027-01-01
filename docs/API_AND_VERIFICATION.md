@@ -72,6 +72,8 @@ It cannot establish the provenance of the checksum files themselves.
 | `just verify 0` | Strict API guardrails and mutation fixtures, seam checks, workflow and promotion policy, release manifest pins and note rendering, simulation range tests, installer checks, formatting, Clippy and a build without default features. ShellCheck runs when installed. |
 | `just verify 1` | The Rust workspace suite including doctests once, release-mode allocation and layout checks, standalone crates including the PMI shim, Python SDK tests and distribution builds. Cargo Deny runs when installed. |
 | `just verify 2` | A local inventory of optional tools. Availability alone gives no proof, model or hardware result. |
+| `just test-modes` | Run the Linux package suite serially with disk, crash and fast requested. A missing user systemd session or a filtered suite fails this check. HA still uses disk. |
+| `just bench-slurm` | Build and compare with stock and tuned Slurm in Docker. By default the allocation is eight CPUs, 14 GiB and eight hours. Add a scenario name to select one workload. |
 
 Without `just`, pass the same stage number to `scripts/verify_fast.sh --stage`.
 For the full Lean, TLA+, simulation and VM checks, use `just prove`, `just model`,
@@ -98,6 +100,21 @@ to two hours. `VERIFY_SHARDS` sets the shard count on Manifold.
 `VERIFY_TEST_THREADS` controls Rust test concurrency, which defaults to four.
 `VERIFY_MIN_FREE_GB` sets the build and temporary directory space check,
 which defaults to 5 GiB.
+
+### Slurm performance checks
+
+Stage 0 exercises the offline comparison rules. The separate **Slurm
+performance** workflow runs on relevant pull requests to `dev` and `main`
+and can also be started manually. It covers the scheduler, controller,
+store, node, daemon startup, benchmark files, workspace Cargo manifest
+and lockfile, and the performance workflow. It runs independently of the
+18-job CI suite and its promotion checks.
+
+Each of the nine comparisons keeps its own measurements on a single
+runner. A slower observation fails the comparison even if other jobs
+improve. An invalid run cannot establish a winner. Open the job summary
+and download its artifact to [replay the verdict](../bench/README.md#test-against-stock-and-tuned-slurm).
+Keep the first failure when repeating a noisy experiment.
 
 ### How push CI works
 

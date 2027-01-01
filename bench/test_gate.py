@@ -155,7 +155,10 @@ def _records(scenario):
             ],
         ]
     if scenario == "storm":
-        return {"n": "60", "pending": "5000", "askers": "16"}, [
+        return {
+            "n": "60", "pending": "5000", "askers": "16",
+            "backlog": "held", "progress": "active", "deadline_s": "120",
+        }, [
             *[_latency(m, 60) for m in ("calm_sbatch", "calm_srun", "storm_sbatch", "storm_srun")],
             {
                 "metric": "storm_queries",
@@ -169,6 +172,17 @@ def _records(scenario):
                 "total_s": 2,
                 "failures": 0,
             },
+            *[
+                {
+                    "metric": metric,
+                    "outcome": "completed",
+                    "elapsed_us": 50000,
+                    "pending_after": 5000,
+                    "askers": n,
+                    "worker_queries": [3] * n,
+                }
+                for metric, n in (("blocked_calm", 0), ("blocked_storm", 16))
+            ],
         ]
     if scenario == "footprint":
         return {"watch": "30", "pending": "10000"}, [
@@ -235,6 +249,9 @@ def _slow_down(rows):
             row["elapsed_us"] += 1
             row["total_s"] = row["elapsed_us"] / 1000000
             fields = ["queries_per_s"]
+        elif metric in ("blocked_calm", "blocked_storm"):
+            row["elapsed_us"] += 1
+            fields = ["progress_us"]
         elif metric.startswith("footprint_"):
             # One KiB and one switch disappear from the displayed rounded values.
             row.update(processes=2, pss_kib=6145, voluntary_switches=4, cpu_ticks=2, cpu_percent=0.07)
@@ -620,6 +637,37 @@ class GateTests(unittest.TestCase):
                 with self.change("tuned") as rows:
                     rows[index].update(changes)
                 self.check(2, "--qualify", scenario)
+
+    def test_a_pending_foreground_job_is_a_bound_and_not_a_completed_latency(self):
+        def still_pending(row):
+            row.pop("elapsed_us")
+            row.update(outcome="pending", waited_us=120000001, job_id=5002, reason="Priority")
+
+        for index in (6, 7):
+            self.make("storm")
+            with self.change("slurm") as rows:
+                still_pending(rows[index])
+            self.assertIn("50000\t>=120000001\t-", self.check(0, "--qualify", "storm"))
+            with self.change("purr") as rows:
+                still_pending(rows[index])
+            self.assertIn("both foreground jobs", self.check(2, "--qualify", "storm"))
+            self.make("storm")
+            with self.change("purr") as rows:
+                still_pending(rows[index])
+            self.assertIn(">=120000001\t50000\t-", self.check(1, "--qualify", "storm"))
+            for invalid in (
+                {"waited_us": 119999999}, {"elapsed_us": 120000001},
+                {"job_id": 0}, {"reason": " "}, {"pending_after": 4999}, {"outcome": "error"},
+            ):
+                self.make("storm")
+                with self.change("slurm") as rows:
+                    still_pending(rows[index])
+                    rows[index].update(invalid)
+                self.check(2, "--qualify", "storm")
+        self.make("storm")
+        with self.change("slurm") as rows:
+            rows[7]["worker_queries"][0] = 0
+        self.check(2, "--qualify", "storm")
 
     def test_short_smoke_is_not_a_speed_verdict(self):
         self.rounds = 1

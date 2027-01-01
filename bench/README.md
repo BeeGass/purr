@@ -5,7 +5,7 @@ The numbers and figures in the [documentation](../docs/performance.md) come from
 node, its own ports and its own directories. It never touches an installed cluster: every command
 is refused if it would not reach the private one.
 
-Use Linux with Bash 5, `jq`, GNU coreutils and Python 3.11 or newer for the gate.
+Use Linux with Bash 5.1 or newer, `jq`, GNU coreutils and Python 3.11 or newer for the gate.
 Comparisons with Slurm need its real 25.11 commands in `/usr/bin`, daemons in
 `/usr/sbin` and a running `munged`. A dedicated container works. On an existing
 Purr installation, check that these paths do not point back to Purr. Use a
@@ -160,10 +160,25 @@ Use the original `burst` scenario for uninstrumented `true` jobs.
 | `backfill_latency.sh` | When a small job starts, with and without a blocked large one ahead of it |
 | `burst.sh` | `COUNT` jobs (default 1,000) that run `true`, until the last one is over |
 | `array_boundary.sh` | Admission, first observed task, query latency and completion around 256 tasks |
-| `storm.sh` | `sbatch` and `srun` while 16 clients list 5,000 jobs without a pause |
+| `storm.sh` | `sbatch` and `srun` while 16 clients list 5,000 held jobs, plus foreground progress behind 5,000 eligible jobs |
 | `crash_durability.sh` | How many accepted jobs are missing after `kill -9` of the controller |
 | `footprint.sh` | Memory, voluntary context switches and CPU time of the daemons, with an empty queue and a long one |
 | `gpu_timeline.sh` | A real GPU, second by second, with a job that rests now and then and a guest beside it |
+
+The query test keeps the two effects separate. A half-node blocker leaves
+room for a short command. With 5,000 held jobs, each profile runs 60
+submission and launch pairs before and during query traffic. On fresh
+state the same 5,000 jobs compete for the whole node. A foreground command
+must make progress both with and without readers. The runner checks the
+pending cohort, blocker and query workers in both cases.
+
+For the active queue, a command still pending after 120 seconds is recorded
+as a lower bound only when the controller confirms the job ID and reason.
+The report marks that bound with `>=` and leaves the exact difference blank
+(`-`). The pending command loses to a completed one. Two pending commands,
+a missing job, a failed client or a missing measurement make comparison
+impossible and return 2. The published 0.2.2 load figures used an eligible
+backlog throughout. They are a separate experiment.
 
 **Slurm, tuned** looks for jobs to backfill every second instead of every 30, does not batch
 submissions, and has an empty epilog, because without one it does not look for the next job when
