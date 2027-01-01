@@ -63,7 +63,7 @@ running them. Both model workflows verify the TLA+ jar before executing it.
 
 The package checker reads the last **published** version from the committed
 checksums. Run `python3 -B scripts/pin_release_manifests.py --verify-no-unpinned`
-to compare the package recipes with those files. Pass `--version 0.2.1` to
+to compare the package recipes with those files. Pass `--version 0.2.2` to
 require that specific release. The offline check catches mismatched recipes.
 It cannot establish the provenance of the checksum files themselves.
 

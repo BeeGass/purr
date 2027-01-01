@@ -1,8 +1,5 @@
 //! Jobs still in memory are filtered as the store filters its records.
 
-#[path = "../../../../proof/accounting_cases.rs"]
-mod lean;
-
 use purr_core::event::{Event, NameKind};
 use purr_core::ids::{PartIdx, Run};
 use purr_core::job::{Exit, JobState, Reason};
@@ -13,6 +10,7 @@ use purr_core::time::Span;
 use purr_store::Store;
 
 use super::*;
+use crate::lean;
 
 /// Jobs of two users in two partitions, some of them array tasks, some over.
 fn some_jobs() -> State {

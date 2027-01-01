@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "purr-client"
-version = "0.2.1"
+version = "0.2.2"
 description = "Zero-dependency typed Python 3 stdlib client SDK for purr rest / slurmrestd"
 readme = "../../README.md"
 license = { text = "MIT" }

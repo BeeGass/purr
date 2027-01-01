@@ -28,7 +28,7 @@ The weekly and manual **Models** run starts from the same `.cfg` files as
 | Work | Execution |
 |---|---|
 | 10 slow configurations | One runner per configuration, with four TLC workers for exhaustive positive searches. Each gets 3 GiB of heap and 9,000 seconds, except `Purr_3node` which gets 8 GiB and 18,000 seconds. |
-| 620 other configurations | Four runners start the longest measured cases first. Each runs up to four single-worker TLC processes. The weights come from previous CI timings and only affect placement. |
+| 636 other configurations | Four runners start the longest measured cases first. Each runs up to four single-worker TLC processes. The weights come from previous CI timings and only affect placement. |
 | 15 trace checks | A separate runner uses the existing trace driver. It checks three real controller settings and twelve deliberately broken builds, with 300 traces per setting and the same seeds. |
 
 `Purr_3node` can have more than eleven million pending states. TLC compresses
@@ -37,14 +37,14 @@ checkpoints for this search. The runner discards its scratch directory after
 each search and never resumes it. The workflow prints the end of the TLC log
 to distinguish timeouts from counterexamples and show the final statistics.
 
-The 630 configurations include 439 mutants. Each mutant and its unmodified
+The 646 configurations include 452 mutants. Each mutant and its unmodified
 control stay together, and both must return the expected verdict. The aggregate
 job reads every runner's saved output, reconstructs the expected names from the
 checkout, and rejects missing or repeated results, wrong counterexamples and
 missing or failed controls. It also requires every runner to have succeeded.
 The verdict files remain available as workflow artifacts for 30 days.
-There are 645 named results and 1,084 TLC invocations including the controls.
-The quick suite omits only the ten slow searches, leaving 635 named results.
+There are 661 named results and 1,113 TLC invocations including the controls.
+The quick suite omits only the ten slow searches, leaving 651 named results.
 
 To inspect the plan, run `python3 -B scripts/model_shards.py matrix` at the
 repository root. After downloading the verdict artifacts into one directory,
@@ -61,6 +61,30 @@ counts, mutant controls and trace generation remain unchanged.
 | `Trace.tla` | Follows recorded runs of the real controller |
 | `tools/` | `tracegen`, which drives `Core` with random faults, and `trace.sh` |
 | `Purr*.cfg` | One per configuration; the first line says what it must give |
+
+## Quorum acknowledgements during a failed scan
+
+[QuorumScan](QuorumScan.tla) models the gap between a local write and a
+confirmed replication scan. It starts with a known directory identity. The
+scanner captures the requested generation before listing the key and WAL.
+A new write can arrive before the scan finishes. Only evidence for the
+captured generation can release a quorum wait. The asynchronous mode may
+publish locally while the scanner retries.
+
+The [safe search](QuorumScan_safe.cfg) explored 4,232 distinct states to
+depth 27. It covers two generations, an extra write at counter exhaustion,
+two eligible files and at most one injected fault. Progress assumes weak
+fairness of the scan steps and recovery from a transient fault or shutdown.
+The [missing-directory mutation](QuorumScan_mutant_missing.cfg) must produce
+a publication without certified bytes. A [recovery witness](QuorumScan_reach.cfg)
+requires a racing write, failure, retry and stale replay. A separate
+[asynchronous witness](QuorumScan_async.cfg) reaches a local publication
+without a quorum confirmation. All 13 mutations have unmodified controls.
+
+The model assumes that a completed transfer stands for quorum confirmation
+of its file contents. The [Rust bridge tests](../../crates/ctld/src/ha/daemon_bridge/tests/scans.rs)
+exercise real directory replacement, a short read and restoration with a
+two-controller fixture.
 
 ## Accounting and report order
 

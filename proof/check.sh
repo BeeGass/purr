@@ -22,7 +22,7 @@ echo "== compare with the Rust scheduler"
 cd ..
 export PURR_CONFORM="$PWD/proof/.lake/build/bin/conform"
 test -x "$PURR_CONFORM"
-echo "== compare placement bounds, accounting windows and guest reports"
+echo "== compare placement bounds, accounting windows, guest reports and quorum scans"
 cargo test --locked -p purr-sim -p purr-ctld -p purr-core --lib accounting_contract
 cargo test --locked -p purr-core --test lean_conformance --test scheduler_counterexamples --test lean_format7_opt --test lean_all_axes_opt
 echo "== compare structured command results"

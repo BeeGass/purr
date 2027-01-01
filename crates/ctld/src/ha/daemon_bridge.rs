@@ -11,7 +11,7 @@ use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -612,6 +612,16 @@ struct ReplicatorSync {
     replicated_gen: u64,
 }
 
+// Confirm only the generation captured before the scan. A writer may have
+// requested another one while files were in flight.
+fn confirmed_generation(previous: u64, target: u64, complete: bool) -> u64 {
+    if complete {
+        previous.max(target)
+    } else {
+        previous
+    }
+}
+
 struct ReplicatorState {
     stop: AtomicBool,
     running: AtomicBool,
@@ -664,10 +674,11 @@ impl ReplicatorState {
         guard.dirty_gen
     }
 
-    fn mark_replicated(&self, target_gen: u64) {
+    fn finish_scan(&self, target_gen: u64, complete: bool) {
         let mut guard = self.lock_sync();
-        if target_gen > guard.replicated_gen {
-            guard.replicated_gen = target_gen;
+        let confirmed = confirmed_generation(guard.replicated_gen, target_gen, complete);
+        if confirmed > guard.replicated_gen {
+            guard.replicated_gen = confirmed;
             self.ack_cond.notify_all();
         }
     }
@@ -677,9 +688,11 @@ impl ReplicatorState {
             return false;
         }
         let mut guard = self.lock_sync();
-        guard.dirty_gen = guard.dirty_gen.saturating_add(1);
+        let Some(target) = guard.dirty_gen.checked_add(1) else {
+            return false;
+        };
+        guard.dirty_gen = target;
         guard.wake = true;
-        let target = guard.dirty_gen;
         self.wake_cond.notify_all();
         let deadline = Instant::now() + timeout;
         loop {
@@ -1094,6 +1107,7 @@ impl Drop for RunningGuard {
 }
 
 struct ReplicatorCache {
+    source: Option<(u64, u64)>,
     sent_chunks: BTreeMap<(String, u64), (u64, u64)>,
     sent_lengths: BTreeMap<String, u64>,
     sent_atomic: BTreeMap<String, (u64, u64)>,
@@ -1104,6 +1118,7 @@ struct ReplicatorCache {
 impl ReplicatorCache {
     fn new() -> Self {
         Self {
+            source: None,
             sent_chunks: BTreeMap::new(),
             sent_lengths: BTreeMap::new(),
             sent_atomic: BTreeMap::new(),
@@ -1134,8 +1149,8 @@ fn run_wal_replicator(
             let full_verify = scan_count.is_multiple_of(FULL_VERIFY_EVERY_SCANS);
             let ok =
                 scan_and_replicate_once(&node, &state_dir, &mut cache, full_verify, &state.stop);
+            state.finish_scan(target_gen, ok);
             if ok {
-                state.mark_replicated(target_gen);
                 delay = interval;
             } else {
                 delay = delay.saturating_mul(2).min(max_backoff);
@@ -1148,6 +1163,11 @@ fn run_wal_replicator(
     }
 }
 
+fn store_identity(dir: &Path) -> Option<(u64, u64)> {
+    let meta = fs::metadata(dir).ok()?;
+    meta.is_dir().then(|| (meta.dev(), meta.ino()))
+}
+
 fn scan_and_replicate_once(
     node: &HaSocketHandle,
     state_dir: &Path,
@@ -1155,11 +1175,21 @@ fn scan_and_replicate_once(
     full_verify: bool,
     stop: &AtomicBool,
 ) -> bool {
+    let Some(source) = store_identity(state_dir) else {
+        return false;
+    };
+    if cache.source.is_some_and(|original| original != source) {
+        return false;
+    }
     let Ok(entries) = fs::read_dir(state_dir) else {
-        return true;
+        return false;
     };
     let mut files = Vec::new();
-    for entry in entries.flatten() {
+    let mut saw_wal = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
@@ -1167,11 +1197,17 @@ fn scan_and_replicate_once(
             continue;
         };
         let path = entry.path();
-        if let Ok(meta) = fs::symlink_metadata(&path)
-            && meta.file_type().is_file()
-        {
-            files.push((kind.priority(), kind, name, path, meta.len()));
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
         }
+        saw_wal |= kind == StoreFileKind::Wal && meta.len() > 0;
+        files.push((kind.priority(), kind, name, path, meta.len()));
+    }
+    if saw_wal {
+        cache.source = Some(source);
     }
     files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
 
@@ -1188,7 +1224,12 @@ fn scan_and_replicate_once(
             return false;
         }
     }
-    true
+    // Keys can be mirrored before the first segment exists, but they cannot
+    // confirm that a WAL write was replicated.
+    saw_wal
+        && !stop.load(Ordering::Acquire)
+        && node.role() == HaRole::Leader
+        && store_identity(state_dir) == Some(source)
 }
 
 fn replicate_atomic_file(
@@ -1199,11 +1240,13 @@ fn replicate_atomic_file(
     sent_atomic: &mut BTreeMap<String, (u64, u64)>,
     stop: &AtomicBool,
 ) -> bool {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) => return err.kind() == io::ErrorKind::NotFound,
+    let Ok(bytes) = fs::read(path) else {
+        return false;
     };
     let actual_len = bytes.len() as u64;
+    if actual_len != file_len {
+        return false;
+    }
     let hash = fnv1a_64(&bytes);
     if sent_atomic.get(name) == Some(&(actual_len, hash)) {
         return true;
@@ -1213,7 +1256,7 @@ fn replicate_atomic_file(
             flags: FLAG_ATOMIC_SINGLE,
             file_name: name.to_owned(),
             offset: 0,
-            file_len: file_len.max(actual_len),
+            file_len,
             data: bytes,
         };
         if commit_store_frame(node, &frame) {
@@ -1260,9 +1303,8 @@ fn replicate_positional_file(
     full_verify: bool,
     stop: &AtomicBool,
 ) -> bool {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(err) => return err.kind() == io::ErrorKind::NotFound,
+    let Ok(mut file) = File::open(path) else {
+        return false;
     };
     let prev_len = cache.sent_lengths.get(name).copied();
     let is_known_wal = name.starts_with("wal-")
@@ -1272,8 +1314,11 @@ fn replicate_positional_file(
     let use_frontier = is_known_wal && !full_verify && saved_frontier < file_len;
     let mut offset = if use_frontier { saved_frontier } else { 0_u64 };
     if offset > 0 && file.seek(SeekFrom::Start(offset)).is_err() {
-        offset = 0;
+        return false;
     }
+    // Bound the read to the captured prefix. An append racing this scan must
+    // neither starve later files nor count towards this generation.
+    let mut prefix = file.take(file_len - offset);
     let mut sent_any = false;
     let mut last_nonzero_chunk = use_frontier.then_some(saved_frontier);
 
@@ -1281,11 +1326,13 @@ fn replicate_positional_file(
         if stop.load(Ordering::Acquire) || node.role() != HaRole::Leader {
             return false;
         }
-        let n = match file.read(&mut cache.buf) {
-            Ok(n) => n,
-            Err(err) => return err.kind() == io::ErrorKind::NotFound,
+        let Ok(n) = prefix.read(&mut cache.buf) else {
+            return false;
         };
         if n == 0 {
+            if offset != file_len {
+                return false;
+            }
             break;
         }
         let chunk = &cache.buf[..n];
@@ -1356,6 +1403,8 @@ mod tests {
     use super::*;
     use purr_conf::ControllerEndpoint;
     use tempfile::tempdir;
+
+    mod scans;
 
     #[test]
     fn purr_daemon_ha_boot_and_bridge_disabled_for_single_controller() {
