@@ -41,7 +41,7 @@ fn the_report_refuses_a_symlinked_temp_file() {
     // `spool::create` enforces `O_NOFOLLOW`, so a planted symlink at
     // `report.tmp` must be refused instead of following `/dev/full`.
     // Disk-full retries are covered deterministically by
-    // `shepherd::end::tests::write_report_retries_disk_full_and_stops_on_other_errors`.
+    // `shepherd::end::tests::write_report_waits_for_space_and_retries_io_failures_before_notifying`.
     let partial = node.spool(run).join("report.tmp");
     std::os::unix::fs::symlink("/dev/full", &partial).unwrap();
     std::fs::write(job.work().join("go"), "").unwrap();
