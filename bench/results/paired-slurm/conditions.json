@@ -1,0 +1,18 @@
+{
+  "source": "f9834c81846c8dcbe33bf0681443b52366c837d6",
+  "release": false,
+  "system": "One Ryzen 9 9950X3D host, 8 logical CPUs in one Ubuntu 26.04 container per scenario, 8 GiB container limit, 4096 MiB configured logical node, private XFS state. Shared host with other allocations.",
+  "candidate": "Default disk mode, cargo build --release --locked --offline -p purr --bin purr --bin purr-daemon",
+  "scope": "Two named workloads with three rotated rounds against both Slurm 25.11.2 profiles. This is not a complete nine-workload result. No general performance or cross-machine guarantee.",
+  "evaluation": "Compare each sorted sample rank in each round. Multiple report rows can describe the same loss. Recheck each scenario independently using the command below.",
+  "cases": {
+    "srun_true": {
+      "command": "bench/gate.sh bench/results/paired-slurm/srun_true --qualify srun_true",
+      "expected_exit": 0
+    },
+    "sbatch_submit": {
+      "command": "bench/gate.sh bench/results/paired-slurm/sbatch_submit --qualify sbatch_submit",
+      "expected_exit": 1
+    }
+  }
+}
