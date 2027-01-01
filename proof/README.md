@@ -25,6 +25,23 @@ Together these tests compare 1,248 inputs with Lean. The [TLA+ regressions](tla/
 also require reachable examples of the old failures. A missing accounting row
 and a present row containing zero have different responses in the protocol.
 
+## Replication scans
+
+[QuorumScan.lean](PurrProofs/QuorumScan.lean) proves that a fresh wait is
+covered after a finite sequence of scans exactly when a valid scan captured
+at least its generation. A failure preserves the previous confirmation.
+A later notification needs its own covering scan. Old results cannot undo
+new progress, and a counter at its maximum cannot issue a fresh ticket.
+
+The Rust scanner supplies the observations that the proof takes as inputs.
+These include complete enumeration, the same store, a nonempty WAL,
+leadership, continued operation and confirmed file transfers. The proof
+does not establish network delivery or filesystem behaviour. The
+[comparison](../crates/ctld/src/ha/daemon_bridge/tests/scans.rs) checks
+50 generation updates against the Lean executable, including both outcomes
+at the 64-bit boundary. The [bounded model](tla/QuorumScan.tla) exercises
+interleavings with a concurrent notification, a failed scan and a retry.
+
 ## Decisions checked separately
 
 | Lean source | Claim | Link to the implementation |

@@ -4,6 +4,7 @@ import PurrProofs.Checkpoint
 import PurrProofs.Preemption
 import PurrProofs.Journal
 import PurrProofs.ReadBarrier
+import PurrProofs.QuorumScan
 import PurrProofs.Timeline
 import PurrProofs.Budget
 import PurrProofs.Credits
@@ -273,6 +274,12 @@ def guestReport : Parse GuestReports.Report := do
 
 def command (ses : Session) : Parse (Session × String) := do
   match ← tok with
+  | "scan-generation" =>
+    let previous ← nat
+    let target ← nat
+    let complete ← nat
+    unless complete ≤ 1 do throw "expected 0 or 1"
+    pure (ses, toString (QuorumScan.confirmedGeneration previous target (complete == 1)))
   | "cpu-bounds" =>
     let r : AccountingBounds.Request :=
       ⟨← nat, ← opt nat, ← opt nat, ← opt nat, ← nat, ← flag, ← many nat, ← many nat⟩

@@ -1,6 +1,6 @@
 # Documentation
 
-Start with a [private queue](getting-started.md), [install 0.2.1](installation.md) or
+Start with a [private queue](getting-started.md), [install 0.2.2](installation.md) or
 [check a Slurm site before migrating](migration-from-slurm.md). For an existing purr
 deployment, read the [Format 7 upgrade and rollback guide](design/format-7.md).
 

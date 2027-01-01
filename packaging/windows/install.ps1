@@ -7,7 +7,7 @@
 # program is there, for example to submit jobs to a cluster elsewhere. -Uninstall removes the
 # Windows shims and User Path entry cleanly.
 param(
-    [string]$Version = "0.2.1",
+    [string]$Version = "0.2.2",
     [string]$Distro = "",
     [switch]$Service,
     [switch]$Uninstall
@@ -66,6 +66,10 @@ if (($path -split ";") -notcontains $there) {
     [Environment]::SetEnvironmentVariable("Path", "$path;$there", "User")
     Write-Host "Added to your Path; open a new window to use it."
 }
-if ($Distro) { [Environment]::SetEnvironmentVariable("PURR_DISTRO", $Distro, "User") }
+if ($Distro) {
+    $env:PURR_DISTRO = $Distro
+    [Environment]::SetEnvironmentVariable("PURR_DISTRO", $Distro, "User")
+}
 & (Join-Path $there "purr.exe") version
+if ($LASTEXITCODE -ne 0) { throw "The Windows launcher could not reach purr in WSL." }
 Write-Host "Tip: enable PowerShell tab-completion with: purr completions powershell >> `$PROFILE"

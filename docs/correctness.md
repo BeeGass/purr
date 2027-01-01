@@ -33,10 +33,9 @@ Lean audit and TLA+ summaries alongside the test results. For a new checkout,
 
 ## Accounting regressions after v0.2.1
 
-The results above describe the recorded run. The following cases were added
-to the source tree after v0.2.1. The published release keeps its original
-controller. The updated tests exercise both the intended result and a version
-of the rule that gives the wrong answer.
+The results above describe the recorded run. Version 0.2.2 includes the
+following corrections. The regression tests exercise the intended result
+and the earlier rule that gave the wrong answer.
 
 | Case | Failure and correction | How to check it |
 |---|---|---|
@@ -83,12 +82,22 @@ telemetry and end-to-end response time require separate tests.
 For example, the [failover model](../proof/tla/DaemonHaCliFailover.tla)
 explores replication, promotion and client reads with three peers and one
 possible crash. Its acknowledgement rule requires a quorum. The daemon's
-ordinary submission path acknowledges a local commit.
+default asynchronous path acknowledges a local commit.
 The [daemon test](../crates/purr/tests/daemon_cli_ha_e2e.rs) starts two real
 controllers. With separate stores it waits for the key and log to match
 before killing the primary, then lists the held jobs through the standby.
 A crash before that copy finishes can leave the standby behind. See
 [the failover sequence](design/format-7.md#what-survives-a-controller-failure).
+
+The [quorum scan model](../proof/tla/QuorumScan.tla) asks a different
+question. Can an incomplete scan confirm a write? An earlier implementation
+reported success when the directory could not be opened. A regression moves
+the directory while the writer still holds the WAL open, tries an empty
+replacement and a stale copy, then restores the original. Only the successful
+retry can confirm the new bytes. The [Lean proof](../proof/PurrProofs/QuorumScan.lean)
+shows which generations a sequence of valid and invalid scans can confirm.
+It assumes that the filesystem and replication layer report transfer results
+accurately. The Rust tests check those observations in a local fixture.
 
 ## Tests that test the tests
 

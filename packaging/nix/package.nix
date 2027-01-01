@@ -1,8 +1,8 @@
 # Nix / NixOS package using static musl binaries on Linux (zero dynamic-linker patching required)
 # and native Mach-O binaries on macOS:
-#   nix profile install "github:BeeGass/purr?dir=packaging/nix"
-#   nix run "github:BeeGass/purr?dir=packaging/nix" -- doctor
-{ lib, stdenvNoCC, fetchurl, installShellFiles }:
+#   nix profile add "github:BeeGass/purr/main?dir=packaging/nix#purr"
+#   nix run "github:BeeGass/purr/main?dir=packaging/nix" -- version
+{ lib, stdenvNoCC, fetchurl, installShellFiles, coreutils }:
 
 let
   version = "0.2.1";
@@ -51,10 +51,13 @@ stdenvNoCC.mkDerivation {
         --fish completions/purr.fish
     fi
     if [ -d systemd ]; then
-      install -Dm644 systemd/purr.service "$out/lib/systemd/system/purr.service"
-      install -Dm644 systemd/purr-ctld.service "$out/lib/systemd/system/purr-ctld.service"
-      install -Dm644 systemd/purr-node.service "$out/lib/systemd/system/purr-node.service"
-      install -Dm644 systemd/purr-login.service "$out/lib/systemd/system/purr-login.service"
+      for unit in purr purr-ctld purr-node purr-login; do
+        path="$out/lib/systemd/system/$unit.service"
+        install -Dm644 "systemd/$unit.service" "$path"
+        substituteInPlace "$path" \
+          --replace-fail 'ExecStart=purr ' "ExecStart=$out/bin/purr " \
+          --replace-fail 'ExecReload=/bin/kill ' 'ExecReload=${coreutils}/bin/kill '
+      done
     fi
     runHook postInstall
   '';

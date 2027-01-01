@@ -2,7 +2,7 @@
 # Installs purr from its latest release, into ~/.local, or as root into /usr/local. Download this
 # file, have a look at it, and run it with sh.
 #
-# PREFIX names another place, VERSION (such as 0.2.1) another release, and PURR_LIBC=musl forces
+# PREFIX names another place, VERSION (such as 0.2.2) another release, and PURR_LIBC=musl forces
 # the static musl build on x86_64 or aarch64 Linux. On a Mac you get the client, which submits
 # jobs to a cluster of Linux machines.
 set -eu
