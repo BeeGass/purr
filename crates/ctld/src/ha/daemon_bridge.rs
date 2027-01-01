@@ -22,8 +22,8 @@ use purr_conf::HaSettings;
 
 use crate::ha::HaRole;
 use crate::ha::service::{
-    ClientHaResponse, HaNodeConfig, HaPromotionPolicy, HaReplicaNode, HaSocketHandle, PeerEndpoint,
-    StoreSyncSink,
+    CheckedStoreSyncSink, ClientHaResponse, HaNodeConfig, HaPromotionPolicy, HaReplicaNode,
+    HaSocketHandle, PeerEndpoint,
 };
 
 /// Magic prefix tagging store-file replication payloads inside [`purr_store::ha::HaWalEnvelope`].
@@ -419,6 +419,8 @@ pub fn apply_store_sync_frame(state_dir: &Path, payload: &[u8]) -> Result<bool, 
             refuse_symlink(&tmp)?;
             if frame.offset == 0 {
                 remove_if_exists(&tmp)?;
+            } else {
+                require_staging_offset(&tmp, frame.offset)?;
             }
             write_positional(&tmp, frame.offset, frame.file_len, &frame.data)?;
         }
@@ -427,8 +429,15 @@ pub fn apply_store_sync_frame(state_dir: &Path, payload: &[u8]) -> Result<bool, 
             refuse_symlink(&tmp)?;
             if frame.offset == 0 {
                 remove_if_exists(&tmp)?;
+            } else {
+                require_staging_offset(&tmp, frame.offset)?;
             }
-            let file = write_positional_keep_open(&tmp, frame.offset, frame.file_len, &frame.data)?;
+            let exact_len = frame
+                .offset
+                .checked_add(frame.data.len() as u64)
+                .ok_or_else(|| BridgeError::InvalidFrame("atomic commit offset overflow".into()))?;
+            let file = write_positional_keep_open(&tmp, frame.offset, exact_len, &frame.data)?;
+            file.set_len(exact_len)?;
             file.sync_all()?;
             drop(file);
             fs::rename(&tmp, &target)?;
@@ -470,6 +479,25 @@ fn remove_if_exists(path: &Path) -> Result<(), BridgeError> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(BridgeError::Io(err)),
     }
+}
+
+fn require_staging_offset(tmp: &Path, expected_offset: u64) -> Result<(), BridgeError> {
+    let meta = fs::symlink_metadata(tmp).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            BridgeError::InvalidFrame(format!(
+                "missing atomic staging file for non-zero offset {expected_offset}"
+            ))
+        } else {
+            BridgeError::Io(err)
+        }
+    })?;
+    if meta.len() < expected_offset {
+        return Err(BridgeError::InvalidFrame(format!(
+            "non-contiguous atomic staging offset {expected_offset} > {}",
+            meta.len()
+        )));
+    }
+    Ok(())
 }
 
 fn write_positional(
@@ -798,16 +826,20 @@ impl DaemonHaBridge {
         listener: TcpListener,
     ) -> Result<Self, BridgeError> {
         let accept_sync = Arc::new(AtomicBool::new(config.accept_store_sync));
-        let wal_sink: Option<StoreSyncSink> = if config.accept_store_sync
+        let wal_sink: Option<CheckedStoreSyncSink> = if config.accept_store_sync
             && let Some(dir) = config.state_dir.clone()
         {
             let flag = Arc::clone(&accept_sync);
             Some(Arc::new(move |payload: &[u8]| {
                 if !flag.load(Ordering::Acquire) {
-                    return;
+                    return true;
                 }
-                if let Err(err) = apply_store_sync_frame(&dir, payload) {
-                    eprintln!("purr: ha: store sync apply failed: {err}");
+                match apply_store_sync_frame(&dir, payload) {
+                    Ok(_) => true,
+                    Err(err) => {
+                        eprintln!("purr: ha: store sync apply failed: {err}");
+                        false
+                    }
                 }
             }))
         } else {
@@ -826,7 +858,7 @@ impl DaemonHaBridge {
             promotion_policy: config.promotion_policy,
             total_voters: config.total_voters,
         };
-        let node = Arc::new(HaReplicaNode::start_with_listener_and_sink(
+        let node = Arc::new(HaReplicaNode::start_with_listener_and_checked_sink(
             ha_cfg, listener, wal_sink,
         )?);
         let bridge = Self {
@@ -1135,8 +1167,9 @@ fn replicate_atomic_file(
     sent_atomic: &mut BTreeMap<String, (u64, u64)>,
     stop: &AtomicBool,
 ) -> bool {
-    let Ok(bytes) = fs::read(path) else {
-        return true;
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => return err.kind() == io::ErrorKind::NotFound,
     };
     let actual_len = bytes.len() as u64;
     let hash = fnv1a_64(&bytes);
@@ -1160,7 +1193,7 @@ fn replicate_atomic_file(
     let mut offset = 0_usize;
     while offset < bytes.len() {
         if stop.load(Ordering::Acquire) || node.role() != HaRole::Leader {
-            return true;
+            return false;
         }
         let end = offset
             .saturating_add(STORE_SYNC_CHUNK_BYTES)
@@ -1195,8 +1228,9 @@ fn replicate_positional_file(
     full_verify: bool,
     stop: &AtomicBool,
 ) -> bool {
-    let Ok(mut file) = File::open(path) else {
-        return true;
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) => return err.kind() == io::ErrorKind::NotFound,
     };
     let prev_len = cache.sent_lengths.get(name).copied();
     let is_known_wal = name.starts_with("wal-")
@@ -1209,15 +1243,15 @@ fn replicate_positional_file(
         offset = 0;
     }
     let mut sent_any = false;
-    let mut consecutive_zeros = 0_u32;
     let mut last_nonzero_chunk = use_frontier.then_some(saved_frontier);
 
     loop {
         if stop.load(Ordering::Acquire) || node.role() != HaRole::Leader {
             return false;
         }
-        let Ok(n) = file.read(&mut cache.buf) else {
-            return true;
+        let n = match file.read(&mut cache.buf) {
+            Ok(n) => n,
+            Err(err) => return err.kind() == io::ErrorKind::NotFound,
         };
         if n == 0 {
             break;
@@ -1228,24 +1262,16 @@ fn replicate_positional_file(
         let key = (name.to_owned(), offset);
         let prev = cache.sent_chunks.get(&key).copied();
         if is_zero {
-            consecutive_zeros = consecutive_zeros.saturating_add(1);
             if prev.is_none() {
                 offset = offset.saturating_add(chunk_len);
-                if use_frontier && consecutive_zeros >= 2 {
-                    break;
-                }
                 continue;
             }
         } else {
-            consecutive_zeros = 0;
             last_nonzero_chunk = Some(offset);
         }
         let hash = fnv1a_64(chunk);
         if prev == Some((chunk_len, hash)) {
             offset = offset.saturating_add(chunk_len);
-            if use_frontier && is_zero && consecutive_zeros >= 2 {
-                break;
-            }
             continue;
         }
         let frame = StoreSyncFrame {
@@ -1261,9 +1287,6 @@ fn replicate_positional_file(
         cache.sent_chunks.insert(key, (chunk_len, hash));
         sent_any = true;
         offset = offset.saturating_add(chunk_len);
-        if use_frontier && is_zero && consecutive_zeros >= 2 {
-            break;
-        }
     }
     if !sent_any && prev_len != Some(file_len) {
         let frame = StoreSyncFrame {
@@ -1666,5 +1689,68 @@ mod tests {
         primary.stop();
         assert!(active_notifier(primary_dir.path()).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn atomic_staging_rejects_missing_prefix_and_truncates_shrunken_retry() {
+        let dir = tempdir().expect("tempdir");
+        // Non-zero offset without prior offset=0 staging must be rejected (second-step trap).
+        let orphan = StoreSyncFrame {
+            flags: FLAG_ATOMIC_COMMIT,
+            file_name: "snap-000000000001.bin".into(),
+            offset: 8,
+            file_len: 16,
+            data: b"taildata".to_vec(),
+        }
+        .encode()
+        .expect("encode orphan");
+        assert!(apply_store_sync_frame(dir.path(), &orphan).is_err());
+
+        // Interrupted larger staging file (L1 = 16) followed by shorter 2-part retry (L2 = 10)
+        // must produce exact 10-byte target without leaking stale tail bytes.
+        let stale_part = StoreSyncFrame {
+            flags: FLAG_ATOMIC_PART,
+            file_name: "snap-000000000001.bin".into(),
+            offset: 0,
+            file_len: 16,
+            data: b"0123456789ABCDEF".to_vec(),
+        }
+        .encode()
+        .expect("encode stale_part");
+        assert_eq!(
+            apply_store_sync_frame(dir.path(), &stale_part).ok(),
+            Some(true)
+        );
+
+        let retry_p0 = StoreSyncFrame {
+            flags: FLAG_ATOMIC_PART,
+            file_name: "snap-000000000001.bin".into(),
+            offset: 0,
+            file_len: 10,
+            data: b"hello".to_vec(),
+        }
+        .encode()
+        .expect("encode retry_p0");
+        let retry_p1 = StoreSyncFrame {
+            flags: FLAG_ATOMIC_COMMIT,
+            file_name: "snap-000000000001.bin".into(),
+            offset: 5,
+            file_len: 10,
+            data: b"world".to_vec(),
+        }
+        .encode()
+        .expect("encode retry_p1");
+        assert_eq!(
+            apply_store_sync_frame(dir.path(), &retry_p0).ok(),
+            Some(true)
+        );
+        assert_eq!(
+            apply_store_sync_frame(dir.path(), &retry_p1).ok(),
+            Some(true)
+        );
+        assert_eq!(
+            fs::read(dir.path().join("snap-000000000001.bin")).expect("read snap"),
+            b"helloworld"
+        );
     }
 }

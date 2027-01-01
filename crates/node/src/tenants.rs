@@ -178,9 +178,7 @@ impl Tenants {
         if let Some(holder) = self.runs.remove(&run) {
             for (device, _) in holder.units {
                 self.energy.remove(&device);
-                if let Some(base) = self.shared_energy.get_mut(&device) {
-                    base.eligible_runs.remove(&run);
-                }
+                self.shared_energy.remove(&device);
             }
         }
     }
@@ -274,14 +272,26 @@ impl Tenants {
                     self.shared_energy.clear();
                     return Vec::new();
                 }
+                let count = samples.len();
+                let prev_heard = self.heard;
+                let span = now.saturating_duration_since(prev_heard);
                 let mut words = Vec::new();
-                for sample in samples {
-                    self.heard = now;
+                for (idx, sample) in samples.into_iter().enumerate() {
+                    let sample_at = if count <= 1 {
+                        now
+                    } else if span.as_micros() >= count as u128 {
+                        let num = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+                        let den = u32::try_from(count).unwrap_or(1);
+                        prev_heard + (span * num) / den
+                    } else {
+                        now + Duration::from_micros(idx as u64)
+                    };
+                    self.heard = sample_at;
                     let (sample, profiles) = self.translate(&sample);
                     if self.params.gpu_pairing {
                         words.push(Word::Profiles(profiles));
                     }
-                    words.extend(self.judge(now, Some(sample)));
+                    words.extend(self.judge(sample_at, Some(sample)));
                 }
                 words
             }

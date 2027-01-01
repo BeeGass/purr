@@ -539,8 +539,8 @@ impl Controller {
             let entry = self.entered();
             if matches!(entry, Err(CtlError::Unreachable(_))) {
                 *self = home.reconnect_for_failover(&candidates, scope.as_deref(), &failed_sock)?;
-            } else if guarded {
-                // A rejected version or malformed greeting consumed the
+            } else {
+                // A rejected version, refusal, or malformed greeting consumed the
                 // pending answer. Checking again cannot recover that error.
                 entry?;
             }

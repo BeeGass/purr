@@ -367,6 +367,8 @@ pub(super) struct Transfer {
     relay: Option<RelayFanout>,
     /// All of the content has come (or transfer terminated locally).
     complete: bool,
+    /// `StdinEnd` arrived while `Writer::Helper` was still flushing/committing locally.
+    relay_end_pending: bool,
 }
 
 impl Transfer {
@@ -515,26 +517,37 @@ impl Transfer {
                         continue;
                     }
                     self.complete = true;
-                    if matches!(self.writer, Writer::Direct(_)) {
-                        let prev = std::mem::replace(&mut self.writer, Writer::Done(Ok(())));
-                        if let Writer::Direct(direct) = prev {
-                            match direct.finish() {
-                                Ok(()) => {
-                                    self.writer = Writer::Done(Ok(()));
-                                    if let Some(relay) = &mut self.relay {
-                                        relay.send_frame(Arc::new(ToStep::StdinEnd));
+                    match &self.writer {
+                        Writer::Direct(_) => {
+                            let prev = std::mem::replace(&mut self.writer, Writer::Done(Ok(())));
+                            if let Writer::Direct(direct) = prev {
+                                match direct.finish() {
+                                    Ok(()) => {
+                                        self.writer = Writer::Done(Ok(()));
+                                        if let Some(relay) = &mut self.relay {
+                                            relay.send_frame(Arc::new(ToStep::StdinEnd));
+                                        }
                                     }
-                                }
-                                Err(err) => {
-                                    self.writer = Writer::Done(Err(reason(&err)));
-                                    if let Some(mut relay) = self.relay.take() {
-                                        relay.close(watcher);
+                                    Err(err) => {
+                                        self.writer = Writer::Done(Err(reason(&err)));
+                                        if let Some(mut relay) = self.relay.take() {
+                                            relay.close(watcher);
+                                        }
                                     }
                                 }
                             }
                         }
-                    } else if let Some(relay) = &mut self.relay {
-                        relay.send_frame(Arc::new(ToStep::StdinEnd));
+                        Writer::Helper(_) => {
+                            // Defer `ToStep::StdinEnd` to K-ary relay children until `purr receive`
+                            // verifies length/SHA-256 and exits cleanly in `transfer_exited`.
+                            self.relay_end_pending = true;
+                        }
+                        Writer::Done(Ok(())) => {
+                            if let Some(relay) = &mut self.relay {
+                                relay.send_frame(Arc::new(ToStep::StdinEnd));
+                            }
+                        }
+                        Writer::Done(Err(_)) => {}
                     }
                 }
                 Ok(Some(_)) => {}
@@ -716,6 +729,7 @@ impl Shepherd {
                             writer,
                             relay: None,
                             complete: true,
+                            relay_end_pending: false,
                         };
                         failed.close_resources(&mut self.watcher);
                         let why = format!("cannot start relay: {}", reason(&err));
@@ -735,6 +749,7 @@ impl Shepherd {
             writer,
             relay,
             complete: false,
+            relay_end_pending: false,
         };
         transfer.hear(&mut self.watcher);
         if transfer.is_finished() {
@@ -884,10 +899,16 @@ impl Shepherd {
                 Ok(())
             }
         };
-        if outcome.is_err()
-            && let Some(mut relay) = self.transfers[at].relay.take()
-        {
-            relay.close(&mut self.watcher);
+        if outcome.is_err() {
+            self.transfers[at].relay_end_pending = false;
+            if let Some(mut relay) = self.transfers[at].relay.take() {
+                relay.close(&mut self.watcher);
+            }
+        } else if self.transfers[at].relay_end_pending {
+            self.transfers[at].relay_end_pending = false;
+            if let Some(relay) = &mut self.transfers[at].relay {
+                relay.send_frame(Arc::new(ToStep::StdinEnd));
+            }
         }
         self.transfers[at].writer = Writer::Done(outcome);
         if self.transfers[at].is_finished() {

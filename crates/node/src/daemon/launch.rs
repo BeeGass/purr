@@ -422,16 +422,24 @@ impl Daemon {
         let socket = spool::socket_path(&dir.join(spool::SOCKET))?;
         let listener = UnixListener::bind(&socket.path)?;
         std::fs::set_permissions(&socket.path, std::fs::Permissions::from_mode(0o600))?;
-        let mut child = Command::new("/proc/self/exe")
+        let spawned_marker = dir.join(spool::SPAWNED);
+        drop(spool::create(&spawned_marker, 0o600)?);
+        let mut child = match Command::new("/proc/self/exe")
             .arg0("purr")
             .arg("shepherd")
             .arg(&dir)
             .stdin(Stdio::from(OwnedFd::from(listener)))
             .stdout(Stdio::null())
             .stderr(spool::create(&dir.join(spool::LOG), 0o600)?)
-            .spawn()?;
-        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort spawned marker; live shepherd also holds listener socket and records SPAWNED
-        let _ = spool::create(&dir.join(spool::SPAWNED), 0o600);
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) => {
+                // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort rollback of SPAWNED marker when fork/exec itself failed
+                let _ = std::fs::remove_file(&spawned_marker);
+                return Err(err);
+            }
+        };
         match self.listen_to(run, &dir) {
             Ok(shepherd) => record.shepherd = Some(shepherd),
             // Its job was over before we came: it has reported and closed its socket.

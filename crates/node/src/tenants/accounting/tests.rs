@@ -430,4 +430,26 @@ fn exclusive_to_shared_to_exclusive_never_double_bills_and_excludes_caps() {
     caps.runs.get_mut(&A).unwrap().watching.measured = true;
     assert_eq!(caps.shared_deltas(at(0), &s_only_a(100)), Deltas::new());
     assert_eq!(caps.shared_deltas(at(1), &s_only_a(200)), Deltas::new());
+
+    // Departing shared co-tenant mid-interval resets shared baseline so survivor is never billed
+    // for the departed co-tenant's burned energy.
+    let mut pair = Tenants::new(0);
+    for r in [A, B] {
+        join(&mut pair, r, false, 4);
+    }
+    let s_ab = |mj| {
+        shared_sample(
+            mj,
+            true,
+            vec![
+                proc_use(Some(A), Some(StepId::Batch), 100, Some(10)),
+                proc_use(Some(B), Some(StepId::Batch), 100, Some(90)),
+            ],
+        )
+    };
+    assert_eq!(pair.shared_deltas(at(0), &s_ab(1_000)), Deltas::new());
+    // B exits after burning 90% of [t=0, t=0.99s] energy; t=1s must re-baseline cleanly.
+    pair.gone(B);
+    assert_eq!(pair.shared_deltas(at(1), &s_only_a(2_000)), Deltas::new());
+    assert_eq!(pair.shared_deltas(at(2), &s_only_a(2_100))[&A][0].1.mj, 100);
 }

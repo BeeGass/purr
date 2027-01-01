@@ -116,6 +116,7 @@ fn names_a_job(knock: &Knock) -> bool {
             | Knock::Notify(..)
             | Knock::Watch { .. }
             | Knock::File(_)
+            | Knock::FileRelay(_)
             | Knock::Layer { .. }
     )
 }
@@ -459,8 +460,11 @@ impl Daemon {
                         record.shepherd = Some(shepherd);
                         self.tenants.join(run, &record.facts, &record.dir);
                     }
-                    Err(_)
-                        if is_unspawned_staging_dir(
+                    Err(ref err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                        ) && is_unspawned_staging_dir(
                             &record.dir,
                             record.managed,
                             record.scrub,
@@ -638,14 +642,29 @@ fn is_unspawned_staging_dir(dir: &Path, managed: bool, scrub: bool, tenant: bool
     !managed
         && !scrub
         && !tenant
-        && !dir.join(spool::SPAWNED).exists()
-        && !dir.join(spool::SHEPHERD).exists()
+        && matches!(dir.join(spool::SPAWNED).try_exists(), Ok(false))
+        && matches!(dir.join(spool::SHEPHERD).try_exists(), Ok(false))
         && stored_report(dir).is_none()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use purr_core::ids::JobId;
+    use purr_core::step::{FileRelaySpec, FileSpec};
+
+    #[test]
+    fn file_relay_knock_names_a_job_for_fast_unknown_timeout() {
+        let knock = Knock::FileRelay(Box::new(FileRelaySpec {
+            spec: FileSpec {
+                job: JobId(42),
+                ..FileSpec::default()
+            },
+            treewidth: 4,
+            targets: Vec::new(),
+        }));
+        assert!(names_a_job(&knock));
+    }
 
     #[test]
     fn unspawned_staging_dir_detection_requires_no_markers_or_privileges() {

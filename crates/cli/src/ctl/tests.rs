@@ -101,6 +101,22 @@ fn an_invalid_greeting_cannot_be_followed_by_a_structured_order() {
             }
         }
     }
+
+    // Non-guarded mutations (e.g. Request::EndScope) must also reject an invalid greeting rather
+    // than transmitting the mutation after `entered()` drained `entering` to 0.
+    let (_dir, mut ctl, listener) = entering();
+    let request = std::thread::spawn(move || ctl.request(Request::EndScope("x".into())));
+    let mut peer = greeted(&listener);
+    peer.stream()
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    peer.send(&ServerMsg::WrongVersion {
+        version: "old".into(),
+        protocol: PROTOCOL - 1,
+    })
+    .unwrap();
+    assert!(peer.recv::<ClientMsg>().unwrap().is_none());
+    assert!(matches!(request.join().unwrap(), Err(CtlError::Version(_))));
 }
 
 #[test]

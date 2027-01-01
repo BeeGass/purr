@@ -854,6 +854,10 @@ impl HaClusterRuntime {
 /// persist replicated store chunks prior to acknowledging quorum replication.
 pub type StoreSyncSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
+/// Checked variant of [`StoreSyncSink`] returning `false` when durable disk persistence failed,
+/// causing [`HaReplicaNode`] to roll back the uncommitted entry and return `AppendAck(false)`.
+pub(crate) type CheckedStoreSyncSink = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
+
 struct SharedNode {
     id: String,
     listen_addr: String,
@@ -861,7 +865,8 @@ struct SharedNode {
     mac_key: Vec<u8>,
     read_wait: Duration,
     promotion_policy: HaPromotionPolicy,
-    wal_sink: Option<StoreSyncSink>,
+    wal_sink: Option<CheckedStoreSyncSink>,
+    wal_sink_lock: Mutex<()>,
     shutdown: AtomicBool,
     active_conns: AtomicUsize,
     epoch_mirror: AtomicU64,
@@ -1257,8 +1262,19 @@ impl SharedNode {
     }
 
     fn handle_peer_rpc(&self, rpc: HaRpc) -> HaRpc {
+        let needs_sink_guard = self.wal_sink.is_some()
+            && match &rpc {
+                HaRpc::AppendEntries { payload, .. } => payload.starts_with(&HA_WAL_MAGIC),
+                HaRpc::InstallSnapshot { done, .. } => *done,
+                HaRpc::AppendAck { .. } => false,
+            };
+        let _sink_guard = needs_sink_guard.then(|| {
+            self.wal_sink_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
         let mut sync_payloads = Vec::new();
-        let out = {
+        let (mut out, rollback) = {
             let Ok(mut rt) = self.lock_state() else {
                 return HaRpc::AppendAck {
                     epoch: self.epoch_mirror.load(Ordering::Acquire),
@@ -1268,6 +1284,7 @@ impl SharedNode {
                 };
             };
             let prev_last = rt.last_log_seq();
+            let saved = (rt.cursor, rt.log.len(), rt.applied_seq, rt.committed_seq);
             let reply = match rpc {
                 HaRpc::AppendEntries {
                     epoch,
@@ -1345,11 +1362,27 @@ impl SharedNode {
             };
             self.sync_mirrors(&rt);
             self.notify.notify_all();
-            reply
+            (reply, (!sync_payloads.is_empty()).then_some(saved))
         };
-        if let Some(sink) = &self.wal_sink {
-            for payload in &sync_payloads {
-                sink(payload);
+        if let Some(sink) = &self.wal_sink
+            && !sync_payloads.is_empty()
+        {
+            let all_ok = sync_payloads.iter().all(|payload| sink(payload));
+            if !all_ok
+                && let Some((prev_cursor, prev_len, prev_applied, prev_committed)) = rollback
+                && let Ok(mut rt) = self.lock_state()
+            {
+                rt.cursor = prev_cursor;
+                rt.log.truncate(prev_len);
+                rt.applied_seq = prev_applied;
+                rt.committed_seq = prev_committed;
+                self.sync_mirrors(&rt);
+                out = HaRpc::AppendAck {
+                    epoch: rt.epoch(),
+                    follower: self.id.clone(),
+                    matched_seq: rt.last_log_seq(),
+                    success: false,
+                };
             }
         }
         out
@@ -1508,6 +1541,20 @@ impl HaReplicaNode {
         listener: TcpListener,
         wal_sink: Option<StoreSyncSink>,
     ) -> io::Result<HaSocketHandle> {
+        let checked = wal_sink.map(|sink| -> CheckedStoreSyncSink {
+            Arc::new(move |payload: &[u8]| {
+                sink(payload);
+                true
+            })
+        });
+        Self::start_with_listener_and_checked_sink(config, listener, checked)
+    }
+
+    pub(crate) fn start_with_listener_and_checked_sink(
+        config: HaNodeConfig,
+        listener: TcpListener,
+        wal_sink: Option<CheckedStoreSyncSink>,
+    ) -> io::Result<HaSocketHandle> {
         let socket_addr = listener.local_addr()?;
         let listen_addr = socket_addr.to_string();
         let tick_ms = (config.heartbeat_ms / 2).clamp(10, 50);
@@ -1527,6 +1574,7 @@ impl HaReplicaNode {
             read_wait: Duration::from_millis(config.read_wait_ms),
             promotion_policy: config.promotion_policy,
             wal_sink,
+            wal_sink_lock: Mutex::new(()),
             shutdown: AtomicBool::new(false),
             active_conns: AtomicUsize::new(0),
             epoch_mirror: AtomicU64::new(initial_epoch),
