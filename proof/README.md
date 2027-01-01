@@ -25,6 +25,32 @@ Together these tests compare 1,248 inputs with Lean. The [TLA+ regressions](tla/
 also require reachable examples of the old failures. A missing accounting row
 and a present row containing zero have different responses in the protocol.
 
+## What an answer waits for
+
+[CommitModes.lean](PurrProofs/CommitModes.lean) proves inequalities under
+explicit cost assumptions. A measured p50 gives no per-request lower bound.
+The table of wait counts models a path with sufficient queue space and
+reserved IDs. Failed writes, backpressure and the cost of keeping extra state
+can reverse the predicted order. `early_break_even` shows exactly how much
+extra work and waiting an early answer can afford. The split-array lemmas
+separate acknowledgement from first start. Measure both and total completion
+before drawing conclusions about performance.
+
+[FrontFiles.lean](PurrProofs/FrontFiles.lean) relates the retained prefix to
+the durable log. It requires intact runtime memory and an operating system
+that distinguishes live directory and boot identities. The
+[Rust checks](../crates/store/src/front.rs) compare rotation, recovery and
+eight combinations of ownership, file integrity and generation with Lean.
+The [snapshot regression](../crates/store/tests/backup.rs) opens independent
+copies on the same host and verifies the contents of both stores.
+
+[CommitModes.tla](tla/CommitModes.tla) and [StoreFiles.tla](tla/StoreFiles.tla)
+cover bounded failures. [RecoveryGuard.tla](tla/RecoveryGuard.tla) covers
+snapshot isolation, stale cleanup, damage and reconnects. In its two-node
+model a silent node may still be executing the old attempt. A timeout alone
+cannot clear the barrier. This model assumes fixed membership and does not
+establish general exactly-once execution in a network partition.
+
 ## Replication scans
 
 [QuorumScan.lean](PurrProofs/QuorumScan.lean) proves that a fresh wait is
