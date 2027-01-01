@@ -6,6 +6,15 @@ Start with the [migration guide](migration-from-slurm.md) for existing scripts,
 the [Format 7 guide](design/format-7.md) for upgrades, or the
 [comparison with Slurm 25.11.2](benchmarks/slurm-comparison.md) for measured behaviour.
 
+## Migration tools in 0.2.1
+
+The [0.2.1 release](https://github.com/BeeGass/purr/releases/tag/v0.2.1) adds
+[side-by-side installation and automated cutover](installation.md#side-by-side-trials-and-automated-cutover).
+On Linux, `purr import-slurm` copies completed jobs and steps into an offline
+purr store. The [transfer guide](migration-from-slurm.md#transfer-a-slurm-site)
+covers the separate steps for waiting jobs, accounts and logs. The inventory below
+keeps the 0.2.0 assessment.
+
 ## What changed in 0.2.0
 
 The [format 5 checks](format-5-checks.md) and [earlier measurements](development-checks.md) include a matched comparison

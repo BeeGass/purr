@@ -6,6 +6,25 @@ they hold of the code rests on the test and on the assumptions listed below.
 
 The [TLA+ models](tla/README.md) cover message ordering and failures.
 
+## Accounting and event order
+
+[AccountingBounds.lean](PurrProofs/AccountingBounds.lean) uses the existing
+`Node.coresFor` and `Accrual.earned` definitions. [The executable model](Conform/Main.lean)
+accepts the commands below. [The proof check](check.sh) supplies that executable
+to four Rust tests, which send a request and compare each answer with the
+result computed by the corresponding Rust path.
+
+| Command | Checked statement and scope | Rust comparison |
+|---|---|---|
+| `cpu-bounds` | For a nonexclusive request, a positive task distribution and one or two threads per core, the total covers either feasible feature expression. Each other node takes at least one task, so increasing the required width cannot put every extra task on one node. The theorem assumes the documented task ceiling and no extra device or partition charge. | [1,000 request combinations](../crates/sim/src/world/check/limits/tests.rs), including an exclusive request for which the observer declines to give a bound. |
+| `history-window` | A pending job with an explicit clock appears only when submitted strictly before the upper bound. Changing that bound leaves credit based on the observation time. | [240 combinations](../crates/ctld/src/query/tests.rs) of active or paused clocks, banked credit, query endpoints and observation times. |
+| `guest-reports` | For the three reports in seed `70047331`, a timeout survives every permutation. The previous rule has an explicit order-dependent counterexample. | [All six permutations](../crates/core/src/machine/tests/guests.rs). The Rust test also covers the other peer outcomes and exit codes in the bounded TLA+ model. |
+| `client-reports` | When a client loss arrives before a timeout, the result depends on whether the controller had already ordered a disconnect. | [Two causes](../crates/core/src/machine/tests/clients.rs) for the same reports, with the reverse orders checked in Rust too. |
+
+Together these tests compare 1,248 inputs with Lean. The [TLA+ regressions](tla/README.md#accounting-and-report-order)
+also require reachable examples of the old failures. A missing accounting row
+and a present row containing zero have different responses in the protocol.
+
 ## Decisions checked separately
 
 | Lean source | Claim | Link to the implementation |

@@ -3,12 +3,13 @@
 # line for each with the expected and the actual verdict. Exits non-zero if any
 # of them differ.
 #
-#   ./check.sh          everything: some 15 minutes on 8 CPUs with 16 GB of memory
+#   ./check.sh          everything, including the exhaustive three-node search
 #   ./check.sh quick    without those that say in their second line that they are slow
 #   ./check.sh NAME...  only these configurations (NAME.cfg)
 #
 # The logs of the last run are in logs/. Environment: TLA2TOOLS (the jar),
 # TLC_JOBS (configurations at a time), TLC_HEAP (Java heap of each),
+# TLC_WORKERS (workers in a slow exhaustive pass, default 1),
 # TLC_LIMIT (seconds each may take), TLA_WORK (scratch directory),
 # TLA_CACHE_DIR (content-addressed verdict cache; empty disables),
 # TLA_NO_CACHE=1 (run cold without reading cached verdicts).
@@ -17,6 +18,11 @@ set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 jar=${TLA2TOOLS:-$HOME/.local/share/tlaplus/v1.8.0/tla2tools.jar}
 jobs=${TLC_JOBS:-8}
+workers=${TLC_WORKERS:-1}
+case "$workers" in
+    1|2|3|4) ;;
+    *) echo 'TLC_WORKERS must be 1, 2, 3 or 4' >&2; exit 2 ;;
+esac
 heap=${TLC_HEAP:-1500m}
 limit=${TLC_LIMIT:-1500}
 cache_dir=${TLA_CACHE_DIR-${XDG_CACHE_HOME:-$HOME/.cache}/purr-tla}
@@ -88,16 +94,23 @@ verdict() {
     fi
 }
 
-# run_tlc NAME MODULE CFG DIR LOG: one TLC run in its own directory.
+# run_tlc NAME MODULE CFG DIR LOG [WORKERS]: one TLC run in its own directory.
 run_tlc() {
-    local name=$1 module=$2 cfg=$3 dir=$4 log=$5 walks mode=(-workers 1 -lncheck final)
+    local name=$1 module=$2 cfg=$3 dir=$4 log=$5 walks mode=(-workers "${6:-1}" -lncheck final)
     # "\* simulate: N" asks for N random walks instead of the whole state space.
     walks=$(sed -n 's/^\\\* simulate: //p' "$cfg")
     [[ -z $walks ]] || mode=(-simulate "num=$walks" -depth 200 -workers 1)
     mkdir -p "$dir"
     cp "$here"/*.tla "$dir/"
     cp "$cfg" "$dir/$name.cfg"
-    (cd "$dir" && timeout "$limit" java -XX:+UseParallelGC -XX:ParallelGCThreads=2 \
+    local seconds=$limit
+    if [[ $name == Purr_3node ]]; then
+        # Scratch is never resumed. Keep the queue cleaner active and compress
+        # the millions of pending states without changing the search.
+        mode+=(-checkpoint 0 -gzip)
+        seconds=${TLC_LIMIT:-18000}
+    fi
+    (cd "$dir" && timeout "$seconds" java -XX:+UseParallelGC -XX:ParallelGCThreads=2 \
         -Xmx"$heap" -Djava.io.tmpdir="$dir" -cp "$jar" tlc2.TLC "${mode[@]}" \
         -noGenerateSpecTE -metadir "$dir/states" -config "$name.cfg" "$module.tla") >"$log" 2>&1
 }
@@ -128,11 +141,17 @@ control() {
 
 one() {
     local name=$1 cfg=$here/$1.cfg log=$here/logs/$1.log mod=${1%%_*}
-    local expect start actual without="" key="" cache_file="" out_line
+    local expect start actual without="" key="" cache_file="" out_line count=1
     expect=$(sed -n '1s/^\\\* expect: //p' "$cfg")
+    # Give a dedicated runner's cores to one exhaustive search. Counterexamples,
+    # their controls and random walks retain the original single worker.
+    if [[ $workers != 1 && $expect == pass && $name != *_mutant_* \
+        && $(sed -n 2p "$cfg") == '\* slow' ]] && ! grep -q '^\\\* simulate: ' "$cfg"; then
+        count=$workers
+    fi
     if [[ -n $cache_dir && -f $work/mod-sha/$mod && -f $cfg ]]; then
-        key=$(printf 'purr-tla-cfg-v1\nname=%s\njar=%s\nscript=%s\nmod=%s\ncfg=%s\n' \
-            "$name" "$jar_sha" "$script_sha" "$(<"$work/mod-sha/$mod")" \
+        key=$(printf 'purr-tla-cfg-v2\nname=%s\nworkers=%s\njar=%s\nscript=%s\nmod=%s\ncfg=%s\n' \
+            "$name" "$count" "$jar_sha" "$script_sha" "$(<"$work/mod-sha/$mod")" \
             "$(sha256sum "$cfg" | awk '{print $1}')" \
             | sha256sum | awk '{print $1}')
         cache_file=$cache_dir/cfg/$key.line
@@ -145,7 +164,7 @@ one() {
         fi
     fi
     start=$SECONDS
-    run_tlc "$name" "$mod" "$cfg" "$work/$name" "$log"
+    run_tlc "$name" "$mod" "$cfg" "$work/$name" "$log" "$count"
     actual=$(verdict "$log" "$cfg")
     [[ $name != *_mutant_* ]] || without=$(control "$name" "$cfg")
     out_line=$(report "$name" "$expect" "$actual" "$log" $((SECONDS - start)) "$without")

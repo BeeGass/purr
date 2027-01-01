@@ -650,7 +650,7 @@ dependencies = [
 
 [[package]]
 name = "purr"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "purr-cli",
  "purr-conf",
@@ -667,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "purr-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crc32c",
  "postcard",
@@ -686,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "purr-conf"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "proptest",
  "purr-core",
@@ -698,7 +698,7 @@ dependencies = [
 
 [[package]]
 name = "purr-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "postcard",
  "proptest",
@@ -707,7 +707,7 @@ dependencies = [
 
 [[package]]
 name = "purr-ctld"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "purr-conf",
  "purr-core",
@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "purr-net"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "postcard",
  "proptest",
@@ -737,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "purr-node"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "postcard",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "purr-plugin"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "purr-core",
  "purr-sys",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "purr-sim"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "postcard",
  "purr-conf",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "purr-store"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crc32c",
  "postcard",
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "purr-sys"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "rustix",

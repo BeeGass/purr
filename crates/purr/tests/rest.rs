@@ -1108,20 +1108,25 @@ fn slow_and_greedy_clients_do_not_hold_up_others() {
     for _ in 0..10 {
         held.push(served.unix());
     }
-    until("the source is full", || {
-        // The server may have closed before the request is written.
+    // Admission can send 503 and close before the client writes, including
+    // while the server is still processing the held connections' EOFs.
+    let probe = || {
         let mut reader = BufReader::new(served.unix());
-        let _ = reader.get_mut().write_all(ping.as_bytes());
-        (read_answer(&mut reader).status == 503).then_some(())
-    });
+        let sent = reader.get_mut().write_all(ping.as_bytes());
+        let status = read_answer(&mut reader).status;
+        if let Err(error) = sent {
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+            assert_eq!(status, 503);
+        }
+        assert!(matches!(status, 200 | 503), "unexpected HTTP {status}");
+        status
+    };
+    until("the source is full", || (probe() == 503).then_some(()));
     let token = served.token(&[]);
     let answer = served.with_token(&token, "GET", "/slurm/v0.0.44/ping", "");
     assert_eq!(answer.status, 200, "{answer:?}");
     drop(held);
-    until("there is room again", || {
-        let answer = exchange(served.unix(), &ping);
-        (answer.status == 200).then_some(())
-    });
+    until("there is room again", || (probe() == 200).then_some(()));
 }
 
 #[test]

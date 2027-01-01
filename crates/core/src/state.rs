@@ -1313,9 +1313,10 @@ impl State {
                     .is_some_and(|d| d.attempt == job.attempt));
         let lost_while_saving = saving && job.node_end == NodeEnd::Yielded && gone;
         let first_result = job.node_end == NodeEnd::Ended && !too_late;
-        // A limit or job failure that occurred before a node heard an order to yield or
-        // disconnect supersedes an earlier peer's Yielded/ClientGone acknowledgement.
-        let own_failure = matches!(job.node_end, NodeEnd::Yielded | NodeEnd::ClientGone)
+        // A natural failure outranks a peer's acknowledgement of a yield or
+        // disconnect order. A spontaneous ClientGone is itself a result.
+        let own_failure = matches!(cause, Some(EndCause::Yield | EndCause::ClientGone))
+            && matches!(job.node_end, NodeEnd::Yielded | NodeEnd::ClientGone)
             && matches!(
                 end,
                 NodeEnd::TimeLimit | NodeEnd::OutOfMemory | NodeEnd::ShardLimit | NodeEnd::BadJob

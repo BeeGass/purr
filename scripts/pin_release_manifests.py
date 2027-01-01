@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-"""Pin and verify SHA-256 / SHA-512 checksums across all per-OS Purr release package manifests."""
+"""Pin OS packages to one published release and verify them against its checksum ledgers."""
 
 from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import re
 import shutil
 import sys
 import tempfile
+from pathlib import Path
+
+import tomllib
+
+if __package__:
+    from .release_notes import REPO, VERSION, artifacts
+else:
+    from release_notes import REPO, VERSION, artifacts
 
 __all__ = [
     "main",
@@ -19,38 +26,225 @@ __all__ = [
     "verify_manifests",
 ]
 
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-HEX128_RE = re.compile(r"^[0-9a-f]{128}$")
-ZERO64 = "0" * 64
-ZERO128 = "0" * 128
+SUMS = "packaging/checksums/SHA256SUMS"
+SOURCE_SUMS = "packaging/checksums/SHA512SUMS"
+BREW = "HomebrewFormula/purr.rb"
+BREW_BIN = "HomebrewFormula/purr-bin.rb"
+SCOOP = "packaging/scoop/purr.json"
+WINGET = "packaging/winget/BeeGass.purr.yaml"
+INSTALLER = "packaging/winget/BeeGass.purr.installer.yaml"
+LOCALE = "packaging/winget/BeeGass.purr.locale.en-US.yaml"
+FLAKE = "packaging/nix/flake.nix"
+NIX = "packaging/nix/package.nix"
+ARCH = "packaging/arch/PKGBUILD"
+ARCH_BIN = "packaging/arch/PKGBUILD.bin"
+ALPINE = "packaging/alpine/APKBUILD"
+RPM = "packaging/rpm/purr.spec"
+COMPOSE = "packaging/container/compose.yaml"
+MANIFESTS = (
+    BREW,
+    BREW_BIN,
+    SCOOP,
+    WINGET,
+    INSTALLER,
+    LOCALE,
+    FLAKE,
+    NIX,
+    ARCH,
+    ARCH_BIN,
+    ALPINE,
+    RPM,
+    COMPOSE,
+)
+
+
+def _parse_sums(text: str, width: int) -> dict[str, str]:
+    entries: dict[str, str] = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        match = re.fullmatch(rf"([0-9a-fA-F]{{{width}}})[ \t]+\*?([\w.+-]+)", line)
+        if not match or not int(match[1], 16):
+            raise ValueError(f"invalid SHA{width * 4}SUMS line: {line!r}")
+        name = match[2]
+        if name in entries:
+            raise ValueError(f"duplicate checksum for {name}")
+        entries[name] = match[1].lower()
+    return entries
 
 
 def parse_sha256sums(text: str) -> dict[str, str]:
-    """Parse a standard `sha256sum` manifest into `{filename: sha256_hex}`."""
-    mapping: dict[str, str] = {}
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        parts = line.split()
-        if len(parts) < 2:
-            raise ValueError(f"malformed SHA256SUMS line: {raw!r}")
-        digest = parts[0].lower()
-        name = parts[-1].lstrip("*")
-        if not HEX64_RE.match(digest):
-            raise ValueError(f"invalid SHA-256 digest {digest!r} for {name!r}")
-        mapping[Path(name).name] = digest
-    return mapping
+    """Read one nonzero SHA-256 per release filename, with no directory aliases."""
+    return _parse_sums(text, 64)
 
 
-def _replace_marker_sha256(text: str, marker: str, digest: str) -> str:
-    pattern = re.compile(
-        rf'([0-9a-f]{{64}})([\'");\s]*#\s*PIN:{re.escape(marker)}(?=\s|$))'
+def _artifacts(version: str) -> set[str]:
+    if not re.fullmatch(VERSION, version):
+        raise ValueError(f"invalid release version {version!r}")
+    names = artifacts(version)
+    if version == "0.2.0":
+        # The three standalone installer downloads first shipped in 0.2.1.
+        names = {name for name in names if not name.endswith(".sh")}
+    return names
+
+
+def _render(
+    root: Path,
+    version: str,
+    sums: dict[str, str],
+    source_sha256: str,
+    source_sha512: str,
+) -> dict[str, str]:
+    """Bind the package fields to their platform, filename and release checksums."""
+    expected = _artifacts(version)
+    if set(sums) != expected:
+        raise ValueError(
+            f"missing {sorted(expected - sums.keys())}, unexpected {sorted(sums.keys() - expected)}"
+        )
+    source_name = f"purr-{version}-source.tar.gz"
+    sha256 = {**dict(sorted(sums.items())), source_name: source_sha256.lower()}
+    if not all(
+        re.fullmatch(r"[0-9a-f]{64}", digest) and int(digest, 16)
+        for digest in sha256.values()
+    ):
+        raise ValueError("expected nonzero SHA-256 digests")
+    if not re.fullmatch(r"[0-9a-fA-F]{128}", source_sha512) or not int(
+        source_sha512, 16
+    ):
+        raise ValueError("expected a nonzero source SHA-512 digest")
+    checksums = "".join(f"{digest}  {name}\n" for name, digest in sha256.items())
+    source_checksum = f"{source_sha512.lower()}  {source_name}\n"
+
+    files = {p: (root / p).read_text(encoding="utf-8") for p in MANIFESTS}
+    files[SUMS] = checksums
+    files[SOURCE_SUMS] = source_checksum
+
+    def field(path: str, prefix: str, *values: str) -> None:
+        # Only rewrite known directive lines. A missing/duplicate directive
+        # or an unexpected target layout requires a corresponding recipe change.
+        pattern = re.compile(rf"^([ \t]*{re.escape(prefix)}).*$", re.MULTILINE)
+        if len(pattern.findall(files[path])) != len(values):
+            raise ValueError(f"{path}: expected {len(values)} {prefix!r} directive(s)")
+        replacements = iter(values)
+        files[path] = pattern.sub(lambda m: m[1] + next(replacements), files[path])
+
+    def targets(path: str, pattern: str, expected: list[str]) -> None:
+        if re.findall(pattern, files[path], re.MULTILINE) != expected:
+            raise ValueError(
+                f"{path}: unexpected platform targets, expected {expected}"
+            )
+
+    def digest(suffix: str) -> str:
+        return sums[f"purr-{version}-{suffix}"]
+
+    def url(suffix: str, token: str = version) -> str:
+        return f"{REPO}/releases/download/v{token}/purr-{token}-{suffix}"
+
+    archive = f"{REPO}/archive/refs/tags/v"
+    field(BREW, "url ", f'"{archive}{version}.tar.gz"')
+    field(BREW, "sha256 ", f'"{source_sha256.lower()}"')
+
+    targets(
+        BREW_BIN,
+        r"^\s*(on_\w+) do$",
+        [
+            "on_macos",
+            "on_arm",
+            "on_intel",
+            "on_linux",
+            "on_arm",
+            "on_intel",
+        ],
     )
-    updated, count = pattern.subn(rf"{digest}\2", text)
-    if count == 0:
-        raise RuntimeError(f"missing `# PIN:{marker}` marker in manifest")
-    return updated
+    brew = (
+        "macos-arm64.tar.gz",
+        "macos-x86_64.tar.gz",
+        "linux-aarch64.tar.gz",
+        "linux-x86_64.tar.gz",
+    )
+    field(BREW_BIN, "version ", f'"{version}"')
+    field(BREW_BIN, "url ", *(f'"{url(s)}"' for s in brew))
+    field(BREW_BIN, "sha256 ", *(f'"{digest(s)}" # PIN:purr-{s}' for s in brew))
+
+    windows = ("windows-x86_64.zip", "windows-arm64.zip")
+    scoop = json.loads(files[SCOOP])
+    if (
+        not isinstance(scoop, dict)
+        or not isinstance(scoop.get("bin"), list)
+        or len(scoop["bin"]) < 20
+    ):
+        raise ValueError(f"{SCOOP}: expected at least 20 command shims")
+    scoop["version"] = version
+    scoop["architecture"] = {
+        arch: {
+            "url": url(suffix),
+            "hash": digest(suffix),
+            "extract_dir": f"purr-{version}-{suffix.removesuffix('.zip')}",
+        }
+        for arch, suffix in zip(("64bit", "arm64"), windows, strict=True)
+    }
+    files[SCOOP] = json.dumps(scoop, indent=2) + "\n"
+
+    for path in (WINGET, INSTALLER, LOCALE):
+        field(path, "PackageVersion: ", version)
+    field(LOCALE, "ReleaseNotesUrl: ", f"{REPO}/releases/tag/v{version}")
+    targets(INSTALLER, r"^\s*- Architecture: (\S+)$", ["x64", "arm64"])
+    field(INSTALLER, "InstallerUrl: ", *(url(s) for s in windows))
+    field(
+        INSTALLER,
+        "InstallerSha256: ",
+        *(f"{digest(s)} # PIN:purr-{s}" for s in windows),
+    )
+    field(
+        INSTALLER,
+        "- RelativeFilePath: ",
+        *(f"purr-{version}-{s.removesuffix('.zip')}\\purr.exe" for s in windows),
+    )
+
+    systems = ["x86_64-linux", "aarch64-linux", "aarch64-darwin", "x86_64-darwin"]
+    targets(FLAKE, r'"([\w]+-(?:linux|darwin))"', systems)
+    targets(NIX, r"^\s*([\w]+-(?:linux|darwin)) = \{$", systems)
+    nix = ("linux-x86_64-musl.tar.gz", "linux-aarch64-musl.tar.gz", *brew[:2])
+    field(NIX, "version = ", f'"{version}";')
+    field(NIX, "url = ", *(f'"{url(s, "${version}")}";' for s in nix))
+    field(NIX, "sha256 = ", *(f'"{digest(s)}"; # PIN:purr-{s}' for s in nix))
+
+    for path in (ARCH, ARCH_BIN, ALPINE):
+        field(path, "pkgver=", version)
+    field(
+        ARCH,
+        "source=",
+        '("${pkgname}-${pkgver}.tar.gz::' + archive + '${pkgver}.tar.gz")',
+    )
+    field(ARCH, "sha256sums=", f"('{source_sha256.lower()}') # PIN:source-tarball")
+    for arch in ("x86_64", "aarch64"):
+        suffix = f"linux-{arch}.tar.gz"
+        field(ARCH_BIN, f"source_{arch}=", f'("{url(suffix, "${pkgver}")}")')
+        field(
+            ARCH_BIN, f"sha256sums_{arch}=", f"('{digest(suffix)}') # PIN:purr-{suffix}"
+        )
+
+    field(ALPINE, "source=", '"$pkgname-$pkgver.tar.gz::' + archive + '$pkgver.tar.gz"')
+    files[ALPINE] = re.sub(
+        rf"purr_{VERSION}_<arch>\.apk", f"purr_{version}_<arch>.apk", files[ALPINE]
+    )
+    files[ALPINE], count = re.subn(
+        r'^sha512sums="\n[^"\n]*\n"$',
+        f'sha512sums="\n{source_sha512.lower()}  purr-{version}.tar.gz\n"',
+        files[ALPINE],
+        flags=re.MULTILINE,
+    )
+    if count != 1:
+        raise ValueError(f"{ALPINE}: expected a single source checksum")
+    field(RPM, "Version:", f"        {version}")
+    field(
+        RPM,
+        "Source0:",
+        "        " + archive + "%{version}.tar.gz#/%{name}-%{version}.tar.gz",
+    )
+    field(RPM, "# Source0 SHA-256: ", f"{source_sha256.lower()} # PIN:source-tarball")
+    field(COMPOSE, "image: ", *([f"ghcr.io/beegass/purr:{version}"] * 4))
+    return files
 
 
 def pin_all_manifests(
@@ -60,286 +254,97 @@ def pin_all_manifests(
     source_sha256: str,
     source_sha512: str,
 ) -> list[str]:
-    """Update version strings and cryptographic hashes across all per-OS manifests under root."""
-    source_sha256 = source_sha256.lower()
-    source_sha512 = source_sha512.lower()
-    if not HEX64_RE.match(source_sha256):
-        raise ValueError(f"invalid source_sha256: {source_sha256}")
-    if not HEX128_RE.match(source_sha512):
-        raise ValueError(f"invalid source_sha512: {source_sha512}")
-
-    def need(artifact_suffix: str) -> str:
-        fname = f"purr-{version}-{artifact_suffix}"
-        if fname not in sha256_map:
-            raise KeyError(f"SHA256SUMS missing required artifact {fname!r}")
-        return sha256_map[fname]
-
+    """Prepare and validate all package recipes before writing any files."""
+    files = _render(root, version, sha256_map, source_sha256, source_sha512)
+    (root / "packaging/checksums").mkdir(parents=True, exist_ok=True)
     touched: list[str] = []
-
-    # 1. Homebrew source formula (HomebrewFormula/purr.rb)
-    hb_src = root / "HomebrewFormula" / "purr.rb"
-    hb_text = hb_src.read_text(encoding="utf-8")
-    hb_text = re.sub(
-        r'url "https://github\.com/BeeGass/purr/archive/refs/tags/v[^"]+\.tar\.gz"',
-        f'url "https://github.com/BeeGass/purr/archive/refs/tags/v{version}.tar.gz"',
-        hb_text,
-    )
-    hb_text = re.sub(r'sha256 "[0-9a-f]{64}"', f'sha256 "{source_sha256}"', hb_text, count=1)
-    hb_src.write_text(hb_text, encoding="utf-8")
-    touched.append("HomebrewFormula/purr.rb")
-
-    # 2. Homebrew prebuilt binary formula (HomebrewFormula/purr-bin.rb)
-    hb_bin = root / "HomebrewFormula" / "purr-bin.rb"
-    bin_text = hb_bin.read_text(encoding="utf-8")
-    bin_text = re.sub(r'version "[^"]+"', f'version "{version}"', bin_text, count=1)
-    bin_text = re.sub(
-        r'releases/download/v[^/\s"]+/purr-[0-9]+\.[0-9]+\.[0-9]+-',
-        f"releases/download/v{version}/purr-{version}-",
-        bin_text,
-    )
-    for suffix in [
-        "macos-arm64.tar.gz",
-        "macos-x86_64.tar.gz",
-        "linux-aarch64.tar.gz",
-        "linux-x86_64.tar.gz",
-    ]:
-        bin_text = _replace_marker_sha256(bin_text, f"purr-{suffix}", need(suffix))
-    hb_bin.write_text(bin_text, encoding="utf-8")
-    touched.append("HomebrewFormula/purr-bin.rb")
-
-    # 3. Windows Scoop manifest (packaging/scoop/purr.json)
-    scoop_path = root / "packaging" / "scoop" / "purr.json"
-    scoop = json.loads(scoop_path.read_text(encoding="utf-8"))
-    scoop["version"] = version
-    scoop["architecture"]["64bit"] = {
-        "url": f"https://github.com/BeeGass/purr/releases/download/v{version}/purr-{version}-windows-x86_64.zip",
-        "hash": need("windows-x86_64.zip"),
-        "extract_dir": f"purr-{version}-windows-x86_64",
-    }
-    scoop["architecture"]["arm64"] = {
-        "url": f"https://github.com/BeeGass/purr/releases/download/v{version}/purr-{version}-windows-arm64.zip",
-        "hash": need("windows-arm64.zip"),
-        "extract_dir": f"purr-{version}-windows-arm64",
-    }
-    scoop_path.write_text(json.dumps(scoop, indent=2) + "\n", encoding="utf-8")
-    touched.append("packaging/scoop/purr.json")
-
-    # 4. Windows WinGet manifests (packaging/winget/BeeGass.purr*.yaml)
-    for wg_rel in [
-        "packaging/winget/BeeGass.purr.yaml",
-        "packaging/winget/BeeGass.purr.locale.en-US.yaml",
-    ]:
-        p = root / wg_rel
-        t = p.read_text(encoding="utf-8")
-        t = re.sub(r"^PackageVersion:\s*.+$", f"PackageVersion: {version}", t, flags=re.MULTILINE)
-        t = re.sub(
-            r"releases/tag/v[^\s]+",
-            f"releases/tag/v{version}",
-            t,
-        )
-        p.write_text(t, encoding="utf-8")
-        touched.append(wg_rel)
-
-    wg_inst = root / "packaging" / "winget" / "BeeGass.purr.installer.yaml"
-    wgi_text = wg_inst.read_text(encoding="utf-8")
-    wgi_text = re.sub(
-        r"^PackageVersion:\s*.+$", f"PackageVersion: {version}", wgi_text, flags=re.MULTILINE
-    )
-    wgi_text = re.sub(
-        r"releases/download/v[^/\s]+/purr-[0-9]+\.[0-9]+\.[0-9]+-windows-(x86_64|arm64)\.zip",
-        rf"releases/download/v{version}/purr-{version}-windows-\1.zip",
-        wgi_text,
-    )
-    wgi_text = re.sub(
-        r"purr-[0-9]+\.[0-9]+\.[0-9]+-windows-(x86_64|arm64)\\purr\.exe",
-        rf"purr-{version}-windows-\1\\purr.exe",
-        wgi_text,
-    )
-    wgi_text = _replace_marker_sha256(
-        wgi_text, "purr-windows-x86_64.zip", need("windows-x86_64.zip")
-    )
-    wgi_text = _replace_marker_sha256(
-        wgi_text, "purr-windows-arm64.zip", need("windows-arm64.zip")
-    )
-    wg_inst.write_text(wgi_text, encoding="utf-8")
-    touched.append("packaging/winget/BeeGass.purr.installer.yaml")
-
-    # 5. Nix derivation (packaging/nix/package.nix)
-    nix_path = root / "packaging" / "nix" / "package.nix"
-    nix_text = nix_path.read_text(encoding="utf-8")
-    nix_text = re.sub(r'version = "[^"]+";', f'version = "{version}";', nix_text, count=1)
-    for suffix in [
-        "linux-x86_64-musl.tar.gz",
-        "linux-aarch64-musl.tar.gz",
-        "macos-arm64.tar.gz",
-        "macos-x86_64.tar.gz",
-    ]:
-        nix_text = _replace_marker_sha256(nix_text, f"purr-{suffix}", need(suffix))
-    nix_path.write_text(nix_text, encoding="utf-8")
-    touched.append("packaging/nix/package.nix")
-
-    # 6. Arch Linux PKGBUILD & PKGBUILD.bin
-    arch_src = root / "packaging" / "arch" / "PKGBUILD"
-    as_text = arch_src.read_text(encoding="utf-8")
-    as_text = re.sub(r"^pkgver=.+$", f"pkgver={version}", as_text, flags=re.MULTILINE)
-    as_text = _replace_marker_sha256(as_text, "source-tarball", source_sha256)
-    arch_src.write_text(as_text, encoding="utf-8")
-    touched.append("packaging/arch/PKGBUILD")
-
-    arch_bin = root / "packaging" / "arch" / "PKGBUILD.bin"
-    ab_text = arch_bin.read_text(encoding="utf-8")
-    ab_text = re.sub(r"^pkgver=.+$", f"pkgver={version}", ab_text, flags=re.MULTILINE)
-    ab_text = _replace_marker_sha256(
-        ab_text, "purr-linux-x86_64.tar.gz", need("linux-x86_64.tar.gz")
-    )
-    ab_text = _replace_marker_sha256(
-        ab_text, "purr-linux-aarch64.tar.gz", need("linux-aarch64.tar.gz")
-    )
-    arch_bin.write_text(ab_text, encoding="utf-8")
-    touched.append("packaging/arch/PKGBUILD.bin")
-
-    # 7. Alpine Linux APKBUILD
-    apk_path = root / "packaging" / "alpine" / "APKBUILD"
-    apk_text = apk_path.read_text(encoding="utf-8")
-    apk_text = re.sub(r"^pkgver=.+$", f"pkgver={version}", apk_text, flags=re.MULTILINE)
-    apk_text = re.sub(
-        r'sha512sums="\n[0-9a-f]{128}\s+purr-[^\n]+\.tar\.gz\n"',
-        f'sha512sums="\n{source_sha512}  purr-{version}.tar.gz\n"',
-        apk_text,
-    )
-    apk_path.write_text(apk_text, encoding="utf-8")
-    touched.append("packaging/alpine/APKBUILD")
-
-    # 8. Fedora / RHEL RPM spec (packaging/rpm/purr.spec)
-    rpm_path = root / "packaging" / "rpm" / "purr.spec"
-    rpm_text = rpm_path.read_text(encoding="utf-8")
-    rpm_text = re.sub(
-        r"^Version:\s+.+$", f"Version:        {version}", rpm_text, flags=re.MULTILINE
-    )
-    rpm_text = _replace_marker_sha256(rpm_text, "source-tarball", source_sha256)
-    rpm_path.write_text(rpm_text, encoding="utf-8")
-    touched.append("packaging/rpm/purr.spec")
-
-    # 9. Docker Compose cluster sandbox (packaging/container/compose.yaml)
-    compose_path = root / "packaging" / "container" / "compose.yaml"
-    compose_text = compose_path.read_text(encoding="utf-8")
-    compose_text = re.sub(
-        r"ghcr\.io/beegass/purr:[0-9]+\.[0-9]+\.[0-9]+",
-        f"ghcr.io/beegass/purr:{version}",
-        compose_text,
-    )
-    compose_path.write_text(compose_text, encoding="utf-8")
-    touched.append("packaging/container/compose.yaml")
-
-    # 10. Committed release SHA256SUMS ledger (packaging/checksums/SHA256SUMS)
-    sums_dir = root / "packaging" / "checksums"
-    sums_dir.mkdir(parents=True, exist_ok=True)
-    sums_lines = [f"{digest}  {fname}" for fname, digest in sorted(sha256_map.items())]
-    sums_lines.append(f"{source_sha256}  purr-{version}-source.tar.gz")
-    (sums_dir / "SHA256SUMS").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
-    touched.append("packaging/checksums/SHA256SUMS")
-
+    for path, rendered in files.items():
+        target = root / path
+        if not target.exists() or target.read_text(encoding="utf-8") != rendered:
+            target.write_text(rendered, encoding="utf-8")
+            touched.append(path)
     return touched
 
 
-def verify_manifests(root: Path, require_pinned: bool) -> list[str]:
-    """Validate structure of all OS manifests; when require_pinned=True, forbid zero sentinel hashes."""
-    errors: list[str] = []
-    manifests = [
-        "HomebrewFormula/purr.rb",
-        "HomebrewFormula/purr-bin.rb",
-        "packaging/scoop/purr.json",
-        "packaging/winget/BeeGass.purr.yaml",
-        "packaging/winget/BeeGass.purr.installer.yaml",
-        "packaging/winget/BeeGass.purr.locale.en-US.yaml",
-        "packaging/nix/flake.nix",
-        "packaging/nix/package.nix",
-        "packaging/arch/PKGBUILD",
-        "packaging/arch/PKGBUILD.bin",
-        "packaging/alpine/APKBUILD",
-        "packaging/rpm/purr.spec",
-        "packaging/container/compose.yaml",
+def verify_manifests(
+    root: Path, require_pinned: bool, version: str | None = None
+) -> list[str]:
+    """Check every pin against the published ledger, which can lag the workspace."""
+    missing = [
+        f"missing OS manifest: {p}" for p in MANIFESTS if not (root / p).is_file()
     ]
-    for rel in manifests:
-        path = root / rel
-        if not path.is_file():
-            errors.append(f"missing OS manifest: {rel}")
-            continue
-        text = path.read_text(encoding="utf-8")
-        if rel.endswith(".json"):
-            try:
-                parsed = json.loads(text)
-                if len(parsed.get("bin", [])) < 20:
-                    errors.append(f"{rel}: expected >= 20 command shims in `bin`")
-            except json.JSONDecodeError as exc:
-                errors.append(f"{rel}: invalid JSON ({exc})")
-        if require_pinned and (ZERO64 in text or ZERO128 in text):
-            errors.append(f"{rel}: contains unpinned zero sentinel hash")
-    if require_pinned:
-        sums_file = root / "packaging" / "checksums" / "SHA256SUMS"
-        if not sums_file.is_file():
-            errors.append("missing packaging/checksums/SHA256SUMS")
+    if missing:
+        return missing
+    try:
+        if not require_pinned:
+            _render(root, "1.23.45", _sample_checksums(), "a" * 64, "b" * 128)
+            return []
+        entries = parse_sha256sums((root / SUMS).read_text(encoding="utf-8"))
+        sources = [
+            n for n in entries if re.fullmatch(rf"purr-({VERSION})-source\.tar\.gz", n)
+        ]
+        if len(sources) != 1:
+            return [f"{SUMS}: expected exactly one source archive"]
+        name = sources[0]
+        published = name.removeprefix("purr-").removesuffix("-source.tar.gz")
+        if version is not None and version != published:
+            return [f"{SUMS}: expected v{version}, found v{published}"]
+        source256 = entries.pop(name)
+        if published == "0.2.0" and not (root / SOURCE_SUMS).exists():
+            # The original 0.2.0 ledger predates the separate SHA-512 file.
+            source512 = (
+                "1c987fc2015e6493b3317bd4ad980c66b63dd8468a5137c65f51c2a138b6352ff"
+                "97eda58a6759a239631e7f8332e110b94f4e864506db75714dd55cece23ab8b"
+            )
         else:
-            sums_text = sums_file.read_text(encoding="utf-8")
-            if ZERO64 in sums_text:
-                errors.append("packaging/checksums/SHA256SUMS contains unpinned zero hash")
-    return errors
+            source_sums = _parse_sums(
+                (root / SOURCE_SUMS).read_text(encoding="utf-8"), 128
+            )
+            if set(source_sums) != {name}:
+                return [f"{SOURCE_SUMS}: expected only {name}"]
+            source512 = source_sums[name]
+        expected = _render(root, published, entries, source256, source512)
+        return [
+            f"{path}: package version, URL, target or digest differs from the v{published} ledger"
+            for path in MANIFESTS
+            if (root / path).read_text(encoding="utf-8") != expected[path]
+        ]
+    except (OSError, ValueError) as exc:
+        return [str(exc)]
+
+
+def _sample_checksums() -> dict[str, str]:
+    return {
+        name: f"{n:064x}" for n, name in enumerate(sorted(_artifacts("1.23.45")), 1)
+    }
 
 
 def run_self_test(repo_root: Path) -> int:
-    """Copy manifests into an isolated temp directory, pin synthetic digests, and verify."""
-    errors = verify_manifests(repo_root, require_pinned=False)
-    if errors:
-        for err in errors:
-            print(f"ERROR: {err}", file=sys.stderr)
-        return 1
-
+    """Pin synthetic digests and exercise verification without modifying the source tree."""
     with tempfile.TemporaryDirectory() as tmp:
-        tmp_root = Path(tmp)
-        for rel in [
-            "HomebrewFormula/purr.rb",
-            "HomebrewFormula/purr-bin.rb",
-            "packaging/scoop/purr.json",
-            "packaging/winget/BeeGass.purr.yaml",
-            "packaging/winget/BeeGass.purr.installer.yaml",
-            "packaging/winget/BeeGass.purr.locale.en-US.yaml",
-            "packaging/nix/flake.nix",
-            "packaging/nix/package.nix",
-            "packaging/arch/PKGBUILD",
-            "packaging/arch/PKGBUILD.bin",
-            "packaging/alpine/APKBUILD",
-            "packaging/rpm/purr.spec",
-            "packaging/container/compose.yaml",
-        ]:
-            dst = tmp_root / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(repo_root / rel, dst)
-
-        artifacts = [
-            "macos-arm64.tar.gz",
-            "macos-x86_64.tar.gz",
-            "macos.tar.gz",
-            "linux-x86_64.tar.gz",
-            "linux-aarch64.tar.gz",
-            "linux-x86_64-musl.tar.gz",
-            "linux-aarch64-musl.tar.gz",
-            "windows-x86_64.zip",
-            "windows-arm64.zip",
-            "windows.zip",
-        ]
-        fake_map = {
-            f"purr-0.2.0-{suffix}": f"{idx + 1:064x}"
-            for idx, suffix in enumerate(artifacts)
-        }
-        src256 = "a" * 64
-        src512 = "b" * 128
-        pin_all_manifests(tmp_root, "0.2.0", fake_map, src256, src512)
-        pinned_errors = verify_manifests(tmp_root, require_pinned=True)
-        if pinned_errors:
-            for err in pinned_errors:
+        trial = Path(tmp)
+        for rel in MANIFESTS:
+            (trial / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(repo_root / rel, trial / rel)
+        pin_all_manifests(trial, "1.23.45", _sample_checksums(), "a" * 64, "b" * 128)
+        errors = verify_manifests(trial, require_pinned=True)
+        if errors:
+            for err in errors:
                 print(f"SELF-TEST ERROR: {err}", file=sys.stderr)
             return 1
-    print("SELF-TEST PASSED: pin_release_manifests.py verified all 13 OS manifests.")
+        target = trial / BREW_BIN
+        target.write_text(
+            re.sub(
+                "[0-9a-f]{64}", "f" * 64, target.read_text(encoding="utf-8"), count=1
+            ),
+            encoding="utf-8",
+        )
+        if not verify_manifests(trial, require_pinned=True):
+            print("SELF-TEST ERROR: accepted a stale binary checksum", file=sys.stderr)
+            return 1
+    print(
+        f"SELF-TEST PASSED: verified {len(MANIFESTS)} manifests and rejected a stale checksum."
+    )
     return 0
 
 
@@ -347,41 +352,55 @@ def main() -> int:
     """CLI entry point for pinning and verifying per-OS release manifests."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=".", help="Repository root")
-    parser.add_argument("--version", default="0.2.0", help="Release version (e.g. 0.2.0)")
-    parser.add_argument("--sha256sums", help="Path to release SHA256SUMS file")
-    parser.add_argument("--source-sha256", help="SHA-256 hex of v<version>.tar.gz source archive")
-    parser.add_argument("--source-sha512", help="SHA-512 hex of v<version>.tar.gz source archive")
+    parser.add_argument(
+        "--version",
+        help="Release X.Y.Z (default when pinning: workspace version, when checking: published version)",
+    )
+    parser.add_argument("--sha256sums", help="Path to the published SHA256SUMS file")
+    parser.add_argument(
+        "--source-sha256", help="SHA-256 hex of the GitHub tag source archive"
+    )
+    parser.add_argument(
+        "--source-sha512", help="SHA-512 hex of the GitHub tag source archive"
+    )
     parser.add_argument(
         "--verify-no-unpinned",
         action="store_true",
-        help="Fail if any manifest still carries a zero sentinel checksum",
+        help="Check package versions, URLs, architectures and digests against the committed ledgers",
     )
-    parser.add_argument("--self-test", action="store_true", help="Run isolated self-test")
+    parser.add_argument(
+        "--self-test", action="store_true", help="Run isolated self-test"
+    )
     args = parser.parse_args()
     root = Path(args.root).resolve()
-
-    if args.self_test:
-        return run_self_test(root)
-
-    if args.sha256sums:
-        if not args.source_sha256 or not args.source_sha512:
-            print(
-                "ERROR: --source-sha256 and --source-sha512 are required with --sha256sums",
-                file=sys.stderr,
+    try:
+        if args.self_test:
+            return run_self_test(root)
+        if args.sha256sums:
+            if not args.source_sha256 or not args.source_sha512:
+                parser.error(
+                    "--source-sha256 and --source-sha512 are required with --sha256sums"
+                )
+            if args.version is None:
+                cargo = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+                args.version = cargo["workspace"]["package"]["version"]
+            sums = parse_sha256sums(Path(args.sha256sums).read_text(encoding="utf-8"))
+            touched = pin_all_manifests(
+                root, args.version, sums, args.source_sha256, args.source_sha512
             )
-            return 1
-        sums_map = parse_sha256sums(Path(args.sha256sums).read_text(encoding="utf-8"))
-        touched = pin_all_manifests(
-            root, args.version, sums_map, args.source_sha256, args.source_sha512
+            print(
+                f"Pinned v{args.version}. Changed {len(touched)} files: {', '.join(touched)}"
+            )
+        errors = verify_manifests(
+            root,
+            require_pinned=args.verify_no_unpinned or bool(args.sha256sums),
+            version=args.version,
         )
-        print(f"Pinned {len(touched)} OS manifests to v{args.version}: {', '.join(touched)}")
-
-    errors = verify_manifests(root, require_pinned=args.verify_no_unpinned)
-    if errors:
-        for err in errors:
-            print(f"ERROR: {err}", file=sys.stderr)
-        return 1
-    return 0
+    except (KeyError, OSError, ValueError) as exc:
+        errors = [str(exc)]
+    for err in errors:
+        print(f"ERROR: {err}", file=sys.stderr)
+    return int(bool(errors))
 
 
 if __name__ == "__main__":

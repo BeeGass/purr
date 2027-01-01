@@ -1,7 +1,7 @@
 # Builds everything that a release consists of across Linux (x86_64, aarch64, static musl,
 # Alpine .apk, ppc64le, riscv64), macOS (Universal2, arm64, x86_64), Windows (x86_64, arm64),
 # Python (wheel + sdist), and multi-arch containers, and tries packages across distributions.
-# When a tag such as v0.2.0 is pushed, it is attested and published as well.
+# Manual runs build and check the payload. Only version tag pushes can publish.
 name: Release
 
 on:
@@ -21,15 +21,19 @@ jobs:
     outputs:
       version: ${{ steps.read.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
       - id: read
-        name: Read the version, which the tag has to agree with
+        name: Check package versions, release notes and tag ancestry
         run: |
-          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
-          if [[ $GITHUB_REF == refs/tags/* && $GITHUB_REF_NAME != "v$version" ]]; then
-            echo "the tag is $GITHUB_REF_NAME, but Cargo.toml says $version" >&2
-            exit 1
+          args=()
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            git merge-base --is-ancestor HEAD origin/main
+            bash scripts/check_no_harness.sh --ref HEAD
+            args+=(--tag "$GITHUB_REF_NAME")
           fi
+          version=$(python3 -B scripts/release_notes.py "${args[@]}" --output "$RUNNER_TEMP/notes.md")
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   # Built where the C library is old (glibc 2.28), so binaries run on every distribution since 2018.
@@ -45,7 +49,7 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       NAME: purr-${{ needs.version.outputs.version }}-linux-${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Build
         run: packaging/linux/build.sh
       - name: Archive
@@ -65,7 +69,7 @@ jobs:
               --packager "$format" --target dist/
           done
           ls -l dist
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: linux-${{ matrix.arch }}
           path: dist
@@ -83,7 +87,7 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       NAME: purr-${{ needs.version.outputs.version }}-linux-${{ matrix.arch }}-musl
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install musl toolchain and build static purr + purr-daemon
         run: |
@@ -109,7 +113,7 @@ jobs:
             goreleaser/nfpm:v2.49.2 package --config packaging/linux/nfpm-apk.yaml \
             --packager apk --target dist/
           ls -l dist
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: linux-musl-${{ matrix.arch }}
           path: dist
@@ -139,7 +143,7 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       NAME: purr-${{ needs.version.outputs.version }}-linux-${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Cross-build purr, purr-daemon, and libpmi for ${{ matrix.arch }}
         run: |
@@ -174,7 +178,7 @@ jobs:
               --packager "$format" --target dist/
           done
           ls -l dist
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: linux-cross-${{ matrix.arch }}
           path: dist
@@ -206,8 +210,8 @@ jobs:
     name: try (${{ matrix.image }}, ${{ matrix.kind }}, ${{ matrix.artifact || matrix.arch || 'x86_64' }})
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: ${{ matrix.artifact || format('linux-{0}', matrix.arch || 'x86_64') }}
           path: dist
@@ -224,7 +228,7 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - run: |
@@ -255,7 +259,7 @@ jobs:
           pack_macos "purr-${VERSION}-macos-arm64" target/aarch64-apple-darwin/release/purr
           pack_macos "purr-${VERSION}-macos-x86_64" target/x86_64-apple-darwin/release/purr
           ls -l dist
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: macos
           path: dist
@@ -270,7 +274,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: |
           rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc
@@ -289,7 +293,7 @@ jobs:
             7z a "dist/${dir}.zip" "$dir"
           done
           ls -l dist
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows
           path: dist
@@ -299,12 +303,12 @@ jobs:
     needs: version
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: |
           python3 -m unittest discover -s sdk/python -p "test_*.py" -v
           python3 -B packaging/python/build_dist.py dist
           ls -l dist
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: python-sdk
           path: dist
@@ -317,13 +321,14 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: built
       - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
         with:
           distribution: Ubuntu-24.04
       - run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           Expand-Archive built/windows/purr-*-windows.zip .
           $linux = (Resolve-Path built/linux-x86_64/bin/purr).Path.Replace('\', '/')
           $there = wsl.exe --exec wslpath $linux
@@ -336,29 +341,25 @@ jobs:
           & $purr check --config=C:\slurm.conf
           if ($LASTEXITCODE -ne 0) { throw "the path did not arrive" }
 
-  publish:
+  prepare:
     needs: [version, linux, linux-musl, linux-cross, try, macos, windows, python-sdk, try-windows]
-    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-      packages: write
-      id-token: write
-      attestations: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: built
-      - name: Collect
+      - name: Verify the complete payload and render release notes
         run: |
           mkdir dist
           cp built/*/purr[-_]* dist/
           cp install.sh install-transition.sh install-coexist.sh dist/
           chmod 755 dist/install.sh dist/install-transition.sh dist/install-coexist.sh
           (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+          python3 -B scripts/release_notes.py --tag "v$VERSION" --run-id "$GITHUB_RUN_ID" --dist dist --output release.md
+          cat release.md >> "$GITHUB_STEP_SUMMARY"
           for each in x86_64:amd64 aarch64:arm64; do
             install -D -m 755 "built/linux-${each%:*}/bin/purr" "image/${each#*:}/purr"
             install -D -m 755 "built/linux-${each%:*}/bin/purr-daemon" "image/${each#*:}/purr-daemon"
@@ -366,7 +367,34 @@ jobs:
             install -D -m 755 "built/linux-${each%:*}/lib/libpmi2.so" "image/${each#*:}/lib/libpmi2.so"
           done
           cp packaging/container/start.sh image/
-      - uses: actions/attest-build-provenance@v4
+          tar -cf payload.tar dist image release.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-payload
+          path: payload.tar
+          retention-days: 3
+
+  publish:
+    needs: [version, prepare]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-payload
+      - name: Verify the staged files before attestation and publication
+        run: |
+          tar -xf payload.tar
+          python3 -B scripts/release_notes.py --tag "$GITHUB_REF_NAME" --run-id "$GITHUB_RUN_ID" --dist dist > expected.md
+          (cd dist && sha256sum --check SHA256SUMS)
+          cmp release.md expected.md
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-checksums: dist/SHA256SUMS
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -393,7 +421,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          awk -v v="$VERSION" '/^## /{on = index($0, "## " v) == 1; next} on' CHANGELOG.md > notes.md
-          cat packaging/release-notes.md >> notes.md
-          sed -i "s/VERSION/$VERSION/g" notes.md
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "purr $VERSION" --notes-file notes.md dist/*
+          title=$(sed -n '1s/^# //p' release.md)
+          tail -n +3 release.md > notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$title" --notes-file notes.md dist/*

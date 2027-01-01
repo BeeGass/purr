@@ -10,7 +10,7 @@ You need Linux with systemd and cgroup v2, as every current distribution has the
 ## Start a cluster of one machine
 
 ```bash
-git clone --branch v0.2.0 --depth 1 https://github.com/BeeGass/purr && cd purr
+git clone --branch v0.2.1 --depth 1 https://github.com/BeeGass/purr && cd purr
 cargo build --locked --release -p purr
 
 export PURR_RUN_DIR=$XDG_RUNTIME_DIR/purr-trial

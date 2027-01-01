@@ -1,49 +1,53 @@
 #!/usr/bin/env bash
-# Polyglot 3-stage fast verification pipeline (`--stage 0|1|2|all`).
-#
-# Features:
-#   - Auto-wraps heavy compiler/test runs in Slurm `lease run` when `lease` is on `$PATH`.
-#   - Enforces a POSIX `df -Pk` pre-flight free-disk budget on `$CARGO_TARGET_DIR` and `$TMPDIR`.
-#   - Uses `scripts/rustc-wrapper.sh` (`#!/usr/bin/env bash`) when present so `sccache` accelerates
-#     builds without stripping hyphenated `CARGO_BIN_EXE_<bin>` env vars.
-#   - Runs Rust workspace + standalone crates, Lean 4 proofs, TLA+ check status, shellcheck,
-#     and reports absent external host verifiers explicitly as `DEFERRED_EXTERNAL(<GATE_ID>)`.
+# Run the local verification stages or dispatch a single just recipe under the same allocation rules.
 set -euo pipefail
-
-STAGE="all"
-CPUS="${VERIFY_CPUS:-4}"
-MEM="${VERIFY_MEM:-8G}"
-TIME_LIMIT="${VERIFY_TIME:-30m}"
-MIN_FREE_GB="${VERIFY_MIN_FREE_GB:-5}"
-
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --stage)
-      STAGE="$2"
-      shift 2
-      ;;
-    --stage=*)
-      STAGE="${1#*=}"
-      shift
-      ;;
-    *)
-      echo "Usage: $0 [--stage 0|1|2|all]" >&2
-      exit 2
-      ;;
-  esac
-done
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-if [[ -z "${SLURM_JOB_ID:-}" && "${VERIFY_INSIDE_LEASE:-0}" != "1" ]] && command -v lease >/dev/null 2>&1; then
-  if [[ "$STAGE" != "2" ]]; then
-    exec env VERIFY_INSIDE_LEASE=1 lease run \
-      --cpus "$CPUS" --mem "$MEM" --time "$TIME_LIMIT" \
-      --name "verify-$(basename "$REPO_ROOT")-s${STAGE}" -- \
-      "$0" --stage "$STAGE"
+usage() {
+  echo "Usage: $0 [--stage 0|1|2|all] or $0 -- COMMAND [ARG...]" >&2
+  exit 2
+}
+
+dispatch() {
+  # A scheduled invocation re-enters with the allocation's job ID.
+  [[ -z "${SLURM_JOB_ID:-}" && -z "${PURR_JOB_ID:-}" ]] || return 0
+  local host
+  host=$(hostname -s)
+  local resources=(--cpus "${VERIFY_CPUS:-4}" --mem "${VERIFY_MEM:-8G}" --time "${VERIFY_TIME:-30m}")
+  if [[ "$host" == [Mm]anifold ]]; then
+    command -v purr >/dev/null 2>&1 || {
+      echo "Manifold requires purr for this check. Restore the scheduler CLI and run purr doctor." >&2
+      exit 127
+    }
+    resources+=(--shards "${VERIFY_SHARDS:-1}")
+  elif ! command -v purr >/dev/null 2>&1; then
+    return 0
   fi
+  exec purr run "${resources[@]}" --name "verify-${REPO_ROOT##*/}" -- "$@"
+}
+
+if [[ "${1:-}" == -- ]]; then
+  shift
+  (( $# > 0 )) || usage
+  dispatch "$@"
+  exec "$@"
 fi
+
+case "${1:-}" in
+  "") (( $# == 0 )) || usage; STAGE=all ;;
+  --stage) (( $# == 2 )) || usage; STAGE=$2 ;;
+  --stage=*) (( $# == 1 )) || usage; STAGE=${1#*=} ;;
+  *) usage ;;
+esac
+case "$STAGE" in
+  0|1|all) dispatch "$REPO_ROOT/scripts/verify_fast.sh" --stage "$STAGE" ;;
+  2) ;;  # Tool discovery only.
+  *) usage ;;
+esac
+
+MIN_FREE_GB="${VERIFY_MIN_FREE_GB:-5}"
 
 check_free_space() {
   local target_dir="$1"
@@ -77,22 +81,34 @@ export PYTHONDONTWRITEBYTECODE=1
 run_stage0() {
   echo "=== [Stage 0] Polyglot AST Guardrails, Non-Vacuity Self-Test, Seam Doctor & Strict Lints ==="
   python3 -B scripts/check_api_guardrails.py --strict
-  if [[ -f scripts/test_guardrails_non_vacuous.py ]]; then
-    python3 -B scripts/test_guardrails_non_vacuous.py scripts/check_api_guardrails.py
-  fi
-  if [[ -f scripts/ecosystem_seam_doctor.py ]]; then
-    python3 -B scripts/ecosystem_seam_doctor.py --hub .
+  python3 -B scripts/test_guardrails_non_vacuous.py scripts/check_api_guardrails.py
+  python3 -B scripts/ecosystem_seam_doctor.py --hub .
+  python3 -B scripts/check_main_promotion.py --self-test
+  bash scripts/check_no_harness.sh --self-test
+  python3 -B scripts/check_workflows.py
+  python3 -B scripts/pin_release_manifests.py --self-test
+  python3 -B scripts/pin_release_manifests.py --verify-no-unpinned
+  python3 -B scripts/test_pin_release_manifests.py
+  python3 -B scripts/test_model_shards.py
+  python3 -B scripts/test_release_notes.py
+  python3 -B scripts/release_notes.py >/dev/null
+  python3 -B scripts/test_simulation_runs.py
+  for installer in install.sh install-transition.sh install-coexist.sh; do
+    sh -n "$installer"
+    bash -n "$installer"
+  done
+  bash tests/verify-dispatch.sh
+  if [[ "$(uname -s)" == Linux ]]; then
+    sh tests/installers.sh
   fi
 
   cargo fmt --all -- --check
   cargo clippy --workspace --all-targets --locked --offline -- -D warnings
   cargo check --workspace --no-default-features --locked --offline
 
-  for each in bench/plots packaging/windows proof/tla/tools policy packaging/lua; do
-    if [[ -f "$each/Cargo.toml" ]]; then
-      cargo fmt --manifest-path "$each/Cargo.toml" -- --check
-      cargo clippy --locked --offline --manifest-path "$each/Cargo.toml" --all-targets -- -D warnings
-    fi
+  for each in bench/plots packaging/windows proof/tla/tools policy packaging/lua packaging/pmi; do
+    cargo fmt --manifest-path "$each/Cargo.toml" -- --check
+    cargo clippy --locked --offline --manifest-path "$each/Cargo.toml" --all-targets -- -D warnings
   done
 
   if command -v shellcheck >/dev/null 2>&1; then
@@ -107,18 +123,23 @@ run_stage1() {
   echo "=== [Stage 1] Unit/Integration/Doc Suites, Standalone Crates & Release No-Panic Gate ==="
   # Note: purr-cli::{launch,query} and purr-node::node use custom `harness = false` runners,
   # which `cargo-nextest` rejects during listing; cap threads for cgroup safety.
-  RUST_TEST_THREADS="${VERIFY_TEST_THREADS:-4}" cargo test --workspace --locked --offline
-  RUST_TEST_THREADS="${VERIFY_TEST_THREADS:-4}" cargo test --workspace --doc --locked --offline
+  export RUST_TEST_THREADS="${VERIFY_TEST_THREADS:-4}"
+  # The workspace suite includes doctests.
+  cargo test --workspace --locked --offline
   CARGO_PROFILE_RELEASE_LTO=thin cargo test -p purr-sys --test ffi_and_zero_alloc --release --locked --offline
   CARGO_PROFILE_RELEASE_LTO=thin cargo test -p purr-core --test layout_and_seam_invariants --release --locked --offline
   CARGO_PROFILE_RELEASE_LTO=thin cargo test -p purr-net --test wire_and_token_security --release --locked --offline
   CARGO_PROFILE_RELEASE_LTO=thin cargo test -p purr-store --test layout_and_wire_bounds --release --locked --offline
 
-  for each in packaging/windows policy packaging/lua; do
-    if [[ -f "$each/Cargo.toml" ]]; then
-      cargo test --locked --offline --manifest-path "$each/Cargo.toml"
-    fi
+  for each in packaging/windows policy packaging/lua packaging/pmi; do
+    cargo test --locked --offline --manifest-path "$each/Cargo.toml"
   done
+  python3 -B -m unittest discover -s sdk/python -p 'test_*.py' -v
+  (
+    sdk_dist=$(mktemp -d)
+    trap 'rm -rf "$sdk_dist"' EXIT
+    python3 -B packaging/python/build_dist.py "$sdk_dist"
+  )
 
   if command -v cargo-deny >/dev/null 2>&1; then
     cargo deny --offline check advisories bans licenses sources
@@ -171,9 +192,5 @@ case "$STAGE" in
     run_stage0
     run_stage1
     run_stage2
-    ;;
-  *)
-    echo "Unknown stage: $STAGE (expected 0, 1, 2, or all)" >&2
-    exit 2
     ;;
 esac

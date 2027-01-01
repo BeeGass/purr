@@ -8,11 +8,11 @@ on:
   workflow_dispatch:
     inputs:
       fault_seeds:
-        description: "Number of purr-sim fault seeds"
+        description: "Total fault seeds (1–1,000,000)"
         required: false
         default: "1000000"
       fuzz_seeds:
-        description: "Number of purr-sim fuzz seeds"
+        description: "Total fuzz seeds (1–100,000)"
         required: false
         default: "50000"
 
@@ -28,40 +28,30 @@ env:
 
 jobs:
   deep-simulation:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build purr-sim (release)
         run: cargo build --release --locked -p purr-sim
       - name: Run extended fault and fuzz sweeps
         id: sweep
-        shell: bash
+        env:
+          FAULTS: ${{ inputs.fault_seeds || '1000000' }}
+          FUZZ: ${{ inputs.fuzz_seeds || '50000' }}
         run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/nightly-sim"
-          BASE_SEED="$(date -u +%Y%m%d)000"
-          FAULTS="${{ github.event.inputs.fault_seeds || '1000000' }}"
-          FUZZ="${{ github.event.inputs.fuzz_seeds || '50000' }}"
-          status=0
-          target/release/purr-sim faults --from "$BASE_SEED" --seeds "$FAULTS" \
-            2>&1 | tee "$RUNNER_TEMP/nightly-sim/faults.log" || status=$?
-          if (( status == 0 )); then
-            target/release/purr-sim fuzz --from "$BASE_SEED" --seeds "$FUZZ" \
-              2>&1 | tee "$RUNNER_TEMP/nightly-sim/fuzz.log" || status=$?
-          fi
-          {
-            echo "base_seed=$BASE_SEED"
-            echo "fault_seeds=$FAULTS"
-            echo "fuzz_seeds=$FUZZ"
-            echo "status=$status"
-          } > "$RUNNER_TEMP/nightly-sim/summary.txt"
-          exit "$status"
+          python3 -B scripts/simulation_runs.py nightly --run "$GITHUB_RUN_NUMBER" \
+            --shard ${{ matrix.shard }} --shards ${{ strategy.job-total }} --logs "$RUNNER_TEMP/nightly-sim" \
+            --faults "$FAULTS" --fuzz "$FUZZ"
       - name: Upload simulation logs and reproducible seeds
-        if: failure() || always()
-        uses: actions/upload-artifact@v7
+        if: always() && steps.sweep.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: nightly-sim-${{ github.run_id }}
+          name: nightly-sim-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/nightly-sim/
           retention-days: 30

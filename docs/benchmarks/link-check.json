@@ -61,7 +61,7 @@
     "bench/README.md"
   ],
   "scope": "Local links, Markdown heading fragments, image sources and picture variants in rendered Markdown. External URLs excluded.",
-  "checked_links": 1088,
+  "checked_links": 1109,
   "referenced_svgs": 41,
   "broken_count": 0,
   "broken": [],

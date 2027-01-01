@@ -55,7 +55,7 @@ Options:
   --now                If Slurm has running jobs, requeue batch jobs under purr and end srun sessions
   --skip-jobs          Skip capture and resubmission of waiting/held Slurm batch jobs
   --purge-slurm        Remove Slurm/Munge packages after cutover. Back up state and logs first.
-  --version VERSION    Install a specific release version (e.g. 0.2.0; defaults to latest release)
+  --version VERSION    Install a specific release version (e.g. 0.2.1; defaults to latest release)
   --package FILE       Install from a local .deb, .rpm, .pkg.tar.zst, .apk, or .tar.gz
   --links-dir DIR      Where `purr links` places sbatch/srun/squeue/... (default: /usr/local/bin)
   --prefix DIR         Install prefix for tarball/macOS installs (default: /usr/local or ~/.local)

@@ -50,24 +50,54 @@ Every check classifies findings into four explicit tiers:
 
 ## Verification Commands
 
+Run `just ci` or `scripts/verify_fast.sh --stage all` from a Linux checkout.
+The local Rust checks use the locked dependency graph in offline mode. Populate
+the Cargo cache first, including the standalone manifests. Python 3.11 or newer
+provides the TOML reader used by the release checks.
+
+The [branch checks](../CONTRIBUTING.md#branch-checks) run the same release
+tests on GitHub. `scripts/check_workflows.py` checks direct external action
+references for a full commit SHA and runs `actionlint` when installed locally.
+Hosted CI checks the digests of pinned actionlint and elan downloads before
+running them. Both model workflows verify the TLA+ jar before executing it.
+
+The package checker reads the last **published** version from the committed
+checksums. Run `python3 -B scripts/pin_release_manifests.py --verify-no-unpinned`
+to compare the package recipes with those files. Pass `--version 0.2.1` to
+require that specific release. The offline check catches mismatched recipes.
+It cannot establish the provenance of the checksum files themselves.
+
+| Command | What runs |
+|---|---|
+| `just verify 0` | Strict API guardrails and mutation fixtures, seam checks, workflow and promotion policy, release manifest pins and note rendering, simulation range tests, installer checks, formatting, Clippy and a build without default features. ShellCheck runs when installed. |
+| `just verify 1` | The Rust workspace suite including doctests once, release-mode allocation and layout checks, standalone crates including the PMI shim, Python SDK tests and distribution builds. Cargo Deny runs when installed. |
+| `just verify 2` | A local inventory of optional tools. Availability alone gives no proof, model or hardware result. |
+
+Without `just`, pass the same stage number to `scripts/verify_fast.sh --stage`.
+For the full Lean, TLA+, simulation and VM checks, use `just prove`, `just model`,
+`just simulate` and `just vm` separately. The hosted platform matrix also exercises
+operating systems and architectures that one local run cannot cover.
+
+The verification script and build recipes use `purr run` when the CLI is on
+`PATH`. An existing `SLURM_JOB_ID` or `PURR_JOB_ID` keeps the work in its current
+allocation. Stage 2 alone does not submit a job. A failed submission stops the
+check. On Manifold the scheduler is required and each submission requests one
+GPU shard by default. Other hosts request CPU and memory only or run directly
+when the CLI is absent.
+
 ```bash
-# Run Stage 0 (guardrails, 40/40 non-vacuity self-test, seam doctor, fmt, clippy, no-default-features, shellcheck)
-scripts/verify_fast.sh --stage 0
-
-# Run Stage 1 (workspace cargo test with RUST_TEST_THREADS=4, doc tests, release NoPanicLinkGuard + TrackingAlloc + layout/seam tests, standalone crates, cargo deny)
-scripts/verify_fast.sh --stage 1
-
-# Run Stage 2 (external formal, UB, hardware, ASM, bloat, SemVer, and Lean/TLA+ capability probe)
-scripts/verify_fast.sh --stage 2
-
-# Run all stages (auto-wraps in Slurm `lease run` when `lease` is available)
-scripts/verify_fast.sh --stage all
-
-# Direct static guardrails (--strict: errors=0, warnings=0) and non-vacuity mutation self-test
-python3 -B scripts/check_api_guardrails.py --strict
-python3 -B scripts/test_guardrails_non_vacuous.py scripts/check_api_guardrails.py
-python3 -B scripts/ecosystem_seam_doctor.py --hub .
+VERIFY_CPUS=8 VERIFY_MEM=16G VERIFY_TIME=1h just ci
 ```
+
+The default allocation is four CPUs, 8 GiB and 30 minutes. The model recipe
+defaults to eight CPUs, 16 GiB and six hours. It runs up to three configurations
+at once with a 3 GiB heap per JVM, two workers per slow exhaustive search and
+two concurrent trace checks. The three-node case alone can use five hours.
+Each simulation command defaults
+to two hours. `VERIFY_SHARDS` sets the shard count on Manifold.
+`VERIFY_TEST_THREADS` controls Rust test concurrency, which defaults to four.
+`VERIFY_MIN_FREE_GB` sets the build and temporary directory space check,
+which defaults to 5 GiB.
 
 ## External Gates
 
@@ -94,4 +124,8 @@ a plain pass summary.
 | `DEFERRED_EXTERNAL(PHYSICAL_GPU_EXCLUSIVE)` | Zero-stranger dedicated whole GPU | Shard VRAM OOM enforcement, idle reclamation, cooperative lending (`99.33%` owner retention), NVML device delta (`821,880 mJ`, zero charged to this job), and CUDA benchmarks vs Slurm `25.11.2` passed on physical RTX PRO 6000 Blackwell (`bench/results/format7/physical-gpu-rtx6000.json`, `4/4`). Destructive whole-card VRAM sanitization tests require a dedicated card with zero co-resident desktop processes. |
 | `DEFERRED_EXTERNAL(PHYSICAL_HARDWARE_FABRICS)` | Physical InfiniBand/OpenSM, MIG-enabled GPU, CXL hotplug regions | Real PKey/RDMA enforcement, physical VRAM/RAM cross-user scrubbing, MIG/CXL hotplug, multi-host interconnects, and native macOS/Windows execution |
 
-All `22/22` `ROOT_VM_SUITES` checks (`17/17` main suites in `bench/results/format7/vm-main-r12.json` and `5/5` optional suites in `bench/results/format7/vm-optional-r12.json`, including `tests/vm/run-oci.sh`, `tests/vm/tenant-fabric.sh`, `tests/vm/gpu-cleanup.sh`, `tests/vm/mig-layout.sh`, and `tests/vm/cxl.sh`) passed (`0` failures) on the Format-7 Revision-12 release binaries (`purr` `9,851,008` B, SHA-256 `d8e3c5a729f7b7c9afa4182b2009119e0507e5bb42574deda4562e8c16ed3f9b`; `purr-daemon` `6,490,120` B, SHA-256 `d28f5bce948a3ab142f35ea5c74f23ed495a70e96caf6a74962e4b4343e7263c`; full 13-gate receipt in `bench/results/format7/unconditional-gate.json`). Release packaging and installers target `0.2.0`. Physical multi-chassis rack qualification and production rollout are separate steps.
+All `22/22` `ROOT_VM_SUITES` checks (`17/17` main suites in `bench/results/format7/vm-main-r12.json` and `5/5` optional suites in `bench/results/format7/vm-optional-r12.json`, including `tests/vm/run-oci.sh`, `tests/vm/tenant-fabric.sh`, `tests/vm/gpu-cleanup.sh`, `tests/vm/mig-layout.sh`, and `tests/vm/cxl.sh`) passed (`0` failures) on the Format-7 Revision-12 release binaries (`purr` `9,851,008` B, SHA-256 `d8e3c5a729f7b7c9afa4182b2009119e0507e5bb42574deda4562e8c16ed3f9b`; `purr-daemon` `6,490,120` B, SHA-256 `d28f5bce948a3ab142f35ea5c74f23ed495a70e96caf6a74962e4b4343e7263c`; full 14-gate receipt in `bench/results/format7/unconditional-gate.json`). These results predate 0.2.1. Physical multi-chassis rack qualification and production rollout are separate steps.
+
+The [0.2.1 migration checks](migration-from-slurm.md#what-the-tests-cover) use
+synthetic accounting records and installer fixtures. They cover offline import,
+history lookup, store selection and selected backup failures.

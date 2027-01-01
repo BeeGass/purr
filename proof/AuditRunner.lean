@@ -27,6 +27,7 @@ import PurrProofs.Sizing
 import PurrProofs.RankShell
 import PurrProofs.BatchNodes
 import PurrProofs.Accrual
+import PurrProofs.AccountingBounds
 import PurrProofs.DeviceAffinity
 import PurrProofs.Selectors
 import PurrProofs.Reorder
