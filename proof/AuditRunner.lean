@@ -73,6 +73,9 @@ import PurrProofs.Tls13AndIsolation
 import PurrProofs.Lz4AndTreeBcast
 import PurrProofs.HetJobResizeAndResv
 import PurrProofs.MtlsX11AndDaemonHa
+import PurrProofs.PipelinedTreeBcastOpt
+import PurrProofs.DAsyncWalAndEventHaOpt
+import PurrProofs.SharedGpuAndFastBootOpt
 
 /-!
 # Audit
