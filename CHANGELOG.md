@@ -10,6 +10,10 @@ can acknowledge a write, and get a consistent result when a guest times out.**
 This patch keeps **store format 7 and protocol 6**. Existing purr sites can
 upgrade in place after taking a backup.
 
+**[PR #16 — Performance improvements and benchmark results](https://github.com/BeeGass/purr/pull/16)**
+compares launch times, file transfers, queue throughput, memory use and
+failover across the two development builds.
+
 ### What changes for users
 
 | Task | Change in 0.2.2 |
@@ -40,11 +44,18 @@ Check the queue and accounting before resubmitting an uncertain job.
 
 ### Measurements and verification
 
-In the [Revision 13 development run](docs/benchmarks/slurm-comparison.md#clusters-and-mpi),
-64 node daemons shared one Linux host. Median time was **63.16 ms** for a
-64-rank launch and **26.16 ms** for a 1 MiB broadcast with fan-out 16.
-These figures describe that workload and build. Physical CUDA measurements
-remain from Revision 12.
+The [64-node comparison](docs/benchmarks/slurm-comparison.md#clusters-and-mpi)
+ran 64 node daemons on one Linux host. These are median times from the
+recorded development builds.
+
+| Workload | Revision 12 | Revision 13 | Speedup |
+|---|---:|---:|---:|
+| Launch 64 ranks with `srun` | 136.16 ms | 63.16 ms | **2.16×** |
+| Broadcast 1 MiB with `sbcast`, fan-out 8 | 134.56 ms | 26.49 ms | **5.08×** |
+
+At the new default fan-out of 16, the broadcast took **26.16 ms**.
+Performance across physical network links can differ. Physical CUDA
+measurements remain from Revision 12.
 
 The [verification guide](docs/correctness.md) covers real controller tests,
 Lean comparisons and TLA+ counterexamples. CI now checks complete model
