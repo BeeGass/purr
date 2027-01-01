@@ -1,4 +1,4 @@
-"""Allow a smaller push run only after full PR CI passed on the same Git tree.
+"""Reuse full dev PR CI on a squash or a byte-identical public promotion.
 
 The workflow first checks that the CI definitions and this gate did not change.
 Any nonzero exit requests the full suite, including temporary API failures.
@@ -58,16 +58,87 @@ def _passed(record):
 
 def _verify(env, event, get):
     repo, ref = env["GITHUB_REPOSITORY"], env["GITHUB_REF"]
+    _require(event["repository"]["full_name"] == repo, "wrong event repository")
+    if env["GITHUB_EVENT_NAME"] == "pull_request":
+        pr = event["pull_request"]
+        _require(
+            env["GITHUB_BASE_REF"] == pr["base"]["ref"] == "main"
+            and pr["base"]["repo"]["full_name"]
+            == pr["head"]["repo"]["full_name"]
+            == repo
+            and ref == f"refs/pull/{_number(event['number'])}/merge",
+            "not a same-repository main promotion",
+        )
+        before = _oid(pr["base"]["sha"])
+        head = _oid(pr["head"]["sha"])
+        after = _oid(env["GITHUB_SHA"])
+        merge = get(f"repos/{repo}/git/commits/{after}")
+        _require(
+            merge["sha"] == after
+            and [p["sha"] for p in merge["parents"]] == [before, head],
+            "unexpected main test merge",
+        )
+        return _promotion(repo, before, head, merge, get)
+
     _require(
         env["GITHUB_EVENT_NAME"] == "push"
         and ref in {"refs/heads/dev", "refs/heads/main"}
-        and event["repository"]["full_name"] == repo
         and event["ref"] == ref
         and event["after"] == env["GITHUB_SHA"]
         and all(event[key] is False for key in ("forced", "created", "deleted")),
         "not a normal push to dev or main",
     )
     before, after = _oid(event["before"]), _oid(event["after"])
+    squash, pr = _squash(repo, ref, before, after, get)
+    if ref == "refs/heads/main":
+        return _promotion(repo, before, _oid(pr["head"]["sha"]), squash, get)
+    return _full_ci(repo, before, squash, pr, get)
+
+
+def _git(*args):
+    return subprocess.check_output(["git", *args], timeout=12)
+
+
+def _public_entries(tree):
+    # Compare raw mode, type, Git object and filename. Each directory ID
+    # covers its entire subtree. Only known top-level development paths may
+    # disappear here. More complicated promotions take the full test path.
+    private = {b"AGENTS.md", b".agents", b".codex", b".grok", b".muse"}
+    return b"\0".join(
+        entry for entry in tree.split(b"\0") if entry.partition(b"\t")[2] not in private
+    )
+
+
+def _promotion(repo, before, head, result, get):
+    candidate = get(f"repos/{repo}/git/commits/{head}")
+    _require(
+        candidate["sha"] == head
+        and [p["sha"] for p in candidate["parents"]] == [before]
+        and candidate["tree"]["sha"] == _oid(result["tree"]["sha"]),
+        "promotion head or tree changed",
+    )
+    trailers = [
+        line
+        for line in candidate["message"].splitlines()
+        if line.startswith("Promoted-Dev-Commit:")
+    ]
+    dev = _oid(
+        _git("rev-parse", "--verify", "refs/remotes/origin/dev").decode().strip()
+    )
+    _require(
+        trailers == [f"Promoted-Dev-Commit: {dev}"], "missing or stale dev trailer"
+    )
+    public = _public_entries(_git("ls-tree", "-z", dev))
+    _require(
+        public and public == _git("ls-tree", "-z", result["sha"]),
+        "public tree differs from the verified dev source",
+    )
+    parent = _oid(_git("rev-parse", "--verify", f"{dev}^").decode().strip())
+    squash, pr = _squash(repo, "refs/heads/dev", parent, dev, get)
+    return _full_ci(repo, parent, squash, pr, get)
+
+
+def _squash(repo, ref, before, after, get):
     api = f"repos/{repo}"
     squash = get(f"{api}/git/commits/{after}")
     _require(
@@ -77,7 +148,6 @@ def _verify(env, event, get):
     pulls = get(f"{api}/commits/{after}/pulls?per_page=100")
     _require(len(pulls) == 1, "missing or ambiguous pull request")
     pr = pulls[0]
-    number, head = _number(pr["number"]), _oid(pr["head"]["sha"])
     _require(
         pr["state"] == "closed"
         and pr["merged_at"]
@@ -86,6 +156,12 @@ def _verify(env, event, get):
         and f"refs/heads/{pr['base']['ref']}" == ref,
         "pull request does not match the squash or repository",
     )
+    return squash, pr
+
+
+def _full_ci(repo, before, squash, pr, get):
+    api = f"repos/{repo}"
+    number, head = _number(pr["number"]), _oid(pr["head"]["sha"])
 
     # Filtering for success would hide a superseding failed or in-progress run.
     runs = get(
@@ -144,7 +220,7 @@ def _verify(env, event, get):
 
 
 def main() -> int:
-    """Exit successfully only for an exact match with a fully tested PR."""
+    """Exit successfully only for an exact match with a fully tested dev PR."""
     try:
         event = json.loads(
             Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8")

@@ -32,24 +32,29 @@ jobs:
       mode: ${{ steps.choose.outputs.mode }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || (github.base_ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository)
         id: checkout
         continue-on-error: true
         with:
-          fetch-depth: 2
+          fetch-depth: ${{ (github.base_ref == 'main' || github.ref == 'refs/heads/main') && '0' || '2' }}
           persist-credentials: false
-      - name: Reuse a checked merge tree only on a matching protected push
+      - name: Reuse full dev CI only for a proven squash or public promotion
         id: choose
         env:
-          BEFORE: ${{ github.event.before }}
+          BEFORE: ${{ github.event.before || github.event.pull_request.base.sha }}
           CHECKOUT: ${{ steps.checkout.outcome }}
           GH_TOKEN: ${{ github.token }}
         run: |
           mode=full
-          if [[ "$GITHUB_EVENT_NAME" == push && "$CHECKOUT" == success && "$BEFORE" =~ ^[0-9a-f]{40}$ ]] &&
-             git diff --quiet "$BEFORE" "$GITHUB_SHA" -- .github/workflows .github/actions scripts/ci_scope.py scripts/test_ci_scope.py &&
+          if [[ "$CHECKOUT" == success && "$BEFORE" =~ ^[0-9a-f]{40}$ ]] &&
+             git diff --quiet "$BEFORE" "$GITHUB_SHA" -- .github/workflows .github/actions \
+               scripts/ci_scope.py scripts/test_ci_scope.py scripts/check_main_promotion.py scripts/check_no_harness.sh &&
              timeout 90s python3 -I -B scripts/ci_scope.py; then
-            mode=verified
+            if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+              mode=promotion
+            else
+              mode=verified
+            fi
           fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           echo "CI mode for $GITHUB_SHA is $mode" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -91,7 +96,7 @@ jobs:
   # rust-toolchain.toml says which compiler; rustup installs it when it is first called.
   test:
     needs: scope
-    if: needs.scope.outputs.mode != 'verified'
+    if: needs.scope.outputs.mode == 'full'
     strategy:
       fail-fast: false
       matrix:
@@ -120,13 +125,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --locked -p purr --bin purr
       - name: Smoke-test the merged Linux client and a private controller
-        if: needs.scope.outputs.mode == 'verified'
+        if: needs.scope.outputs.mode != 'full'
         run: |
           target/debug/purr version
           target/debug/purr import-slurm --help
           cargo test --locked -p purr --test import_slurm --test accrual
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: needs.scope.outputs.mode != 'verified'
+        if: needs.scope.outputs.mode == 'full'
         with:
           name: linux-x86_64-purr
           path: target/debug/purr
@@ -134,7 +139,7 @@ jobs:
   # The commands and `purr login`. Jobs run on Linux, and so does all that starts them.
   macos:
     needs: scope
-    if: needs.scope.outputs.mode != 'verified'
+    if: needs.scope.outputs.mode == 'full'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -198,12 +203,14 @@ jobs:
           sh install-transition.sh --help >/dev/null
           sh install-coexist.sh --help >/dev/null
 
-  # Each run covers 50,000 fault and 3,000 fuzz histories across these runners.
+  # Main pushes also cover the promotion's simulation budget, off the merge path.
   simulation:
+    needs: scope
+    if: needs.scope.outputs.mode != 'promotion'
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' && '[0,1,2,3,4,5,6,7]' || '[0,1,2,3]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -216,8 +223,10 @@ jobs:
       - name: Run both simulation modes
         id: sweep
         run: |
+          shards=${{ strategy.job-total }}
           python3 -B scripts/simulation_runs.py ci --run "$GITHUB_RUN_NUMBER" \
-            --shard ${{ matrix.shard }} --shards ${{ strategy.job-total }} --logs "$RUNNER_TEMP/ci-sim"
+            --faults "$((12500 * shards))" --fuzz "$((750 * shards))" \
+            --shard ${{ matrix.shard }} --shards "$shards" --logs "$RUNNER_TEMP/ci-sim"
       - name: Save failing ranges and simulator output
         if: failure() && steps.sweep.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -236,7 +245,7 @@ jobs:
 
   proofs:
     needs: scope
-    if: needs.scope.outputs.mode != 'verified'
+    if: needs.scope.outputs.mode == 'full'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -255,7 +264,7 @@ jobs:
   # The largest configurations are left to models.yml.
   models:
     needs: scope
-    if: needs.scope.outputs.mode != 'verified'
+    if: needs.scope.outputs.mode == 'full'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -293,7 +302,7 @@ jobs:
   # runner and see the same system everywhere.
   root:
     needs: scope
-    if: needs.scope.outputs.mode != 'verified'
+    if: needs.scope.outputs.mode == 'full'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -320,7 +329,7 @@ jobs:
   # The scripts, and the programs that are not part of the workspace.
   extras:
     needs: scope
-    if: needs.scope.outputs.mode != 'verified'
+    if: needs.scope.outputs.mode == 'full'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -348,7 +357,7 @@ jobs:
 
   windows:
     needs: scope
-    if: needs.scope.outputs.mode != 'verified'
+    if: needs.scope.outputs.mode == 'full'
     runs-on: windows-latest
     defaults:
       run:
@@ -512,12 +521,16 @@ jobs:
           python3 -c 'import json, os, sys
           results = json.loads(os.environ["RESULTS"])
           mode = os.environ["MODE"]
-          if mode not in ("full", "verified") or (mode == "verified" and os.environ["GITHUB_EVENT_NAME"] != "push"):
+          event = os.environ["GITHUB_EVENT_NAME"]
+          verified = event == "push" and os.environ["GITHUB_REF"] in {"refs/heads/dev", "refs/heads/main"}
+          promotion = event == "pull_request" and os.environ["GITHUB_BASE_REF"] == "main"
+          if not (mode == "full" or (mode == "verified" and verified) or (mode == "promotion" and promotion)):
               sys.exit("missing or invalid verification mode")
-          always = {"scope", "release-integrity", "linux-bin", "simulation"}
-          full = {"test", "macos", "licences", "proofs", "models", "root", "extras", "windows", "windows-wsl"}
-          expected = {key: "success" for key in always | full}
-          if mode == "verified":
-              expected.update(dict.fromkeys(full, "skipped"))
+          always = {"scope", "release-integrity", "linux-bin"}
+          full = {"test", "macos", "proofs", "models", "root", "extras", "windows", "windows-wsl"}
+          expected = dict.fromkeys(always, "success")
+          expected.update(dict.fromkeys(full, "success" if mode == "full" else "skipped"))
+          expected["licences"] = "skipped" if mode == "verified" else "success"
+          expected["simulation"] = "skipped" if mode == "promotion" else "success"
           if {key: job["result"] for key, job in results.items()} != expected:
               sys.exit("unexpected job results")'
