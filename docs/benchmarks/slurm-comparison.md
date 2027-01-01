@@ -24,12 +24,12 @@ The standalone check has no paired Slurm run.
 | `56c4283` | 5,997,320 | Five idle rounds, deep queue and 16-reader load |
 | `c64547c` | 6,100,360 | Columnar queue listings, 32 readers, memory, initial disk trial and 16 node daemons |
 | `4658890` (revision 12) | 6,490,120 | Physical RTX PRO 6000 GPU, MPI, standalone check and root VM results |
-| `6704991`+ (revision 13) | 6,579,536 | `RWF_DSYNC` NVMe, 64 node daemons, pipelined K-ary `sbcast`, warm `GpuMeter` / shared GPU energy, event-driven & quorum HA, and updated verification counts |
+| `6704991`+ (revision 13) | 6,573,344 | `RWF_DSYNC` NVMe, 64 node daemons, pipelined K-ary `sbcast`, warm `GpuMeter` / shared GPU energy, event-driven & quorum HA, and updated verification counts |
 
 [Revision 13 metadata](../../bench/results/format7/metadata.json) and the
 [revision 13 run record](../../bench/results/format7/verified-all-axes-r13.json)
 record the build base (`6704991`), SHA-256 digests, `opt-level = "z"` (with
-`opt-level = 3` on crypto/checksum crates), Rust 1.101.0 and the 10,038,680-byte
+`opt-level = 3` on crypto/checksum crates), Rust 1.101.0 and the 10,034,056-byte
 full `purr` binary. The host was a 32-thread Ryzen 9 9950X3D running x86-64 Linux
 7.0.0-48-generic; revision 13 ran inside a 12-CPU, 20 GiB `purr run` cgroup while
 other workloads shared the remaining host cores. The physical storage and GPU tests
@@ -242,11 +242,11 @@ capture the verification commands and outcomes. The
 
 | Check | Recorded result |
 |---|---|
-| Rust workspace | 2,470 tests passed, 0 failed, 29 ignored. The PMI shim and Python SDK ran separately. |
-| [Lean](../../proof/README.md) | 5,300 theorems among 10,365 declarations. The audit reported only `propext`, `Classical.choice` and `Quot.sound`. |
+| Rust workspace | 2,403 tests passed, 0 failed, 29 ignored. The PMI shim and Python SDK ran separately. |
+| [Lean](../../proof/README.md) | 5,298 theorems among 10,363 declarations. The audit reported only `propext`, `Classical.choice` and `Quot.sound`. |
 | [TLA+](../../proof/tla/README.md) | 615 checks in the quick and trace run, 0 mismatches against expected outcomes, including negative cases. |
 | Simulator | 50,000 fault seeds and 5,000 fuzz seeds completed. |
-| [API checks](../API_AND_VERIFICATION.md) | 1,552 source files scanned with 0 errors and 0 warnings. |
+| [API checks](../API_AND_VERIFICATION.md) | 1,554 source files scanned with 0 errors and 0 warnings. |
 | Root VM | [17 main](../../bench/results/format7/vm-main-r12.json) and [5 optional](../../bench/results/format7/vm-optional-r12.json) suites passed. |
 
 The virtual machines cover kernel integration, restart, device isolation and

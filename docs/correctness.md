@@ -14,14 +14,14 @@ describes the environment and the measurements.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../.assets/format7/checks-dark.svg">
-  <img src="../.assets/format7/checks-light.svg" width="100%" alt="Format 7 results for Lean (5,300 theorems), TLA+ (615 checks), Rust tests (2,470 passed), command comparisons (208 cases) and MPI (92 checks). The table below gives the counts and scope.">
+  <img src="../.assets/format7/checks-light.svg" width="100%" alt="Format 7 results for Lean (5,298 theorems), TLA+ (615 checks), Rust tests (2,403 passed), command comparisons (208 cases) and MPI (92 checks). The table below gives the counts and scope.">
 </picture>
 
 | Check | Recorded result | What was counted |
 |---|---|---|
-| [Lean audit](../proof/AuditRunner.lean) | 5,300 theorem declarations among 10,365 declarations | The audit walks the imported proof and optimization modules. The allowed axioms are `propext`, `Classical.choice` and `Quot.sound`. |
+| [Lean audit](../proof/AuditRunner.lean) | 5,298 theorem declarations among 10,363 declarations | The audit walks the imported proof and optimization modules. The allowed axioms are `propext`, `Classical.choice` and `Quot.sound`. |
 | [TLA+](../proof/tla/README.md) | 615 expected verdicts, 0 mismatches | The quick suite and traces of the Rust core include checks that must find a counterexample. The weekly run also includes the slow configurations. |
-| [Workspace tests and simulation](../bench/results/format7/unconditional-gate.json) | 2,470 tests passed, 0 failed, 29 ignored | Revision 12 separately completed 50,000 fault seeds and 5,000 fuzz seeds. The PMI shim and Python SDK have separate test commands. |
+| [Workspace tests and simulation](../bench/results/format7/unconditional-gate.json) | 2,403 tests passed, 0 failed, 29 ignored | Revision 12 separately completed 50,000 fault seeds and 5,000 fuzz seeds. The PMI shim and Python SDK have separate test commands. |
 | [CLI comparison](../bench/results/format7/slurm-diff-175.json) | 208 cases across 13 commands | 185 matched exactly and 23 had documented differences. Every result was classified. [Compatibility](compatibility.md) describes the differences. |
 | [MPI](../bench/results/format7/mpi-3distro-real.json) | 92 of 92 checks passed | Multi-container jobs on Debian 12 (29), Ubuntu 26.04 (29) and Rocky Linux 9 (34). |
 | [Main](../bench/results/format7/vm-main-r12.json) and [optional](../bench/results/format7/vm-optional-r12.json) VM suites | 17 main and 5 optional suites passed | The guests exercise kernel and systemd behaviour, including cgroups, SSH adoption, reboot recovery and rootless OCI. Some device tests use simulated drivers. |
