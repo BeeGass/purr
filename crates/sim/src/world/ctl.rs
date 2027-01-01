@@ -442,6 +442,7 @@ impl World<'_> {
                 | Event::JobResized { .. }
                 | Event::PartitionConfigUpdated { .. } => None,
             };
+            self.books.before_requeue(&ctl.replay, event);
             if let Err(e) = ctl.replay.apply(event) {
                 return self.fail(e.to_string());
             }
@@ -449,7 +450,9 @@ impl World<'_> {
                 return self.fail(e);
             }
             let now = self.now;
-            if let Err(e) = check::decision(&ctl.core, &ctl.replay, &self.facts, now, event) {
+            if let Err(e) =
+                check::decision(&ctl.core, &ctl.replay, &self.facts, &self.books, now, event)
+            {
                 self.fail(e);
             }
             if self.setup.accounting
@@ -715,7 +718,7 @@ impl World<'_> {
         let mut checked = Ok(());
         ctl.core.settle_observed(now, |core, prior, order, starts| {
             if checked.is_ok() {
-                checked = ctl.grants.pass(core, prior, order, starts);
+                checked = ctl.grants.pass(core, now, prior, order, starts);
             }
         });
         let out = ctl.core.take();
@@ -822,6 +825,7 @@ impl World<'_> {
     fn persist(&mut self, batch: &Batch) {
         for event in &batch.events {
             self.disk.log.push(event.clone());
+            self.disk.books.before_requeue(&self.disk.state, event);
             if let Err(e) = self.disk.state.apply(event) {
                 return self.fail(e.to_string());
             }

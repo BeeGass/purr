@@ -9,9 +9,10 @@ use purr_core::ids::{JobId, Run};
 use purr_core::job::{Job, JobState};
 use purr_core::machine::Core;
 use purr_core::sched::Start;
-use purr_core::time::Span;
+use purr_core::time::{Span, Time};
 
 use super::{Takes, Whose, association, groups_in, holding, limits_on, of_submission, over};
+use crate::world::check::licenses;
 
 type Counts = BTreeMap<Whose, (u64, u64)>;
 
@@ -96,6 +97,7 @@ impl Grants {
     pub(in crate::world) fn pass(
         &mut self,
         core: &Core,
+        now: Time,
         prior: &[Start],
         order: &[JobId],
         starts: &[Start],
@@ -144,6 +146,8 @@ impl Grants {
                 let job = find(id)?;
                 let grant = Grant::of(core, job, start)?;
                 grant.check(core, job, &counts)?;
+                let earlier = self.waiting.values().map(|g| &g.start.alloc);
+                licenses::granted(core, job, &start.alloc, now, earlier)?;
                 grant.count(&mut counts);
                 if self.waiting.insert(id, grant).is_some() {
                     return Err(format!("job {id} was granted resources twice"));
@@ -225,7 +229,6 @@ mod tests {
 
     use purr_core::acct::Bound;
     use purr_core::job::Alloc;
-    use purr_core::time::Time;
 
     use super::*;
     use crate::world::{World, play};
@@ -269,7 +272,8 @@ mod tests {
                 && matches!(l.group, Some(Whose::Qos(_)))
                 && l.max == 2));
             // A freshly recovered observer has no proof for an old arrival.
-            let missing = Grants::default().pass(core, std::slice::from_ref(reserved), &[], &[]);
+            let missing =
+                Grants::default().pass(core, world.now, std::slice::from_ref(reserved), &[], &[]);
             assert!(missing.unwrap_err().contains("unchecked"));
             return;
         }

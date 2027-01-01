@@ -85,7 +85,41 @@ fn software(list: &[(String, u32)]) -> Vec<(&str, u32)> {
         .collect()
 }
 
-/// A start, or a change of what a running job holds, hands out nothing that is taken.
+/// A job is charged when it gets its place, even if a guest delays its launch.
+/// Include earlier grants that have not yet appeared in the controller log.
+pub(super) fn granted<'a>(
+    core: &Core,
+    job: &Job,
+    alloc: &Alloc,
+    now: Time,
+    earlier: impl Iterator<Item = &'a Alloc> + Clone,
+) -> Result<(), String> {
+    let st = core.state();
+    let own = job.spec.res.reservation.as_deref();
+    for (name, count) in software(&alloc.licenses) {
+        let Some(total) = total(core, name) else {
+            return Err(format!("job {} was granted unknown licence {name}", job.id));
+        };
+        let pending: u64 = earlier
+            .clone()
+            .flat_map(|a| &a.licenses)
+            .filter(|l| l.0 == name)
+            .map(|l| u64::from(l.1))
+            .sum();
+        let used = held(st, name, now, |_| Time::FAR) + pending + u64::from(count);
+        let withheld = kept(st.reservations.values(), own, name, now);
+        if used + withheld > total {
+            return Err(format!(
+                "job {} brings {name} to {used} granted and {withheld} kept of {total}",
+                job.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A launch must still fit physical capacity. A change to a running job's
+/// licences is a new decision and must respect current reservations too.
 pub(in crate::world) fn handed_out(
     core: &Core,
     replay: &State,
@@ -171,7 +205,13 @@ pub(in crate::world) fn handed_out(
             return Err(format!("job {id} holds {name}, of which there is none"));
         };
         let used = held(replay, name, now, |_| Time::FAR);
-        let withheld = kept(replay.reservations.values(), own, name, now);
+        let withheld = if matches!(event, Event::Relicensed { .. }) {
+            kept(replay.reservations.values(), own, name, now)
+        } else {
+            // The launch is tied to its checked grant by Grants::published.
+            // A reservation's own jobs can have been admitted in between.
+            0
+        };
         if used + withheld > total {
             return Err(format!(
                 "job {id} brings {name} to {used} held and {withheld} kept of {total}"
@@ -274,5 +314,39 @@ impl World<'_> {
             );
             self.fail(why);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_licences_are_counted_in_admission_order() {
+        // Job 36 took the two unreserved licences and waited for a guest.
+        // Job 16 then took the last licence in its reservation and ran first.
+        let seed = 20_261_478_636;
+        assert_eq!(crate::world::play(seed, None).failure, None);
+
+        // In the reverse order the outside job would have to wait. Recheck
+        // its allocation as a fresh request after the reservation's job starts.
+        let mut world = World::new(seed, None);
+        world.boot();
+        let end = world.now + world.setup.horizon;
+        while world.failure.is_none() && world.step(end) {}
+        world.calm_down();
+        let deadline = world.now + Span::from_mins(10);
+        while world.failure.is_none() && world.step(deadline) {
+            let Some(ctl) = &world.ctl else { continue };
+            let core = &ctl.core;
+            let Some(start) = core.scheduler().arrival(JobId(36)) else {
+                continue;
+            };
+            let job = core.state().jobs.get(start.job).unwrap();
+            let why = granted(core, job, &start.alloc, world.now, std::iter::empty()).unwrap_err();
+            assert!(why.contains("3 granted and 1 kept of 3"), "{why}");
+            return;
+        }
+        panic!("the overlapping grants did not occur: {:?}", world.failure);
     }
 }
