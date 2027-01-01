@@ -18,6 +18,13 @@ jobs:
   no-harness:
     runs-on: ubuntu-slim
     steps:
-      - uses: actions/checkout@v7
-      - name: Verify no forbidden LLM harness paths exist in HEAD
-        run: bash scripts/check_no_harness.sh --ref HEAD
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check the public tree using the base branch policy
+        env:
+          POLICY_REV: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: |
+          git show "$POLICY_REV:scripts/check_no_harness.sh" > "$RUNNER_TEMP/check_paths.sh"
+          bash "$RUNNER_TEMP/check_paths.sh" --ref HEAD

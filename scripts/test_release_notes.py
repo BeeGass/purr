@@ -1,5 +1,6 @@
 """Release-page and asset checks run before pushing a tag."""
 
+import hashlib
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -63,6 +64,26 @@ class ReleaseNotesTests(unittest.TestCase):
             (directory / "unexpected").unlink()
             (directory / "install.sh").write_bytes(b"")
             with self.assertRaises(ValueError):
+                release.verify_dist(directory, self.v)
+
+    def test_ledger_covers_all_and_only_the_payload(self):
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            ledger = directory / "SHA256SUMS"
+            rows = []
+            for name in sorted(release.artifacts(self.v)):
+                data = name.encode()
+                (directory / name).write_bytes(data)
+                rows.append(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
+            ledger.write_text("".join(rows), encoding="utf-8")
+            release.verify_dist(directory, self.v)
+            for invalid in ([], rows[1:], rows + rows[:1], rows[1:] + rows[1:2]):
+                ledger.write_text("".join(invalid), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
+                    release.verify_dist(directory, self.v)
+            ledger.write_text("".join(rows), encoding="utf-8")
+            (directory / "install.sh").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
                 release.verify_dist(directory, self.v)
 
 
