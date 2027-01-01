@@ -15,12 +15,14 @@ export BIN
 # every variable that would point a client at it.
 for _v in $(compgen -e); do
   case $_v in
-  SLURM* | SBATCH_* | SRUN_* | SALLOC_* | SQUEUE_* | SCANCEL_* | SINFO_* | SCONTROL_* | SACCT_* | SDIAG_*)
+  PURR_BENCH_RUN_DIR | PURR_DAEMON_BIN) ;;
+  PURR_* | SLURM* | SBATCH_* | SRUN_* | SALLOC_* | SQUEUE_* | SCANCEL_* | SINFO_* | SCONTROL_* | SACCT_* | SDIAG_*)
     unset "$_v"
     ;;
   esac
 done
-eval "$("$ADAPTER" client-env)"
+client_env=$("$ADAPTER" client-env)
+eval "$client_env"
 export SLURM_CONF BENCH_PARTITION BENCH_ROOT
 PART=$BENCH_PARTITION
 NODES=${BENCH_NODES:-1}
@@ -48,41 +50,67 @@ c_squeue() { _safe; "$BIN/squeue" "$@"; }
 c_scancel() { _safe; "$BIN/scancel" "$@"; }
 c_scontrol() { _safe; "$BIN/scontrol" "$@"; }
 c_sinfo() { _safe; "$BIN/sinfo" "$@"; }
-c_sdiag() { _safe; "$BIN/sdiag"; }
+c_sdiag() { _safe; "$BIN/sdiag" "$@"; }
 
 # Microsecond wall clock without forking: t=${EPOCHREALTIME/./}
 
 # emit METRIC JSON_OBJECT: one JSON line per metric.
 emit() {
-  jq -nc --arg scenario "$SCENARIO" --arg system "$SYSTEM" \
+  jq -nc --arg scenario "$SCENARIO" --arg system "$SYSTEM" --argjson round "${BENCH_ROUND:-1}" \
     --arg profile "${BENCH_PROFILE:-default}" --arg metric "$1" --argjson data "$2" \
-    '{scenario: $scenario, system: $system, profile: $profile, metric: $metric} + $data' |
+    '{scenario: $scenario, system: $system, profile: $profile, round: $round, metric: $metric} + $data' |
     tee -a "$RESULTS_FILE"
 }
 
 # stats_ms FILE: summary of a file with one duration in microseconds per line.
 stats_ms() {
   sort -n "$1" | awk '
-    { v[NR] = $1 / 1000; s += $1 / 1000 }
+    { v[NR] = $1 / 1000; s += $1 / 1000; raw[NR] = $1 }
     function pct(q,   i) { i = int(NR * q + 0.999999); if (i < 1) i = 1; return v[i] }
     END {
-      if (NR == 0) { print "{\"n\":0}"; exit }
-      printf "{\"n\":%d,\"unit\":\"ms\",\"min\":%.2f,\"p50\":%.2f,\"p90\":%.2f,\"p99\":%.2f,\"max\":%.2f,\"mean\":%.2f}\n",
+      if (NR == 0 || v[1] <= 0) exit 1
+      printf "{\"n\":%d,\"unit\":\"ms\",\"min\":%.3f,\"p50\":%.3f,\"p90\":%.3f,\"p99\":%.3f,\"max\":%.3f,\"mean\":%.3f,\"failures\":0,\"samples_us\":[",
         NR, v[1], pct(0.50), pct(0.90), pct(0.99), v[NR], s / NR
+      for (i=1; i<=NR; i++) printf "%s%d", (i>1 ? "," : ""), raw[i]
+      print "]}"
     }'
 }
 
-emit_conditions() {
-  local cpus load avail swap
+# Record hashes of the binaries actually exercised. A version string is insufficient
+# for comparing two builds of the same release.
+emit_conditions() { # key=value ... for all workload dimensions
+  local cpus load avail swap ctl node mode adapter client_sha controller_sha node_sha
+  adapter=$("$ADAPTER" describe)
+  if [[ $SYSTEM == purr* || $SYSTEM == reference ]]; then
+    ctl=${PURR_DAEMON_BIN:-$BENCH_LINKS/purr}
+    node=$ctl
+    mode=${BENCH_COMMIT_MODE:-disk}
+  else
+    ctl=${BENCH_SLURMCTLD:-/usr/sbin/slurmctld}
+    node=${BENCH_SLURMD:-/usr/sbin/slurmd}
+    mode=slurm
+  fi
+  client_sha=$(sha256sum "$BIN/sbatch")
+  controller_sha=$(sha256sum "$ctl")
+  node_sha=$(sha256sum "$node")
   cpus=$(awk '/^Cpus_allowed_list/ {print $2}' /proc/self/status)
   load=$(cut -d' ' -f1-3 /proc/loadavg)
   avail=$(awk '/^MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)
   swap=$(awk '/^SwapTotal/ {t = $2} /^SwapFree/ {f = $2} END {print int((t - f) / 1024)}' /proc/meminfo)
   emit conditions "$(jq -nc --arg cpus "$cpus" --argjson ncpu "$(nproc)" --arg load "$load" \
     --argjson avail "$avail" --argjson swap "$swap" --arg time "$(date -Is)" \
-    --argjson adapter "$("$ADAPTER" describe)" \
+    --argjson adapter "$adapter" --arg mode "$mode" \
+    --arg client "${client_sha%% *}" --arg controller "${controller_sha%% *}" --arg node "${node_sha%% *}" \
+    --arg kernel "$(uname -r)" --arg filesystem "$(stat -f -c '%T:%i' "$BENCH_ROOT")" \
+    --arg run "${BENCH_RUN:-standalone}" --arg revision "${BENCH_REVISION:-unknown}" \
+    --arg systems "${BENCH_SYSTEMS:-$SYSTEM}" --argjson rounds "${BENCH_ROUNDS:-1}" \
+    --argjson slot "${BENCH_SLOT:-0}" --argjson seed "${BENCH_SEED:-1}" --args \
     '{time: $time, cpus_allowed: $cpus, cpu_count: $ncpu, host_loadavg: $load,
-      host_mem_available_mb: $avail, host_swap_used_mb: $swap} + $adapter')"
+      host_mem_available_mb: $avail, host_swap_used_mb: $swap, mode: $mode,
+      client_sha256:$client, controller_sha256:$controller, node_sha256:$node,
+      kernel:$kernel, filesystem:$filesystem, run_id:$run, revision:$revision,
+      systems:($systems | split(" ")), rounds:$rounds, slot:$slot, seed:$seed,
+      workload:($ARGS.positional | map(split("=") | {key:.[0], value:.[1]}) | from_entries)} + $adapter' "$@")"
 }
 
 down() { "$ADAPTER" down; }
@@ -110,6 +138,8 @@ wait_empty() {
     sleep "${2:-0.05}"
   done
 }
+
+reset_scheduler_stats() { c_sdiag --reset >/dev/null; }
 
 # sdiag_json: scheduler statistics from `sdiag` (times in microseconds).
 sdiag_json() {
@@ -146,27 +176,40 @@ wait_state() {
 # Occupy every CPU of every node until cancelled. Prints the job id.
 blocker() {
   local id
-  id=$(c_sbatch --parsable -N "$NODES" --exclusive --mem=1G -t 30 -J blocker -o /dev/null --wrap 'sleep 900')
-  wait_state "$id" RUNNING
+  id=$(c_sbatch --parsable -N "$NODES" --exclusive --mem=1G -t 30 -J blocker -o /dev/null --wrap 'sleep 900') || return 1
+  wait_state "$id" RUNNING || return 1
   echo "$id"
 }
 
-# fill_queue COUNT SUBMITTERS: COUNT one-CPU jobs running `true`.
+# A bare "wait" masks a failed worker. Reap every worker before reporting failure.
+wait_workers() {
+  local pid failed=0
+  for pid in "$@"; do wait "$pid" || failed=1; done
+  return "$failed"
+}
+
+pending_count() {
+  local actual
+  actual=$(c_squeue -h -t PD -o %i | wc -l) || return 1
+  [[ $actual == "$1" ]] || { echo "expected $1 pending jobs, observed $actual" >&2; return 1; }
+  echo "$actual"
+}
+
+# fill_queue COUNT SUBMITTERS [sbatch arguments...]
 fill_queue() {
   local count=$1 par=$2 w i n per
+  local workers=()
+  shift 2
   per=$((count / par))
   for ((w = 0; w < par; w++)); do
     n=$per
     ((w < count % par)) && n=$((per + 1))
     (
-      fails=0
       for ((i = 0; i < n; i++)); do
-        c_sbatch -c1 --mem=64M -t1 -o /dev/null --wrap true >/dev/null 2>>"$WORK/fill.err" || fails=$((fails + 1))
+        c_sbatch "$@" --mem=64M -o /dev/null --wrap true >/dev/null || exit 1
       done
-      echo "$fails" >"$WORK/fill.fail.$w"
     ) &
+    workers+=($!)
   done
-  wait
-  cat "$WORK"/fill.fail.* | awk '{s += $1} END {print s + 0}'
-  rm -f "$WORK"/fill.fail.*
+  wait_workers "${workers[@]}"
 }

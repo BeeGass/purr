@@ -4,6 +4,15 @@
 ci:
     scripts/verify_fast.sh --stage all
 
+# Complete each commit mode before starting the next. Requires Linux with a user systemd session.
+test-modes:
+    scripts/verify_fast.sh -- bash scripts/test_commit_modes.sh
+
+# Compare the release build with stock and tuned Slurm in a private Linux container.
+bench-slurm scenario="full":
+    VERIFY_CPUS="${VERIFY_CPUS:-8}" VERIFY_MEM="${VERIFY_MEM:-14G}" VERIFY_TIME="${VERIFY_TIME:-8h}" \
+        scripts/verify_fast.sh -- bash bench/slurm/run.sh --build {{quote(scenario)}}
+
 # Select one part of local CI.
 verify stage="all":
     scripts/verify_fast.sh --stage {{quote(stage)}}

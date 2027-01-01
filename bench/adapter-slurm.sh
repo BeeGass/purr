@@ -322,10 +322,12 @@ helper-pids) do_helper_pids ;;
 controller-pid) pid_from_file "$BENCH_ROOT/run/slurmctld.pid" || die "no controller running" ;;
 start-controller) start_controller ;;
 describe)
-  extra=$({ profile_conf; [[ -n ${BENCH_EXTRA_CONF:-} ]] && printf '%s\n' "$BENCH_EXTRA_CONF"; true; } | tr '\n' ' ')
-  printf '{"adapter":"slurm","version":"%s","profile":"%s","scheduler_parameters":"%s","extra_conf":"%s","nodes":%d,"node_cpus":%d,"node_mem_mb":%d}\n' \
-    "$("$SLURM_BIN/sbatch" --version | awk '{print $2}')" "$PROFILE" "$(sched_params)" "${extra% }" \
-    "$NODES" "$NODE_CPUS" "$NODE_MEM"
+  version=$("$SLURM_BIN/sbatch" --version | awk '{print $2}')
+  extra=$(profile_conf; printf '%s' "${BENCH_EXTRA_CONF:-}")
+  jq -nc --arg version "$version" --arg profile "$PROFILE" --arg extra "$extra" \
+    --arg params "$(sched_params)" --argjson nodes "$NODES" --argjson cpus "$NODE_CPUS" --argjson mem "$NODE_MEM" \
+    '{adapter:"slurm", version:$version, profile:$profile, scheduler_parameters:$params, extra_conf:$extra,
+      nodes:$nodes, node_cpus:$cpus, node_mem_mb:$mem}'
   ;;
 *)
   echo "usage: $0 up|down|client-env|guard|daemon-pids|helper-pids|controller-pid|start-controller|describe" >&2

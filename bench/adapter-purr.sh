@@ -51,6 +51,11 @@ NodeName=bench1 NodeAddr=127.0.0.1 CPUs=$NODE_CPUS RealMemory=$NODE_MEM State=UN
 PartitionName=$PARTITION Nodes=ALL Default=YES DefMemPerCPU=1536 DefaultTime=01:00:00 MaxTime=3-00:00:00 State=UP
 ${BENCH_EXTRA_CONF:-}
 EOF2
+  # Older releases use the default disk contract and reject the newer key.
+  : >"${CONF%/*}/purr.conf"
+  if [[ ${BENCH_COMMIT_MODE:-disk} != disk ]]; then
+    echo "CommitMode=$BENCH_COMMIT_MODE" >"${CONF%/*}/purr.conf"
+  fi
 }
 
 # The daemon is known by its command line, which names the private configuration.
@@ -77,7 +82,6 @@ start_controller() {
     case $state in
     idle) return 0 ;;
     drain*) die "the node is not used: $(client sinfo -h -N -o %E)" ;;
-    ?*) ((i > 100)) && return 0 ;;
     esac
     sleep 0.02
   done
@@ -147,8 +151,11 @@ helper-pids) do_helper_pids ;;
 controller-pid) daemon_pid || die "no controller running" ;;
 start-controller) start_controller ;;
 describe)
-  printf '{"adapter":"purr","version":"%s","profile":"%s","scheduler_parameters":"","extra_conf":"","nodes":%d,"node_cpus":%d,"node_mem_mb":%d}\n' \
-    "$("$LINKS/sbatch" --version | awk '{print $2}')" "$PROFILE" "$NODES" "$NODE_CPUS" "$NODE_MEM"
+  version=$("$LINKS/sbatch" --version | awk '{print $2}')
+  jq -nc --arg version "$version" --arg profile "$PROFILE" --arg extra "${BENCH_EXTRA_CONF:-}" \
+    --argjson nodes "$NODES" --argjson cpus "$NODE_CPUS" --argjson mem "$NODE_MEM" \
+    '{adapter:"purr", version:$version, profile:$profile, scheduler_parameters:"", extra_conf:$extra,
+      nodes:$nodes, node_cpus:$cpus, node_mem_mb:$mem}'
   ;;
 *)
   echo "usage: $0 up|down|client-env|guard|daemon-pids|helper-pids|controller-pid|start-controller|describe" >&2
