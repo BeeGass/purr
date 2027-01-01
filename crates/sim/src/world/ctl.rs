@@ -337,110 +337,21 @@ impl World<'_> {
                 return;
             };
             // A requeue of a job that is over, and when that job had last been queued.
-            let was_over = match event {
-                Event::Requeued { run, .. } => (ctl.replay.jobs.get(run.job))
+            let was_over = if let Event::Requeued { run, .. } = event {
+                ctl.replay
+                    .jobs
+                    .get(run.job)
                     .filter(|j| j.end.is_some())
-                    .map(|j| j.submit),
-                Event::Named(_, _)
-                | Event::Submitted { .. }
-                | Event::Started { .. }
-                | Event::Ending { .. }
-                | Event::NodeDone { .. }
-                | Event::Finished { .. }
-                | Event::Held { .. }
-                | Event::Changed { .. }
-                | Event::Suspended { .. }
-                | Event::Resumed { .. }
-                | Event::Purged(_)
-                | Event::NodeSet { .. }
-                | Event::NodeSeen { .. }
-                | Event::PartitionSet { .. }
-                | Event::Reprioritized(_)
-                | Event::Layouts(_)
-                | Event::ScopeOpened { .. }
-                | Event::ScopeEnded { .. }
-                | Event::ScopeResumed { .. }
-                | Event::ScopeSpent { .. }
-                | Event::ScopesForgotten { .. }
-                | Event::Reserved(_)
-                | Event::Unreserved(_)
-                | Event::Accounts(_)
-                | Event::Relicensed { .. }
-                | Event::Undone { .. }
-                | Event::Work { .. }
-                | Event::Service(_)
-                | Event::Sweep { .. }
-                | Event::GpuProfile { .. }
-                | Event::PowerProfile { .. }
-                | Event::Routed { .. }
-                | Event::Artifact(_)
-                | Event::Phase { .. }
-                | Event::Accrual(_)
-                | Event::Eligible { .. }
-                | Event::Mail(_)
-                | Event::Reboot(_, _)
-                | Event::MemoryReleased(_, _)
-                | Event::Crontab(_)
-                | Event::Trigger(_)
-                | Event::SuspendUpdated { .. }
-                | Event::EpochFence { .. }
-                | Event::DynamicNode(_)
-                | Event::Ecosystem(_)
-                | Event::JobResized { .. }
-                | Event::PartitionConfigUpdated { .. } => None,
+                    .map(|j| j.submit)
+            } else {
+                None
             };
-            let prior = match event {
-                Event::Relicensed { job, .. } if reload => {
-                    ctl.replay.jobs.get(*job).and_then(|j| j.alloc.clone())
-                }
-                Event::Named(_, _)
-                | Event::Submitted { .. }
-                | Event::Started { .. }
-                | Event::Ending { .. }
-                | Event::NodeDone { .. }
-                | Event::Finished { .. }
-                | Event::Requeued { .. }
-                | Event::Held { .. }
-                | Event::Changed { .. }
-                | Event::Suspended { .. }
-                | Event::Resumed { .. }
-                | Event::Purged(_)
-                | Event::NodeSet { .. }
-                | Event::NodeSeen { .. }
-                | Event::PartitionSet { .. }
-                | Event::Reprioritized(_)
-                | Event::Layouts(_)
-                | Event::ScopeOpened { .. }
-                | Event::ScopeEnded { .. }
-                | Event::ScopeResumed { .. }
-                | Event::ScopeSpent { .. }
-                | Event::ScopesForgotten { .. }
-                | Event::Reserved(_)
-                | Event::Unreserved(_)
-                | Event::Accounts(_)
-                | Event::Relicensed { .. }
-                | Event::Undone { .. }
-                | Event::Work { .. }
-                | Event::Service(_)
-                | Event::Sweep { .. }
-                | Event::GpuProfile { .. }
-                | Event::PowerProfile { .. }
-                | Event::Routed { .. }
-                | Event::Artifact(_)
-                | Event::Phase { .. }
-                | Event::Accrual(_)
-                | Event::Eligible { .. }
-                | Event::Mail(_)
-                | Event::Reboot(_, _)
-                | Event::MemoryReleased(_, _)
-                | Event::Crontab(_)
-                | Event::Trigger(_)
-                | Event::SuspendUpdated { .. }
-                | Event::EpochFence { .. }
-                | Event::DynamicNode(_)
-                | Event::Ecosystem(_)
-                | Event::JobResized { .. }
-                | Event::PartitionConfigUpdated { .. } => None,
+            let prior = if let Event::Relicensed { job, .. } = event
+                && reload
+            {
+                ctl.replay.jobs.get(*job).and_then(|j| j.alloc.clone())
+            } else {
+                None
             };
             self.books.before_requeue(&ctl.replay, event);
             if let Err(e) = ctl.replay.apply(event) {
@@ -472,6 +383,7 @@ impl World<'_> {
             let Some(ctl) = &self.ctl else {
                 return;
             };
+            // Review pre-replay snapshots above whenever this match gains a variant.
             let placed = match event {
                 Event::Started {
                     run, part, alloc, ..

@@ -147,8 +147,9 @@ def render(v: str, changelog: str, template: str, run: str) -> str:
     result = re.sub(r"\{\{(\w+)\}\}", lambda m: fields[m[1]], template)
     if "{{" in result or "}}" in result:
         raise ValueError("unexpanded release placeholder")
+    downloads = artifacts(v) | {"SHA256SUMS"}
     for name in re.findall(re.escape(download) + r"/([^)]+)\)", result):
-        if name not in artifacts(v) | {"SHA256SUMS"}:
+        if name not in downloads:
             raise ValueError(f"link to unknown release artifact {name}")
     title = f"purr v{v}"
     if headings[0][2]:
