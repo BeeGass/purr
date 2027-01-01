@@ -428,6 +428,54 @@ fn a_guest_script_that_was_over_is_not_run_again_for_another_node() {
     }
 }
 
+/// Regression for simulator seed `70047331`: across all six report arrival orders on a 3-node
+/// yielding guest (`rank 0: Ended(2)`, `rank 1: Yielded`, `rank 2: TimeLimit`), an earlier
+/// `Yielded` report must not mask `TimeLimit`.
+#[test]
+fn a_natural_failure_on_a_secondary_node_counts_after_another_node_yielded() {
+    let orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    for order in orders {
+        let mut cfg = config(3);
+        let mut spare = PartitionConfig::simple("spare", cfg.partitions[0].nodes.clone());
+        spare.sharing.spare = true;
+        cfg.partitions.push(spare);
+        cfg.params.requeue = true;
+        let mut w = World::with(cfg);
+        let mut spec = job("spare", 20, 0);
+        spec.res.gres.clear();
+        (spec.res.min_nodes, spec.res.max_nodes, spec.res.ntasks) = (3, Some(3), Some(3));
+        let guest = w.submit(spec);
+        let nodes = &w.job(guest).alloc.as_ref().unwrap().nodes;
+        let nodes = [nodes[0].node.0, nodes[1].node.0, nodes[2].node.0];
+        let mut owner = job("main", 20, 0);
+        owner.res.gres.clear();
+        w.submit(owner);
+        assert_eq!(w.ends().len(), 3);
+        let reports = [
+            (nodes[0], NodeEnd::Ended, 2_u8, 0_u8),
+            (nodes[1], NodeEnd::Yielded, 0, 15),
+            (nodes[2], NodeEnd::TimeLimit, 0, 15),
+        ];
+        for idx in order {
+            let (node, end, code, sig) = reports[idx];
+            w.report(node, guest, end, code, sig);
+        }
+        assert_eq!(
+            (w.state(guest).0, w.job(guest).attempt),
+            (JobState::Timeout, 0),
+            "order {order:?}: {:?}",
+            w.job(guest)
+        );
+    }
+}
+
 #[test]
 fn a_guest_lost_with_its_node_on_the_way_out_is_not_counted_as_done() {
     let mut w = inn();
