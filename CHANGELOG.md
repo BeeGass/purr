@@ -3,6 +3,16 @@
 Versions follow [semantic versioning](https://semver.org). Until 1.0, a minor version may change
 how something behaves; what it stores stays readable for every later version.
 
+## Unreleased
+
+- Added [side-by-side installation](docs/installation.md#side-by-side-trials-and-automated-cutover)
+  and [Slurm transition tools](docs/migration-from-slurm.md#transfer-a-slurm-site).
+  The Linux command `purr import-slurm` imports finished jobs and steps from
+  a headed `sacct -P` export into offline Format 7 history. Live account,
+  schedule and pending-job transfers run separately.
+- Published [paired Format 7 measurements](docs/performance.md#format-7-measurements)
+  and diagrams for scheduling, failover and Slurm data transfer.
+
 ## 0.2.0 (2026-12-30)
 
 - Expanded multi-architecture release packaging, pinned per-OS package manager manifests, and user quality-of-life commands:

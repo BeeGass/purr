@@ -6,6 +6,7 @@ configuration file. More machines need a `slurm.conf` and a shared key.
 - [Get it](#get-it): packages for Linux, macOS and Windows, a container, or from source
 - [Check a host and prepare configuration](#check-a-host-and-prepare-configuration)
 - [One machine](#one-machine)
+- [Side-by-side trials and automated cutover](#side-by-side-trials-and-automated-cutover)
 - [Replacing Slurm](#replacing-slurm), and [going back](#going-back)
 - [Several machines](#several-machines)
 - [A laptop](#a-laptop)
@@ -89,7 +90,44 @@ of the program in `ExecStart`; and `purr links ~/.local/bin` makes the commands.
 CPU time are limited then as well, but cores are only pinned and GPUs are not fenced off, because
 users are not given those controls. `scontrol show node` says what is not enforced.
 
+## Side-by-side trials and automated cutover
+
+This source tree includes [`install-coexist.sh`](../install-coexist.sh) and
+[`install-transition.sh`](../install-transition.sh). Run them from the repository
+root. The [v0.2.0 downloads](https://github.com/BeeGass/purr/releases/tag/v0.2.0)
+predate both scripts and the offline importer. For a standalone download, fetch the
+scripts from the same revision you reviewed.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/BeeGass/purr/main/install-coexist.sh -o install-coexist.sh
+curl -fsSL https://raw.githubusercontent.com/BeeGass/purr/main/install-transition.sh -o install-transition.sh
+```
+
+| Goal | Start here | Effect |
+|---|---|---|
+| Try the released CLI | [Private cluster](getting-started.md) | Uses a dedicated runtime directory, state directory and command path. |
+| Run both schedulers | `sh install-coexist.sh --user --cpus 8 --mem 16G --gpus 0 --dry-run` | Previews a per-user installation with separate links and a `purr-coexist` service. |
+| Move a controller | `sh install-transition.sh --dry-run` | Inspects the local Slurm installation and previews the switch. Review the [transfer checklist](migration-from-slurm.md#transfer-a-slurm-site) before proceeding. |
+
+With the coexistence installer, omit `--dry-run` to install. Plain `squeue`
+continues to use the system Slurm. Run `with-purr squeue` or
+`with-purr sbatch train.sh` for the trial. To opt in for one shell, source
+`~/.local/share/purr/activate` with the default user installation, then use
+`purr_deactivate` to switch back. A system installation uses `--system` and
+`/etc/purr/activate`. The CPU, memory and GPU limits constrain the capacity
+offered by purr. Slurm still makes independent placement decisions.
+
+Both scripts default to the latest published package. `--version` selects a
+release, and `--package` selects an existing local artifact. Downloads are
+checked against the release's `SHA256SUMS`. Verify a local package yourself.
+Use a Linux tarball for a per-user installation. The installer can leave
+history in export files only if the binary lacks `import-slurm`.
+
 ## Replacing Slurm
+
+These are the manual steps for the released packages. The
+[automated path](migration-from-slurm.md#transfer-a-slurm-site) has additional
+export and verification steps.
 
 1. **Choose where job ids start.** Old logs are named after job ids, so go on above the last one:
    set `FirstJobId=` in `slurm.conf` to more than what

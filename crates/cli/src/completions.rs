@@ -21,7 +21,7 @@ const BASH_SCRIPT: &str = r#"_purr_completions() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    local subcommands="run batch group image service shell sdebug rerun outcome artifact sweep pool progress yield checkpoint queue why logs wait status cancel undo history top stacks gpus fit events replay agent federation off on daemon ctld noded mps-broker cxl-blocks mig-layout tenant-fabric login doctor init check plugin rest adopt hardware keygen links completions version help sacct sacctmgr salloc sattach sbatch sbcast scancel scontrol scrontab sdiag sinfo sprio squeue sreport sshare srun sstat strigger"
+    local subcommands="run batch group image service shell sdebug rerun outcome artifact sweep pool progress yield checkpoint queue why logs wait status cancel undo history top stacks gpus fit events replay agent federation off on daemon ctld noded mps-broker cxl-blocks mig-layout tenant-fabric login doctor init check import-slurm plugin rest adopt hardware keygen links completions version help sacct sacctmgr salloc sattach sbatch sbcast scancel scontrol scrontab sdiag sinfo sprio squeue sreport sshare srun sstat strigger"
     local common_flags="--json --json=v1 --help -h --version -V --cpus --mem --time --gpus --shards --name --partition -p --account -A --qos -q --reservation --wckey --output -o --error -e --chdir -D --nodes -N --ntasks -n --cpus-per-task -c --gres --dependency -d"
 
     if [[ ${COMP_CWORD} -eq 1 ]]; then
@@ -154,6 +154,7 @@ _purr() {
         'doctor:Inspect host, config, command links and controller readiness'
         'init:Generate starter slurm.conf and purr.conf templates'
         'check:Validate slurm.conf and purr.conf settings'
+        'import-slurm:Import historical Slurm sacct records into purr store (Linux)'
         'plugin:Test a configured site or SPANK plugin offline'
         'rest:Run Slurm-compatible REST and HTTPS service (Linux)'
         'adopt:Attach an SSH session to a running job cgroup (Linux)'
@@ -234,6 +235,7 @@ complete -c purr -n "__fish_use_subcommand" -f -a "login" -d "Run client login p
 complete -c purr -n "__fish_use_subcommand" -f -a "doctor" -d "Inspect host, config, links and controller readiness"
 complete -c purr -n "__fish_use_subcommand" -f -a "init" -d "Generate starter slurm.conf and purr.conf templates"
 complete -c purr -n "__fish_use_subcommand" -f -a "check" -d "Validate slurm.conf and purr.conf"
+complete -c purr -n "__fish_use_subcommand" -f -a "import-slurm" -d "Import historical Slurm sacct records into purr store (Linux)"
 complete -c purr -n "__fish_use_subcommand" -f -a "plugin" -d "Test site or SPANK plugins offline"
 complete -c purr -n "__fish_use_subcommand" -f -a "rest" -d "Run Slurm REST and HTTPS service (Linux)"
 complete -c purr -n "__fish_use_subcommand" -f -a "adopt" -d "Adopt SSH login into a running job (Linux)"
@@ -261,7 +263,7 @@ const POWERSHELL_SCRIPT: &str = r#"Register-ArgumentCompleter -Native -CommandNa
         'sweep','pool','progress','yield','checkpoint','queue','why','logs','wait','status',
         'cancel','undo','history','top','stacks','gpus','fit','events','replay','agent',
         'federation','off','on','daemon','ctld','noded','login','doctor','init','check',
-        'plugin','rest','adopt','hardware','keygen','links','completions','version','help'
+        'import-slurm','plugin','rest','adopt','hardware','keygen','links','completions','version','help'
     )
     $elements = $commandAst.CommandElements
     if ($elements.Count -le 2 -and -not $wordToComplete.StartsWith('-')) {

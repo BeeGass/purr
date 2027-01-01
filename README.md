@@ -70,6 +70,31 @@ The [command comparison](docs/benchmarks/slurm-comparison.md#cli-compatibility) 
 185 matches and 23 deliberate differences in 208 cases. See [compatibility](docs/compatibility.md)
 for the limits on flags, plugins and protocols.
 
+## Bringing Slurm history with you
+
+This checkout includes two Linux installers. Preview either one from the repository root.
+
+```sh
+sh install-coexist.sh --user --cpus 8 --mem 16G --gpus 0 --dry-run
+sh install-transition.sh --dry-run
+```
+
+[`install-coexist.sh`](install-coexist.sh) sets up a separate queue. Use
+`with-purr sbatch train.sh` to opt in while `sbatch` still targets Slurm.
+[`install-transition.sh`](install-transition.sh) can drain Slurm, export
+accounting, restore accounts, reservations and schedules, and resubmit waiting
+batches with new IDs. The [migration guide](docs/migration-from-slurm.md#transfer-a-slurm-site)
+maps the source database, job records and logs to their destinations.
+
+**The v0.2.0 packages predate `purr import-slurm`.** Build from this checkout
+to import completed jobs and steps into Format 7 history, or keep the exported
+files for later. The importer preserves historical IDs. Keep the original
+output files accessible for `purr logs`.
+
+**Before switching**, verify the backups, check the controller's actual state
+directory and rehearse the [history import](docs/migration-from-slurm.md#rehearse-the-history-import)
+on a private store. Leave `--purge-slurm` off while you verify the new queue.
+
 ## What a job waits for
 
 purr schedules when resources or requests change. It reserves the cores and memory

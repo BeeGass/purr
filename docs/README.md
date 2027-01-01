@@ -29,6 +29,7 @@ deployment, read the [Format 7 upgrade and rollback guide](design/format-7.md).
 |---|---|
 | **[Installation](installation.md)** | Packages, `purr init`, `purr doctor`, service units and upgrades |
 | **[Migration from Slurm](migration-from-slurm.md)** | Check existing scripts and configuration, plan cutover and preserve rollback options |
+| **[Slurm data transfer](migration-from-slurm.md#transfer-a-slurm-site)** | Rehearse the Linux history import and reconcile IDs, accounting, logs and schedules |
 | **[Configuration](configuration.md)** | Which settings of `slurm.conf` count, and what `purr.conf` adds |
 | **[Hardware profiles](hardware-profiles.md)** | Daily power limits, dynamic GPU layouts, memory attachment and recovery |
 | **[Managed GPU pools](gpu-pools.md)** | Require explicit consent for managed MPS or MIG placements |
