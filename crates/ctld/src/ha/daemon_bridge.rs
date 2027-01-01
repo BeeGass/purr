@@ -3,7 +3,7 @@
 //! When single-controller defaults are active (one controller, no read replicas, and no witness),
 //! [`is_ha_enabled`] returns `false` and [`DaemonHaBridge::start_if_enabled`] spawns zero threads
 //! and binds zero sockets. When HA is configured, [`DaemonHaBridge`] starts [`HaReplicaNode`] and
-//! optionally replicates durable controller store files (`key`, `snap-*.bin`, `wal-*.log`,
+//! optionally replicates durable controller store files (`key`, `ids`, `snap-*.bin`, `wal-*.log`,
 //! `history-*.log`, `history-*.idx`, `nodes-*.log`) over authenticated `PHAR` frames.
 
 use std::collections::BTreeMap;
@@ -243,19 +243,32 @@ pub struct StoreSyncFrame {
 }
 
 impl StoreSyncFrame {
+    fn validate_target(&self) -> Result<(), BridgeError> {
+        let kind = classify_store_file(&self.file_name).ok_or_else(|| {
+            BridgeError::InvalidFrame(format!("disallowed store filename '{}'", self.file_name))
+        })?;
+        // An interrupted in-place update could turn a reservation into a smaller valid number.
+        if kind == StoreFileKind::Ids
+            && (self.flags != FLAG_ATOMIC_SINGLE
+                || self.offset != 0
+                || self.data.is_empty()
+                || self.file_len != self.data.len() as u64)
+        {
+            return Err(BridgeError::InvalidFrame(
+                "job-number fence requires one complete atomic replacement".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Serialize this frame with [`STORE_SYNC_MAGIC`] header.
     ///
     /// # Errors
     ///
     /// Returns [`BridgeError::InvalidFrame`] if `file_name` is disallowed/oversized, `flags` is
-    /// unknown, or `data` exceeds [`MAX_STORE_CHUNK_BYTES`].
+    /// unknown, `data` exceeds [`MAX_STORE_CHUNK_BYTES`], or an `ids` update is not atomic.
     pub fn encode(&self) -> Result<Vec<u8>, BridgeError> {
-        if !is_replicable_store_file(&self.file_name) {
-            return Err(BridgeError::InvalidFrame(format!(
-                "disallowed store filename '{}'",
-                self.file_name
-            )));
-        }
+        self.validate_target()?;
         if self.flags > FLAG_ATOMIC_COMMIT {
             return Err(BridgeError::InvalidFrame(format!(
                 "unknown store sync flag {}",
@@ -295,7 +308,7 @@ impl StoreSyncFrame {
     /// # Errors
     ///
     /// Returns [`BridgeError::InvalidFrame`] if magic, header length, flags, filename, UTF-8, or
-    /// payload length are invalid.
+    /// payload length are invalid, or an `ids` update is not atomic.
     pub fn decode(bytes: &[u8]) -> Result<Self, BridgeError> {
         if bytes.len() < STORE_SYNC_HEADER {
             return Err(BridgeError::InvalidFrame("truncated header".to_owned()));
@@ -349,24 +362,22 @@ impl StoreSyncFrame {
         let file_name = std::str::from_utf8(&bytes[STORE_SYNC_HEADER..name_end])
             .map_err(|_| BridgeError::InvalidFrame("non-UTF-8 filename".to_owned()))?
             .to_owned();
-        if !is_replicable_store_file(&file_name) {
-            return Err(BridgeError::InvalidFrame(format!(
-                "disallowed store filename '{file_name}'"
-            )));
-        }
-        Ok(Self {
+        let frame = Self {
             flags,
             file_name,
             offset,
             file_len,
             data: bytes[name_end..data_end].to_vec(),
-        })
+        };
+        frame.validate_target()?;
+        Ok(frame)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StoreFileKind {
     Key,
+    Ids,
     Snap,
     Wal,
     HistoryLog,
@@ -378,15 +389,18 @@ impl StoreFileKind {
     const fn priority(self) -> u8 {
         match self {
             Self::Key => 0,
-            Self::Snap => 1,
-            Self::Wal => 2,
-            Self::HistoryLog | Self::HistoryIdx => 3,
-            Self::Nodes => 4,
+            // A former early-mode primary can have reserved job numbers beyond the WAL.
+            // The standby must receive their original owner and floor before replay data.
+            Self::Ids => 1,
+            Self::Snap => 2,
+            Self::Wal => 3,
+            Self::HistoryLog | Self::HistoryIdx => 4,
+            Self::Nodes => 5,
         }
     }
 
     const fn is_atomic(self) -> bool {
-        matches!(self, Self::Key | Self::Snap | Self::HistoryIdx)
+        matches!(self, Self::Key | Self::Ids | Self::Snap | Self::HistoryIdx)
     }
 }
 
@@ -400,6 +414,9 @@ fn classify_store_file(name: &str) -> Option<StoreFileKind> {
     }
     if name == "key" {
         return Some(StoreFileKind::Key);
+    }
+    if name == "ids" {
+        return Some(StoreFileKind::Ids);
     }
     let numbered = |prefix: &str, suffix: &str| {
         name.strip_prefix(prefix)

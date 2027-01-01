@@ -86,6 +86,8 @@ struct Record {
     /// The shepherd as our child, if this daemon started it.
     process: Option<Child>,
     report: Option<Report>,
+    /// Next attempt to save a daemon-generated report after a failed write.
+    retry_report_at: Option<Instant>,
 }
 
 /// A client whose connection has not been passed on yet.
@@ -437,6 +439,7 @@ impl Daemon {
                     ..Facts::default()
                 }),
                 report: stored_report(&dir),
+                retry_report_at: None,
                 enforce: None,
                 shepherd: None,
                 process: None,
@@ -479,6 +482,8 @@ impl Daemon {
                     }
                     Err(_) => gone = true,
                 }
+            } else {
+                spool::settle(&record.dir)?;
             }
             self.runs.insert(run, record);
             if gone {
@@ -505,10 +510,7 @@ impl Daemon {
             self.poller.wait(self.timeout(), &mut ready)?;
             for r in &ready {
                 match r.token {
-                    STOP => {
-                        self.leave();
-                        return Ok(());
-                    }
+                    STOP => return self.leave(),
                     LISTENER => self.accept(),
                     CONTROLLER => self.controller_ready(),
                     METER => {
@@ -543,7 +545,7 @@ impl Daemon {
         );
     }
 
-    fn leave(&mut self) {
+    fn leave(&mut self) -> io::Result<()> {
         self.probes.cancel();
         if let Some(run) = self.tenant_owner {
             self.stop_tenant(run);
@@ -554,6 +556,16 @@ impl Daemon {
         if let Some(cgroups) = &mut self.cgroups {
             cgroups.release(idle);
         }
+        // Give every outstanding report a final attempt, even if one disk write fails.
+        let mut failure = None;
+        for record in self.runs.values().filter(|r| r.retry_report_at.is_some()) {
+            if let Some(report) = &record.report
+                && let Err(error) = spool::report(&record.dir, &crate::proto::encode_report(report))
+            {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
     }
 
     // --- time ---------------------------------------------------------------------------
@@ -577,11 +589,14 @@ impl Daemon {
                 self.refuse(token, "the job did not arrive on this node");
             }
         }
-        let due = self
-            .runs
-            .iter()
-            .filter(|(_, r)| r.enforce.is_some_and(|(at, _)| at <= now));
-        let due: Vec<Run> = due.map(|(run, _)| *run).collect();
+        let mut due = Vec::new();
+        for (&run, record) in &mut self.runs {
+            if let Some(report) = &record.report {
+                runs::retry_report(&record.dir, report, &mut record.retry_report_at, now);
+            } else if record.enforce.is_some_and(|(at, _)| at <= now) {
+                due.push(run);
+            }
+        }
         for run in due {
             self.enforce(run);
         }
@@ -616,7 +631,13 @@ impl Daemon {
         let dying = (!self.dying.is_empty() || self.scrub_recovery.is_some())
             .then(|| now + Duration::from_millis(5));
         let callers = self.callers.values().map(Caller::deadline);
-        let enforced = self.runs.values().filter_map(|r| r.enforce.map(|e| e.0));
+        let deadlines = self.runs.values().filter_map(|record| {
+            if record.report.is_some() {
+                record.retry_report_at
+            } else {
+                record.enforce.map(|e| e.0)
+            }
+        });
         [retry, vitals, exiting, dying, gpus, self.health.deadline()]
             .into_iter()
             .flatten()
@@ -629,7 +650,7 @@ impl Daemon {
                     .as_ref()
                     .map(|_| now + Duration::from_millis(50)),
             )
-            .chain(enforced)
+            .chain(deadlines)
             .min()
             .map(|t| t.saturating_duration_since(now))
     }

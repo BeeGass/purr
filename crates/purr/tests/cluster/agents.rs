@@ -4,7 +4,7 @@
 use std::process::{Child, Command};
 use std::time::Duration;
 
-use crate::harness::{Cluster, Plan, Said, can_run, is_running};
+use crate::harness::{Cluster, Plan, Said, can_run};
 
 /// A command of a program in a scope, or in none for an empty name.
 fn program(c: &Cluster, scope: &str, name: &str, args: &[&str]) -> Command {
@@ -291,6 +291,13 @@ fn programs_run_jobs_in_scopes() {
     let holder = Holder(Command::new("sleep").arg("600").spawn().unwrap());
     let pid = holder.0.id().to_string();
     agent(&c, "", &["start", "held", "--lease", "2s", "--while", &pid]).ok();
+    let command = format!("purr\0agent\0keep\0held\0{pid}\0");
+    let keeper = || {
+        std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+            std::fs::read(entry.path().join("cmdline")).is_ok_and(|line| line == command.as_bytes())
+        })
+    };
+    c.wait("this holder's keeper starts", |_| keeper());
     let job = c.sbatch(&["--scope=held"], "sleep 60");
     std::thread::sleep(Duration::from_secs(4));
     let shown = || agent(&c, "", &["show", "held"]).ok();
@@ -300,7 +307,5 @@ fn programs_run_jobs_in_scopes() {
         shown().contains(r#""why":"LEASE_EXPIRED""#)
     });
     c.wait_state(job, &["CANCELLED"]);
-    c.wait("the holder of the scope is gone", |_| {
-        !is_running("agent keep held")
-    });
+    c.wait("the holder of the scope is gone", |_| !keeper());
 }

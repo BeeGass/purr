@@ -16,6 +16,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -57,6 +58,7 @@ pub(crate) enum Kind {
     History,
     Index,
     NodeHistory,
+    Front,
 }
 
 impl Kind {
@@ -67,6 +69,7 @@ impl Kind {
             Self::History => (b"PURH", "history-", ".log"),
             Self::Index => (b"PURI", "history-", ".idx"),
             Self::NodeHistory => (b"PURN", "nodes-", ".log"),
+            Self::Front => (b"PURF", "front-", ".log"),
         }
     }
 
@@ -316,6 +319,35 @@ pub(crate) fn create(
         sync_parent(path)?;
     }
     Ok(())
+}
+
+/// Files that were written to or created and not synced since.
+#[derive(Debug, Default)]
+pub(crate) struct Unsynced {
+    files: Vec<Arc<OpenFile>>,
+    created: bool,
+}
+
+impl Unsynced {
+    pub(crate) fn written(&mut self, file: &Arc<OpenFile>) {
+        if !self.files.last().is_some_and(|f| Arc::ptr_eq(f, file)) {
+            self.files.push(Arc::clone(file));
+        }
+    }
+
+    pub(crate) const fn created(&mut self) {
+        self.created = true;
+    }
+
+    /// Makes them durable, with their names in `dir`.
+    pub(crate) fn sync(&self, dir: &Path) {
+        for file in &self.files {
+            must(file.file.sync_data(), "sync", &file.path);
+        }
+        if self.created {
+            must(sync_dir(dir), "sync", dir);
+        }
+    }
 }
 
 /// Makes what was created, renamed or removed in `dir` durable.

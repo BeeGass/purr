@@ -20,6 +20,9 @@ use crate::tenants::Word;
 /// How long processes that were just killed are waited for before their run is reported.
 const LINGER: Duration = Duration::from_secs(1);
 
+/// The daemon must still handle confirmations and cancellations while its disk is unavailable.
+const REPORT_RETRY: Duration = Duration::from_secs(1);
+
 /// Which background cleanup operation a `Recovery` worker is running.
 enum RecoveryKind {
     GpuScrub,
@@ -93,7 +96,7 @@ pub(super) fn said(dir: &Path) -> String {
 /// Concludes a run whose shepherd is gone without a report. What is left of it is killed.
 fn lost(run: Run, dir: &Path) -> Report {
     let note = format!("the process that watched over the job died{}", said(dir));
-    let report = Report {
+    Report {
         run,
         end: NodeEnd::Lost,
         exit: Exit {
@@ -102,19 +105,26 @@ fn lost(run: Run, dir: &Path) -> Report {
         },
         note: Some(note),
         ..Report::default()
-    };
-    keep(dir, &report);
-    report
+    }
 }
 
-/// Stores a report in its run directory.
-pub(super) fn keep(dir: &Path, report: &Report) {
-    let path = dir.join(spool::REPORT);
-    if let Err(e) = spool::write(&path, &proto::encode_report(report)) {
+/// Only daemon-generated failures need this path. A durable controller confirmation can
+/// retire the report while the local disk is unavailable. Otherwise retry the whole write.
+pub(super) fn keep(dir: &Path, report: &Report) -> Option<Instant> {
+    if let Err(e) = spool::report(dir, &proto::encode_report(report)) {
         log(format!(
-            "cannot save the report of job {}: {e}",
+            "cannot save the report of job {}: {e}; retrying",
             report.run.job
         ));
+        Some(Instant::now() + REPORT_RETRY)
+    } else {
+        None
+    }
+}
+
+pub(super) fn retry_report(dir: &Path, report: &Report, due: &mut Option<Instant>, now: Instant) {
+    if due.is_some_and(|at| at <= now) {
+        *due = keep(dir, report);
     }
 }
 
@@ -309,10 +319,14 @@ impl Daemon {
                 // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort cgroup removal during bury
                 let _ = group.remove();
             }
-            if let Some(record) = self.runs.get(&dead.run) {
+            if let Some(record) = self.runs.get_mut(&dead.run) {
                 // Its shepherd may have finished while an earlier daemon was being replaced.
                 let report = stored_report(&record.dir);
-                let report = report.unwrap_or_else(|| lost(dead.run, &record.dir));
+                let report = report.unwrap_or_else(|| {
+                    let report = lost(dead.run, &record.dir);
+                    record.retry_report_at = keep(&record.dir, &report);
+                    report
+                });
                 self.conclude(dead.run, report);
             }
         }
@@ -465,7 +479,7 @@ impl Daemon {
                 report.note = Some(why.clone());
                 // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort UNFIT marker persistence; CleanupFailed and hardware_fault are already set
                 let _ = spool::write(&record.dir.join(spool::UNFIT), why.as_bytes());
-                keep(&record.dir, &report);
+                record.retry_report_at = keep(&record.dir, &report);
             }
         }
         if record.managed && self.hardware_owner == Some(run) {
@@ -488,7 +502,7 @@ impl Daemon {
                 report.note = Some(why.clone());
                 // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort UNFIT marker persistence; CleanupFailed and hardware_fault are already set
                 let _ = spool::write(&record.dir.join(spool::UNFIT), why.as_bytes());
-                keep(&record.dir, &report);
+                record.retry_report_at = keep(&record.dir, &report);
             }
         }
         if record.tenant {
@@ -507,7 +521,7 @@ impl Daemon {
                 report.note = Some(why.clone());
                 // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort UNFIT marker persistence; CleanupFailed and tenant_fault are already set
                 let _ = spool::write(&record.dir.join(spool::UNFIT), why.as_bytes());
-                keep(&record.dir, &report);
+                record.retry_report_at = keep(&record.dir, &report);
                 unfit = Some(why);
             }
         }
@@ -545,13 +559,38 @@ mod tests {
 
     use purr_core::ids::{JobId, Run};
 
-    use super::{apply_tenant_recovery, spawn_tenant_recovery};
+    use super::{apply_tenant_recovery, keep, retry_report, spawn_tenant_recovery, stored_report};
 
     fn run(job: u32) -> Run {
         Run {
             job: JobId(job),
             attempt: 0,
         }
+    }
+
+    #[test]
+    fn failed_report_writes_are_retried_until_the_complete_report_is_safe() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("job9.0");
+        let report = purr_core::msg::Report {
+            run: run(9),
+            end: purr_core::job::NodeEnd::Lost,
+            ..Default::default()
+        };
+        let early = std::time::Instant::now();
+        let mut retry = keep(&dir, &report);
+        let first = retry.unwrap();
+        retry_report(&dir, &report, &mut retry, first);
+        let next = retry.unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        retry_report(&dir, &report, &mut retry, early);
+        assert!(stored_report(&dir).is_none());
+        assert_eq!(retry, Some(next));
+        retry_report(&dir, &report, &mut retry, next);
+        assert!(retry.is_none());
+        let restored = stored_report(&dir).unwrap();
+        assert_eq!(restored.run, report.run);
+        assert_eq!(restored.end, report.end);
     }
 
     #[test]

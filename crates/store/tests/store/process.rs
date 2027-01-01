@@ -9,13 +9,15 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use purr_store::{Options, Store};
+use purr_store::{Commits, Options, Store};
 use tempfile::tempdir;
 
 use crate::world::*;
 
 const DIR: &str = "PURR_STORE_CHILD";
 const BIG: &str = "PURR_STORE_CHILD_BIG";
+/// It acknowledges what the kernel has.
+const EARLY: &str = "PURR_STORE_CHILD_EARLY";
 
 /// What the child says it is about to commit: the number of the commit and its content.
 /// A process that is killed leaves this behind, unlike its memory.
@@ -57,7 +59,15 @@ fn writer_process() {
         // With large blobs the log has to grow until a write fails.
         snapshot_after: if big { u64::MAX } else { 2000 },
     };
-    let (mut store, state) = Store::open(&dir, options, || ()).expect("opens");
+    let early = env::var_os(EARLY).is_some();
+    let memory = dir.with_extension("memory");
+    fs::create_dir_all(&memory).expect("a directory");
+    let commits_are = Commits {
+        front: early.then_some(memory.as_path()),
+        ..Commits::default()
+    };
+    let (mut store, state) =
+        Store::open_as(&dir, options, false, None, commits_are, || ()).expect("opens");
     let (mut log, whole) = oracle(&notes);
     if whole < notes.metadata().map_or(0, |m| m.len()) {
         // The kernel stops a write between two pages when the process is killed.
@@ -77,7 +87,13 @@ fn writer_process() {
         world.advance(&mut store);
         oracle_add(&notes, world.log.len() + 1, &world.pending);
         world.commit(&mut store);
-        wait(&store, world.log.len() as u64);
+        if early {
+            while store.written() < world.log.len() as u64 {
+                thread::yield_now();
+            }
+        } else {
+            wait(&store, world.log.len() as u64);
+        }
         println!("ack {}", world.log.len());
         std::io::stdout().flush().expect("flushes");
         store.maybe_snapshot(&world.state);
@@ -113,9 +129,20 @@ impl Drop for Kill {
 
 #[test]
 fn killed_at_any_moment_it_keeps_what_it_acknowledged() {
-    if !quietly("process::killed_at_any_moment_it_keeps_what_it_acknowledged") {
-        return;
+    if quietly("process::killed_at_any_moment_it_keeps_what_it_acknowledged") {
+        kill_often(None);
     }
+}
+
+/// It need not be on disk for that: the kernel has it, and outlives the process.
+#[test]
+fn killed_at_any_moment_it_keeps_what_it_acknowledged_early() {
+    if quietly("process::killed_at_any_moment_it_keeps_what_it_acknowledged_early") {
+        kill_often(Some(EARLY));
+    }
+}
+
+fn kill_often(how: Option<&str>) {
     let base = tempdir().expect("a directory");
     let dir = base.path().join("state");
     let mut rng = Rng(17);
@@ -123,6 +150,7 @@ fn killed_at_any_moment_it_keeps_what_it_acknowledged() {
     for _ in 0..12 {
         let mut process = Kill(
             child(&dir, "")
+                .envs(how.map(|how| (how, "1")))
                 .stderr(Stdio::null())
                 .spawn()
                 .expect("starts"),

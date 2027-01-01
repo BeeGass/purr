@@ -7,7 +7,7 @@ use std::io;
 use std::path::Path;
 
 use purr_core::event::{Event, NameKind};
-use purr_store::{Store, StoreError};
+use purr_store::{Commits, Store, StoreError};
 use tempfile::tempdir;
 
 use crate::world::*;
@@ -54,11 +54,92 @@ fn a_log_cut_at_any_byte_gives_a_prefix() {
         // The history is not synced with each commit, so it may have lost any amount too.
         for history in files(crash.path(), "history-", ".log") {
             cut(&history, len(&history) * at / full);
+            if at % 3 == 0 {
+                // Nor is its name, before a snapshot has it.
+                fs::remove_file(&history).expect("removes");
+            }
         }
         let waited = durable.iter().rev().find(|(len, _)| *len <= at);
         assert_prefix(crash.path(), &world.log, waited.map_or(0, |d| d.1));
         if at % 61 == 0 {
             goes_on(crash.path());
+        }
+    }
+}
+
+/// What the log had not been given yet is in two files in memory. Wherever the log ends, they make
+/// it whole again, unless it has gone on without them.
+#[test]
+fn what_was_kept_in_memory_completes_the_log() {
+    if !quietly("crash::what_was_kept_in_memory_completes_the_log") {
+        return;
+    }
+    let base = tempdir().expect("a directory");
+    let (dir, memory) = (base.path().join("state"), base.path().join("memory"));
+    fs::create_dir(&memory).expect("a directory");
+    let early = |dir: &Path| {
+        let commits = Commits {
+            front: Some(&memory),
+            ..Commits::default()
+        };
+        Store::open_as(dir, options(u64::MAX), false, None, commits, || ()).expect("opens")
+    };
+    let (mut store, _) = early(&dir);
+    let mut world = World::new(11, &mut store);
+    let whole = run(&mut world, &mut store, &dir, 60);
+    assert_eq!(store.written(), world.log.len() as u64);
+    let kept: Vec<_> = files(&memory, "front-", ".log")
+        .into_iter()
+        .map(|path| (fs::read(&path).expect("read"), path))
+        .collect();
+    assert_eq!(kept.len(), 2);
+    let marker = dir.join("front");
+    let binding = fs::read(&marker).unwrap();
+    drop(store);
+    assert!(!marker.exists(), "clean shutdown retired the stream");
+    let baseline = tempdir().expect("a directory");
+    copy(&dir, baseline.path());
+    let restore_disk = |at| {
+        // A process restart reuses the directory inode. Rewind the contents in place.
+        for file in fs::read_dir(&dir).unwrap() {
+            fs::remove_file(file.unwrap().path()).unwrap();
+        }
+        copy(baseline.path(), &dir);
+        cut(&newest(&dir, "wal-", ".log"), at);
+    };
+    let restore_memory = || {
+        for (content, path) in &kept {
+            fs::write(path, content).expect("written");
+        }
+        fs::write(&marker, &binding).unwrap();
+    };
+    let end = whole.last().expect("some").0;
+    for (i, (at, _)) in whole.iter().enumerate() {
+        for at in [*at, at - 7] {
+            restore_disk(at);
+            restore_memory();
+            if i % 2 == 0 {
+                cut(&newest(&dir, "wal-", ".log"), end + 100);
+            }
+            assert_prefix(&dir, &world.log, world.log.len());
+            assert_eq!(
+                files(&memory, "front-", ".log"),
+                [] as [std::path::PathBuf; 0]
+            );
+            goes_on(&dir);
+
+            // An older writer has gone on without the runtime files.
+            restore_disk(at);
+            goes_on(&dir);
+            let (store, before) = open(&dir, options(u64::MAX));
+            drop(store);
+            restore_memory();
+            let (store, after) = open(&dir, options(u64::MAX));
+            drop(store);
+            assert!(
+                before.jobs.iter().eq(after.jobs.iter()),
+                "{at}: nothing is mixed in"
+            );
         }
     }
 }

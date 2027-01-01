@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::harness::{Cluster, Plan, can_run, is_running};
+use crate::harness::{Cluster, Plan, can_run};
 
 fn three_nodes() -> Cluster {
     Cluster::new(Plan {
@@ -139,24 +139,33 @@ fn a_controller_can_be_killed_without_harm() {
     assert_eq!(c.read("wide"), "3\n");
 }
 
+const SHOW_ATTEMPT: &str = r"
+echo $$ > sleeper-${SLURM_RESTART_COUNT:-0}
+echo $SLURMD_NODENAME $SLURM_RESTART_COUNT
+exec sleep 300";
+
 #[test]
 fn jobs_of_a_lost_node_run_elsewhere() {
     if !can_run() {
         return;
     }
     let mut c = three_nodes();
-    let script = "echo $SLURMD_NODENAME $SLURM_RESTART_COUNT; sleep 304.25";
-    let job = c.sbatch(&["-o", "moved", "--open-mode=append", "--requeue"], script);
+    let job = c.sbatch(
+        &["-o", "moved", "--open-mode=append", "--requeue"],
+        SHOW_ATTEMPT,
+    );
     c.wait_file("moved", "n0");
+    let first = c.process("sleeper-0");
     // The machine is gone: the daemon and everything it ran.
     c.nodes[0] = None;
     c.wait_file("moved", "n1 1");
+    let second = c.process("sleeper-1");
     let state = |c: &Cluster| c.run("sinfo", &["-h", "-n", "n0", "-o", "%T"]).line();
     c.wait("n0 is down", |c| state(c).starts_with("down"));
     c.start_node(0);
     c.wait("n0 is back", |c| state(c) == "idle");
     c.run("scancel", &[&job.to_string()]).ok();
-    c.wait("nothing is left", |_| !is_running("sleep 304.25"));
+    c.wait("nothing is left", |_| !first.running() && !second.running());
 }
 
 #[test]
@@ -165,25 +174,26 @@ fn a_node_whose_records_are_gone_ends_what_it_still_runs() {
         return;
     }
     let mut c = three_nodes();
-    let script = "echo $SLURMD_NODENAME $SLURM_RESTART_COUNT; sleep 304.75";
     let options = ["-w", "n0", "-o", "again", "--open-mode=append", "--requeue"];
-    let job = c.sbatch(&options, script);
+    let job = c.sbatch(&options, SHOW_ATTEMPT);
     c.wait_file("again", "n0");
+    let first = c.process("sleeper-0");
     let note = c.read("spool-n0/purr/scope");
     let scope = c.path(note.lines().next().unwrap());
     assert!(scope.exists());
     // The daemon stops, which leaves its jobs alone, and somebody clears its directory.
     c.nodes[0] = None;
     std::fs::remove_dir_all(c.path("spool-n0")).unwrap();
-    assert!(is_running("sleep 304.75"));
+    assert!(first.running());
     c.start_node(0);
     c.wait_file("again", "n0 1");
+    let second = c.process("sleeper-1");
     // The job runs again, and only once.
     let left = std::fs::read_to_string(scope.join("cgroup.events")).unwrap_or_default();
     let _ = std::fs::write(scope.join("cgroup.kill"), "1");
     assert!(!left.contains("populated 1"), "the first run goes on");
     c.run("scancel", &[&job.to_string()]).ok();
-    c.wait("nothing is left", |_| !is_running("sleep 304.75"));
+    c.wait("nothing is left", |_| !first.running() && !second.running());
 }
 
 #[test]

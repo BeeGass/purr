@@ -46,6 +46,60 @@ fn hold(w: &mut World, id: JobId) {
 }
 
 #[test]
+fn a_large_waiting_array_charges_every_member_without_earning_age() {
+    let mut w = world();
+    w.modify(
+        Entity::Account,
+        "sci",
+        caps(&[(Count::GrpSubmit, 257), (Count::GrpJobsAccrue, 2)]),
+    );
+    let group = Whose::Assoc(w.core.state().accounts.account_assoc("sci").unwrap());
+    let parent = w.submit_of(BOB, batch(32));
+    let mut spec = array(256, Some(3));
+    spec.dependency = after(vec![DepTerm::AfterOk(parent.into())]).dependency;
+    w.core.handle(
+        Time(w.now),
+        Input::Request {
+            conn: ConnId(1),
+            caller: named(ALICE),
+            request: Request::Submit(Box::new(spec)),
+        },
+    );
+    let out = w.core.take();
+    assert_eq!(out.fatal, None);
+    let [
+        Effect::Reply(
+            _,
+            Reply::Submitted {
+                job: first,
+                tasks: 256,
+                ..
+            },
+        ),
+    ] = out.effects.as_slice()
+    else {
+        panic!("array admission: {:?}", out.effects);
+    };
+    w.log.extend(out.events);
+    // The first commit can be taken before settle. Blocked members must not
+    // occupy any age slots, even temporarily in that committed state.
+    assert_eq!(slots(&w, group), 0);
+    assert_eq!(w.state(*first), (JobState::Pending, Reason::Dependency));
+    assert!(w.core.accounts_view().submitted.contains(&(group, 257)));
+    let extra = Request::Submit(Box::new(batch(1)));
+    assert_eq!(
+        failed(&w.ask_as(1, named(ALICE), extra)),
+        Some(ErrorCode::AccountingPolicy)
+    );
+    assert_eq!(w.ask(USER, cancel(JobId(first.0 + 1))), OK);
+    assert!(w.core.accounts_view().submitted.contains(&(group, 256)));
+    w.restart();
+    assert!(w.core.accounts_view().submitted.contains(&(group, 256)));
+    assert_eq!(slots(&w, group), 0);
+    w.submit_of(ALICE, batch(1));
+}
+
+#[test]
 fn inherited_user_and_group_limits_pause_without_consuming_another_groups_slot() {
     let mut w = world();
     w.modify(

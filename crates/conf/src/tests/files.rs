@@ -210,6 +210,7 @@ const KEYS: &[&str] = &[
     "PeerCluster",
     "Controller",
     "KeyFile",
+    "CommitMode",
     "AllowedRAMSpace",
     "ConstrainCores",
     "Partition",

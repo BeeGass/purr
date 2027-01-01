@@ -762,6 +762,24 @@ def scan_rust_asm_contracts(rel: str, raw_lines: list[str], code_lines: list[str
     return findings
 
 
+def _function_prefix(code_lines: list[str], start: int) -> str:
+    """Limit the 18-line validation heuristic to one function, even for short bodies."""
+    window = "\n".join(code_lines[start : start + 18])
+    depth = 0
+    for token in re.finditer(r"[{}\[\]();]", window):
+        ch = token.group()
+        if ch in "{[(":
+            depth += 1
+        elif ch == ";":
+            if depth == 0:  # A declaration without a body.
+                return window[: token.start()]
+        else:
+            depth -= 1
+            if ch == "}" and depth == 0:
+                return window[: token.end()]
+    return window
+
+
 def scan_rust_file(rel: str, text: str, *, cfg_test_module: bool = False) -> list[Finding]:
     """Scan a Rust source file for API, safety, design, hardware, perf, and seam diagnostics."""
     findings: list[Finding] = []
@@ -1218,7 +1236,7 @@ def scan_rust_file(rel: str, text: str, *, cfg_test_module: bool = False) -> lis
                 )
             )
 
-        body_window = "\n".join(code_lines[idx : min(len(code_lines), idx + 18)])
+        body_window = _function_prefix(code_lines, idx)
         if ".is_empty()" in body_window or ".is_finite()" in body_window or ".is_nan()" in body_window:
             prim_validate_fns += 1
 

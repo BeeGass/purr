@@ -4,6 +4,8 @@
 // Helpers of tests fail their test by panicking, and not every test uses all of them.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
+mod commit_mode;
+
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -145,6 +147,7 @@ impl Site {
         host: &str,
         extra: &[&str],
     ) -> usize {
+        commit_mode::configure(&self.path("purr.conf"));
         let dir = self.path(host);
         std::fs::create_dir_all(&dir).unwrap();
         let log = std::fs::File::options()

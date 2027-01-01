@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod deferred;
+
 #[test]
 fn dependencies_decide_when_a_job_may_run() {
     let mut w = World::new();
@@ -414,4 +416,78 @@ fn a_very_long_queue_keeps_nobody_waiting() {
     w.core.handle(Time(0), request);
     w.core.settle(Time(0));
     assert_eq!(w.job(first).state, JobState::Running);
+}
+
+/// The answer to a large array comes before its tasks are looked at, and nothing that happens in
+/// between notices.
+#[test]
+fn a_large_array_is_answered_before_it_is_placed() {
+    let array = |tasks| JobSpec {
+        array: Some(ArraySpec {
+            ranges: vec![TaskRange {
+                first: 1,
+                last: tasks,
+                step: 1,
+            }],
+            max_running: Some(3),
+        }),
+        res: Resources {
+            mem: Some(MemReq::PerNode(10)),
+            ..Resources::default()
+        },
+        ..JobSpec::default()
+    };
+    let submit = |w: &mut World, tasks| {
+        w.core.handle(
+            Time(w.now),
+            Input::Request {
+                conn: ConnId(1),
+                caller: cred(USER).into(),
+                request: Request::Submit(Box::new(array(tasks))),
+            },
+        );
+    };
+    let mut w = World::new();
+    submit(&mut w, 20);
+    assert!(!w.core.has_unseen(), "a small one is not worth it");
+    w.flush();
+    w.said();
+
+    submit(&mut w, 1000);
+    assert!(w.core.has_unseen());
+    let first = w.core.take();
+    assert!(matches!(first.events[..], [Event::Submitted { .. }]));
+    assert!(matches!(
+        first.effects[..],
+        [Effect::Reply(ConnId(1), Reply::Submitted { .. })]
+    ));
+    w.log.extend(first.events);
+    // A bare base ID selects the entire array. Cancel task 1 only.
+    let id = JobId(21);
+    let task = JobSel {
+        job: id,
+        tasks: Some(vec![TaskRange {
+            first: 1,
+            last: 1,
+            step: 1,
+        }]),
+    };
+    let request = Request::Cancel {
+        jobs: vec![task],
+        signal: None,
+        scope: SignalScope::Steps,
+    };
+    assert_eq!(w.ask(USER, request), OK);
+    assert!(!w.core.has_unseen());
+    assert_eq!(w.state(id).0, JobState::Cancelled);
+    let running = |w: &World| {
+        (22..=1020)
+            .filter(|&i| w.state(JobId(i)).0 == JobState::Running)
+            .count()
+    };
+    assert_eq!(running(&w), 3);
+    assert_eq!(
+        w.state(JobId(1020)),
+        (JobState::Pending, Reason::JobArrayTaskLimit)
+    );
 }

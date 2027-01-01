@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use purr_conf::{
     DEFAULT_HA_HEARTBEAT_MS, DEFAULT_HA_LEASE_MS, HaSettings, Loaded, parse_ha_settings_from_config,
 };
+use purr_core::cluster::CommitMode;
 use purr_ctld::ha::daemon_bridge::{HaSyncMode, collect_ha_peers};
 use purr_ctld::ha::service::HaPromotionPolicy;
 use purr_ctld::ha::{DaemonHaBridge, DaemonHaConfig, HaRole, PeerEndpoint, is_ha_enabled};
@@ -54,6 +55,17 @@ pub(super) enum HaBootPlan {
     /// Hold off on `purr_ctld::run` until quorum election or primary socket failure triggers
     /// promotion (or stay read-only when `read_only_replica` is set).
     Standby(StandbyPlan),
+}
+
+impl HaBootPlan {
+    /// A shared-store standby can take over without a replication notifier.
+    /// Only a standalone controller can depend on its own runtime files.
+    pub(super) fn commit_mode(&self, configured: CommitMode) -> CommitMode {
+        match self {
+            Self::Disabled => configured,
+            Self::Active(_) | Self::Standby(_) => CommitMode::Disk,
+        }
+    }
 }
 
 /// State carried while a standby or read-only replica waits for failover or shutdown.
@@ -195,7 +207,9 @@ pub(super) fn wait_for_promotion(
             && bridge.role() == HaRole::Leader
         {
             bridge.disable_store_sync_sink();
-            let _res = bridge.enable_wal_replicator(plan.state_dir.clone(), plan.wal_sync_ms);
+            bridge
+                .enable_wal_replicator(plan.state_dir.clone(), plan.wal_sync_ms)
+                .map_err(|e| format!("cannot promote without WAL replication: {e}"))?;
             write_marker(&plan.run_dir.join("ha.state"), "primary");
             eprintln!(
                 "purr: ha: promoted to quorum primary at epoch {}",
@@ -525,8 +539,24 @@ mod tests {
         let env_fn = |_k: &str| None;
         let plan = prepare_with_env(None, &loaded, "n1", dir.path(), dir.path(), &env_fn)?;
         assert!(matches!(plan, HaBootPlan::Disabled));
+        assert_eq!(plan.commit_mode(CommitMode::Fast), CommitMode::Fast);
         assert!(!dir.path().join("ha.state").exists());
         assert!(!dir.path().join("ha.addr").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_store_roles_use_disk_even_without_a_bridge() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let loaded = purr_conf::single_node("n1", 4, 1, 4000, 0);
+        for role in ["primary", "standby"] {
+            let env = |k: &str| (k == HA_ROLE_VAR).then(|| role.to_owned());
+            let plan = prepare_with_env(None, &loaded, "n1", dir.path(), dir.path(), &env)?;
+            for mode in [CommitMode::Crash, CommitMode::Fast] {
+                assert_eq!(plan.commit_mode(mode), CommitMode::Disk);
+            }
+        }
         Ok(())
     }
 

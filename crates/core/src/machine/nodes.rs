@@ -7,7 +7,7 @@ use super::{Core, Effect, Timer};
 use crate::cluster::{CountConfig, NodeAdmin, NodeConfig};
 use crate::event::Event;
 use crate::ids::{ConnId, NodeIdx, Run};
-use crate::job::{EndCause, Job, NodeAlloc, NodeEnd};
+use crate::job::{EndCause, Job, JobState, NodeAlloc, NodeEnd};
 use crate::msg::{
     CtlMsg, GpuReport, GpuState, Hardware, NodeHello, NodeMsg, NodeReason, NodeStatus, Report,
 };
@@ -198,7 +198,8 @@ impl Core {
     }
 
     pub(super) fn is_usable(&self, node: NodeIdx) -> bool {
-        self.nodes[node.idx()].is_some()
+        !self.doubt
+            && self.nodes[node.idx()].is_some()
             && !self.st.backing.get(&node).is_some_and(|h| h.returning)
             && !self
                 .st
@@ -510,6 +511,53 @@ impl Core {
             self.take_out(node, NodeAdmin::Down, "Not responding".into(), 0, true);
         }
         self.fail_node(node, "the node stopped responding");
+    }
+
+    /// Launches could overtake the log (`CommitMode=fast`) and the machine of the controller lost
+    /// its power. Any job that has not been started as far as the log knows may run somewhere,
+    /// so it goes on as its next attempt, and nothing starts before every node has been heard.
+    /// Only first attempts are launched ahead of the log.
+    pub fn doubt(&mut self) {
+        let open = |j: &&Arc<Job>| j.state == JobState::Pending && j.attempt == 0;
+        let open: Vec<Arc<Job>> = self.st.jobs.iter().filter(open).cloned().collect();
+        for job in open {
+            self.emit(Event::Requeued {
+                run: job.run(),
+                hold: job.hold,
+                reason: job.reason,
+                launch_failures: job.launch_failures,
+                // It keeps its place.
+                at: job.submit,
+            });
+            self.refresh(job.id);
+        }
+        self.doubt = true;
+        self.update_all_usable();
+    }
+
+    /// Nothing is started yet, for it is not known what runs already.
+    #[must_use]
+    pub const fn is_in_doubt(&self) -> bool {
+        self.doubt
+    }
+
+    /// A silent worker may still be executing a launch lost in a power cut.
+    /// A timeout or administrative DOWN state cannot stand in for its handshake.
+    pub(super) fn clear_up(&mut self) {
+        if self.doubt
+            && self.nodes.iter().enumerate().all(|(i, node)| {
+                node.is_none() || (self.links[i].conn.is_some() && self.links[i].strays.is_empty())
+            })
+        {
+            self.doubt = false;
+            self.update_all_usable();
+        }
+    }
+
+    fn update_all_usable(&mut self) {
+        for i in 0..self.nodes.len() {
+            self.update_usable(NodeIdx(i as u32));
+        }
     }
 
     /// Takes a node out of service.

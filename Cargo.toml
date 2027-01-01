@@ -101,6 +101,26 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
+# Optimize the submission, scheduling, storage and query paths for speed.
+# Other packages keep the size-oriented release setting unless overridden below.
+[profile.release.package.purr-core]
+opt-level = 2
+
+[profile.release.package.purr-ctld]
+opt-level = 2
+
+[profile.release.package.purr-store]
+opt-level = 2
+
+[profile.release.package.purr-net]
+opt-level = 2
+
+[profile.release.package.postcard]
+opt-level = 2
+
+[profile.release.package.serde]
+opt-level = 2
+
 # Keep full SIMD/unrolling on hot Noise X25519/AEAD crypto, hashing, checksums, and LZ4/framing
 # while keeping the overall binary size compact.
 [profile.release.package.curve25519-dalek]

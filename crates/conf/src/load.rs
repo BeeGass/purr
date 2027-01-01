@@ -777,6 +777,10 @@ impl Builder {
         let limits = &mut self.cluster.params.node;
         match f.key.to_ascii_lowercase().as_str() {
             "keyfile" => self.daemon.key_file = Some(self.dir.join(f.text)),
+            "commitmode" => {
+                let mode = purr_core::cluster::CommitMode::parse(f.text);
+                self.daemon.commit_mode = mode.ok_or_else(|| f.wrong())?;
+            }
             "luaplugin" => self.wanted.bridge = Some(f.text.into()),
             "keephistory" => self.cluster.params.keep_history = f.kept()?,
             "keepevents" => self.cluster.params.keep_events = f.flag()?,

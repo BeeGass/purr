@@ -15,6 +15,7 @@
 mod blobs;
 mod bundles;
 mod format;
+mod front;
 pub mod ha;
 mod history;
 mod journal;
@@ -49,6 +50,8 @@ pub use writer::{DsyncWriteFn, QuorumGateFn, WriterTelemetry};
 
 use blobs::{Blobs, Place, Source, locked};
 use format::{BLOB, EVENT, HISTORY, NODE_HISTORY, RECORD, encode, fatal, record};
+use front::Front;
+pub use front::binding::runtime_owner;
 use history::Keys;
 use node_history::NodeKeys;
 use snapshot::Cut;
@@ -76,6 +79,16 @@ impl Default for Options {
             snapshot_after: 64 << 20,
         }
     }
+}
+
+/// What has to happen to a commit before it counts.
+#[derive(Default)]
+pub struct Commits<'a> {
+    /// Confirms a copy elsewhere before [`Store::durable`] counts a commit.
+    pub gate: Option<QuorumGateFn>,
+    /// A directory in memory, which lives as long as the machine does. With it
+    /// [`Store::written`] counts a commit at once.
+    pub front: Option<&'a Path>,
 }
 
 /// Why the store cannot be used.
@@ -164,6 +177,9 @@ pub struct Store {
     epoch: u64,
     /// The last commit.
     ticket: u64,
+    front: Option<Front>,
+    /// Every commit up to this one is in the front files or on disk.
+    kept: u64,
     /// Bytes of log since the last snapshot was ordered.
     unsnapshotted: u64,
     progress: Arc<Progress>,
@@ -204,7 +220,7 @@ impl Store {
         keep_events: bool,
         notify: impl Fn() + Send + 'static,
     ) -> Result<(Self, State), StoreError> {
-        Self::open_with_events_and_dsync(dir, options, keep_events, None, None, notify)
+        Self::open_as(dir, options, keep_events, None, Commits::default(), notify)
     }
 
     /// Open with an optional single-syscall durable write callback (such as
@@ -221,8 +237,7 @@ impl Store {
         Self::open_with_events_and_dsync(dir, options, false, dsync_write, None, notify)
     }
 
-    /// Open with optional archived-event retention, single-syscall durable write callback,
-    /// and an optional quorum-replication fence executed before advancing [`Self::durable`].
+    /// Open a disk-backed store with optional archived events, durable writes and a quorum gate.
     ///
     /// # Errors
     /// As for [`Self::open`], including any failure to preserve archived events.
@@ -232,6 +247,26 @@ impl Store {
         keep_events: bool,
         dsync_write: Option<DsyncWriteFn>,
         quorum_gate: Option<QuorumGateFn>,
+        notify: impl Fn() + Send + 'static,
+    ) -> Result<(Self, State), StoreError> {
+        let commits = Commits {
+            gate: quorum_gate,
+            front: None,
+        };
+        Self::open_as(dir, options, keep_events, dsync_write, commits, notify)
+    }
+
+    /// Open with optional archived-event retention, single-syscall durable write callback,
+    /// and what has to happen to a commit before it counts.
+    ///
+    /// # Errors
+    /// As for [`Self::open`], including any failure to preserve archived events.
+    pub fn open_as(
+        dir: &Path,
+        options: Options,
+        keep_events: bool,
+        dsync_write: Option<DsyncWriteFn>,
+        commits: Commits<'_>,
         notify: impl Fn() + Send + 'static,
     ) -> Result<(Self, State), StoreError> {
         // Small snapshots go with small history segments, mostly for the sake of tests.
@@ -251,7 +286,7 @@ impl Store {
             dir: dir.into(),
             sync: options.sync,
             dsync_write,
-            quorum_gate,
+            quorum_gate: commits.gate,
             pool: Arc::clone(&pool),
             log: recovered.log,
             last: recovered.last,
@@ -262,6 +297,12 @@ impl Store {
             notify: Box::new(notify),
             bundles: Bundles::new(dir),
         };
+        // What they held is in the log by now.
+        recovered.left.remove().map_err(StoreError::io(dir))?;
+        let front = commits
+            .front
+            .map(|at| Front::open(dir, at).map_err(StoreError::io(at)))
+            .transpose()?;
         let (queue, messages) = mpsc::sync_channel(QUEUE);
         let writer = thread::Builder::new()
             .name("store-writer".into())
@@ -278,6 +319,8 @@ impl Store {
             pool,
             epoch: 1,
             ticket: recovered.last,
+            front,
+            kept: recovered.last,
             unsnapshotted: recovered.log_bytes,
             progress,
             history,
@@ -406,7 +449,8 @@ impl Store {
         if !self.pending.is_empty() {
             self.ticket += 1;
             let next_buf = self.pool.take();
-            let batch = std::mem::replace(&mut self.pending, Batch::with_buf(next_buf));
+            let mut batch = std::mem::replace(&mut self.pending, Batch::with_buf(next_buf));
+            self.keep(&mut batch.buf);
             self.unsnapshotted += (batch.buf.len() - PREFIX) as u64;
             self.history.committed_up_to(self.ticket);
             self.node_history.committed_up_to(self.ticket);
@@ -420,6 +464,19 @@ impl Store {
         self.ticket
     }
 
+    /// Keeps a commit in the front files, if there are any and they have all that the disk does
+    /// not have yet. A gap could not be told from the work of another program (`StoreFiles.tla`).
+    fn keep(&mut self, commit: &mut [u8]) {
+        let durable = self.durable();
+        let whole = self.kept.max(durable) + 1 == self.ticket;
+        if let Some(front) = &mut self.front
+            && whole
+            && front.keep(commit, self.ticket, durable)
+        {
+            self.kept = self.ticket;
+        }
+    }
+
     fn send(&self, message: Message) {
         if self.queue.as_ref().is_none_or(|q| q.send(message).is_err()) {
             fatal(format_args!("the writer thread is gone"));
@@ -429,6 +486,13 @@ impl Store {
     /// Set retention for future snapshots. Existing archives are never pruned here.
     pub const fn keep_events(&mut self, enabled: bool) {
         self.keep_events = enabled;
+    }
+
+    /// All commits up to this ticket survive the end of this process, whatever ends it. Without
+    /// [`Commits::front`] they are on disk.
+    #[must_use]
+    pub fn written(&self) -> u64 {
+        self.kept.max(self.durable())
     }
 
     /// All commits up to this ticket are on disk.
@@ -441,14 +505,35 @@ impl Store {
     /// exactly the events appended so far. A blob survives if a job in `state` refers to it
     /// or if it was put since the previous call.
     pub fn maybe_snapshot(&mut self, state: &State) {
-        let epoch = self.epoch;
         self.epoch += 1;
+        self.snapshot_from(state, 1);
+    }
+
+    /// Like [`Self::maybe_snapshot`], for a caller that also calls [`Self::snapshot_if_quiet`]:
+    /// a snapshot begins a new log segment, and commits wait for that. So this one leaves it for
+    /// a moment when nobody waits, unless there has been none for long.
+    pub fn snapshot_if_late(&mut self, state: &State) {
+        self.epoch += 1;
+        self.snapshot_from(state, 2);
+    }
+
+    /// Starts a snapshot that is due if everything is on disk. `state` has to be what was
+    /// committed last.
+    pub fn snapshot_if_quiet(&mut self, state: &State) {
+        if self.pending.is_empty() && self.durable() == self.ticket {
+            self.snapshot_from(state, 1);
+        }
+    }
+
+    /// Starts a snapshot if `times` as much as necessary was written since the last one.
+    fn snapshot_from(&mut self, state: &State, times: u64) {
+        let epoch = self.epoch - 1;
         let grown = self.unsnapshotted + (self.pending.buf.len() - PREFIX) as u64;
         // As much log again as the last snapshot took, so that large states are not
         // rewritten all the time.
         let last_len = self.progress.snapshot_len.load(Ordering::Relaxed);
         let due = self.options.snapshot_after.max(last_len).max(1);
-        if grown < due || self.progress.snapshotting.load(Ordering::Acquire) {
+        if grown < due.saturating_mul(times) || self.progress.snapshotting.load(Ordering::Acquire) {
             return;
         }
         self.commit();
@@ -506,9 +591,13 @@ impl Drop for Store {
     fn drop(&mut self) {
         // The writer finishes what is queued, then ends.
         self.queue = None;
-        if let Some(writer) = self.writer.take() {
-            // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=cannot propagate writer thread panic inside Drop
-            let _ = writer.join();
+        if let Some(writer) = self.writer.take()
+            && writer.join().is_ok()
+            && self.ticket == self.durable()
+            && let Some(front) = self.front.take()
+            && let Err(error) = front.retire()
+        {
+            format::note(format_args!("cannot retire runtime log: {error}"));
         }
     }
 }

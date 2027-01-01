@@ -401,10 +401,65 @@ setting, drain the node first: jobs of the old directory would go on unseen.
 
 ## Disks and backups
 
-**Backup:** copy `<StateSaveLocation>/purr` while the daemon is stopped, or take a file system
-snapshot at any time; a copy from any instant is good. The directory contains the environments of
-recent jobs, and of jobs submitted with `--bundle` as long as their records, and only the daemon can
-read it.
+For a complete backup, stop the controller cleanly and copy
+`<StateSaveLocation>/purr`. Keep the same permissions on the backup. It can
+contain job environments and submitted bundles. For an online backup, take a
+consistent filesystem snapshot of the **whole** state directory. An online
+snapshot restores the log prefix present at that instant. It cannot include
+later commits or submissions still held only in runtime memory.
+
+Restore into a **new directory** and keep the original intact until you have
+checked the queue, accounting, and next job number. Do not restore files over
+a running controller or let a test restore contact its workers. An independent
+copy ignores the original controller's runtime files even on the same boot.
+It can skip reserved job numbers. A clone is an independent cluster. Fence
+the original before giving a replacement controller access to production nodes.
+
+### What an answer waits for
+
+`CommitMode` is an opt-in controller setting in this development tree. The
+published 0.2.2 package predates it. A controller restart applies changes.
+Every HA role uses `disk`, including a shared-store standby promoted by a
+socket watchdog. A controller elected by quorum must start WAL replication
+before it announces promotion. A socket watchdog alone provides no quorum
+confirmation.
+
+| Mode | Earliest acknowledgement | Earliest launch | If controller power fails |
+|---|---|---|---|
+| `disk` (default) | Local log sync, plus configured quorum confirmation | Durable launch record | Confirmed local commits survive with intact storage. |
+| `crash` | Complete runtime record with a reserved job number | Durable launch record | Recent acknowledged submissions can be lost. |
+| `fast` | Same as `crash` | The first launch can use its runtime record | A running job can lose its record or run again after reconciliation. Use only for repeatable work. |
+
+Both early modes rely on a private, memory-backed runtime directory that
+survives a process restart, normally `/run/purr`. The controller keeps two
+rotating files there while it writes the durable log. The same store on the
+same boot checks their identity and replays a contiguous missing suffix.
+Do not remove these files during a restart, restore an individual marker, or
+downgrade a running early-mode store. Stop cleanly and take a backup first.
+Recovery refuses malformed metadata and missing owned files. If it stops,
+preserve the state and runtime directories together for inspection. For an
+older experimental marker containing only a path, first recover and stop
+cleanly with the matching writer. Confirm durable state before migrating.
+
+After an uncertain `fast` restart, pending first attempts advance to the
+next attempt. New launches wait for every configured worker to reconnect
+and account for its outstanding runs. Neither `SlurmdTimeout` nor marking
+a node down proves its previous work has stopped. A permanently unreachable
+worker therefore blocks new starts in this recovery state. Keep membership
+stable while recovering. This is a narrower condition than ordinary node
+loss during normal operation.
+
+Before switching an early-mode store to HA, stop it cleanly and upgrade all
+peers. If the store contains an `ids` file, the bridge replicates that job
+number reservation atomically before snapshots and the WAL. Older peers
+reject that file. Wait for an asynchronous standby to catch up before
+promotion. The runtime files stay on their original host.
+
+The job's shepherd syncs its final report and directory entries before
+signalling completion. A slow disk can delay completion. The node daemon
+can send its own failure reports while retrying a failed local write until
+the controller confirms them. See the [model assumptions and
+comparison tests](../proof/README.md#what-an-answer-waits-for).
 
 **Choose storage with low sync latency.** The writer can use
 `pwritev2(RWF_DSYNC)` for frames that fit in preallocated space on supported

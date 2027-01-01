@@ -21,8 +21,8 @@ use purr_core::time::Time;
 use crate::StoreError;
 use crate::blobs::locked;
 use crate::format::{
-    Frames, HEAD, HEADER, Kind, Next, OpenFile, STATE, VERSION, create, decode_as, frame, header,
-    le64, must, note, patiently, random, seal,
+    Frames, HEAD, HEADER, Kind, Next, OpenFile, STATE, Unsynced, VERSION, create, decode_as, frame,
+    header, le64, must, note, patiently, random, seal,
 };
 use crate::history::Position;
 
@@ -237,10 +237,10 @@ impl NodeHistory {
 #[derive(Debug)]
 pub(crate) struct NodeAppender {
     history: NodeHistory,
-    sync: bool,
     limit: u64,
     file: Option<Arc<OpenFile>>,
-    unsynced: bool,
+    /// What the next snapshot needs on disk.
+    unsynced: Unsynced,
     looked: Option<Instant>,
 }
 
@@ -294,10 +294,9 @@ impl NodeAppender {
         }
         Ok(Self {
             history,
-            sync,
             limit,
             file,
-            unsynced: false,
+            unsynced: Unsynced::default(),
             looked: None,
         })
     }
@@ -326,7 +325,7 @@ impl NodeAppender {
                 added.push(((frames.len() - at) as u64, keys));
             }
             patiently("write", &file.path, || file.append(len, &frames));
-            self.unsynced = true;
+            self.unsynced.written(&file);
             let mut index = locked(&self.history.shared.index);
             if let Some(segment) = index.segments.last_mut() {
                 for (frame_len, keys) in added {
@@ -352,17 +351,16 @@ impl NodeAppender {
         if let (Some(file), Some((_, salt, len, false))) = (&self.file, newest) {
             return (Arc::clone(file), salt, len);
         }
-        if newest.is_some() {
-            self.sync();
-        }
         let dir = self.history.shared.dir.clone();
         let number = newest.map_or(1, |(number, ..)| number + 1);
         let path = Kind::NodeHistory.path(&dir, number);
         let salt = u32::from_le_bytes(must(random(), "read", Path::new("/dev/urandom")));
         let head = header(Kind::NodeHistory, number, salt);
+        // Until there is a snapshot that names it, a start makes it anew from the log.
         patiently("create", &path, || {
-            create(&path, self.sync, |f| f.write_all(&head))
+            create(&path, false, |f| f.write_all(&head))
         });
+        self.unsynced.created();
         let file = Arc::new(must(OpenFile::open(path.clone()), "open", &path));
         self.file = Some(Arc::clone(&file));
         locked(&self.history.shared.index)
@@ -397,16 +395,12 @@ impl NodeAppender {
         }
     }
 
-    /// Makes appended records durable and returns the ending `(segment, length)`.
-    pub(crate) fn sync(&mut self) -> Position {
-        if let Some(file) = &self.file
-            && std::mem::take(&mut self.unsynced)
-            && self.sync
-        {
-            must(file.file.sync_data(), "sync", &file.path);
-        }
+    /// Where the history ends, for a snapshot, and what has to be synced before there is one.
+    pub(crate) fn cut(&mut self) -> (Position, Unsynced) {
+        let unsynced = std::mem::take(&mut self.unsynced);
         let index = locked(&self.history.shared.index);
-        index.segments.last().map_or((0, 0), |s| (s.number, s.len))
+        let end = index.segments.last().map_or((0, 0), |s| (s.number, s.len));
+        (end, unsynced)
     }
 }
 

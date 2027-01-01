@@ -240,6 +240,16 @@ pub fn parse_len(path: impl AsRef<str>) -> Result<usize, WireError> {
 pub const fn schema_version() -> u32 {
     1
 }
+
+/// Return the fixed field width.
+#[must_use]
+pub fn width(field: &[u8; 4]) -> usize { field.len() }
+
+/// Only this public function checks for emptiness. Its neighbours must not count it.
+#[must_use]
+pub fn missing(field: &[u8]) -> bool { field.is_empty() }
+
+fn other_field(field: &[u8]) -> bool { field.is_empty() }
 """
 
 CLEAN_PY = """\

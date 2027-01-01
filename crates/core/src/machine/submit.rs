@@ -17,6 +17,9 @@ use crate::time::Span;
 /// In partitions with more nodes than this nobody looks for changes that would help.
 const SEARCHED: usize = 4096;
 
+/// Minimum number of tasks for overlapping placement with the admission commit.
+const LARGE: u32 = 256;
+
 /// How many kinds of generic resources a job can ask for.
 const GRES: usize = 64;
 
@@ -692,12 +695,24 @@ impl Core {
             })
     }
 
+    /// Both the last member and the next unused ID must be representable.
+    fn check_capacity(&self, count: usize) -> Result<(), ApiError> {
+        if count > (self.cfg.params.max_jobs as usize).saturating_sub(self.st.jobs.len())
+            || count > (u32::MAX - self.st.next_job) as usize
+        {
+            return Err(ErrorCode::TooManyJobs.into());
+        }
+        Ok(())
+    }
+
     /// Queues a job. Returns its id and the number of array tasks.
     pub(super) fn submit(
         &mut self,
         who: &Caller,
         mut spec: JobSpec,
     ) -> Result<(JobId, u32), ApiError> {
+        // A single timer can submit several scheduled entries in order.
+        self.look_at_new();
         spec.cred = who.cred.clone();
         self.resolve_mail(who, &mut spec)?;
         spec.res
@@ -757,9 +772,7 @@ impl Core {
             None => Vec::new(),
         };
         let count = tasks.len().max(1);
-        if self.st.jobs.len() + count > self.cfg.params.max_jobs as usize {
-            return Err(ErrorCode::TooManyJobs.into());
-        }
+        self.check_capacity(count)?;
         self.admit_to_scope(who, &spec, limit, count)?;
         spec.race_join = None;
         self.check_submit(&spec, &parts, limit, count as u64)?;
@@ -780,23 +793,56 @@ impl Core {
             priority,
             at: self.now,
         });
-        self.register_submission(first, count);
+        self.register_submission(first, count as u32);
         Ok((first, array))
     }
 
-    /// The event installs the entire array at once. A first refresh can
-    /// finish a task and wake siblings or rebuild the queue. All members
-    /// must already be counted and indexed when that happens.
-    pub(super) fn register_submission(&mut self, first: JobId, count: usize) {
-        let ids = (first.0..first.0 + count as u32).map(JobId);
-        for id in ids.clone() {
-            if let Some(job) = self.job(id) {
-                self.count_job(&job, 1);
-                self.index_dependency(&job);
+    /// Drain before another input, a timer or a scheduling pass can observe the submission.
+    pub(super) fn look_at_new(&mut self) {
+        if let Some((first, count)) = self.unseen.take() {
+            self.look_at(first, count);
+        }
+    }
+
+    /// Whether admission can be committed before the first placement pass.
+    #[must_use]
+    pub const fn has_unseen(&self) -> bool {
+        self.unseen.is_some()
+    }
+
+    fn look_at(&mut self, first: JobId, count: u32) {
+        for id in first.0..first.0 + count {
+            self.refresh(JobId(id));
+        }
+    }
+
+    /// All members of one Submitted event share a specification and partitions.
+    /// Charge the common profile once, but index every dependent before a refresh
+    /// can finish a member and wake its siblings.
+    pub(super) fn register_submission(&mut self, first: JobId, count: u32) {
+        let Some(job) = self.job(first) else {
+            return;
+        };
+        self.count_job(&job, i64::from(count));
+        if job.spec.dependency.is_some() {
+            self.index_dependency(&job);
+            for id in first.0 + 1..first.0 + count {
+                if let Some(member) = self.job(JobId(id)) {
+                    self.index_dependency(&member);
+                }
             }
         }
-        for id in ids {
-            self.refresh(id);
+        // A fresh held job already has its reason and cannot enter the queue.
+        // Service slots and jobs with deadlines still need their initial refresh.
+        if job.spec.hold && job.spec.deadline.is_none() && job.spec.service.is_none() {
+            return;
+        }
+        drop(job);
+        // take() can publish accrual clocks. Resolve eligibility before that boundary.
+        if count < LARGE || self.acct.age_tracking {
+            self.look_at(first, count);
+        } else {
+            self.unseen = Some((first, count));
         }
     }
 
@@ -875,9 +921,7 @@ impl Core {
             Some(array) => self.array_tasks(&spec, array)?.len(),
             None => 1,
         };
-        if self.st.jobs.len() + count > self.cfg.params.max_jobs as usize {
-            return Err(ErrorCode::TooManyJobs.into());
-        }
+        self.check_capacity(count)?;
         self.admit_to_scope(who, &spec, limit, count)?;
         self.check_submit(&spec, &parts, limit, count as u64)?;
         let credits = self.credit_quote(who, &mut spec, limit, count)?;

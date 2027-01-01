@@ -322,12 +322,11 @@ impl Shepherd {
             steps: std::mem::take(&mut self.records),
             tail,
         };
-        let path = self.dir.join(spool::REPORT);
         let report = proto::encode_report(&report);
-        // A run without a report counts as lost, and a job that counts as lost may be run
-        // again, over what it has done. So room on the disk is waited for.
+        // A lost completion can cause another execution over the first job's side effects.
+        // Keep this shepherd alive until the report and both directory entries are durable.
         write_report_with(
-            || spool::write(&path, &report),
+            || spool::report(&self.dir, &report),
             || std::thread::sleep(Duration::from_secs(1)),
             |e| log(format!("cannot write the report: {e}")),
         );
@@ -353,10 +352,6 @@ fn write_report_with(
     while let Err(e) = write() {
         if !std::mem::replace(&mut said, true) {
             on_first_error(&e);
-        }
-        let full = [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded];
-        if !full.contains(&e.kind()) {
-            break;
         }
         wait();
     }
@@ -394,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn write_report_retries_disk_full_and_stops_on_other_errors() {
+    fn write_report_waits_for_space_and_retries_io_failures_before_notifying() {
         let mut attempts = 0_usize;
         let mut waits = 0_usize;
         let mut logs = 0_usize;
@@ -404,25 +399,14 @@ mod tests {
                 match attempts {
                     1 => Err(io::Error::from(io::ErrorKind::StorageFull)),
                     2 => Err(io::Error::from(io::ErrorKind::QuotaExceeded)),
+                    3 => Err(io::Error::from_raw_os_error(libc::EIO)),
+                    4 => Err(io::Error::from_raw_os_error(libc::ELOOP)),
                     _ => Ok(()),
                 }
             },
             || waits += 1,
             |_| logs += 1,
         );
-        assert_eq!((attempts, waits, logs), (3, 2, 1));
-
-        let mut attempts = 0_usize;
-        let mut waits = 0_usize;
-        let mut logs = 0_usize;
-        write_report_with(
-            || {
-                attempts += 1;
-                Err(io::Error::from_raw_os_error(libc::ELOOP))
-            },
-            || waits += 1,
-            |_| logs += 1,
-        );
-        assert_eq!((attempts, waits, logs), (1, 0, 1));
+        assert_eq!((attempts, waits, logs), (5, 4, 1));
     }
 }

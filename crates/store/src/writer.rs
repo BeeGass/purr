@@ -577,31 +577,34 @@ impl Writer {
             // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=reaping already-finished snapshot handle before spawning the next snapshot
             let _ = done.join();
         }
-        let history = self.history.sync();
-        let node_history = self.node_history.sync();
+        let (history, unsynced) = self.history.cut();
+        let (node_history, of_nodes) = self.node_history.cut();
         // What follows the snapshot goes into a new segment.
         if self.log.first <= self.last {
             self.log = patiently("create a log segment in", &self.dir, || {
                 Segment::create(&self.dir, self.last + 1, self.sync)
             });
         }
-        let task = Task {
+        let task = Arc::new(Task {
             dir: self.dir.clone(),
             sync: self.sync,
             last: self.last,
             history,
             node_history,
+            unsynced: [unsynced, of_nodes],
             cut,
             blobs: Arc::clone(&self.blobs),
             progress: Arc::clone(&self.progress),
-        };
+        });
+        let theirs = Arc::clone(&task);
         let thread = thread::Builder::new()
             .name("store-snapshot".into())
             .stack_size(512 << 10);
-        match thread.spawn(move || task.run()) {
+        match thread.spawn(move || theirs.run()) {
             Ok(thread) => *running = Some(thread),
             Err(e) => {
                 note(format_args!("no thread for a snapshot: {e}"));
+                task.sync_history();
                 self.progress.snapshotting.store(false, Ordering::Release);
             }
         }

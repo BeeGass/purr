@@ -1241,15 +1241,18 @@ impl State {
                     ..blank.clone()
                 });
             }
-            let gaps: Vec<u32> = tasks.windows(2).map(|w| w[1] - w[0]).collect();
-            let regular = gaps.windows(2).all(|w| w[0] == w[1]);
+            let mut gaps = tasks.windows(2).map(|w| w[1] - w[0]);
+            let step = gaps
+                .next()
+                .filter(|first| gaps.all(|gap| gap == *first))
+                .unwrap_or(1);
             self.arrays.insert(
                 first,
                 ArrayMeta {
                     count,
                     min: tasks[0],
                     max: tasks[tasks.len() - 1],
-                    step: gaps.first().copied().filter(|_| regular).unwrap_or(1),
+                    step,
                     max_running: spec.array.as_ref().and_then(|a| a.max_running),
                 },
             );

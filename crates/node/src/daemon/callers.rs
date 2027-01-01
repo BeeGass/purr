@@ -391,6 +391,7 @@ mod tests {
                     shepherd: None,
                     process: None,
                     report: None,
+                    retry_report_at: None,
                 },
             )]),
             hardware_owner: None,

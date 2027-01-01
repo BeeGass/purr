@@ -1,9 +1,13 @@
 //! Clusters for tests: the daemons run as transient services of the user, just as the unit in
 //! `packaging/systemd` runs them, each with a cgroup of its own. So one machine can be many nodes.
 
+#[path = "../common/commit_mode.rs"]
+mod commit_mode;
+
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -13,6 +17,8 @@ use purr_core::ids::JobId;
 use purr_core::msg::{JobChange, JobSel, PROTOCOL, Reply, Request};
 use purr_core::time::Span;
 use purr_net::{ClientMsg, Conn, Hello, Role, ServerMsg};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::process::Pid;
 use tempfile::TempDir;
 
 pub(crate) const BINARY: &str = env!("CARGO_BIN_EXE_purr");
@@ -277,6 +283,7 @@ impl Cluster {
 
     /// Starts the daemons and does not wait for anything.
     pub(crate) fn launched(mut self) -> Self {
+        commit_mode::configure(&self.path("purr.conf"));
         self.install_commands(&self.plan.binary);
         let several = self.nodes.len() > 1;
         self.controller_port = None;
@@ -528,6 +535,17 @@ impl Cluster {
         std::fs::read_to_string(self.path(name)).unwrap_or_default()
     }
 
+    /// The job writes its own PID in this cluster's temporary directory. A pidfd
+    /// continues to refer to that process even if the kernel later reuses the PID.
+    #[track_caller]
+    pub(crate) fn process(&self, name: &str) -> JobProcess {
+        let pid = || self.read(name).trim().parse().ok().and_then(Pid::from_raw);
+        self.wait(&format!("PID in {name}"), |_| pid().is_some());
+        let process = JobProcess(purr_sys::os::process_end(pid().unwrap()).unwrap());
+        assert!(process.running(), "{name} already exited");
+        process
+    }
+
     fn logs(&self) -> String {
         let all = self.controller.iter().chain(self.nodes.iter().flatten());
         all.fold(String::new(), |mut text, s| {
@@ -543,13 +561,52 @@ pub(crate) fn keygen(path: &Path) {
     assert!(done.as_ref().unwrap().status.success(), "{done:?}");
 }
 
-/// True if a process with this text in its command line runs.
-pub(crate) fn is_running(text: &str) -> bool {
-    let list = std::fs::read_dir("/proc").unwrap().flatten();
-    let own = std::process::id().to_string();
-    let lines = list
-        .filter(|p| p.file_name().to_string_lossy() != own)
-        .filter_map(|p| std::fs::read(p.path().join("cmdline")).ok());
-    let mut lines = lines.map(|l| String::from_utf8_lossy(&l).replace('\0', " "));
-    lines.any(|line| line.contains(text))
+pub(crate) struct JobProcess(OwnedFd);
+
+impl JobProcess {
+    pub(crate) fn running(&self) -> bool {
+        let mut fds = [PollFd::new(&self.0, PollFlags::IN)];
+        loop {
+            match poll(&mut fds, Some(&Timespec::default())) {
+                Err(rustix::io::Errno::INTR) => {}
+                result => return result.unwrap() == 0,
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_starts_keep_fixture_settings_and_one_requested_mode() {
+    use purr_core::cluster::CommitMode;
+
+    let c = Cluster::prepared(Plan::default(), reserve_port());
+    let path = c.path("purr.conf");
+    for mode in [CommitMode::Disk, CommitMode::Crash, CommitMode::Fast] {
+        std::fs::write(&path, "KeyFile=/example/key").unwrap();
+        commit_mode::install(&path, mode);
+        commit_mode::install(&path, mode);
+        assert_eq!(
+            c.read("purr.conf"),
+            format!("KeyFile=/example/key\nCommitMode={}\n", mode.name())
+        );
+        let daemon = purr_conf::load(&c.config).unwrap().daemon;
+        assert_eq!(daemon.key_file, Some(PathBuf::from("/example/key")));
+        assert_eq!(daemon.commit_mode, mode);
+    }
+}
+
+#[test]
+fn a_sleeper_with_the_same_arguments_does_not_hide_an_exit() {
+    let c = Cluster::prepared(Plan::default(), reserve_port());
+    let spawn = || Command::new("sleep").arg("5").spawn().unwrap();
+    let mut ours = spawn();
+    let mut other = spawn();
+    std::fs::write(c.path("child"), ours.id().to_string()).unwrap();
+    let child = c.process("child");
+    ours.kill().unwrap();
+    ours.wait().unwrap();
+    assert!(!child.running());
+    assert!(other.try_wait().unwrap().is_none());
+    other.kill().unwrap();
+    other.wait().unwrap();
 }

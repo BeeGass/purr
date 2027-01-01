@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use purr_conf::{DaemonConfig, Loaded};
-use purr_core::cluster::NodeConfig;
+use purr_core::cluster::{CommitMode, NodeConfig};
 use purr_ctld::Settings;
 use purr_net::paths;
 use purr_net::poll::{Poller, Waker};
@@ -56,8 +56,11 @@ pub(super) fn this_machine() -> Loaded {
     )
 }
 
-fn settings(loaded: &Loaded) -> Settings {
+fn settings(loaded: &Loaded, commit_mode: CommitMode) -> Settings {
     let mut notices: Vec<String> = loaded.notices.iter().map(ToString::to_string).collect();
+    if loaded.daemon.commit_mode != commit_mode {
+        notices.push("warning: CommitMode is fixed at startup and HA requires disk".to_owned());
+    }
     let tokens = loaded.daemon.jwt.as_ref().and_then(|jwt| {
         let usual = || loaded.daemon.state_dir.join("jwt_hs256.key");
         let key_file = jwt.key_file.clone().unwrap_or_else(usual);
@@ -88,6 +91,7 @@ fn settings(loaded: &Loaded) -> Settings {
             .params
             .keep_history
             .map(|kept| Duration::from_millis(kept.0.unsigned_abs())),
+        commit_mode,
         tokens,
         federation_key: loaded.daemon.federation_key.clone(),
     }
@@ -292,6 +296,7 @@ pub(crate) fn run(roles: Roles, args: &[String]) -> Result<(), String> {
             user_state(),
         );
         let ha_plan = ha_boot::prepare(path.as_deref(), &loaded, &name, &run_dir, &state_dir)?;
+        let commit_mode = ha_plan.commit_mode(loaded.daemon.commit_mode);
         let ha_bridge = match ha_plan {
             HaBootPlan::Disabled => None,
             HaBootPlan::Active(bridge) => bridge,
@@ -328,7 +333,7 @@ pub(crate) fn run(roles: Roles, args: &[String]) -> Result<(), String> {
         };
         let load = move || {
             let loaded = load_for(me, path.as_deref())?;
-            let mut settings = settings(&loaded);
+            let mut settings = settings(&loaded, commit_mode);
             let changed = trust.changed(&loaded.daemon);
             settings.notices.extend(changed.map(str::to_owned));
             settings

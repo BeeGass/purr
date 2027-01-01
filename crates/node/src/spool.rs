@@ -80,12 +80,60 @@ pub(crate) fn create(path: &Path, mode: u32) -> io::Result<File> {
 /// after a crash; callers that require directory-entry durability follow up
 /// with [`sync_dir`].
 pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace(path, bytes, true)
+}
+
+/// Writes replaceable launch and supervisor metadata without waiting for the disk, unless
+/// the run owns hardware whose state outlives the machine's next start.
+///
+/// Whoever reads it while the machine runs finds all of it or nothing. After the machine has
+/// stopped it can be missing or empty, and nothing depends on it then: the controller takes
+/// every run of a node that has started again for lost (`Reboot` in `proof/tla/Purr.tla`).
+pub(crate) fn note(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    debug_assert!(matches!(name, LAUNCH | RECORD | SHEPHERD));
+    replace(&dir.join(name), bytes, owns_hardware(dir))
+}
+
+/// A completion is the only record of what actually ran until the controller confirms it.
+/// Sync the new inode before rename, then both the entry and its run directory. The shepherd
+/// does this before notifying the daemon, outside the daemon's event loop.
+pub(crate) fn report(dir: &Path, bytes: &[u8]) -> io::Result<()> {
+    write(&dir.join(REPORT), bytes)?;
+    sync_report_dirs(dir)
+}
+
+fn replace(path: &Path, bytes: &[u8], synced: bool) -> io::Result<()> {
     let partial = path.with_extension("tmp");
     let mut file = create(&partial, 0o600)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    if synced {
+        file.sync_all()?;
+    }
     drop(file);
     std::fs::rename(&partial, path)
+}
+
+/// True if what a run has done to hardware has to be undone even after a restart of the machine.
+/// A marker that cannot be looked for counts as there.
+fn owns_hardware(dir: &Path) -> bool {
+    [
+        crate::equipment::MANAGED,
+        crate::gpu_scrub::MARKER,
+        crate::tenant::MARKER,
+    ]
+    .iter()
+    .any(|marker| !matches!(dir.join(marker).try_exists(), Ok(false)))
+}
+
+/// On takeover the previous writer may have stopped between rename and directory sync.
+pub(crate) fn settle(dir: &Path) -> io::Result<()> {
+    sync(&dir.join(REPORT))?;
+    sync_report_dirs(dir)
+}
+
+fn sync_report_dirs(dir: &Path) -> io::Result<()> {
+    sync_dir(dir)?;
+    dir.parent().map_or(Ok(()), sync_dir)
 }
 
 /// Reads a saved value; `None` if it is missing or damaged.
@@ -191,6 +239,53 @@ pub(crate) fn socket_path(path: &Path) -> io::Result<SocketPath> {
 mod tests {
     use super::*;
     use std::os::unix::net::{UnixListener, UnixStream};
+
+    #[test]
+    fn hardware_markers_require_synchronous_launch_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("job7.0");
+        std::fs::create_dir(&run).unwrap();
+        assert!(!owns_hardware(&run));
+        note(&run, RECORD, b"owner 1000\n").unwrap();
+        note(&run, RECORD, b"owner 1001\n").unwrap();
+        assert_eq!(std::fs::read(run.join(RECORD)).unwrap(), b"owner 1001\n");
+        assert!(!run.join("record.tmp").exists());
+        for marker in [
+            crate::equipment::MANAGED,
+            crate::gpu_scrub::MARKER,
+            crate::tenant::MARKER,
+        ] {
+            write(&run.join(marker), b"1").unwrap();
+            assert!(owns_hardware(&run), "{marker}");
+            std::fs::remove_file(run.join(marker)).unwrap();
+        }
+        // Where it cannot be told, it is waited for.
+        assert!(owns_hardware(Path::new("/proc/self/exe/x")));
+    }
+
+    #[test]
+    fn an_ordinary_report_requires_both_directory_syncs() {
+        let root = tempfile::tempdir().unwrap();
+        let spool = root.path().join("spool");
+        let run = spool.join("job7.0");
+        std::fs::create_dir_all(&run).unwrap();
+        assert!(!owns_hardware(&run));
+        assert!(settle(&run).is_err());
+        // Both aliases allow writing the file but fail the corresponding O_NOFOLLOW sync.
+        let run_link = root.path().join("alias-run");
+        let spool_link = root.path().join("alias-spool");
+        std::os::unix::fs::symlink(&run, &run_link).unwrap();
+        std::os::unix::fs::symlink(&spool, &spool_link).unwrap();
+        for alias in [run_link, spool_link.join("job7.0")] {
+            assert!(report(&alias, b"done").is_err());
+            assert_eq!(std::fs::read(run.join(REPORT)).unwrap(), b"done");
+            assert!(settle(&alias).is_err());
+        }
+        report(&run, b"durable").unwrap();
+        settle(&run).unwrap();
+        assert_eq!(std::fs::read(run.join(REPORT)).unwrap(), b"durable");
+        assert!(!run.join("report.tmp").exists());
+    }
 
     #[test]
     fn a_spool_that_anyone_can_write_to_is_refused() {
