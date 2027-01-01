@@ -90,6 +90,7 @@ run_stage0() {
   python3 -B scripts/pin_release_manifests.py --verify-no-unpinned
   python3 -B scripts/test_pin_release_manifests.py
   python3 -B scripts/test_model_shards.py
+  python3 -B scripts/test_ci_scope.py
   python3 -B scripts/test_release_notes.py
   python3 -B scripts/release_notes.py >/dev/null
   python3 -B scripts/test_simulation_runs.py
