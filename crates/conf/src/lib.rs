@@ -49,9 +49,11 @@ pub use mpi::{StepSettings, mpi_settings, step_settings};
 pub use settings::ha::{
     ControllerEndpoint, DEFAULT_CONTROLLER_PORT, DEFAULT_HA_HEARTBEAT_MS, DEFAULT_HA_LEASE_MS,
     HaConfigError, HaSettings, MAX_ENDPOINT_LEN, MAX_HA_CONTROLLERS, MAX_HA_READ_REPLICAS,
-    parse_controller_endpoint, parse_ha_directives,
+    parse_controller_endpoint, parse_ha_directives, parse_ha_settings_from_config,
+    parse_slurm_conf_ha_settings,
 };
 pub use soak::describe as soak_settings;
+pub use unified::parse_toml_ha_settings;
 
 /// What the configuration files say.
 #[derive(Clone, Debug)]

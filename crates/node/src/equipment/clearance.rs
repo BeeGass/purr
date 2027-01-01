@@ -115,7 +115,7 @@ impl Register {
     }
 
     fn save(&self, dir: &Path) -> io::Result<()> {
-        let payload = postcard::to_stdvec(self).map_err(io::Error::other)?;
+        let payload = purr_net::to_vec(self).map_err(io::Error::from)?;
         let mut bytes = Sha256::digest(&payload).to_vec();
         bytes.extend_from_slice(&payload);
         persist(dir, REGISTER, &bytes)
@@ -470,7 +470,7 @@ mod tests {
         // Offered -> Owned -> Restored for RUN_TWO.
         offer(path, RUN_TWO).unwrap();
         let intent = saved_for(RUN_TWO, "owner000000000000000000000000001");
-        let bytes = postcard::to_stdvec(&intent).unwrap();
+        let bytes = purr_net::to_vec(&intent).unwrap();
         persist(path, super::super::INTENT, &bytes).unwrap();
         activate(path, &intent).unwrap();
         assert!(owns(path, &intent).unwrap());

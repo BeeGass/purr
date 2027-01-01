@@ -49,6 +49,10 @@ const FORCE_WAIT: Duration = Duration::from_secs(32);
 const DRAIN_WAIT: Duration = Duration::from_secs(10);
 /// The pause before looking for a lost controller again.
 const RETRY: Duration = Duration::from_millis(500);
+/// Fast initial pause before retrying an interactive attach while a node daemon restarts.
+const REKNOCK_FAST: Duration = Duration::from_millis(50);
+/// Maximum wall time spent retrying an initial interactive attach before failing unreachable.
+const REKNOCK_GIVE_UP: Duration = Duration::from_secs(10);
 /// Buffered output or input beyond which nothing more is read.
 const FULL: usize = 1 << 20;
 /// How long to wait for more tasks that fail in the same way before it is said which did: of
@@ -114,6 +118,21 @@ struct Link {
     taken: Option<u64>,
 }
 
+impl Link {
+    pub(super) fn disconnected(node: &str) -> Self {
+        Self {
+            end: None,
+            node: node.to_owned(),
+            fed: false,
+            started: false,
+            holder: false,
+            told: false,
+            sent: 0,
+            taken: None,
+        }
+    }
+}
+
 /// What goes with a job or a step beside what asks for it.
 pub(super) struct Beside {
     pub(super) extras: Extras,
@@ -171,6 +190,8 @@ pub(super) struct Session<'s> {
     bcast: Option<Bcast>,
     /// `srun` ended the tasks itself; their deaths by signal are no news.
     quiet_deaths: bool,
+    /// Deadline until which transient connection failures on initial job attach retry.
+    reknock_until: Option<Instant>,
     timers: Vec<(Instant, Timer)>,
     /// What the nodes of an MPI step have to tell each other.
     pmi: pmi::Pmi,
@@ -254,6 +275,7 @@ impl<'s> Session<'s> {
             lead: 0,
             bcast: None,
             quiet_deaths: false,
+            reknock_until: None,
             timers: Vec::new(),
             pmi: pmi::Pmi::new(set.mpi.unwrap_or_default()),
             capture: None,

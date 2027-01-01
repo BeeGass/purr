@@ -53,7 +53,7 @@ def recoverPrefix : WalSegment → List SealedFrame
   | .written f :: rest =>
     if f.crcValid then f :: recoverPrefix rest else []
 
-private theorem recoverPrefix_map_written_valid (frames : List SealedFrame)
+theorem recoverPrefix_map_written_valid (frames : List SealedFrame)
     (hvalid : ∀ f ∈ frames, f.crcValid = true) :
     recoverPrefix (frames.map .written) = frames := by
   induction frames with
@@ -95,7 +95,7 @@ private theorem recoverPrefix_append_invalid (pre tail : WalSegment) (torn : Sea
       | false => simp only [Bool.false_eq_true, ite_false]
       | true => rw [ite_eq_left rfl, ite_eq_left rfl, ih]
 
-private theorem recoverPrefix_append_replicate_zero (frames : List SealedFrame) (n : Nat)
+theorem recoverPrefix_append_replicate_zero (frames : List SealedFrame) (n : Nat)
     (hvalid : ∀ f ∈ frames, f.crcValid = true) :
     recoverPrefix (frames.map .written ++ List.replicate n .zeroSlot) = frames := by
   cases n with
@@ -107,7 +107,7 @@ private theorem recoverPrefix_append_replicate_zero (frames : List SealedFrame) 
     rw [recoverPrefix_append_zero]
     exact recoverPrefix_map_written_valid frames hvalid
 
-private theorem recoverPrefix_append_torn_zero (frames : List SealedFrame) (torn : SealedFrame)
+theorem recoverPrefix_append_torn_zero (frames : List SealedFrame) (torn : SealedFrame)
     (n : Nat) (hvalid : ∀ f ∈ frames, f.crcValid = true) (htorn : torn.crcValid = false) :
     recoverPrefix (frames.map .written ++ .written torn :: List.replicate n .zeroSlot) =
       frames := by
@@ -135,7 +135,7 @@ def crashAt (frames : List SealedFrame) (cap k : Nat) (torn : Option SealedFrame
   | none => base
   | some t => base.set k (.written t)
 
-private theorem set_append_cons {α : Type} (xs ys : List α) (x v : α) :
+theorem set_append_cons {α : Type} (xs ys : List α) (x v : α) :
     (xs ++ x :: ys).set xs.length v = xs ++ v :: ys := by
   induction xs with
   | nil => rfl

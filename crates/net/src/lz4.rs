@@ -224,7 +224,12 @@ pub fn decompress_block(input: &[u8], max_output_len: usize) -> Result<Vec<u8>, 
     if input.is_empty() {
         return Ok(Vec::new());
     }
-    let mut out = Vec::with_capacity(input.len().min(max_output_len));
+    let initial_cap = input
+        .len()
+        .saturating_mul(4)
+        .min(max_output_len)
+        .min(4 << 20);
+    let mut out = Vec::with_capacity(initial_cap);
     let mut pos = 0_usize;
 
     while let Some(&token) = input.get(pos) {
@@ -279,11 +284,18 @@ pub fn decompress_block(input: &[u8], max_output_len: usize) -> Result<Vec<u8>, 
         };
 
         let copy_start = out.len() - offset;
-        let mut left = match_len;
-        while left > 0 {
-            let take = left.min(offset);
-            out.extend_from_within(copy_start..copy_start + take);
-            left -= take;
+        if offset == 1 {
+            let fill = out[copy_start];
+            out.resize(out.len() + match_len, fill);
+        } else {
+            let mut left = match_len;
+            let mut avail = offset;
+            while left > 0 {
+                let take = left.min(avail);
+                out.extend_from_within(copy_start..copy_start + take);
+                left -= take;
+                avail = avail.saturating_add(take);
+            }
         }
     }
 

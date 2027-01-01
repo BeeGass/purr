@@ -93,7 +93,7 @@ fn a_report_of_another_version_keeps_its_result() {
 
 #[test]
 fn every_end_has_a_code_of_its_own() {
-    for code in 0..9 {
+    for code in 0..=9 {
         assert_eq!(end_code(end_of(code)), code);
     }
     assert_eq!(end_of(200), NodeEnd::Ended);

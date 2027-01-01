@@ -8,10 +8,14 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use purr_core::step::{FileSpec, FromStep, Knock, ToStep};
+use purr_net::Conn;
+use purr_net::bcast_tree::Treewidth;
 use purr_net::lz4;
+pub(crate) use purr_sys::os::error_words as words;
 
 use crate::ctl::Target;
 use crate::reach;
@@ -40,6 +44,16 @@ impl TransferStats {
         self.raw_blocks = self.raw_blocks.saturating_add(other.raw_blocks);
     }
 
+    /// Scales per-node transfer statistics by the number of nodes receiving the payload.
+    pub(crate) const fn scale(self, count: u64) -> Self {
+        Self {
+            raw_bytes: self.raw_bytes.saturating_mul(count),
+            wire_bytes: self.wire_bytes.saturating_mul(count),
+            lz4_blocks: self.lz4_blocks.saturating_mul(count),
+            raw_blocks: self.raw_blocks.saturating_mul(count),
+        }
+    }
+
     pub(crate) fn ratio(self) -> f64 {
         if self.wire_bytes == 0 {
             1.0
@@ -47,6 +61,46 @@ impl TransferStats {
             self.raw_bytes as f64 / self.wire_bytes as f64
         }
     }
+
+    const fn record(&mut self, raw_len: usize, wire_len: usize, used_lz4: bool) {
+        self.raw_bytes = self.raw_bytes.saturating_add(raw_len as u64);
+        self.wire_bytes = self.wire_bytes.saturating_add(wire_len as u64);
+        if used_lz4 {
+            self.lz4_blocks = self.lz4_blocks.saturating_add(1);
+        } else {
+            self.raw_blocks = self.raw_blocks.saturating_add(1);
+        }
+    }
+}
+
+/// Parses `--compress` / `SBCAST_COMPRESS` / `SLURM_COMPRESS` flag values.
+pub(crate) fn parse_compress(raw: &str) -> Option<bool> {
+    if raw.is_empty()
+        || raw.eq_ignore_ascii_case("lz4")
+        || raw == "1"
+        || raw.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else if raw.eq_ignore_ascii_case("none")
+        || raw.eq_ignore_ascii_case("off")
+        || raw == "0"
+        || raw.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Parses `--treewidth=N|off` / `SBCAST_FANOUT` / `SLURM_TREEWIDTH` values.
+pub(crate) fn parse_treewidth(text: &str) -> Option<Treewidth> {
+    if text.eq_ignore_ascii_case("off") {
+        return Some(Treewidth::Off);
+    }
+    text.parse::<usize>()
+        .ok()
+        .filter(|&w| w >= 1)
+        .map(Treewidth::Width)
 }
 
 /// Encodes one file chunk as [`ToStep::StdinLz4`] when LZ4 shrinks it strictly below
@@ -67,11 +121,109 @@ pub(crate) fn compress_chunk(chunk: &[u8]) -> (ToStep, bool) {
     (ToStep::Stdin(chunk.to_vec()), false)
 }
 
-/// An error as the C library words it.
-pub(crate) fn words(error: &io::Error) -> String {
-    let text = error.to_string();
-    let end = text.find(" (os error ").unwrap_or(text.len());
-    text[..end].to_owned()
+fn wire_payload_len(msg: &ToStep, fallback: usize) -> usize {
+    match msg {
+        ToStep::StdinLz4 { data, .. } | ToStep::Stdin(data) => data.len(),
+        _ => fallback,
+    }
+}
+
+/// Minimum file size that enables parallel per-chunk LZ4 compression.
+const PARALLEL_COMPRESS_THRESHOLD: usize = 512 << 10;
+
+/// Pre-read and optionally LZ4-compressed file payload shared across all target nodes.
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedFile {
+    /// Encoded frames ending with [`ToStep::StdinEnd`].
+    pub(crate) frames: Arc<[ToStep]>,
+    /// Per-node byte and block counts for one delivered copy.
+    pub(crate) stats: TransferStats,
+}
+
+impl PreparedFile {
+    /// Reads `source` once into `block`-sized frames and compresses each chunk once when
+    /// `compress` is enabled.
+    pub(crate) fn read(
+        source: &Path,
+        size: u64,
+        block: usize,
+        compress: bool,
+    ) -> Result<Self, String> {
+        let failed = |e: io::Error| words(&e);
+        let mut file = File::open(source).map_err(failed)?;
+        let chunk_cap = block.clamp(BLOCKS.0, BLOCKS.1);
+        let mut raw_chunks = Vec::new();
+        let mut left = size;
+        while left > 0 {
+            let most = chunk_cap.min(usize::try_from(left).unwrap_or(usize::MAX));
+            let mut buf = vec![0_u8; most];
+            let mut filled = 0_usize;
+            while filled < most {
+                let n = file.read(&mut buf[filled..most]).map_err(failed)?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled == 0 {
+                break;
+            }
+            buf.truncate(filled);
+            raw_chunks.push(buf);
+            left -= filled as u64;
+        }
+
+        let mut stats = TransferStats::default();
+        let mut frames = Vec::with_capacity(raw_chunks.len() + 1);
+        if compress {
+            let compressed: Vec<(ToStep, bool, usize)> =
+                if size >= PARALLEL_COMPRESS_THRESHOLD as u64 && raw_chunks.len() >= 2 {
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = raw_chunks
+                            .into_iter()
+                            .map(|chunk| {
+                                scope.spawn(move || {
+                                    let raw_len = chunk.len();
+                                    let (msg, used_lz4) = compress_chunk(&chunk);
+                                    (msg, used_lz4, raw_len)
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|handle| {
+                                handle
+                                    .join()
+                                    .map_err(|_| "compression worker failed".to_owned())
+                            })
+                            .collect::<Result<Vec<_>, _>>()
+                    })?
+                } else {
+                    raw_chunks
+                        .into_iter()
+                        .map(|chunk| {
+                            let raw_len = chunk.len();
+                            let (msg, used_lz4) = compress_chunk(&chunk);
+                            (msg, used_lz4, raw_len)
+                        })
+                        .collect()
+                };
+            for (msg, used_lz4, raw_len) in compressed {
+                stats.record(raw_len, wire_payload_len(&msg, raw_len), used_lz4);
+                frames.push(msg);
+            }
+        } else {
+            for chunk in raw_chunks {
+                stats.record(chunk.len(), chunk.len(), false);
+                frames.push(ToStep::Stdin(chunk));
+            }
+        }
+        frames.push(ToStep::StdinEnd);
+        Ok(Self {
+            frames: Arc::from(frames),
+            stats,
+        })
+    }
 }
 
 /// How files are sent.
@@ -117,6 +269,48 @@ impl Sender<'_> {
             .map(|_| ())
     }
 
+    fn open_conn(&self, node: &str, knock: &Knock, queued: bool) -> Result<Conn, String> {
+        let mut conn = if queued {
+            reach::connect_queued(self.home, node)
+        } else {
+            reach::connect(self.home, node)
+        }
+        .map_err(|e| words(&e))?;
+        let stream = conn.stream();
+        stream
+            .set_read_timeout(Some(self.patience))
+            .and_then(|()| stream.set_write_timeout(Some(self.patience)))
+            .map_err(|e| words(&e))?;
+        conn.send(knock).map_err(|e| words(&e))?;
+        Ok(conn)
+    }
+
+    /// Sends a pre-read, pre-compressed [`PreparedFile`] to `node` with `knock`.
+    pub(crate) fn send_prepared(
+        &self,
+        node: &str,
+        knock: &Knock,
+        prepared: &PreparedFile,
+    ) -> Result<TransferStats, String> {
+        let mut conn = self.open_conn(node, knock, true)?;
+        let sent = (|| {
+            let frames = &prepared.frames;
+            if frames.len() >= 2 {
+                let last_two = frames.len() - 2;
+                for frame in &frames[..last_two] {
+                    conn.send(frame)?;
+                }
+                conn.queue(&frames[last_two]);
+                conn.send(&frames[last_two + 1])
+            } else if let Some(only) = frames.first() {
+                conn.send(only)
+            } else {
+                conn.send(&ToStep::StdinEnd)
+            }
+        })();
+        finish_transfer(&mut conn, sent, prepared.stats)
+    }
+
     pub(crate) fn transfer_with_stats(
         &self,
         node: &str,
@@ -124,16 +318,8 @@ impl Sender<'_> {
         source: &Path,
         knock: &Knock,
     ) -> Result<TransferStats, String> {
-        let failed = |e: io::Error| words(&e);
-        let mut file = File::open(source).map_err(failed)?;
-        let mut conn = reach::connect(self.home, node).map_err(failed)?;
-        let stream = conn.stream();
-        stream
-            .set_read_timeout(Some(self.patience))
-            .and_then(|()| stream.set_write_timeout(Some(self.patience)))
-            .map_err(failed)?;
-        conn.send(knock).map_err(failed)?;
-        // A node that refuses says why, and may close before all has been sent.
+        let mut file = File::open(source).map_err(|e| words(&e))?;
+        let mut conn = self.open_conn(node, knock, false)?;
         let mut stats = TransferStats::default();
         let sent = (|| {
             let mut block = vec![0; self.block.clamp(BLOCKS.0, BLOCKS.1)];
@@ -145,39 +331,33 @@ impl Sender<'_> {
                     break;
                 }
                 let chunk = &block[..n];
-                if self.compress {
-                    let (msg, used_lz4) = compress_chunk(chunk);
-                    let wire_len = match &msg {
-                        ToStep::StdinLz4 { data, .. } | ToStep::Stdin(data) => data.len(),
-                        _ => chunk.len(),
-                    };
-                    conn.send(&msg)?;
-                    stats.raw_bytes = stats.raw_bytes.saturating_add(n as u64);
-                    stats.wire_bytes = stats.wire_bytes.saturating_add(wire_len as u64);
-                    if used_lz4 {
-                        stats.lz4_blocks = stats.lz4_blocks.saturating_add(1);
-                    } else {
-                        stats.raw_blocks = stats.raw_blocks.saturating_add(1);
-                    }
+                let (msg, used_lz4) = if self.compress {
+                    compress_chunk(chunk)
                 } else {
-                    conn.send(&ToStep::Stdin(chunk.to_vec()))?;
-                    stats.raw_bytes = stats.raw_bytes.saturating_add(n as u64);
-                    stats.wire_bytes = stats.wire_bytes.saturating_add(n as u64);
-                    stats.raw_blocks = stats.raw_blocks.saturating_add(1);
-                }
+                    (ToStep::Stdin(chunk.to_vec()), false)
+                };
+                conn.send(&msg)?;
+                stats.record(n, wire_payload_len(&msg, n), used_lz4);
                 left -= n as u64;
             }
             conn.send(&ToStep::StdinEnd)
         })();
-        match conn.recv::<FromStep>() {
-            Ok(Some(FromStep::Ended { .. })) => Ok(stats),
-            Ok(Some(FromStep::Refused(why))) => Err(why),
-            // It closed without an answer: what we could not send says why.
-            Ok(_) => Err(sent
-                .err()
-                .map_or_else(|| "the node hung up".to_owned(), |e| words(&e))),
-            Err(e) => Err(words(&e)),
-        }
+        finish_transfer(&mut conn, sent, stats)
+    }
+}
+
+fn finish_transfer(
+    conn: &mut Conn,
+    sent: io::Result<()>,
+    stats: TransferStats,
+) -> Result<TransferStats, String> {
+    match conn.recv::<FromStep>() {
+        Ok(Some(FromStep::Ended { .. })) => Ok(stats),
+        Ok(Some(FromStep::Refused(why))) => Err(why),
+        Ok(_) => Err(sent
+            .err()
+            .map_or_else(|| "the node hung up".to_owned(), |e| words(&e))),
+        Err(e) => Err(words(&e)),
     }
 }
 
@@ -209,4 +389,41 @@ fn listed(said: &str, excluded: &[&str]) -> Vec<PathBuf> {
     found
         .filter(|path| !excluded.iter().any(|dir| path.starts_with(dir)))
         .collect()
+}
+
+#[cfg(test)]
+mod prepared_tests {
+    use super::*;
+
+    #[test]
+    fn prepared_file_reads_and_compresses_once_with_accurate_stats() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("payload.bin");
+        let payload = vec![0xAB_u8; 1 << 20];
+        std::fs::write(&path, &payload).unwrap();
+
+        let compressed = PreparedFile::read(&path, payload.len() as u64, BLOCK, true).unwrap();
+        assert_eq!(compressed.stats.raw_bytes, 1 << 20);
+        assert_eq!(compressed.stats.lz4_blocks, 4);
+        assert!(compressed.stats.wire_bytes < compressed.stats.raw_bytes);
+        assert!(matches!(compressed.frames.last(), Some(ToStep::StdinEnd)));
+        assert_eq!(compressed.frames.len(), 5);
+
+        let scaled = compressed.stats.scale(64);
+        assert_eq!(scaled.raw_bytes, 64 * (1 << 20));
+        assert_eq!(scaled.lz4_blocks, 256);
+
+        let raw = PreparedFile::read(&path, payload.len() as u64, BLOCK, false).unwrap();
+        assert_eq!(raw.stats.raw_bytes, 1 << 20);
+        assert_eq!(raw.stats.wire_bytes, 1 << 20);
+        assert_eq!(raw.stats.raw_blocks, 4);
+        assert_eq!(raw.stats.lz4_blocks, 0);
+
+        let empty_path = dir.path().join("empty.bin");
+        std::fs::write(&empty_path, b"").unwrap();
+        let empty = PreparedFile::read(&empty_path, 0, BLOCK, true).unwrap();
+        assert_eq!(empty.frames.len(), 1);
+        assert!(matches!(empty.frames[0], ToStep::StdinEnd));
+        assert_eq!(empty.stats, TransferStats::default());
+    }
 }

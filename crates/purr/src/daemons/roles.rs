@@ -147,6 +147,38 @@ fn controller_is_here(daemon: &DaemonConfig, node: &str, nodes: &[NodeConfig]) -
         || of_node.is_some_and(|n| n.hostname == host)
 }
 
+/// Returns `true` when the explicitly configured node declares no GPU or shard GRES
+/// and no managed hardware profiles, so `noded` can skip spawning `purr meter --describe`.
+fn configured_node_has_no_gpus(loaded: &Loaded, name: &str) -> bool {
+    if !loaded.cluster.params.node.hardware.is_empty() {
+        return false;
+    }
+    let Some(node_cfg) = loaded.cluster.nodes.iter().find(|n| n.name == name) else {
+        return false;
+    };
+    let has_device_gpu = node_cfg.devices.iter().any(|d| {
+        d.kind.eq_ignore_ascii_case("gpu")
+            || d.kind.eq_ignore_ascii_case("shard")
+            || d.shared_as
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("gpu") || s.eq_ignore_ascii_case("shard"))
+    });
+    let has_count_gpu = node_cfg
+        .counts
+        .iter()
+        .any(|c| c.kind.eq_ignore_ascii_case("gpu") || c.kind.eq_ignore_ascii_case("shard"));
+    !has_device_gpu && !has_count_gpu
+}
+
+fn find_node_config<'a>(nodes: &'a [NodeConfig], name: &str) -> Result<&'a NodeConfig, String> {
+    nodes.iter().find(|n| n.name == name).ok_or_else(|| {
+        format!(
+            "node {name} is not in the configuration; a host that only submits jobs runs \
+             `purr login` instead"
+        )
+    })
+}
+
 pub(crate) fn run(roles: Roles, args: &[String]) -> Result<(), String> {
     let args = parse(args)?;
     let path = args.config.clone().or_else(purr_conf::find);
@@ -172,6 +204,7 @@ pub(crate) fn run(roles: Roles, args: &[String]) -> Result<(), String> {
     // which no other process may have been started from before.
     let mut own_node = None;
     let mut ready_tx = None;
+    let mut early_node_tunnel: Option<(Arc<Tunnel>, &NodeConfig)> = None;
     let node = if roles == Roles::Controller {
         None
     } else {
@@ -180,13 +213,20 @@ pub(crate) fn run(roles: Roles, args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("{}: {e}", run_dir.display()))?;
         let mut options =
             node_options(&args, path.is_some(), daemon, name.clone(), run_dir.clone());
+        if path.is_some() && configured_node_has_no_gpus(&loaded, &name) {
+            node::hardware::set_no_gpu_probe(&options.spool_dir);
+        }
         // Wait to register with the controller until the node's tunnel exit
         // port is bound, so clients notified of registration never hit EOF.
-        if roles == Roles::Node && keys.is_some() {
+        let node_cfg = if roles == Roles::Node && keys.is_some() {
+            let node_cfg = find_node_config(&loaded.cluster.nodes, &name)?;
             let (tx, rx) = std::sync::mpsc::channel();
             options.ready = Some(rx);
             ready_tx = Some(tx);
-        }
+            Some(node_cfg)
+        } else {
+            None
+        };
         // Without its node daemon a single machine can run nothing: end both.
         let finished = if roles == Roles::Both {
             // The first job that comes finds the node there.
@@ -197,6 +237,10 @@ pub(crate) fn run(roles: Roles, args: &[String]) -> Result<(), String> {
             &signals
         };
         let node = spawn_node(options, &node_stop, finished.clone())?;
+        // Overlap `purr tunnel` subprocess startup with `noded` initialization.
+        if let (Some(keys), Some(node_cfg)) = (keys.as_ref(), node_cfg) {
+            early_node_tunnel = Some((tunnel(keys, &loaded, &run_dir)?, node_cfg));
+        }
         if !listening(&node, &paths::node(&run_dir)) {
             return joined(node);
         }
@@ -206,7 +250,12 @@ pub(crate) fn run(roles: Roles, args: &[String]) -> Result<(), String> {
         Some(node)
     };
     let trust = Trust::of(daemon);
-    let mut ways = if roles == Roles::Controller {
+    let mut ways = if let Some((tun, node_cfg)) = early_node_tunnel {
+        Ways {
+            controller: None,
+            gate: finish_node_tunnel(tun, node_cfg, keys.as_ref(), &loaded, &name, &run_dir)?,
+        }
+    } else if roles == Roles::Controller {
         Ways::default()
     } else {
         keys.as_ref()
@@ -347,11 +396,14 @@ fn spawn_node(
 
 /// Waits until the node daemon listens, which it does not say otherwise. False if it ended.
 fn listening(node: &JoinHandle<io::Result<()>>, socket: &Path) -> bool {
+    let mut wait = Duration::from_micros(200);
+    let max_wait = Duration::from_millis(2);
     while UnixStream::connect(socket).is_err() {
         if node.is_finished() {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(max_wait);
     }
     true
 }
@@ -394,6 +446,25 @@ struct Ways {
     gate: Option<Arc<Tunnel>>,
 }
 
+fn finish_node_tunnel(
+    tun: Arc<Tunnel>,
+    node_cfg: &NodeConfig,
+    wire_gate: Option<&Keys>,
+    loaded: &Loaded,
+    name: &str,
+    run_dir: &Path,
+) -> Result<Option<Arc<Tunnel>>, String> {
+    let mut gate = None;
+    if let Some(keys) = wire_gate
+        && !controller_is_here(&loaded.daemon, name, &loaded.cluster.nodes)
+    {
+        ways_out(&tun, keys, loaded, run_dir)?;
+        gate = Some(Arc::clone(&tun));
+    }
+    tun.exit(listen(node_cfg.port)?, paths::node(run_dir));
+    Ok(gate)
+}
+
 /// Starts the tunnels of a daemon in a cluster with a key. The controller and the node daemon
 /// each have one, with the same key, because only the controller's lets guests in. The node
 /// daemon must be listening already.
@@ -415,18 +486,10 @@ fn tunnels(
         ways.controller = Some((tunnel, listen(daemon.controller_port)?));
     }
     if roles != Roles::Controller {
-        let node = nodes.iter().find(|n| n.name == name).ok_or_else(|| {
-            format!(
-                "node {name} is not in the configuration; a host that only submits jobs runs \
-                 `purr login` instead"
-            )
-        })?;
-        let tunnel = tunnel(keys, loaded, run_dir)?;
-        if roles == Roles::Node && !controller_is_here(daemon, name, nodes) {
-            ways_out(&tunnel, keys, loaded, run_dir)?;
-            ways.gate = Some(Arc::clone(&tunnel));
-        }
-        tunnel.exit(listen(node.port)?, paths::node(run_dir));
+        let node = find_node_config(nodes, name)?;
+        let tun = tunnel(keys, loaded, run_dir)?;
+        let wire_gate = (roles == Roles::Node).then_some(keys);
+        ways.gate = finish_node_tunnel(tun, node, wire_gate, loaded, name, run_dir)?;
     }
     Ok(ways)
 }

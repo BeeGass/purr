@@ -9,21 +9,21 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use purr_conf::HaSettings;
 
 use crate::ha::HaRole;
 use crate::ha::service::{
-    ClientHaResponse, HaNodeConfig, HaPromotionPolicy, HaReplicaNode, HaSocketHandle, PeerEndpoint,
-    StoreSyncSink,
+    CheckedStoreSyncSink, ClientHaResponse, HaNodeConfig, HaPromotionPolicy, HaReplicaNode,
+    HaSocketHandle, PeerEndpoint,
 };
 
 /// Magic prefix tagging store-file replication payloads inside [`purr_store::ha::HaWalEnvelope`].
@@ -44,6 +44,23 @@ pub const MAX_STORE_NAME_BYTES: usize = 128;
 
 /// Default interval in milliseconds between primary store scans when WAL syncing is active.
 pub const DEFAULT_WAL_SYNC_INTERVAL_MS: u64 = 25;
+
+/// Default bounded wait in milliseconds for [`HaSyncMode::Quorum`] replication acknowledgements.
+pub const DEFAULT_QUORUM_SYNC_TIMEOUT_MS: u64 = 500;
+
+/// Number of WAL scan cycles between periodic full-file re-verifications from offset `0`.
+const FULL_VERIFY_EVERY_SCANS: u64 = 64;
+
+/// Replication durability mode for an active HA primary controller.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HaSyncMode {
+    /// Persist locally and notify the HA WAL replicator immediately in the background (default).
+    #[default]
+    AsyncPush,
+    /// Block publication of durable store tickets until committed WAL bytes replicate to quorum.
+    Quorum,
+}
 
 /// Positional write into a WAL or append-only history file with `sync_data`.
 pub const FLAG_POSITIONAL: u8 = 0;
@@ -132,6 +149,42 @@ pub struct DaemonHaConfig {
     pub replicate_store: bool,
     /// Poll interval in milliseconds for primary store scanning (`10..=500`).
     pub wal_sync_interval_ms: u64,
+    /// Replication durability mode (`AsyncPush` default or `Quorum` opt-in).
+    pub ha_sync_mode: HaSyncMode,
+}
+
+/// Collect non-local HA peer endpoints (including optional witness) and total voter count.
+#[must_use]
+pub fn collect_ha_peers(
+    settings: &HaSettings,
+    local_id: &str,
+    bind_addr: &str,
+) -> (Vec<PeerEndpoint>, usize) {
+    let mut peers = Vec::new();
+    for ctl in &settings.controllers {
+        let addr = ctl.connect_addr();
+        if ctl.host.eq_ignore_ascii_case(local_id) || addr == bind_addr {
+            continue;
+        }
+        peers.push(PeerEndpoint {
+            id: ctl.host.clone(),
+            addr,
+        });
+    }
+    if let Some(witness) = &settings.witness
+        && !peers.iter().any(|p| p.addr == *witness)
+        && *witness != bind_addr
+    {
+        peers.push(PeerEndpoint {
+            id: "witness".to_owned(),
+            addr: witness.clone(),
+        });
+    }
+    let total_voters = settings
+        .controllers
+        .len()
+        .saturating_add(usize::from(settings.witness.is_some()));
+    (peers, total_voters)
 }
 
 impl DaemonHaConfig {
@@ -150,30 +203,7 @@ impl DaemonHaConfig {
         if !is_ha_enabled(settings) {
             return None;
         }
-        let mut peers = Vec::new();
-        for ctl in &settings.controllers {
-            let addr = ctl.connect_addr();
-            if ctl.host.eq_ignore_ascii_case(local_id) || addr == bind_addr {
-                continue;
-            }
-            peers.push(PeerEndpoint {
-                id: ctl.host.clone(),
-                addr,
-            });
-        }
-        if let Some(witness) = &settings.witness
-            && !peers.iter().any(|p| p.addr == *witness)
-            && *witness != bind_addr
-        {
-            peers.push(PeerEndpoint {
-                id: "witness".to_owned(),
-                addr: witness.clone(),
-            });
-        }
-        let total_voters = settings
-            .controllers
-            .len()
-            .saturating_add(usize::from(settings.witness.is_some()));
+        let (peers, total_voters) = collect_ha_peers(settings, local_id, &bind_addr);
         let read_wait_ms = settings.heartbeat_ms.saturating_mul(2).clamp(100, 1_000);
         let has_store = state_dir.is_some() && !peers.is_empty();
         Some(Self {
@@ -192,6 +222,7 @@ impl DaemonHaConfig {
             accept_store_sync: !initial_leader && has_store,
             replicate_store: initial_leader && has_store,
             wal_sync_interval_ms: DEFAULT_WAL_SYNC_INTERVAL_MS,
+            ha_sync_mode: HaSyncMode::AsyncPush,
         })
     }
 }
@@ -333,30 +364,67 @@ impl StoreSyncFrame {
     }
 }
 
-/// Validate that `name` is an allowed single-segment controller store file (never `lock`).
-#[must_use]
-pub fn is_replicable_store_file(name: &str) -> bool {
-    if name.is_empty()
-        || name.len() > MAX_STORE_NAME_BYTES
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoreFileKind {
+    Key,
+    Snap,
+    Wal,
+    HistoryLog,
+    HistoryIdx,
+    Nodes,
+}
+
+impl StoreFileKind {
+    const fn priority(self) -> u8 {
+        match self {
+            Self::Key => 0,
+            Self::Snap => 1,
+            Self::Wal => 2,
+            Self::HistoryLog | Self::HistoryIdx => 3,
+            Self::Nodes => 4,
+        }
+    }
+
+    const fn is_atomic(self) -> bool {
+        matches!(self, Self::Key | Self::Snap | Self::HistoryIdx)
+    }
+}
+
+fn classify_store_file(name: &str) -> Option<StoreFileKind> {
+    if !(1..=MAX_STORE_NAME_BYTES).contains(&name.len())
         || name.starts_with('.')
         || name.contains(['/', '\\', '\0'])
         || name.contains("..")
     {
-        return false;
+        return None;
     }
     if name == "key" {
-        return true;
+        return Some(StoreFileKind::Key);
     }
     let numbered = |prefix: &str, suffix: &str| {
         name.strip_prefix(prefix)
             .and_then(|rest| rest.strip_suffix(suffix))
             .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
     };
-    numbered("wal-", ".log")
-        || numbered("snap-", ".bin")
-        || numbered("history-", ".log")
-        || numbered("history-", ".idx")
-        || numbered("nodes-", ".log")
+    if numbered("snap-", ".bin") {
+        Some(StoreFileKind::Snap)
+    } else if numbered("wal-", ".log") {
+        Some(StoreFileKind::Wal)
+    } else if numbered("history-", ".log") {
+        Some(StoreFileKind::HistoryLog)
+    } else if numbered("history-", ".idx") {
+        Some(StoreFileKind::HistoryIdx)
+    } else if numbered("nodes-", ".log") {
+        Some(StoreFileKind::Nodes)
+    } else {
+        None
+    }
+}
+
+/// Validate that `name` is an allowed single-segment controller store file (never `lock`).
+#[must_use]
+pub fn is_replicable_store_file(name: &str) -> bool {
+    classify_store_file(name).is_some()
 }
 
 /// Apply one encoded [`StoreSyncFrame`] into `state_dir`, ignoring non-`PHSF` payloads.
@@ -389,16 +457,15 @@ pub fn apply_store_sync_frame(state_dir: &Path, payload: &[u8]) -> Result<bool, 
                 .mode(0o600)
                 .open(&tmp)?;
             file.write_all(&frame.data)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp, &target)?;
-            sync_dir(state_dir)?;
+            finalize_atomic(file, &tmp, &target, state_dir)?;
         }
         FLAG_ATOMIC_PART => {
             let tmp = staging_path(state_dir, &frame.file_name);
             refuse_symlink(&tmp)?;
             if frame.offset == 0 {
                 remove_if_exists(&tmp)?;
+            } else {
+                require_staging_offset(&tmp, frame.offset)?;
             }
             write_positional(&tmp, frame.offset, frame.file_len, &frame.data)?;
         }
@@ -407,12 +474,16 @@ pub fn apply_store_sync_frame(state_dir: &Path, payload: &[u8]) -> Result<bool, 
             refuse_symlink(&tmp)?;
             if frame.offset == 0 {
                 remove_if_exists(&tmp)?;
+            } else {
+                require_staging_offset(&tmp, frame.offset)?;
             }
-            let file = write_positional_keep_open(&tmp, frame.offset, frame.file_len, &frame.data)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp, &target)?;
-            sync_dir(state_dir)?;
+            let exact_len = frame
+                .offset
+                .checked_add(frame.data.len() as u64)
+                .ok_or_else(|| BridgeError::InvalidFrame("atomic commit offset overflow".into()))?;
+            let file = write_positional_keep_open(&tmp, frame.offset, exact_len, &frame.data)?;
+            file.set_len(exact_len)?;
+            finalize_atomic(file, &tmp, &target, state_dir)?;
         }
         _ => {
             return Err(BridgeError::InvalidFrame(format!(
@@ -452,6 +523,25 @@ fn remove_if_exists(path: &Path) -> Result<(), BridgeError> {
     }
 }
 
+fn require_staging_offset(tmp: &Path, expected_offset: u64) -> Result<(), BridgeError> {
+    let meta = fs::symlink_metadata(tmp).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            BridgeError::InvalidFrame(format!(
+                "missing atomic staging file for non-zero offset {expected_offset}"
+            ))
+        } else {
+            BridgeError::Io(err)
+        }
+    })?;
+    if meta.len() < expected_offset {
+        return Err(BridgeError::InvalidFrame(format!(
+            "non-contiguous atomic staging offset {expected_offset} > {}",
+            meta.len()
+        )));
+    }
+    Ok(())
+}
+
 fn write_positional(
     target: &Path,
     offset: u64,
@@ -485,6 +575,18 @@ fn write_positional_keep_open(
     Ok(file)
 }
 
+fn finalize_atomic(
+    file: File,
+    tmp: &Path,
+    target: &Path,
+    state_dir: &Path,
+) -> Result<(), BridgeError> {
+    file.sync_all()?;
+    drop(file);
+    fs::rename(tmp, target)?;
+    sync_dir(state_dir)
+}
+
 fn sync_dir(dir: &Path) -> Result<(), BridgeError> {
     let handle = File::open(dir)?;
     handle.sync_all()?;
@@ -504,66 +606,221 @@ fn all_zeros(bytes: &[u8]) -> bool {
     bytes.iter().all(|&b| b == 0)
 }
 
-fn is_atomic_store_file(name: &str) -> bool {
-    name == "key"
-        || name.starts_with("snap-")
-        || Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("idx"))
-}
-
-fn store_file_priority(name: &str) -> u8 {
-    if name == "key" {
-        0
-    } else if name.starts_with("snap-") {
-        1
-    } else if name.starts_with("wal-") {
-        2
-    } else if name.starts_with("history-") {
-        3
-    } else {
-        4
-    }
+struct ReplicatorSync {
+    wake: bool,
+    dirty_gen: u64,
+    replicated_gen: u64,
 }
 
 struct ReplicatorState {
     stop: AtomicBool,
-    wake: Mutex<bool>,
-    cond: Condvar,
+    running: AtomicBool,
+    sync: Mutex<ReplicatorSync>,
+    wake_cond: Condvar,
+    ack_cond: Condvar,
 }
 
 impl ReplicatorState {
     const fn new() -> Self {
         Self {
             stop: AtomicBool::new(false),
-            wake: Mutex::new(false),
-            cond: Condvar::new(),
+            running: AtomicBool::new(false),
+            sync: Mutex::new(ReplicatorSync {
+                wake: false,
+                dirty_gen: 0,
+                replicated_gen: 0,
+            }),
+            wake_cond: Condvar::new(),
+            ack_cond: Condvar::new(),
         }
+    }
+
+    fn lock_sync(&self) -> std::sync::MutexGuard<'_, ReplicatorSync> {
+        self.sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn signal_stop(&self) {
         self.stop.store(true, Ordering::Release);
-        let mut guard = self
-            .wake
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = true;
-        self.cond.notify_all();
+        let mut guard = self.lock_sync();
+        guard.wake = true;
+        self.wake_cond.notify_all();
+        self.ack_cond.notify_all();
+    }
+
+    fn notify_commit(&self) -> u64 {
+        let mut guard = self.lock_sync();
+        guard.dirty_gen = guard.dirty_gen.saturating_add(1);
+        guard.wake = true;
+        let target = guard.dirty_gen;
+        self.wake_cond.notify_all();
+        target
+    }
+
+    fn take_target_gen(&self) -> u64 {
+        let mut guard = self.lock_sync();
+        guard.wake = false;
+        guard.dirty_gen
+    }
+
+    fn mark_replicated(&self, target_gen: u64) {
+        let mut guard = self.lock_sync();
+        if target_gen > guard.replicated_gen {
+            guard.replicated_gen = target_gen;
+            self.ack_cond.notify_all();
+        }
+    }
+
+    fn wait_quorum_replicated(&self, timeout: Duration) -> bool {
+        if self.stop.load(Ordering::Acquire) || !self.running.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut guard = self.lock_sync();
+        guard.dirty_gen = guard.dirty_gen.saturating_add(1);
+        guard.wake = true;
+        let target = guard.dirty_gen;
+        self.wake_cond.notify_all();
+        let deadline = Instant::now() + timeout;
+        loop {
+            if guard.replicated_gen >= target {
+                return true;
+            }
+            if self.stop.load(Ordering::Acquire) || !self.running.load(Ordering::Acquire) {
+                return false;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next_guard, wait_res) = self
+                .ack_cond
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next_guard;
+            if wait_res.timed_out() && guard.replicated_gen < target {
+                return false;
+            }
+        }
     }
 
     fn wait_interval(&self, interval: Duration) {
-        let mut guard = self
-            .wake
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !*guard && !self.stop.load(Ordering::Acquire) {
-            let (_guard, _timeout) = self
-                .cond
+        let mut guard = self.lock_sync();
+        if !guard.wake && !self.stop.load(Ordering::Acquire) {
+            let (next_guard, _timeout) = self
+                .wake_cond
                 .wait_timeout(guard, interval)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            return;
+            guard = next_guard;
         }
-        *guard = false;
+        guard.wake = false;
+    }
+}
+
+/// Lightweight cloneable handle waking [`DaemonHaBridge`]'s WAL replicator immediately after
+/// a local store commit or waiting for quorum replication.
+#[derive(Clone)]
+pub struct HaStoreNotifier {
+    state: Arc<ReplicatorState>,
+}
+
+impl fmt::Debug for HaStoreNotifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HaStoreNotifier")
+            .field("running", &self.state.running.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
+impl HaStoreNotifier {
+    /// Wake the WAL replicator immediately so newly persisted store bytes are pushed without
+    /// waiting for the background poll interval.
+    pub fn notify_commit(&self) {
+        let _gen = self.state.notify_commit();
+    }
+
+    /// Trigger an immediate replication scan and wait up to `timeout` for all changes
+    /// committed prior to this call to replicate to the HA quorum.
+    #[must_use]
+    pub fn wait_quorum_replicated(&self, timeout: Duration) -> bool {
+        self.state.wait_quorum_replicated(timeout)
+    }
+}
+
+/// Active process-local HA notifier registered for a controller `state_dir`.
+#[derive(Clone, Debug)]
+pub struct ActiveHaNotifier {
+    /// Cloneable store-to-replicator wake/wait handle.
+    pub notifier: HaStoreNotifier,
+    /// Replication durability mode (`AsyncPush` or `Quorum`).
+    pub sync_mode: HaSyncMode,
+    /// Bounded timeout used when waiting for quorum replication.
+    pub quorum_timeout: Duration,
+}
+
+static ACTIVE_NOTIFIERS: OnceLock<Mutex<BTreeMap<PathBuf, ActiveHaNotifier>>> = OnceLock::new();
+
+fn active_notifier_map() -> &'static Mutex<BTreeMap<PathBuf, ActiveHaNotifier>> {
+    ACTIVE_NOTIFIERS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn canonical_state_dir(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+/// Register the active [`HaStoreNotifier`] for `state_dir` so `purr-ctld` attaches it
+/// automatically when opening `purr_store::Store`.
+#[must_use]
+pub fn register_active_notifier(
+    state_dir: &Path,
+    notifier: HaStoreNotifier,
+    sync_mode: HaSyncMode,
+    quorum_timeout: Duration,
+) -> PathBuf {
+    let key = canonical_state_dir(state_dir);
+    let mut map = active_notifier_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.insert(
+        key.clone(),
+        ActiveHaNotifier {
+            notifier,
+            sync_mode,
+            quorum_timeout,
+        },
+    );
+    key
+}
+
+/// Look up the active [`ActiveHaNotifier`] registered for `state_dir`, if any.
+#[must_use]
+pub fn active_notifier(state_dir: &Path) -> Option<ActiveHaNotifier> {
+    let canon = canonical_state_dir(state_dir);
+    let map = active_notifier_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.get(&canon).or_else(|| map.get(state_dir)).cloned()
+}
+
+fn unregister_active_notifier(key: &Path, state: &Arc<ReplicatorState>) {
+    let mut map = active_notifier_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map
+        .get(key)
+        .is_some_and(|entry| Arc::ptr_eq(&entry.notifier.state, state))
+    {
+        map.remove(key);
     }
 }
 
@@ -572,8 +829,10 @@ pub struct DaemonHaBridge {
     node: Arc<HaSocketHandle>,
     accept_sync: Arc<AtomicBool>,
     read_replicas: Vec<String>,
+    ha_sync_mode: HaSyncMode,
     replicator_state: Arc<ReplicatorState>,
     replicator: Mutex<Option<JoinHandle<()>>>,
+    registered_dir: Mutex<Option<PathBuf>>,
 }
 
 impl DaemonHaBridge {
@@ -599,16 +858,20 @@ impl DaemonHaBridge {
         listener: TcpListener,
     ) -> Result<Self, BridgeError> {
         let accept_sync = Arc::new(AtomicBool::new(config.accept_store_sync));
-        let wal_sink: Option<StoreSyncSink> = if config.accept_store_sync
+        let wal_sink: Option<CheckedStoreSyncSink> = if config.accept_store_sync
             && let Some(dir) = config.state_dir.clone()
         {
             let flag = Arc::clone(&accept_sync);
             Some(Arc::new(move |payload: &[u8]| {
                 if !flag.load(Ordering::Acquire) {
-                    return;
+                    return true;
                 }
-                if let Err(err) = apply_store_sync_frame(&dir, payload) {
-                    eprintln!("purr: ha: store sync apply failed: {err}");
+                match apply_store_sync_frame(&dir, payload) {
+                    Ok(_) => true,
+                    Err(err) => {
+                        eprintln!("purr: ha: store sync apply failed: {err}");
+                        false
+                    }
                 }
             }))
         } else {
@@ -627,15 +890,17 @@ impl DaemonHaBridge {
             promotion_policy: config.promotion_policy,
             total_voters: config.total_voters,
         };
-        let node = Arc::new(HaReplicaNode::start_with_listener_and_sink(
+        let node = Arc::new(HaReplicaNode::start_with_listener_and_checked_sink(
             ha_cfg, listener, wal_sink,
         )?);
         let bridge = Self {
             node,
             accept_sync,
             read_replicas: config.read_replicas,
+            ha_sync_mode: config.ha_sync_mode,
             replicator_state: Arc::new(ReplicatorState::new()),
             replicator: Mutex::new(None),
+            registered_dir: Mutex::new(None),
         };
         if config.replicate_store
             && let Some(dir) = config.state_dir
@@ -706,6 +971,20 @@ impl DaemonHaBridge {
         self.node.leader_addr()
     }
 
+    /// Return a lightweight cloneable notifier wired to this bridge's WAL replicator.
+    #[must_use]
+    pub fn store_notifier(&self) -> HaStoreNotifier {
+        HaStoreNotifier {
+            state: Arc::clone(&self.replicator_state),
+        }
+    }
+
+    /// Return the configured replication durability mode.
+    #[must_use]
+    pub const fn ha_sync_mode(&self) -> HaSyncMode {
+        self.ha_sync_mode
+    }
+
     /// Disable the incoming `PHSF` store-file sync sink so late replication frames cannot
     /// overwrite a promoted controller's active store.
     pub fn disable_store_sync_sink(&self) {
@@ -740,9 +1019,36 @@ impl DaemonHaBridge {
         let interval = Duration::from_millis(interval_ms.clamp(10, 500));
         let node = Arc::clone(&self.node);
         let state = Arc::clone(&self.replicator_state);
-        let handle = thread::Builder::new()
+        state.running.store(true, Ordering::Release);
+        {
+            let mut guard = state.lock_sync();
+            guard.wake = true;
+            state.wake_cond.notify_all();
+        }
+        let key = register_active_notifier(
+            &state_dir,
+            self.store_notifier(),
+            self.ha_sync_mode,
+            Duration::from_millis(DEFAULT_QUORUM_SYNC_TIMEOUT_MS),
+        );
+        let handle = match thread::Builder::new()
             .name(format!("purr-ha-wal-{}", node.node_id()))
-            .spawn(move || run_wal_replicator(node, state_dir, interval, state))?;
+            .spawn(move || run_wal_replicator(node, state_dir, interval, state))
+        {
+            Ok(handle) => handle,
+            Err(err) => {
+                self.replicator_state
+                    .running
+                    .store(false, Ordering::Release);
+                unregister_active_notifier(&key, &self.replicator_state);
+                return Err(BridgeError::Io(err));
+            }
+        };
+        let mut reg = self
+            .registered_dir
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *reg = Some(key);
         *slot = Some(handle);
         Ok(())
     }
@@ -750,6 +1056,13 @@ impl DaemonHaBridge {
     /// Stop the store replicator and underlying [`HaReplicaNode`] cleanly (idempotent).
     pub fn stop(&self) {
         self.disable_store_sync_sink();
+        let reg_key = match self.registered_dir.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poison) => poison.into_inner().take(),
+        };
+        if let Some(key) = reg_key {
+            unregister_active_notifier(&key, &self.replicator_state);
+        }
         self.replicator_state.signal_stop();
         let handle = match self.replicator.lock() {
             Ok(mut guard) => guard.take(),
@@ -770,38 +1083,64 @@ impl Drop for DaemonHaBridge {
     }
 }
 
+struct RunningGuard(Arc<ReplicatorState>);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.running.store(false, Ordering::Release);
+        let _guard = self.0.lock_sync();
+        self.0.ack_cond.notify_all();
+    }
+}
+
+struct ReplicatorCache {
+    sent_chunks: BTreeMap<(String, u64), (u64, u64)>,
+    sent_lengths: BTreeMap<String, u64>,
+    sent_atomic: BTreeMap<String, (u64, u64)>,
+    frontier_offsets: BTreeMap<String, u64>,
+    buf: Vec<u8>,
+}
+
+impl ReplicatorCache {
+    fn new() -> Self {
+        Self {
+            sent_chunks: BTreeMap::new(),
+            sent_lengths: BTreeMap::new(),
+            sent_atomic: BTreeMap::new(),
+            frontier_offsets: BTreeMap::new(),
+            buf: vec![0_u8; STORE_SYNC_CHUNK_BYTES],
+        }
+    }
+}
+
 fn run_wal_replicator(
     node: Arc<HaSocketHandle>,
     state_dir: PathBuf,
     interval: Duration,
     state: Arc<ReplicatorState>,
 ) {
-    let mut sent_chunks: BTreeMap<(String, u64), (u64, u64)> = BTreeMap::new();
-    let mut sent_lengths: BTreeMap<String, u64> = BTreeMap::new();
-    let mut sent_atomic: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-    let mut buf = vec![0_u8; STORE_SYNC_CHUNK_BYTES];
+    let _running = RunningGuard(Arc::clone(&state));
+    let mut cache = ReplicatorCache::new();
     let max_backoff = interval.max(Duration::from_millis(250));
     let mut delay = interval;
+    let mut scan_count = 0_u64;
 
     loop {
         if state.stop.load(Ordering::Acquire) {
             break;
         }
+        let target_gen = state.take_target_gen();
         if node.role() == HaRole::Leader {
-            let ok = scan_and_replicate_once(
-                &node,
-                &state_dir,
-                &mut buf,
-                &mut sent_chunks,
-                &mut sent_lengths,
-                &mut sent_atomic,
-                &state.stop,
-            );
-            delay = if ok {
-                interval
+            let full_verify = scan_count.is_multiple_of(FULL_VERIFY_EVERY_SCANS);
+            let ok =
+                scan_and_replicate_once(&node, &state_dir, &mut cache, full_verify, &state.stop);
+            if ok {
+                state.mark_replicated(target_gen);
+                delay = interval;
             } else {
-                delay.saturating_mul(2).min(max_backoff)
-            };
+                delay = delay.saturating_mul(2).min(max_backoff);
+            }
+            scan_count = scan_count.wrapping_add(1);
         } else {
             delay = interval;
         }
@@ -812,10 +1151,8 @@ fn run_wal_replicator(
 fn scan_and_replicate_once(
     node: &HaSocketHandle,
     state_dir: &Path,
-    buf: &mut [u8],
-    sent_chunks: &mut BTreeMap<(String, u64), (u64, u64)>,
-    sent_lengths: &mut BTreeMap<String, u64>,
-    sent_atomic: &mut BTreeMap<String, (u64, u64)>,
+    cache: &mut ReplicatorCache,
+    full_verify: bool,
     stop: &AtomicBool,
 ) -> bool {
     let Ok(entries) = fs::read_dir(state_dir) else {
@@ -826,35 +1163,26 @@ fn scan_and_replicate_once(
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if !is_replicable_store_file(&name) {
+        let Some(kind) = classify_store_file(&name) else {
             continue;
-        }
+        };
         let path = entry.path();
         if let Ok(meta) = fs::symlink_metadata(&path)
             && meta.file_type().is_file()
         {
-            files.push((store_file_priority(&name), name, path, meta.len()));
+            files.push((kind.priority(), kind, name, path, meta.len()));
         }
     }
-    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
 
-    for (_prio, name, path, file_len) in files {
+    for (_prio, kind, name, path, file_len) in files {
         if stop.load(Ordering::Acquire) || node.role() != HaRole::Leader {
-            return true;
+            return false;
         }
-        let ok = if is_atomic_store_file(&name) {
-            replicate_atomic_file(node, &name, &path, file_len, sent_atomic, stop)
+        let ok = if kind.is_atomic() {
+            replicate_atomic_file(node, &name, &path, file_len, &mut cache.sent_atomic, stop)
         } else {
-            replicate_positional_file(
-                node,
-                &name,
-                &path,
-                file_len,
-                buf,
-                sent_chunks,
-                sent_lengths,
-                stop,
-            )
+            replicate_positional_file(node, &name, &path, file_len, cache, full_verify, stop)
         };
         if !ok {
             return false;
@@ -871,8 +1199,9 @@ fn replicate_atomic_file(
     sent_atomic: &mut BTreeMap<String, (u64, u64)>,
     stop: &AtomicBool,
 ) -> bool {
-    let Ok(bytes) = fs::read(path) else {
-        return true;
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => return err.kind() == io::ErrorKind::NotFound,
     };
     let actual_len = bytes.len() as u64;
     let hash = fnv1a_64(&bytes);
@@ -896,7 +1225,7 @@ fn replicate_atomic_file(
     let mut offset = 0_usize;
     while offset < bytes.len() {
         if stop.load(Ordering::Acquire) || node.role() != HaRole::Leader {
-            return true;
+            return false;
         }
         let end = offset
             .saturating_add(STORE_SYNC_CHUNK_BYTES)
@@ -927,33 +1256,50 @@ fn replicate_positional_file(
     name: &str,
     path: &Path,
     file_len: u64,
-    buf: &mut [u8],
-    sent_chunks: &mut BTreeMap<(String, u64), (u64, u64)>,
-    sent_lengths: &mut BTreeMap<String, u64>,
+    cache: &mut ReplicatorCache,
+    full_verify: bool,
     stop: &AtomicBool,
 ) -> bool {
-    let Ok(mut file) = File::open(path) else {
-        return true;
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) => return err.kind() == io::ErrorKind::NotFound,
     };
-    let mut offset = 0_u64;
+    let prev_len = cache.sent_lengths.get(name).copied();
+    let is_known_wal = name.starts_with("wal-")
+        && prev_len == Some(file_len)
+        && file_len >= STORE_SYNC_CHUNK_BYTES as u64;
+    let saved_frontier = cache.frontier_offsets.get(name).copied().unwrap_or(0);
+    let use_frontier = is_known_wal && !full_verify && saved_frontier < file_len;
+    let mut offset = if use_frontier { saved_frontier } else { 0_u64 };
+    if offset > 0 && file.seek(SeekFrom::Start(offset)).is_err() {
+        offset = 0;
+    }
     let mut sent_any = false;
+    let mut last_nonzero_chunk = use_frontier.then_some(saved_frontier);
+
     loop {
         if stop.load(Ordering::Acquire) || node.role() != HaRole::Leader {
-            return true;
+            return false;
         }
-        let Ok(n) = file.read(buf) else {
-            return true;
+        let n = match file.read(&mut cache.buf) {
+            Ok(n) => n,
+            Err(err) => return err.kind() == io::ErrorKind::NotFound,
         };
         if n == 0 {
             break;
         }
-        let chunk = &buf[..n];
-        let key = (name.to_owned(), offset);
-        let prev = sent_chunks.get(&key).copied();
+        let chunk = &cache.buf[..n];
         let chunk_len = n as u64;
-        if prev.is_none() && all_zeros(chunk) {
-            offset = offset.saturating_add(chunk_len);
-            continue;
+        let is_zero = all_zeros(chunk);
+        let key = (name.to_owned(), offset);
+        let prev = cache.sent_chunks.get(&key).copied();
+        if is_zero {
+            if prev.is_none() {
+                offset = offset.saturating_add(chunk_len);
+                continue;
+            }
+        } else {
+            last_nonzero_chunk = Some(offset);
         }
         let hash = fnv1a_64(chunk);
         if prev == Some((chunk_len, hash)) {
@@ -970,11 +1316,11 @@ fn replicate_positional_file(
         if !commit_store_frame(node, &frame) {
             return false;
         }
-        sent_chunks.insert(key, (chunk_len, hash));
+        cache.sent_chunks.insert(key, (chunk_len, hash));
         sent_any = true;
         offset = offset.saturating_add(chunk_len);
     }
-    if !sent_any && sent_lengths.get(name).copied() != Some(file_len) {
+    if !sent_any && prev_len != Some(file_len) {
         let frame = StoreSyncFrame {
             flags: FLAG_POSITIONAL,
             file_name: name.to_owned(),
@@ -986,7 +1332,12 @@ fn replicate_positional_file(
             return false;
         }
     }
-    sent_lengths.insert(name.to_owned(), file_len);
+    if let Some(frontier) = last_nonzero_chunk {
+        cache.frontier_offsets.insert(name.to_owned(), frontier);
+    } else {
+        cache.frontier_offsets.remove(name);
+    }
+    cache.sent_lengths.insert(name.to_owned(), file_len);
     true
 }
 
@@ -1129,24 +1480,17 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn purr_daemon_ha_boot_and_bridge_replicates_preallocated_wal_changes()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let primary_dir = tempdir()?;
-        let standby_dir = tempdir()?;
-        let key = b"daemon-bridge-test-mac-key-0001".to_vec();
-
-        // Pre-populate primary with key + 1 MiB zero-filled WAL file (matching purr-store).
-        fs::write(primary_dir.path().join("key"), b"0123456789abcdef")?;
-        let mut wal = vec![0_u8; 1 << 20];
-        wal[..24].copy_from_slice(b"PURW_HEADER_BYTES_000001");
-        fs::write(primary_dir.path().join("wal-000000000001.log"), &wal)?;
-
+    fn start_bridge_pair(
+        primary_dir: &Path,
+        standby_dir: &Path,
+        key: &[u8],
+        wal_sync_interval_ms: u64,
+        primary_sync_mode: HaSyncMode,
+    ) -> Result<(DaemonHaBridge, DaemonHaBridge), BridgeError> {
         let l1 = TcpListener::bind("127.0.0.1:0")?;
         let l2 = TcpListener::bind("127.0.0.1:0")?;
         let a1 = l1.local_addr()?.to_string();
         let a2 = l2.local_addr()?.to_string();
-
         let standby = DaemonHaBridge::start_with_listener(
             DaemonHaConfig {
                 node_id: "ctl2".into(),
@@ -1156,17 +1500,18 @@ mod tests {
                     addr: a1.clone(),
                 }],
                 read_replicas: Vec::new(),
-                mac_key: key.clone(),
+                mac_key: key.to_vec(),
                 lease_ms: 5_000,
                 heartbeat_ms: 100,
                 read_wait_ms: 200,
                 initial_leader: false,
                 promotion_policy: HaPromotionPolicy::FollowerOnly,
                 total_voters: 2,
-                state_dir: Some(standby_dir.path().to_path_buf()),
+                state_dir: Some(standby_dir.to_path_buf()),
                 accept_store_sync: true,
                 replicate_store: false,
-                wal_sync_interval_ms: 20,
+                wal_sync_interval_ms,
+                ha_sync_mode: HaSyncMode::AsyncPush,
             },
             l2,
         )?;
@@ -1179,19 +1524,43 @@ mod tests {
                     addr: a2,
                 }],
                 read_replicas: Vec::new(),
-                mac_key: key,
+                mac_key: key.to_vec(),
                 lease_ms: 5_000,
                 heartbeat_ms: 100,
                 read_wait_ms: 200,
                 initial_leader: true,
                 promotion_policy: HaPromotionPolicy::FollowerOnly,
                 total_voters: 2,
-                state_dir: Some(primary_dir.path().to_path_buf()),
+                state_dir: Some(primary_dir.to_path_buf()),
                 accept_store_sync: false,
                 replicate_store: true,
-                wal_sync_interval_ms: 20,
+                wal_sync_interval_ms,
+                ha_sync_mode: primary_sync_mode,
             },
             l1,
+        )?;
+        Ok((primary, standby))
+    }
+
+    #[test]
+    fn purr_daemon_ha_boot_and_bridge_replicates_preallocated_wal_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let primary_dir = tempdir()?;
+        let standby_dir = tempdir()?;
+        let key = b"daemon-bridge-test-mac-key-0001";
+
+        // Pre-populate primary with key + 1 MiB zero-filled WAL file (matching purr-store).
+        fs::write(primary_dir.path().join("key"), b"0123456789abcdef")?;
+        let mut wal = vec![0_u8; 1 << 20];
+        wal[..24].copy_from_slice(b"PURW_HEADER_BYTES_000001");
+        fs::write(primary_dir.path().join("wal-000000000001.log"), &wal)?;
+
+        let (primary, standby) = start_bridge_pair(
+            primary_dir.path(),
+            standby_dir.path(),
+            key,
+            20,
+            HaSyncMode::AsyncPush,
         )?;
 
         // Overwrite inside the pre-allocated 1 MiB region (file length does not change).
@@ -1233,5 +1602,157 @@ mod tests {
         primary.stop();
         standby.stop();
         Ok(())
+    }
+
+    #[test]
+    fn event_driven_ha_replication_pushes_immediately_and_quorum_fences_dead_peer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let primary_dir = tempdir()?;
+        let standby_dir = tempdir()?;
+        let key = b"event-driven-ha-mac-key-00000001";
+
+        let mut wal = vec![0_u8; 1 << 20];
+        wal[..24].copy_from_slice(b"PURW_HEADER_BYTES_000002");
+        fs::write(primary_dir.path().join("wal-000000000001.log"), &wal)?;
+
+        let (primary, standby) = start_bridge_pair(
+            primary_dir.path(),
+            standby_dir.path(),
+            key,
+            500,
+            HaSyncMode::Quorum,
+        )?;
+
+        let active = active_notifier(primary_dir.path()).ok_or("primary notifier registered")?;
+        assert_eq!(active.sync_mode, HaSyncMode::Quorum);
+        assert!(
+            active
+                .notifier
+                .wait_quorum_replicated(Duration::from_secs(2))
+        );
+
+        // Write into the pre-allocated WAL with poll interval set to 500ms; event-driven wake
+        // must push to standby far faster than the poll timer.
+        let pf = OpenOptions::new()
+            .write(true)
+            .open(primary_dir.path().join("wal-000000000001.log"))?;
+        pf.write_all_at(b"FAST_PUSH_FRAME_99", 24)?;
+        pf.sync_data()?;
+        let start = Instant::now();
+        active.notifier.notify_commit();
+        let deadline = start + Duration::from_secs(2);
+        let mut replicated_at = None;
+        while Instant::now() < deadline {
+            if fs::read(standby_dir.path().join("wal-000000000001.log")).is_ok_and(|bytes| {
+                bytes.len() == (1 << 20) && &bytes[24..42] == b"FAST_PUSH_FRAME_99"
+            }) {
+                replicated_at = Some(start.elapsed());
+                break;
+            }
+            thread::yield_now();
+        }
+        let elapsed = replicated_at.ok_or("event-driven replication completed")?;
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "event-driven replication took {elapsed:?} despite 500ms poll interval"
+        );
+        eprintln!(
+            "measured_event_driven_ha_replication_us={}",
+            elapsed.as_micros()
+        );
+
+        // Quorum wait returns true while peer is live.
+        pf.write_all_at(b"QUORUM_COMMIT_OK!!", 42)?;
+        pf.sync_data()?;
+        let q_start = Instant::now();
+        assert!(
+            active
+                .notifier
+                .wait_quorum_replicated(Duration::from_secs(1))
+        );
+        eprintln!(
+            "measured_quorum_ha_replication_us={}",
+            q_start.elapsed().as_micros()
+        );
+        let standby_bytes = fs::read(standby_dir.path().join("wal-000000000001.log"))?;
+        assert_eq!(&standby_bytes[42..60], b"QUORUM_COMMIT_OK!!");
+
+        // Stop standby; quorum wait must fail closed (fenced) before proceeding.
+        standby.stop();
+        pf.write_all_at(b"FENCED_NO_QUORUM!!", 60)?;
+        pf.sync_data()?;
+        assert!(
+            !active
+                .notifier
+                .wait_quorum_replicated(Duration::from_millis(250)),
+            "quorum wait must fail closed when peer is down"
+        );
+
+        primary.stop();
+        assert!(active_notifier(primary_dir.path()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_staging_rejects_missing_prefix_and_truncates_shrunken_retry() {
+        let dir = tempdir().expect("tempdir");
+        // Non-zero offset without prior offset=0 staging must be rejected (second-step trap).
+        let orphan = StoreSyncFrame {
+            flags: FLAG_ATOMIC_COMMIT,
+            file_name: "snap-000000000001.bin".into(),
+            offset: 8,
+            file_len: 16,
+            data: b"taildata".to_vec(),
+        }
+        .encode()
+        .expect("encode orphan");
+        assert!(apply_store_sync_frame(dir.path(), &orphan).is_err());
+
+        // Interrupted larger staging file (L1 = 16) followed by shorter 2-part retry (L2 = 10)
+        // must produce exact 10-byte target without leaking stale tail bytes.
+        let stale_part = StoreSyncFrame {
+            flags: FLAG_ATOMIC_PART,
+            file_name: "snap-000000000001.bin".into(),
+            offset: 0,
+            file_len: 16,
+            data: b"0123456789ABCDEF".to_vec(),
+        }
+        .encode()
+        .expect("encode stale_part");
+        assert_eq!(
+            apply_store_sync_frame(dir.path(), &stale_part).ok(),
+            Some(true)
+        );
+
+        let retry_p0 = StoreSyncFrame {
+            flags: FLAG_ATOMIC_PART,
+            file_name: "snap-000000000001.bin".into(),
+            offset: 0,
+            file_len: 10,
+            data: b"hello".to_vec(),
+        }
+        .encode()
+        .expect("encode retry_p0");
+        let retry_p1 = StoreSyncFrame {
+            flags: FLAG_ATOMIC_COMMIT,
+            file_name: "snap-000000000001.bin".into(),
+            offset: 5,
+            file_len: 10,
+            data: b"world".to_vec(),
+        }
+        .encode()
+        .expect("encode retry_p1");
+        assert_eq!(
+            apply_store_sync_frame(dir.path(), &retry_p0).ok(),
+            Some(true)
+        );
+        assert_eq!(
+            apply_store_sync_frame(dir.path(), &retry_p1).ok(),
+            Some(true)
+        );
+        assert_eq!(
+            fs::read(dir.path().join("snap-000000000001.bin")).expect("read snap"),
+            b"helloworld"
+        );
     }
 }

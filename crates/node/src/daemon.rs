@@ -50,7 +50,7 @@ const HEALTH: u64 = 4;
 const FIRST: u64 = 8;
 
 /// Shortest and longest pause between attempts to reach the controller.
-const RETRY: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(5));
+const RETRY: (Duration, Duration) = (Duration::from_millis(2), Duration::from_secs(5));
 
 const VITALS: Duration = Duration::from_secs(30);
 /// How long a client may take to say what it wants.
@@ -116,6 +116,7 @@ fn names_a_job(knock: &Knock) -> bool {
             | Knock::Notify(..)
             | Knock::Watch { .. }
             | Knock::File(_)
+            | Knock::FileRelay(_)
             | Knock::Layer { .. }
     )
 }
@@ -288,12 +289,15 @@ impl Daemon {
             cgroup::end_unknown(&options.spool_dir);
         }
         let cgroups = cgroup::delegate(&options.name, &options.spool_dir);
-        let mut topology = hardware::own_topology();
-        let mut hardware = hardware::describe(&topology);
-        // The site's own meter is only known once the controller has spoken; ours is asked.
-        let (found, slices, io_topology) = hardware::found_gpus(&topology, None);
+        let skip_gpu_probe = hardware::take_no_gpu_probe(&options.spool_dir);
+        let (mut topology, found, slices, io_topology) = if skip_gpu_probe {
+            hardware::own_hardware_without_gpus()
+        } else {
+            // The site's own meter is only known once the controller has spoken; ours is asked.
+            hardware::own_hardware(None)
+        };
         topology.io = std::sync::Arc::new(io_topology);
-        hardware.io_topology = std::sync::Arc::clone(&topology.io);
+        let mut hardware = hardware::describe(&topology);
         topology.note_gpus(&found);
         hardware.gpus = found;
         let gpus = hardware
@@ -450,8 +454,28 @@ impl Daemon {
                 }
                 match self.listen_to(run, &record.dir) {
                     Ok(shepherd) => {
+                        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort spawned marker backfill on live recovered shepherd
+                        let _ = spool::create(&record.dir.join(spool::SPAWNED), 0o600);
                         record.shepherd = Some(shepherd);
                         self.tenants.join(run, &record.facts, &record.dir);
+                    }
+                    Err(ref err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                        ) && is_unspawned_staging_dir(
+                            &record.dir,
+                            record.managed,
+                            record.scrub,
+                            record.tenant,
+                        ) =>
+                    {
+                        // An earlier daemon was killed while staging `record`/`launch`
+                        // before spawning a shepherd. Remove the unspawned directory so
+                        // controller reconciliation re-delivers `CtlMsg::Launch`.
+                        // GUARDRAIL-ALLOW(API-PRIV-SILENT-DISCARD): owner=DISCARD-AUDIT reason=best-effort cleanup of unspawned run staging directory
+                        let _ = std::fs::remove_dir_all(&record.dir);
+                        continue;
                     }
                     Err(_) => gone = true,
                 }
@@ -524,6 +548,7 @@ impl Daemon {
         if let Some(run) = self.tenant_owner {
             self.stop_tenant(run);
         }
+        self.tenants.stop(&self.poller);
         self.health.stop();
         let idle = self.runs.values().all(|r| r.report.is_some());
         if let Some(cgroups) = &mut self.cgroups {
@@ -610,9 +635,50 @@ impl Daemon {
     }
 }
 
+/// True when `dir` was created during `start_run` by a daemon that died before spawning
+/// a shepherd process (and without arming managed hardware, GPU scrub, or tenant state).
+fn is_unspawned_staging_dir(dir: &Path, managed: bool, scrub: bool, tenant: bool) -> bool {
+    !managed
+        && !scrub
+        && !tenant
+        && matches!(dir.join(spool::SPAWNED).try_exists(), Ok(false))
+        && matches!(dir.join(spool::SHEPHERD).try_exists(), Ok(false))
+        && stored_report(dir).is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use purr_core::ids::JobId;
+    use purr_core::step::{FileRelaySpec, FileSpec};
+
+    #[test]
+    fn file_relay_knock_names_a_job_for_fast_unknown_timeout() {
+        let knock = Knock::FileRelay(Box::new(FileRelaySpec {
+            spec: FileSpec {
+                job: JobId(42),
+                ..FileSpec::default()
+            },
+            treewidth: 4,
+            targets: Vec::new(),
+        }));
+        assert!(names_a_job(&knock));
+    }
+
+    #[test]
+    fn unspawned_staging_dir_detection_requires_no_markers_or_privileges() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("job2.0");
+        spool::make_dir(&dir, 0o711).unwrap();
+        spool::write(&dir.join(spool::RECORD), b"owner 1000\n").unwrap();
+        assert!(is_unspawned_staging_dir(&dir, false, false, false));
+        assert!(!is_unspawned_staging_dir(&dir, true, false, false));
+        assert!(!is_unspawned_staging_dir(&dir, false, true, false));
+        assert!(!is_unspawned_staging_dir(&dir, false, false, true));
+
+        spool::create(&dir.join(spool::SPAWNED), 0o600).unwrap();
+        assert!(!is_unspawned_staging_dir(&dir, false, false, false));
+    }
 
     #[test]
     fn what_is_not_limited_is_named() {

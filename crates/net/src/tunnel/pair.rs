@@ -96,6 +96,25 @@ pub(super) struct Shake {
     guest: bool,
 }
 
+impl Shake {
+    /// Generates and frames the initiator's opening `NNpsk0` handshake message off the event loop.
+    pub(super) fn opening_packet(&mut self) -> io::Result<Vec<u8>> {
+        let mut packet = vec![0; 128];
+        let n = self
+            .state
+            .write_message(&[], &mut packet[2..])
+            .map_err(broken)?;
+        Ok(frame(packet, n))
+    }
+}
+
+/// Outbound TCP stream prepared on a connect worker thread along with its initiator handshake.
+pub(super) struct PreparedConn {
+    pub(super) tcp: TcpStream,
+    pub(super) shake: Shake,
+    pub(super) opening_packet: Vec<u8>,
+}
+
 enum Noise {
     /// One handshake for each key the other side might hold. Its first message tells which.
     Shaking(Vec<Shake>),
@@ -277,6 +296,20 @@ impl Pair {
         Ok(())
     }
 
+    /// Installs an outbound TCP connection whose opening handshake message was computed on the
+    /// connect worker thread, queuing that message for immediate transmission.
+    pub(super) fn install_outbound(
+        &mut self,
+        conn: PreparedConn,
+        first: (Voucher, Vec<u8>),
+    ) -> io::Result<()> {
+        self.first = Some(first);
+        self.tcp = Some(conn.tcp);
+        self.noise = Noise::Shaking(vec![conn.shake]);
+        self.to_tcp.push(conn.opening_packet);
+        self.shake()
+    }
+
     /// Sends the next message of the handshake, if it is our turn, and finishes it.
     pub(super) fn shake(&mut self) -> io::Result<()> {
         let Noise::Shaking(shakes) = &mut self.noise else {
@@ -287,9 +320,7 @@ impl Pair {
             return Ok(());
         };
         if shake.state.is_my_turn() && !shake.state.is_handshake_finished() {
-            let mut packet = vec![0; 128];
-            let n = shake.state.write_message(&[], &mut packet[2..]);
-            self.to_tcp.push(frame(packet, n.map_err(broken)?));
+            self.to_tcp.push(shake.opening_packet()?);
         }
         if !shake.state.is_handshake_finished() {
             return Ok(());

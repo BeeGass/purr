@@ -19,10 +19,19 @@ use super::load;
 /// before this one lets go of its sockets a moment after that daemon is gone.
 pub(super) fn once_free<T>(mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let until = Instant::now() + Duration::from_secs(5);
+    let schedule = [
+        Duration::from_millis(1),
+        Duration::from_millis(2),
+        Duration::from_millis(5),
+        Duration::from_millis(10),
+    ];
+    let mut attempt = 0_usize;
     loop {
         match open() {
             Err(e) if e.kind() == io::ErrorKind::AddrInUse && Instant::now() < until => {
-                std::thread::sleep(Duration::from_millis(10));
+                let delay = schedule[attempt.min(schedule.len() - 1)];
+                attempt = attempt.saturating_add(1);
+                std::thread::sleep(delay);
             }
             opened => return opened,
         }

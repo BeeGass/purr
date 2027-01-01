@@ -110,11 +110,12 @@ first job's planned start.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".assets/format7/latency-dark.svg">
-  <img src=".assets/format7/latency-light.svg" width="100%" alt="Median command times. Running true took 2.40 ms with purr and 26.80 ms with Slurm. Listing 10,000 jobs took 7.19 and 32.13 ms. Slurm completed the broadcast and single NVMe submission sooner.">
+  <img src=".assets/format7/latency-light.svg" width="100%" alt="Median command times. Running true took 2.40 ms with purr and 26.80 ms with Slurm. Listing 10,000 jobs took 7.19 and 32.13 ms, and broadcasting 1 MiB to 64 nodes took 26.16 and 39.29 ms. Slurm acknowledged a single NVMe submission in memory sooner.">
 </picture>
 
-The [Format 7 measurements](docs/performance.md#format-7-measurements) compare development
-builds leading to 0.2.0 with Slurm 25.11.2. All 64 node daemons ran on **one host**.
+The [Format 7 measurements](docs/performance.md#format-7-measurements) compare
+development builds through Revision 13 with Slurm 25.11.2. All 64 node daemons
+ran on **one host**.
 The [full comparison](docs/benchmarks/slurm-comparison.md) includes tail latency, memory,
 startup time and the raw tables.
 
@@ -178,12 +179,13 @@ That adds work to a single submission. Under load, several submissions can share
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".assets/format7/durability-dark.svg">
-  <img src=".assets/format7/durability-light.svg" width="100%" alt="The paired NVMe test measured 3.26 ms per single submission for purr and 2.01 ms for Slurm. After a controller kill purr recovered 200 of 200 acknowledged jobs and Slurm recovered zero.">
+  <img src=".assets/format7/durability-light.svg" width="100%" alt="The paired NVMe test measured 2.96 ms per single durable submission for purr and 2.01 ms in memory for Slurm. After a controller kill purr recovered 200 of 200 acknowledged jobs and Slurm recovered zero.">
 </picture>
 
 The [crash test](docs/performance.md#durability-on-nvme) restarted the controller on
-its original disk. A [standby with its own disk](docs/design/format-7.md) copies changes
-in the background and may still be catching up when the primary fails.
+its original disk. A [standby with its own disk](docs/design/format-7.md) receives
+event-driven commit pushes (`PURR_HA_SYNC_MODE=async`) or synchronous quorum-fenced
+writes (`PURR_HA_SYNC_MODE=quorum`).
 
 ## Workflows and coding agents
 
@@ -201,7 +203,7 @@ purr agent run -c 8 --mem 16G --time 10m --key test-1f3a -- cargo test
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".assets/format7/checks-dark.svg">
-  <img src=".assets/format7/checks-light.svg" width="100%" alt="Recorded Format 7 results include 4,942 Lean theorems, 588 expected TLA+ verdicts, 2,362 workspace tests passed with 29 ignored, 208 CLI comparisons and 92 MPI checks.">
+  <img src=".assets/format7/checks-light.svg" width="100%" alt="Recorded Format 7 results include 5,298 Lean theorems, 615 expected TLA+ verdicts, 2,404 workspace tests passed with 29 ignored, 208 CLI comparisons and 92 MPI checks.">
 </picture>
 
 [Lean proofs](proof/README.md) cover scheduling rules under stated assumptions.

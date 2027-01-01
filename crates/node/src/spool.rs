@@ -31,6 +31,8 @@ pub(crate) const LOG: &str = "shepherd.log";
 pub(crate) const RECORD: &str = "record";
 /// The shepherd's pid and the job's cgroup, in text.
 pub(crate) const SHEPHERD: &str = "shepherd";
+/// Marker written once the shepherd process has been spawned for this run directory.
+pub(crate) const SPAWNED: &str = "spawned";
 /// Why the node should get no new jobs, if the run showed that.
 pub(crate) const UNFIT: &str = "unfit";
 

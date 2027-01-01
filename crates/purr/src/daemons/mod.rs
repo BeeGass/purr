@@ -282,5 +282,50 @@ pub(crate) fn login(args: &[String]) -> Result<(), String> {
     wait_for_end(&signals, || false, reload)
 }
 
+/// Prints the node's `slurm.conf` line (`-C`) or its GPUs (`-G`) using `say`.
+#[cfg(target_os = "linux")]
+pub(crate) fn print_hardware(prog: &str, args: &[String], say: fn(&str)) -> i32 {
+    use std::fmt::Write as _;
+    let hw = purr_node::hardware::detect();
+    let gpus = purr_node::hardware::gpus();
+    let text = match args.first().map(String::as_str) {
+        None | Some("-C") => {
+            let cpus = u32::from(hw.sockets)
+                * u32::from(hw.cores_per_socket)
+                * u32::from(hw.threads_per_core);
+            let gres = match gpus.len() {
+                0 => String::new(),
+                n => format!(" Gres=gpu:{n}"),
+            };
+            format!(
+                "NodeName={} CPUs={cpus} Boards=1 SocketsPerBoard={} CoresPerSocket={} \
+                 ThreadsPerCore={} RealMemory={}{gres}\n",
+                hostname(),
+                hw.sockets,
+                hw.cores_per_socket,
+                hw.threads_per_core,
+                hw.mem_mb
+            )
+        }
+        Some("-G") => {
+            let mut lines = String::new();
+            for (i, file) in gpus.iter().enumerate() {
+                let file = file.display();
+                let line = "Gres Name=gpu Type=(null) Count=1";
+                let _ = writeln!(lines, "{line} Index={i} File={file}");
+            }
+            // For gres.conf, where MIG has divided a card.
+            lines.push_str(&purr_node::hardware::slice_lines());
+            lines
+        }
+        Some(_) => {
+            eprintln!("usage: {prog} hardware [-C | -G]");
+            return 1;
+        }
+    };
+    say(&text);
+    0
+}
+
 #[cfg(test)]
 mod tests;

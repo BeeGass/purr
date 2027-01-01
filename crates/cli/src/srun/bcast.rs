@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use purr_core::ids::JobId;
 use purr_core::step::{FileSpec, Program};
-use purr_net::bcast_tree::Treewidth;
 
 use crate::ctl::Target;
 use crate::launch::{Cmd, Halt, Settings};
@@ -26,34 +25,6 @@ pub(super) struct Bcast {
     per_node: bool,
     /// Enable LZ4 block compression when chunks shrink.
     compress: bool,
-}
-
-fn parse_compress_env(raw: &str) -> Option<bool> {
-    if raw.is_empty()
-        || raw.eq_ignore_ascii_case("lz4")
-        || raw == "1"
-        || raw.eq_ignore_ascii_case("yes")
-    {
-        Some(true)
-    } else if raw.eq_ignore_ascii_case("none")
-        || raw.eq_ignore_ascii_case("off")
-        || raw == "0"
-        || raw.eq_ignore_ascii_case("no")
-    {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn validate_treewidth_env(raw: &str) -> Option<Treewidth> {
-    if raw.eq_ignore_ascii_case("off") {
-        return Some(Treewidth::Off);
-    }
-    raw.parse::<usize>()
-        .ok()
-        .filter(|&w| w >= 1)
-        .map(Treewidth::Width)
 }
 
 /// The file that `command` names, as this host finds it.
@@ -128,14 +99,14 @@ impl Bcast {
             .ok()
             .or_else(|| std::env::var("SBCAST_COMPRESS").ok())
         {
-            Some(raw) => parse_compress_env(&raw)
+            Some(raw) => send::parse_compress(&raw)
                 .ok_or_else(|| cmd.fail(&format!("Invalid compress value: {raw}")))?,
             None => false,
         };
         if let Some(raw) = std::env::var("SLURM_TREEWIDTH")
             .ok()
             .or_else(|| std::env::var("SBCAST_FANOUT").ok())
-            && validate_treewidth_env(&raw).is_none()
+            && send::parse_treewidth(&raw).is_none()
         {
             return Err(cmd.fail(&format!("Invalid treewidth value: {raw}")));
         }

@@ -101,6 +101,32 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
+# Keep full SIMD/unrolling on hot Noise X25519/AEAD crypto, hashing, checksums, and LZ4/framing
+# while keeping the overall binary size compact.
+[profile.release.package.curve25519-dalek]
+opt-level = 3
+
+[profile.release.package.snow]
+opt-level = 3
+
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+
+[profile.release.package.chacha20]
+opt-level = 3
+
+[profile.release.package.poly1305]
+opt-level = 3
+
+[profile.release.package.blake2]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.crc32c]
+opt-level = 3
+
 [profile.bench]
 inherits = "release"
 strip = "none"

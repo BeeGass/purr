@@ -145,7 +145,7 @@ fn read_slot_text(path: &Path, expected_owner: u32) -> io::Result<String> {
 fn write_intent_for_uid(dir: &Path, intent: &Saved, expected_owner: u32) -> io::Result<()> {
     let path = dir.join(INTENT);
     let partial = path.with_extension("tmp");
-    let payload = postcard::to_stdvec(intent).map_err(io::Error::other)?;
+    let payload = purr_net::to_vec(intent).map_err(io::Error::from)?;
     let digest = Sha256::digest(&payload);
     let total = INTENT_MAGIC
         .len()
@@ -189,7 +189,7 @@ fn write_intent_for_uid(dir: &Path, intent: &Saved, expected_owner: u32) -> io::
         let _ = fs::remove_file(&partial);
         return Err(err);
     }
-    File::open(dir)?.sync_all()
+    spool::sync_dir(dir)
 }
 
 fn write_slot_atomic(
@@ -237,7 +237,7 @@ fn write_slot_atomic(
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-    File::open(runtime)?.sync_all()?;
+    spool::sync_dir(runtime)?;
     *old_slot = tmp;
     Ok(())
 }
@@ -382,7 +382,7 @@ impl Saved {
             slot.sync_all()?;
         }
         fs::remove_file(dir.join(INTENT))?;
-        File::open(dir)?.sync_all()
+        spool::sync_dir(dir)
     }
 
     fn cleanup(&self, dir: &Path, slot: &File) -> io::Result<()> {
@@ -877,7 +877,7 @@ mod tests {
         write_intent_for_uid(dir.path(), &intent, me())?;
         assert_eq!(saved_for_uid(dir.path(), me())?, Some(intent.clone()));
 
-        let raw = postcard::to_stdvec(&intent)?;
+        let raw = purr_net::to_vec(&intent)?;
         let path = dir.path().join(INTENT);
         fs::write(&path, &raw)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
@@ -903,7 +903,7 @@ mod tests {
         assert!(saved_for_uid(dir.path(), me()).is_err());
 
         // Trailing bytes on legacy format.
-        let mut legacy = postcard::to_stdvec(&intent)?;
+        let mut legacy = purr_net::to_vec(&intent)?;
         legacy.push(0x42);
         fs::write(&path, &legacy)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
