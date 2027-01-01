@@ -320,9 +320,7 @@ impl Pair {
             return Ok(());
         };
         if shake.state.is_my_turn() && !shake.state.is_handshake_finished() {
-            let mut packet = vec![0; 128];
-            let n = shake.state.write_message(&[], &mut packet[2..]);
-            self.to_tcp.push(frame(packet, n.map_err(broken)?));
+            self.to_tcp.push(shake.opening_packet()?);
         }
         if !shake.state.is_handshake_finished() {
             return Ok(());

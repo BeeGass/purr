@@ -14,12 +14,9 @@ const PATIENCE: Duration = Duration::from_secs(10);
 
 /// A connection to the daemon of a node of the cluster.
 pub(crate) fn connect(home: &Target, node: &str) -> io::Result<Conn> {
-    let run_dir = paths::find_run_dir();
-    if home.is_own() && paths::local_node(&run_dir).as_deref() == Some(node) {
-        Conn::connect(&paths::node(&run_dir))
-    } else {
-        home.node(node)
-    }
+    let mut conn = connect_queued(home, node)?;
+    conn.flush()?;
+    Ok(conn)
 }
 
 /// Connects to `node` while keeping any gate routing header queued for coalescing with the

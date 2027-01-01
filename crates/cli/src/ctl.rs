@@ -193,28 +193,10 @@ impl Controller {
     /// # Errors
     /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::Jobs`.
     pub fn jobs(&mut self, filter: JobFilter) -> Result<JobsView, CtlError> {
-        match self.ask(Query::Jobs(filter))? {
-            Answer::Jobs(view) => Ok(view),
-            Answer::Queue(_)
-            | Answer::Cluster(_)
-            | Answer::Config(_)
-            | Answer::Stats(_)
-            | Answer::History(_)
-            | Answer::Script(_)
-            | Answer::Pong { .. }
-            | Answer::Explained(_)
-            | Answer::News(_)
-            | Answer::Scopes(..)
-            | Answer::Accounts(_)
-            | Answer::Priorities(_)
-            | Answer::Report(_)
-            | Answer::Accounting(_)
-            | Answer::Bundle(_)
-            | Answer::ConfigFile(..)
-            | Answer::Crontab(_)
-            | Answer::Triggers(_)
-            | Answer::Ecosystem(_) => Err(CtlError::Unexpected),
-        }
+        let Answer::Jobs(view) = self.ask(Query::Jobs(filter))? else {
+            return Err(CtlError::Unexpected);
+        };
+        Ok(view)
     }
 
     /// Compact columnar queue projection for `filter`.
@@ -222,28 +204,10 @@ impl Controller {
     /// # Errors
     /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::Queue`.
     pub fn queue(&mut self, filter: QueueFilter) -> Result<QueueView, CtlError> {
-        match self.ask(Query::Queue(filter))? {
-            Answer::Queue(view) => Ok(*view),
-            Answer::Jobs(_)
-            | Answer::Cluster(_)
-            | Answer::Config(_)
-            | Answer::Stats(_)
-            | Answer::History(_)
-            | Answer::Script(_)
-            | Answer::Pong { .. }
-            | Answer::Explained(_)
-            | Answer::News(_)
-            | Answer::Scopes(..)
-            | Answer::Accounts(_)
-            | Answer::Priorities(_)
-            | Answer::Report(_)
-            | Answer::Accounting(_)
-            | Answer::Bundle(_)
-            | Answer::ConfigFile(..)
-            | Answer::Crontab(_)
-            | Answer::Triggers(_)
-            | Answer::Ecosystem(_) => Err(CtlError::Unexpected),
-        }
+        let Answer::Queue(view) = self.ask(Query::Queue(filter))? else {
+            return Err(CtlError::Unexpected);
+        };
+        Ok(*view)
     }
 
     /// The recorded jobs that pass `filter`, and those still in memory.
@@ -251,28 +215,10 @@ impl Controller {
     /// # Errors
     /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::History`.
     pub fn history(&mut self, filter: HistoryFilter) -> Result<JobsView, CtlError> {
-        match self.ask(Query::History(filter))? {
-            Answer::History(view) => Ok(view),
-            Answer::Jobs(_)
-            | Answer::Queue(_)
-            | Answer::Cluster(_)
-            | Answer::Config(_)
-            | Answer::Stats(_)
-            | Answer::Script(_)
-            | Answer::Pong { .. }
-            | Answer::Explained(_)
-            | Answer::News(_)
-            | Answer::Scopes(..)
-            | Answer::Accounts(_)
-            | Answer::Priorities(_)
-            | Answer::Report(_)
-            | Answer::Accounting(_)
-            | Answer::Bundle(_)
-            | Answer::ConfigFile(..)
-            | Answer::Crontab(_)
-            | Answer::Triggers(_)
-            | Answer::Ecosystem(_) => Err(CtlError::Unexpected),
-        }
+        let Answer::History(view) = self.ask(Query::History(filter))? else {
+            return Err(CtlError::Unexpected);
+        };
+        Ok(view)
     }
 
     /// The last run of each of these jobs, by id: from memory, or else from the records.
@@ -302,28 +248,10 @@ impl Controller {
     /// # Errors
     /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::Cluster`.
     pub fn cluster(&mut self) -> Result<ClusterView, CtlError> {
-        match self.ask(Query::Cluster)? {
-            Answer::Cluster(view) => Ok(view),
-            Answer::Jobs(_)
-            | Answer::Queue(_)
-            | Answer::Config(_)
-            | Answer::Stats(_)
-            | Answer::History(_)
-            | Answer::Script(_)
-            | Answer::Pong { .. }
-            | Answer::Explained(_)
-            | Answer::News(_)
-            | Answer::Scopes(..)
-            | Answer::Accounts(_)
-            | Answer::Priorities(_)
-            | Answer::Report(_)
-            | Answer::Accounting(_)
-            | Answer::Bundle(_)
-            | Answer::ConfigFile(..)
-            | Answer::Crontab(_)
-            | Answer::Triggers(_)
-            | Answer::Ecosystem(_) => Err(CtlError::Unexpected),
-        }
+        let Answer::Cluster(view) = self.ask(Query::Cluster)? else {
+            return Err(CtlError::Unexpected);
+        };
+        Ok(view)
     }
 
     /// The configuration in use.
@@ -331,28 +259,10 @@ impl Controller {
     /// # Errors
     /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::Config`.
     pub fn config(&mut self) -> Result<Box<ClusterConfig>, CtlError> {
-        match self.ask(Query::Config)? {
-            Answer::Config(config) => Ok(config),
-            Answer::Jobs(_)
-            | Answer::Queue(_)
-            | Answer::Cluster(_)
-            | Answer::Stats(_)
-            | Answer::History(_)
-            | Answer::Script(_)
-            | Answer::Pong { .. }
-            | Answer::Explained(_)
-            | Answer::News(_)
-            | Answer::Scopes(..)
-            | Answer::Accounts(_)
-            | Answer::Priorities(_)
-            | Answer::Report(_)
-            | Answer::Accounting(_)
-            | Answer::Bundle(_)
-            | Answer::ConfigFile(..)
-            | Answer::Crontab(_)
-            | Answer::Triggers(_)
-            | Answer::Ecosystem(_) => Err(CtlError::Unexpected),
-        }
+        let Answer::Config(config) = self.ask(Query::Config)? else {
+            return Err(CtlError::Unexpected);
+        };
+        Ok(config)
     }
 
     /// A race assertion and its submission must use the same authenticated
@@ -378,28 +288,10 @@ impl Controller {
     /// # Errors
     /// Returns `CtlError` if the query fails, is refused, or does not return `Answer::Script`.
     pub fn script(&mut self, job: JobId) -> Result<Option<Vec<u8>>, CtlError> {
-        match self.ask(Query::Script(job))? {
-            Answer::Script(script) => Ok(script),
-            Answer::Jobs(_)
-            | Answer::Queue(_)
-            | Answer::Cluster(_)
-            | Answer::Config(_)
-            | Answer::Stats(_)
-            | Answer::History(_)
-            | Answer::Pong { .. }
-            | Answer::Explained(_)
-            | Answer::News(_)
-            | Answer::Scopes(..)
-            | Answer::Accounts(_)
-            | Answer::Priorities(_)
-            | Answer::Report(_)
-            | Answer::Accounting(_)
-            | Answer::Bundle(_)
-            | Answer::ConfigFile(..)
-            | Answer::Crontab(_)
-            | Answer::Triggers(_)
-            | Answer::Ecosystem(_) => Err(CtlError::Unexpected),
-        }
+        let Answer::Script(script) = self.ask(Query::Script(job))? else {
+            return Err(CtlError::Unexpected);
+        };
+        Ok(script)
     }
 
     fn answered(message: ServerMsg) -> Result<Answer, CtlError> {

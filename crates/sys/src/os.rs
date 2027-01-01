@@ -311,6 +311,14 @@ pub fn release_cold_startup_pages() {}
 #[cfg(target_os = "macos")]
 pub fn sd_notify(_: &str) {}
 
+/// Returns `error` formatted without trailing `" (os error N)"` noise.
+#[must_use]
+pub fn error_words(error: &io::Error) -> String {
+    let text = error.to_string();
+    let end = text.find(" (os error ").unwrap_or(text.len());
+    text[..end].to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Seek, Write};

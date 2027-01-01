@@ -584,6 +584,28 @@ fn parse_ha_section(
     Ok(settings)
 }
 
+#[derive(Deserialize)]
+struct PartialHaDocument {
+    #[serde(default)]
+    ha: Option<toml::Spanned<HaSection>>,
+}
+
+/// Parse validated [`HaSettings`] from unified TOML text (accepting either a full
+/// schema-1 document or a standalone `[ha]` document, including multi-line arrays).
+#[must_use]
+pub fn parse_toml_ha_settings(text: &str) -> Option<HaSettings> {
+    let doc: PartialHaDocument = toml::from_str(text).ok()?;
+    let section = doc.ha?;
+    let loc = Locations {
+        source: Place {
+            file: Path::new("purr.toml").to_owned().into(),
+            line: 0,
+        },
+        newlines: text.match_indices('\n').map(|(i, _)| i).collect(),
+    };
+    parse_ha_section(&loc, section).ok()
+}
+
 /// Read just this file. Neither TOML nor a failed parse falls back to legacy configuration.
 pub(crate) fn read(path: &Path) -> Result<Option<Tables>, ConfError> {
     if !path

@@ -12,7 +12,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use purr_core::step::{FileSpec, FromStep, Knock, ToStep};
+use purr_net::Conn;
+use purr_net::bcast_tree::Treewidth;
 use purr_net::lz4;
+pub(crate) use purr_sys::os::error_words as words;
 
 use crate::ctl::Target;
 use crate::reach;
@@ -58,6 +61,46 @@ impl TransferStats {
             self.raw_bytes as f64 / self.wire_bytes as f64
         }
     }
+
+    const fn record(&mut self, raw_len: usize, wire_len: usize, used_lz4: bool) {
+        self.raw_bytes = self.raw_bytes.saturating_add(raw_len as u64);
+        self.wire_bytes = self.wire_bytes.saturating_add(wire_len as u64);
+        if used_lz4 {
+            self.lz4_blocks = self.lz4_blocks.saturating_add(1);
+        } else {
+            self.raw_blocks = self.raw_blocks.saturating_add(1);
+        }
+    }
+}
+
+/// Parses `--compress` / `SBCAST_COMPRESS` / `SLURM_COMPRESS` flag values.
+pub(crate) fn parse_compress(raw: &str) -> Option<bool> {
+    if raw.is_empty()
+        || raw.eq_ignore_ascii_case("lz4")
+        || raw == "1"
+        || raw.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else if raw.eq_ignore_ascii_case("none")
+        || raw.eq_ignore_ascii_case("off")
+        || raw == "0"
+        || raw.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Parses `--treewidth=N|off` / `SBCAST_FANOUT` / `SLURM_TREEWIDTH` values.
+pub(crate) fn parse_treewidth(text: &str) -> Option<Treewidth> {
+    if text.eq_ignore_ascii_case("off") {
+        return Some(Treewidth::Off);
+    }
+    text.parse::<usize>()
+        .ok()
+        .filter(|&w| w >= 1)
+        .map(Treewidth::Width)
 }
 
 /// Encodes one file chunk as [`ToStep::StdinLz4`] when LZ4 shrinks it strictly below
@@ -78,11 +121,11 @@ pub(crate) fn compress_chunk(chunk: &[u8]) -> (ToStep, bool) {
     (ToStep::Stdin(chunk.to_vec()), false)
 }
 
-/// An error as the C library words it.
-pub(crate) fn words(error: &io::Error) -> String {
-    let text = error.to_string();
-    let end = text.find(" (os error ").unwrap_or(text.len());
-    text[..end].to_owned()
+fn wire_payload_len(msg: &ToStep, fallback: usize) -> usize {
+    match msg {
+        ToStep::StdinLz4 { data, .. } | ToStep::Stdin(data) => data.len(),
+        _ => fallback,
+    }
 }
 
 /// Minimum file size that enables parallel per-chunk LZ4 compression.
@@ -166,25 +209,12 @@ impl PreparedFile {
                         .collect()
                 };
             for (msg, used_lz4, raw_len) in compressed {
-                let wire_len = match &msg {
-                    ToStep::StdinLz4 { data, .. } | ToStep::Stdin(data) => data.len(),
-                    _ => raw_len,
-                };
-                stats.raw_bytes = stats.raw_bytes.saturating_add(raw_len as u64);
-                stats.wire_bytes = stats.wire_bytes.saturating_add(wire_len as u64);
-                if used_lz4 {
-                    stats.lz4_blocks = stats.lz4_blocks.saturating_add(1);
-                } else {
-                    stats.raw_blocks = stats.raw_blocks.saturating_add(1);
-                }
+                stats.record(raw_len, wire_payload_len(&msg, raw_len), used_lz4);
                 frames.push(msg);
             }
         } else {
             for chunk in raw_chunks {
-                let raw_len = chunk.len() as u64;
-                stats.raw_bytes = stats.raw_bytes.saturating_add(raw_len);
-                stats.wire_bytes = stats.wire_bytes.saturating_add(raw_len);
-                stats.raw_blocks = stats.raw_blocks.saturating_add(1);
+                stats.record(chunk.len(), chunk.len(), false);
                 frames.push(ToStep::Stdin(chunk));
             }
         }
@@ -239,6 +269,22 @@ impl Sender<'_> {
             .map(|_| ())
     }
 
+    fn open_conn(&self, node: &str, knock: &Knock, queued: bool) -> Result<Conn, String> {
+        let mut conn = if queued {
+            reach::connect_queued(self.home, node)
+        } else {
+            reach::connect(self.home, node)
+        }
+        .map_err(|e| words(&e))?;
+        let stream = conn.stream();
+        stream
+            .set_read_timeout(Some(self.patience))
+            .and_then(|()| stream.set_write_timeout(Some(self.patience)))
+            .map_err(|e| words(&e))?;
+        conn.send(knock).map_err(|e| words(&e))?;
+        Ok(conn)
+    }
+
     /// Sends a pre-read, pre-compressed [`PreparedFile`] to `node` with `knock`.
     pub(crate) fn send_prepared(
         &self,
@@ -246,15 +292,7 @@ impl Sender<'_> {
         knock: &Knock,
         prepared: &PreparedFile,
     ) -> Result<TransferStats, String> {
-        let failed = |e: io::Error| words(&e);
-        let mut conn = reach::connect_queued(self.home, node).map_err(failed)?;
-        let stream = conn.stream();
-        stream
-            .set_read_timeout(Some(self.patience))
-            .and_then(|()| stream.set_write_timeout(Some(self.patience)))
-            .map_err(failed)?;
-        conn.send(knock).map_err(failed)?;
-        // A node that refuses says why, and may close before all frames have been sent.
+        let mut conn = self.open_conn(node, knock, true)?;
         let sent = (|| {
             let frames = &prepared.frames;
             if frames.len() >= 2 {
@@ -270,14 +308,7 @@ impl Sender<'_> {
                 conn.send(&ToStep::StdinEnd)
             }
         })();
-        match conn.recv::<FromStep>() {
-            Ok(Some(FromStep::Ended { .. })) => Ok(prepared.stats),
-            Ok(Some(FromStep::Refused(why))) => Err(why),
-            Ok(_) => Err(sent
-                .err()
-                .map_or_else(|| "the node hung up".to_owned(), |e| words(&e))),
-            Err(e) => Err(words(&e)),
-        }
+        finish_transfer(&mut conn, sent, prepared.stats)
     }
 
     pub(crate) fn transfer_with_stats(
@@ -287,16 +318,8 @@ impl Sender<'_> {
         source: &Path,
         knock: &Knock,
     ) -> Result<TransferStats, String> {
-        let failed = |e: io::Error| words(&e);
-        let mut file = File::open(source).map_err(failed)?;
-        let mut conn = reach::connect(self.home, node).map_err(failed)?;
-        let stream = conn.stream();
-        stream
-            .set_read_timeout(Some(self.patience))
-            .and_then(|()| stream.set_write_timeout(Some(self.patience)))
-            .map_err(failed)?;
-        conn.send(knock).map_err(failed)?;
-        // A node that refuses says why, and may close before all has been sent.
+        let mut file = File::open(source).map_err(|e| words(&e))?;
+        let mut conn = self.open_conn(node, knock, false)?;
         let mut stats = TransferStats::default();
         let sent = (|| {
             let mut block = vec![0; self.block.clamp(BLOCKS.0, BLOCKS.1)];
@@ -308,39 +331,33 @@ impl Sender<'_> {
                     break;
                 }
                 let chunk = &block[..n];
-                if self.compress {
-                    let (msg, used_lz4) = compress_chunk(chunk);
-                    let wire_len = match &msg {
-                        ToStep::StdinLz4 { data, .. } | ToStep::Stdin(data) => data.len(),
-                        _ => chunk.len(),
-                    };
-                    conn.send(&msg)?;
-                    stats.raw_bytes = stats.raw_bytes.saturating_add(n as u64);
-                    stats.wire_bytes = stats.wire_bytes.saturating_add(wire_len as u64);
-                    if used_lz4 {
-                        stats.lz4_blocks = stats.lz4_blocks.saturating_add(1);
-                    } else {
-                        stats.raw_blocks = stats.raw_blocks.saturating_add(1);
-                    }
+                let (msg, used_lz4) = if self.compress {
+                    compress_chunk(chunk)
                 } else {
-                    conn.send(&ToStep::Stdin(chunk.to_vec()))?;
-                    stats.raw_bytes = stats.raw_bytes.saturating_add(n as u64);
-                    stats.wire_bytes = stats.wire_bytes.saturating_add(n as u64);
-                    stats.raw_blocks = stats.raw_blocks.saturating_add(1);
-                }
+                    (ToStep::Stdin(chunk.to_vec()), false)
+                };
+                conn.send(&msg)?;
+                stats.record(n, wire_payload_len(&msg, n), used_lz4);
                 left -= n as u64;
             }
             conn.send(&ToStep::StdinEnd)
         })();
-        match conn.recv::<FromStep>() {
-            Ok(Some(FromStep::Ended { .. })) => Ok(stats),
-            Ok(Some(FromStep::Refused(why))) => Err(why),
-            // It closed without an answer: what we could not send says why.
-            Ok(_) => Err(sent
-                .err()
-                .map_or_else(|| "the node hung up".to_owned(), |e| words(&e))),
-            Err(e) => Err(words(&e)),
-        }
+        finish_transfer(&mut conn, sent, stats)
+    }
+}
+
+fn finish_transfer(
+    conn: &mut Conn,
+    sent: io::Result<()>,
+    stats: TransferStats,
+) -> Result<TransferStats, String> {
+    match conn.recv::<FromStep>() {
+        Ok(Some(FromStep::Ended { .. })) => Ok(stats),
+        Ok(Some(FromStep::Refused(why))) => Err(why),
+        Ok(_) => Err(sent
+            .err()
+            .map_or_else(|| "the node hung up".to_owned(), |e| words(&e))),
+        Err(e) => Err(words(&e)),
     }
 }
 

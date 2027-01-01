@@ -103,35 +103,6 @@ fn from_environment(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
     out
 }
 
-/// Parses `--compress[=lz4|none]`.
-fn parse_compress(value: Option<&str>) -> Option<bool> {
-    let raw = value?;
-    if raw.is_empty()
-        || raw.eq_ignore_ascii_case("lz4")
-        || raw == "1"
-        || raw.eq_ignore_ascii_case("yes")
-    {
-        Some(true)
-    } else if raw.eq_ignore_ascii_case("none")
-        || raw.eq_ignore_ascii_case("off")
-        || raw == "0"
-        || raw.eq_ignore_ascii_case("no")
-    {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-/// Parses `--treewidth=N|off`.
-fn parse_treewidth(text: &str) -> Option<Treewidth> {
-    if text.eq_ignore_ascii_case("off") {
-        return Some(Treewidth::Off);
-    }
-    let width = text.parse::<usize>().ok().filter(|&w| w >= 1)?;
-    Some(Treewidth::Width(width))
-}
-
 /// A size such as `512`, `64k` or `1m`.
 fn size(text: &str) -> Option<usize> {
     let bytes = usize::try_from(purr_conf::grammar::bytes(text)?).ok()?;
@@ -176,12 +147,12 @@ fn parse(args: Vec<String>, var: impl Fn(&str) -> Option<String>) -> Result<Opti
     let compress = match args.has("compress").then(|| args.get("compress")) {
         None => false,
         Some(None) => true,
-        Some(Some(other)) => parse_compress(Some(other))
+        Some(Some(other)) => send::parse_compress(other)
             .ok_or_else(|| fail(&format!("Invalid --compress value: {other}")))?,
     };
     let treewidth = match args.get("treewidth") {
         None => Treewidth::Width(bcast_tree::DEFAULT_TREEWIDTH),
-        Some(text) => parse_treewidth(text)
+        Some(text) => send::parse_treewidth(text)
             .ok_or_else(|| fail(&format!("Invalid --treewidth value: {text}")))?,
     };
     let block = match args.get("size") {
